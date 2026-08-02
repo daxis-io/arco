@@ -1799,7 +1799,7 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
         "idem-orch-ambiguous-stored-paths",
         "req-orch-ambiguous-stored-paths-02",
         "run-orch-ambiguous-stored-paths",
-        "01JTXORCHSTOREDPATHS00000002",
+        "01JTXORCHSTOREDPATHS00000001",
     );
     let (_replay_status, replay_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
         repair_router,
@@ -1824,6 +1824,92 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     assert_eq!(after_retry.tx_id, idempotency.tx_id);
     assert!(after_retry.visible_at.is_some());
     assert!(after_retry.tx_record.is_some());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_orchestration_batch_rejects_repair_pending_replay_with_different_body() -> Result<()>
+{
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let url = spawn_compacts_then_errors_server(backend.clone()).await;
+    let mut config = arco_api::config::Config {
+        orchestration_compactor_url: Some(url),
+        ..arco_api::config::Config::default()
+    };
+    config.idempotency_stale_timeout_secs = 0;
+    let router = test_router_with_config_backend(config, backend.clone());
+
+    let request = orchestration_request_with_event_id(
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-01",
+        "run-orch-repair-body-mismatch",
+        "01JTXORCHREPAIRBODY000000001",
+    );
+    let (status, error) = post_error_json(
+        router,
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &request,
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-01",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error["code"], "INTERNAL");
+
+    let idempotency = load_idempotency_record(
+        backend.clone(),
+        ControlPlaneTxDomain::Orchestration,
+        "idem-orch-repair-body-mismatch",
+    )
+    .await?;
+    let record = load_orchestration_tx_record(backend.clone(), &idempotency.tx_id).await?;
+    assert_eq!(record.status, ControlPlaneTxStatus::Prepared);
+    assert!(record.repair_pending);
+
+    let repair_router = test_router_with_config_backend(
+        arco_api::config::Config {
+            idempotency_stale_timeout_secs: 0,
+            ..arco_api::config::Config::default()
+        },
+        backend.clone(),
+    );
+    let replay = orchestration_request_with_event_id(
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-02",
+        "run-orch-repair-body-mismatch",
+        "01JTXORCHREPAIRBODY000000002",
+    );
+    let (replay_status, replay_error) = post_error_json(
+        repair_router,
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &replay,
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-02",
+    )
+    .await?;
+    assert_eq!(replay_status, StatusCode::CONFLICT);
+    assert_eq!(replay_error["code"], "CONFLICT");
+    assert_eq!(
+        replay_error["message"],
+        "Idempotency-Key already used with different request body"
+    );
+
+    // The mismatched replay must not have been silently accepted: the predecessor stays
+    // repair-pending and no receipt was published for the never-appended event.
+    let after_retry = load_idempotency_record(
+        backend.clone(),
+        ControlPlaneTxDomain::Orchestration,
+        "idem-orch-repair-body-mismatch",
+    )
+    .await?;
+    assert_eq!(after_retry.tx_id, idempotency.tx_id);
+    assert!(after_retry.visible_at.is_none());
+    assert!(after_retry.tx_record.is_none());
+    let after_record = load_orchestration_tx_record(backend, &idempotency.tx_id).await?;
+    assert_eq!(after_record.status, ControlPlaneTxStatus::Prepared);
+    assert!(after_record.repair_pending);
+    assert!(after_record.result.is_none());
 
     Ok(())
 }

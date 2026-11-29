@@ -1,0 +1,230 @@
+//! Signed table grant administration through the production catalog routes.
+
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use arco_catalog::metastore::events::{
+    LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
+};
+use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::projections::ProjectionRegistry;
+use arco_catalog::metastore::publish::{
+    load_published_storage_governance, publish_current_metastore_projection,
+};
+use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_core::{ControlPlaneScope, ScopedStorage};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::{
+    READER, STORAGE_ROOT, TENANT, TableReadFixture, WORKSPACE,
+    append_unrelated_principal_with_publication, assert_delta_snapshot, commit_delta,
+    delta_orders_commit, extension_path, managed_delta_fixture, next_fixture_sequence, post_json,
+    table_read_rs256_jwt,
+};
+
+const OWNER: &str = "owner";
+
+#[tokio::test]
+async fn production_table_select_admin_revokes_and_restores_an_existing_delta_pin() {
+    exercise(Arc::new(MemoryBackend::new()), STORAGE_ROOT, None).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "requires a fresh S3-compatible fixture bucket and a native Delta reader"]
+async fn production_table_select_admin_minio() {
+    let bucket = std::env::var("ARCO_DELTA_PROOF_BUCKET").expect("fresh fixture bucket");
+    let evidence = std::env::var("ARCO_DELTA_PROOF_EVIDENCE").expect("evidence directory");
+    exercise(
+        arco_storage::from_bucket(&bucket).unwrap(),
+        &bucket,
+        Some(Path::new(&evidence)),
+    )
+    .await;
+}
+
+async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Option<&Path>) {
+    let (fixture, router, paths) = managed_delta_fixture(backend, bucket, WORKSPACE).await;
+    let ledger = seed_owner(&fixture.storage).await;
+
+    let reader = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let owner = table_read_rs256_jwt(TENANT, WORKSPACE, OWNER);
+    let table = fixture.table_id.as_str();
+    for (version, amounts) in [(0, &[1_000, -200][..]), (1, &[300][..])] {
+        let payload = delta_orders_commit(&fixture, &paths, version, amounts, None).await;
+        commit_delta(&router, table, &reader, version, &payload).await;
+    }
+    let (status, descriptor) = post_json(
+        &router,
+        &extension_path("table-descriptors", table),
+        &reader,
+        json!({"delta_version": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{descriptor}");
+    let identity = descriptor.get("input_identity").unwrap();
+    let read =
+        json!({"delta_version": 0, "expected_snapshot_id": identity.get("snapshot_id").unwrap()});
+    let read_path = extension_path("table-reads", table);
+    let grant_path = format!(
+        "{}/{}",
+        extension_path("table-select-grants", table),
+        READER
+    );
+
+    let response = request(&router, Method::DELETE, &grant_path, Some(&owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let (status, denied) = post_json(&router, &read_path, &reader, read).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    let revoked_at = ledger.latest_watermark().await.unwrap();
+    assert_rejected_grant_writes(&router, table, &grant_path, &owner, &reader).await;
+    assert_eq!(ledger.latest_watermark().await.unwrap(), revoked_at);
+    restore_select_after_projection_retry(&router, &fixture, &ledger, &grant_path, &owner).await;
+
+    let permissions = assert_reader_select_assignment(&router, &owner).await;
+    for result in [(0, 800, 2), (1, 1_100, 3)] {
+        assert_delta_snapshot(&router, table, &reader, identity, result, evidence).await;
+    }
+    if let Some(evidence) = evidence {
+        super::write_proof_json(
+            evidence,
+            "grant-admin.json",
+            &json!({
+                "table_id": table,
+                "principal": READER,
+                "path": grant_path,
+                "delete": 204,
+                "same_pin_denied_after_revoke": 403,
+                "put": 204,
+                "same_pin_read_after_restore": 200,
+                "permissions": permissions,
+            }),
+        );
+    }
+}
+
+async fn assert_rejected_grant_writes(
+    router: &Router,
+    table: &str,
+    grant_path: &str,
+    owner: &str,
+    reader: &str,
+) {
+    let foreign_owner = table_read_rs256_jwt(TENANT, "other_workspace", OWNER);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader), StatusCode::FORBIDDEN),
+        (Some(foreign_owner.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let response = request(router, Method::PUT, grant_path, token).await;
+        assert_eq!(response.status(), expected);
+    }
+    let unknown = format!(
+        "{}/unknown_principal",
+        extension_path("table-select-grants", table)
+    );
+    let response = request(router, Method::PUT, &unknown, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn restore_select_after_projection_retry(
+    router: &Router,
+    fixture: &TableReadFixture,
+    ledger: &MetastoreLedger,
+    grant_path: &str,
+    owner: &str,
+) {
+    // Model a durable event whose projection publication did not finish.
+    append_unrelated_principal_with_publication(fixture, false).await;
+    let latest = ledger.latest_watermark().await.unwrap();
+    assert!(
+        load_published_storage_governance(&fixture.storage)
+            .await
+            .is_err()
+    );
+    let response = request(router, Method::DELETE, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ledger.latest_watermark().await.unwrap(), latest);
+    assert!(
+        load_published_storage_governance(&fixture.storage)
+            .await
+            .is_ok()
+    );
+
+    let response = request(router, Method::PUT, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let granted_at = ledger.latest_watermark().await.unwrap();
+    assert_ne!(granted_at, latest);
+    let response = request(router, Method::PUT, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ledger.latest_watermark().await.unwrap(), granted_at);
+}
+
+async fn assert_reader_select_assignment(router: &Router, owner: &str) -> Value {
+    let uri = format!(
+        "/api/2.1/unity-catalog/permissions/table/default.analytics.orders?principal={READER}"
+    );
+    let response = request(router, Method::GET, &uri, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4_096).await.unwrap();
+    let permissions: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        permissions
+            .get("privilege_assignments")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.get("principal") == Some(&json!(READER))
+                    && row.get("privileges") == Some(&json!(["SELECT"]))
+            }),
+        "{permissions}"
+    );
+    permissions
+}
+
+async fn seed_owner(storage: &ScopedStorage) -> MetastoreLedger {
+    let ledger = MetastoreLedger::new(storage.clone()).unwrap();
+    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).unwrap();
+    ledger
+        .append_event(&MetastoreEvent::new_scoped(
+            &scope,
+            "select_admin_fixture_owner",
+            next_fixture_sequence(&ledger).await,
+            MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: OWNER.into(),
+                name: OWNER.into(),
+                principal_kind: PrincipalKind::User,
+                owner: OWNER.into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }),
+        ))
+        .await
+        .unwrap();
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+        .await
+        .unwrap();
+    ledger
+}
+
+async fn request(
+    router: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+) -> axum::response::Response {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}

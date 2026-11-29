@@ -45,6 +45,30 @@ read profile supplies a policy decision and snapshot identity at disclosure.
 The consuming engine owns its private materializations, result policy and
 retention after disclosure.
 
+## Table SELECT administration
+
+On the authenticated Arco owner service, send an empty-body request to
+`/api/2.1/unity-catalog/extensions/table-select-grants/{table_id}/{principal_id}`.
+Use `PUT` to grant direct `SELECT` or `DELETE` to revoke it. The token
+selects the workspace and must have current `MANAGE` on the table. Use the
+canonical table UUID and a workspace principal's stable ID. Grants support
+active user, service-principal and workload records in the workspace
+metastore. This route serves the legacy workspace catalog authority.
+
+Both methods return `204` after the current metastore projection is
+published. Repeating an authorized request in the same grant state returns
+`204` without a second grant event. A successful revoke tombstones the
+existing direct grant and requires current authorization when the reader
+uses an earlier pin. Other permission sources still apply. A grant change
+does not change the table or snapshot identity.
+
+Read current assignments with
+`GET /api/2.1/unity-catalog/permissions/table/{catalog.schema.table}?principal={principal_id}`.
+A `409` can indicate concurrent changes, inconsistent direct grant records,
+or a grant managed by the tenant identity authority. Retry a concurrent
+change against current state. A retry also republishes a committed grant
+change after a publication failure.
+
 ## Single-object Parquet profile
 
 `POST /api/2.1/unity-catalog/extensions/table-reads/{table_id}` is an

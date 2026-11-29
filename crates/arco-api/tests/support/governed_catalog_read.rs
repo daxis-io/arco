@@ -134,6 +134,21 @@ async fn governed_catalog_exposes_only_the_read_profile_and_requires_a_pin() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
+    let grant_path = format!(
+        "/api/2.1/unity-catalog/extensions/table-select-grants/{}/{}",
+        fixture.table_id, READER,
+    );
+    let grant = router
+        .clone()
+        .oneshot(
+            Request::put(&grant_path)
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant.status(), StatusCode::NOT_FOUND, "{grant_path}");
     let response = router
         .oneshot(table_read_bearer_request(
             &fixture.table_id,

@@ -2146,9 +2146,13 @@ impl ControlCatalogAuthority {
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Catalog>> {
         let continuation = self.decode_scan_continuation(&request, None)?;
-        let page = self
-            .scan_name_index_page(name_index_prefix(CATALOG_KIND, None), request, continuation)
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(CATALOG_KIND, None),
+            request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -2219,13 +2223,13 @@ impl ControlCatalogAuthority {
             entity: "catalog".to_string(),
             name: catalog.to_string(),
         })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
-                request,
-                continuation,
-            )
-            .await?;
+        let page = Self::scan_name_index_page(
+            &self.store,
+            name_index_prefix(SCHEMA_KIND, Some(&catalog_record.id)),
+            request,
+            continuation,
+        )
+        .await?;
         let reader = self.reader_for_page(&page).await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
@@ -2274,29 +2278,68 @@ impl ControlCatalogAuthority {
         schema: &str,
         request: CatalogListRequest,
     ) -> Result<CatalogListPage<Table>> {
-        let continuation = self.decode_scan_continuation(&request, None)?;
-        let schema_record = match continuation.as_ref() {
-            Some(continuation) => {
-                let reader = self
-                    .store
-                    .read_at(continuation.observed_token()?.clone())
-                    .await?;
-                get_schema_from_reader(reader.as_ref(), catalog, schema).await?
-            }
-            None => self.get_schema(catalog, schema).await?,
+        let (_, page) = self
+            .read_tables_page(&self.store, catalog, schema, request)
+            .await?;
+        Ok(page)
+    }
+
+    /// Lists one bounded table page with ordered columns from the selected catalog cut.
+    ///
+    /// # Errors
+    /// Returns missing-parent, validation, corruption, or authority-read errors.
+    pub async fn list_tables_page_with_columns(
+        &self,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<CatalogListPage<(Table, Vec<Column>)>> {
+        let store = self.store.clone().with_page_versions();
+        let (reader, page) = self
+            .read_tables_page(&store, catalog, schema, request)
+            .await?;
+        let mut items = Vec::with_capacity(page.items.len());
+        for table in page.items {
+            let columns = get_columns_from_reader(reader.as_ref(), &table.id).await?;
+            items.push((table, columns));
         }
-        .ok_or_else(|| CatalogError::NotFound {
+        store.verify_page_versions().await?;
+        Ok(CatalogListPage {
+            items,
+            next_page_token: page.next_page_token,
+        })
+    }
+
+    async fn read_tables_page<'store>(
+        &self,
+        store: &'store ControlMvpStateStore,
+        catalog: &str,
+        schema: &str,
+        request: CatalogListRequest,
+    ) -> Result<(Box<dyn ArcoStateReader + 'store>, CatalogListPage<Table>)> {
+        let continuation = self.decode_scan_continuation(&request, None)?;
+        let missing_schema = || CatalogError::NotFound {
             entity: "schema".to_string(),
             name: format!("{catalog}.{schema}"),
-        })?;
-        let page = self
-            .scan_name_index_page(
-                name_index_prefix(TABLE_KIND, Some(&schema_record.id)),
-                request,
-                continuation,
-            )
-            .await?;
-        let reader = self.reader_for_page(&page).await?;
+        };
+        let reader: Box<dyn ArcoStateReader + '_> = match continuation.as_ref() {
+            Some(continuation) => {
+                store
+                    .read_at(continuation.observed_token()?.clone())
+                    .await?
+            }
+            None => Box::new(store.read_current().await?.ok_or_else(&missing_schema)?),
+        };
+        let schema_record = get_schema_from_reader(reader.as_ref(), catalog, schema)
+            .await?
+            .ok_or_else(missing_schema)?;
+        let page = Self::scan_name_index_page(
+            reader.as_ref(),
+            name_index_prefix(TABLE_KIND, Some(&schema_record.id)),
+            request,
+            continuation,
+        )
+        .await?;
         let mut items = Vec::with_capacity(page.entries().len());
         for entry in page.entries() {
             let id = decode_index_id(entry.value().bytes())?;
@@ -2308,14 +2351,17 @@ impl ControlCatalogAuthority {
                 })?;
             items.push(Table::from(decode_table(&bytes)?));
         }
-        Ok(CatalogListPage {
-            items,
-            next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
-        })
+        Ok((
+            reader,
+            CatalogListPage {
+                items,
+                next_page_token: encode_scan_page_token(&page, &self.continuation_key, None)?,
+            },
+        ))
     }
 
     async fn scan_name_index_page(
-        &self,
+        reader: &dyn ArcoStateReader,
         prefix: Vec<u8>,
         request: CatalogListRequest,
         continuation: Option<ScanContinuation>,
@@ -2328,7 +2374,7 @@ impl ControlCatalogAuthority {
         if let Some(continuation) = continuation {
             scan = scan.with_token(continuation);
         }
-        self.store.scan(scan).await
+        reader.scan(scan).await
     }
 
     fn decode_scan_continuation(
@@ -2506,15 +2552,39 @@ impl ControlCatalogAuthority {
     ///
     /// Returns an error for corrupt, unavailable, or over-budget authority state.
     pub async fn get_columns(&self, table_id: &str) -> Result<Vec<Column>> {
-        let prefix = column_prefix(table_id);
-        let mut columns = self
-            .scan_prefix(&prefix)
+        get_columns_from_reader(&self.store, table_id).await
+    }
+
+    async fn get_table_with_columns(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        let Some(reader) = self.store.read_current().await? else {
+            return Ok(None);
+        };
+        let Some(schema) = get_schema_from_reader(&reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        let Some(id) = lookup_name_from_reader(&reader, TABLE_KIND, Some(&schema.id), name).await?
+        else {
+            return Ok(None);
+        };
+        let bytes = reader
+            .get(&object_key(TABLE_KIND, &id))
             .await?
-            .into_iter()
-            .map(|bytes| decode_column(&bytes).map(Column::from))
-            .collect::<Result<Vec<_>>>()?;
-        columns.sort_by_key(|column| column.ordinal);
-        Ok(columns)
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: "table name index points to a missing object".into(),
+            })?;
+        let table = decode_table(&bytes)?;
+        if table.id != id || table.schema_id != schema.id || table.name != name {
+            return Err(CatalogError::InvariantViolation {
+                message: "table name index does not match its object".into(),
+            });
+        }
+        let columns = get_columns_from_reader(&reader, &id).await?;
+        Ok(Some((Table::from(table), columns)))
     }
 
     async fn lookup_name(
@@ -2555,28 +2625,7 @@ impl ControlCatalogAuthority {
     }
 
     async fn scan_objects(&self, kind: u8) -> Result<Vec<Bytes>> {
-        self.scan_prefix(&object_prefix(kind)).await
-    }
-
-    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<Bytes>> {
-        let mut values = Vec::new();
-        let mut continuation: Option<ScanContinuation> = None;
-        loop {
-            let mut request = ScanRequest::new(prefix).with_limits(10_000, 4 * 1024 * 1024, 64);
-            if let Some(token) = continuation.take() {
-                request = request.with_token(token);
-            }
-            let page = self.store.scan(request).await?;
-            values.extend(
-                page.entries()
-                    .iter()
-                    .map(|entry| entry.value().bytes().clone()),
-            );
-            continuation = page.continuation().cloned();
-            if continuation.is_none() {
-                return Ok(values);
-            }
-        }
+        scan_prefix_from_reader(&self.store, &object_prefix(kind)).await
     }
 }
 
@@ -2782,6 +2831,30 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { reader, .. } => reader.get_table_in_schema(catalog, schema, table).await,
             Self::ControlV1(authority) => authority.get_table(catalog, schema, table).await,
+        }
+    }
+
+    /// Gets the fully qualified table and its ordered columns from one catalog cut.
+    ///
+    /// # Errors
+    /// Returns authority read errors.
+    pub async fn get_table_with_columns(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        match self {
+            Self::Legacy { reader, .. } => {
+                reader
+                    .get_table_in_schema_with_columns(catalog, schema, table)
+                    .await
+            }
+            Self::ControlV1(authority) => {
+                authority
+                    .get_table_with_columns(catalog, schema, table)
+                    .await
+            }
         }
     }
 
@@ -4683,6 +4756,43 @@ async fn get_schema_from_reader(
         .await?
         .map(|bytes| decode_schema(&bytes).map(Schema::from))
         .transpose()
+}
+
+async fn get_columns_from_reader(
+    reader: &dyn ArcoStateReader,
+    table_id: &str,
+) -> Result<Vec<Column>> {
+    let mut columns = scan_prefix_from_reader(reader, &column_prefix(table_id))
+        .await?
+        .into_iter()
+        .map(|bytes| decode_column(&bytes).map(Column::from))
+        .collect::<Result<Vec<_>>>()?;
+    columns.sort_by_key(|column| column.ordinal);
+    Ok(columns)
+}
+
+async fn scan_prefix_from_reader(
+    reader: &dyn ArcoStateReader,
+    prefix: &[u8],
+) -> Result<Vec<Bytes>> {
+    let mut values = Vec::new();
+    let mut continuation: Option<ScanContinuation> = None;
+    loop {
+        let mut request = ScanRequest::new(prefix).with_limits(10_000, 4 * 1024 * 1024, 64);
+        if let Some(token) = continuation.take() {
+            request = request.with_token(token);
+        }
+        let page = reader.scan(request).await?;
+        values.extend(
+            page.entries()
+                .iter()
+                .map(|entry| entry.value().bytes().clone()),
+        );
+        continuation = page.continuation().cloned();
+        if continuation.is_none() {
+            return Ok(values);
+        }
+    }
 }
 
 fn encode_json<T: Serialize>(value: &T, label: &str) -> Result<Bytes> {

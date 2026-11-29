@@ -1,7 +1,7 @@
 //! Bounded path replacement. Leaf semantics are checked by the owning authority.
 use super::{
-    Bytes, Directory, FANOUT, HEADER_BYTES, Leaf, Node, PAGE_PROBE_LIMIT, ReadBudget, Result, Root,
-    capacity, invariant_violation, page_probe_bytes, validate_node,
+    Bytes, Directory, Leaf, Node, ReadBudget, Result, Root, capacity, invariant_violation,
+    validate_node,
 };
 
 #[derive(Clone, Debug)]
@@ -264,10 +264,7 @@ impl Directory {
         let mut output = Vec::new();
         let mut page = Vec::new();
         for node in nodes {
-            let added = page_probe_bytes(std::slice::from_ref(node))? - HEADER_BYTES - 1;
-            if !page.is_empty()
-                && (page.len() == FANOUT || page_probe_bytes(&page)? + added > PAGE_PROBE_LIMIT)
-            {
+            if self.page_needs_split(&page, node)? {
                 output.push(self.write_page_budgeted(depth, &page, budget).await?);
                 page.clear();
             }
@@ -437,10 +434,7 @@ impl Directory {
         let mut output = Vec::new();
         let mut page = Vec::new();
         for node in nodes {
-            let added = page_probe_bytes(std::slice::from_ref(node))? - HEADER_BYTES - 1;
-            if !page.is_empty()
-                && (page.len() == FANOUT || page_probe_bytes(&page)? + added > PAGE_PROBE_LIMIT)
-            {
+            if self.page_needs_split(&page, node)? {
                 let (node, _) = self.page_node(depth, &page)?;
                 Self::remember_page(pages, &node, page.clone())?;
                 output.push(node);

@@ -117,7 +117,8 @@ Other effects:
 
 - `rename-table` at 1,048,576 rows went from 6,764 to 418 requests. Commit request counts
   are now nearly flat in retained rows (427 at 65,536 and 418 at 1,048,576).
-- Total read bytes rose 1.02 to 1.29 times.
+- Total read bytes rose 1.02 to 1.30 times. The largest increase was 30.09 percent
+  for `stale-generation-conflict` at 65,536 rows with the default cache.
 - Peak request allocation fell 20 to 40 percent in most scenarios; it rose about 10
   percent in `stale-generation-conflict`.
 - `MemoryBackend` elapsed time fell 20 to 50 percent. That is an in-memory measurement,

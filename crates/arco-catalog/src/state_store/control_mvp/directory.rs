@@ -833,17 +833,19 @@ impl Directory {
             bytes.slice(KEY_V2_HEADER_BYTES..)
         })
     }
+    fn page_needs_split(&self, children: &[Node], next: &Node) -> Result<bool> {
+        let next_bytes = node_probe_bytes(next)?;
+        Ok(!children.is_empty()
+            && (children.len() == FANOUT
+                || page_probe_bytes(children, self.publication_salt.is_some())? + next_bytes
+                    > PAGE_PROBE_LIMIT))
+    }
+
     fn page_node(&self, depth: u8, children: &[Node]) -> Result<(Node, Vec<u8>)> {
         if depth == 0 || depth as usize > DEPTH || children.len() > FANOUT {
             return Err(capacity("directory page fanout or depth exceeded"));
         }
-        if page_probe_bytes(children)?
-            + self
-                .publication_salt
-                .as_ref()
-                .map_or(0, |_| PUBLICATION_SALT_BYTES)
-            > PAGE_PROBE_LIMIT
-        {
+        if page_probe_bytes(children, self.publication_salt.is_some())? > PAGE_PROBE_LIMIT {
             return Err(capacity("directory page fence-probe budget exceeded"));
         }
         let mut rows = 0_u64;
@@ -941,14 +943,7 @@ impl Directory {
             .read_object("pages", &node.digest, node.bytes as usize, budget)
             .await?;
         let children = decode_page(&bytes, &self.scope, node.depth)?;
-        if page_probe_bytes(&children)?
-            + if bytes.starts_with(PAGE_MAGIC_V2) {
-                PUBLICATION_SALT_BYTES
-            } else {
-                0
-            }
-            > PAGE_PROBE_LIMIT
-        {
+        if page_probe_bytes(&children, bytes.starts_with(PAGE_MAGIC_V2))? > PAGE_PROBE_LIMIT {
             return Err(invariant_violation(
                 "directory page fence-probe budget exceeded",
             ));
@@ -1170,16 +1165,11 @@ impl Builder {
         loop {
             let level = node.depth as usize;
 
-            let added_probe_bytes =
-                page_probe_bytes(std::slice::from_ref(&node))? - HEADER_BYTES - 1;
             let page = self
                 .levels
                 .get_mut(level)
                 .ok_or_else(|| capacity("directory depth exceeded"))?;
-            if !page.is_empty()
-                && (page.len() == FANOUT
-                    || page_probe_bytes(page)? + added_probe_bytes > PAGE_PROBE_LIMIT)
-            {
+            if self.directory.page_needs_split(page, &node)? {
                 let parent = self.directory.write_page(node.depth + 1, page).await?;
                 page.clear();
                 page.push(node);
@@ -1275,17 +1265,22 @@ fn validate_node(node: &Node, empty: bool) -> Result<()> {
     }
     Ok(())
 }
-fn page_probe_bytes(children: &[Node]) -> Result<usize> {
+fn page_probe_bytes(children: &[Node], salted: bool) -> Result<usize> {
     if children.len() > FANOUT {
         return Err(capacity("directory fanout exceeded"));
     }
-    let mut total = HEADER_BYTES + 1 + children.len() * NODE_BYTES;
+    let mut total = HEADER_BYTES + 1 + usize::from(salted) * PUBLICATION_SALT_BYTES;
     for child in children {
-        validate_node(child, false)?;
-        for key in [child.first, child.last] {
-            if key_raw_bytes(key) > INLINE_KEY_BYTES {
-                total += key_object_bytes(key) + 1;
-            }
+        total += node_probe_bytes(child)?;
+    }
+    Ok(total)
+}
+fn node_probe_bytes(node: &Node) -> Result<usize> {
+    validate_node(node, false)?;
+    let mut total = NODE_BYTES;
+    for key in [node.first, node.last] {
+        if key_raw_bytes(key) > INLINE_KEY_BYTES {
+            total += key_object_bytes(key) + 1;
         }
     }
     Ok(total)

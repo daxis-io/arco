@@ -165,6 +165,28 @@ fn salted_page_counts_its_header_against_the_probe_ceiling() {
 }
 
 #[tokio::test]
+async fn salted_builder_splits_before_exceeding_probe_limit() {
+    let dir = directory("salted-probe-split").with_publication_salt([4; 32]);
+    let mut writer = dir.builder();
+    for index in 0_u8..8 {
+        // Together these fences leave 16 bytes for the 32-byte page salt.
+        let last_len = if index == 7 { 261_924 } else { 261_912 };
+        writer
+            .push(Leaf {
+                first: vec![2 * index; 261_912],
+                last: vec![2 * index + 1; last_len],
+                ..leaf(u64::from(index))
+            })
+            .await
+            .unwrap();
+    }
+
+    let root = writer.finish().await.unwrap();
+    assert_eq!(root.depth(), 2);
+    assert_eq!(root.row_count(), 16);
+}
+
+#[tokio::test]
 async fn streams_multiple_levels_and_paginates_without_omission() {
     let dir = directory("catalog");
     let root = build(&dir, 513).await;

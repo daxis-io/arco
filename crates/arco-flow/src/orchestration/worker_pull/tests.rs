@@ -32,6 +32,7 @@ fn plan(run_id: &str, tasks: usize) -> AcceptedRunPlan {
     AcceptedRunPlan {
         version: 1,
         manifest: None,
+        native_delta: None,
         task_payloads: tasks
             .iter()
             .map(|task| (task.key.clone(), serde_json::json!({"work": task.key})))
@@ -82,6 +83,190 @@ fn config() -> WorkerPullConfig {
             ),
         ]),
     }
+}
+
+fn native_plan(run: &str, table: &str) -> AcceptedRunPlan {
+    let mut accepted = plan(run, 1);
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    tasks[0].requires_visible_output = true;
+    accepted.native_delta = Some(NativeDeltaTarget {
+        table_id: table.into(),
+        table_root: format!("tables/{table}"),
+        analytical_location: Some(format!(
+            "s3://analytical/approved/tenant=proof/workspace=wake/tables/{table}/"
+        )),
+        principal: "operator".into(),
+    });
+    accepted.with_rivers_retry_policy().unwrap()
+}
+
+#[tokio::test]
+async fn native_delta_intent_orders_with_reassignment_and_keeps_the_permit_until_receipt() {
+    let storage = storage();
+    let clock = ManualClock::new();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let reopen = || {
+        clock.attach(
+            WorkerPull::new(storage.clone(), config())
+                .unwrap()
+                .with_native_delta_table(table.into()),
+        )
+    };
+    let host = reopen();
+    host.accept_plan(&native_plan("native", table))
+        .await
+        .unwrap();
+    let a = grant(host.claim("left", "attempt-a").await.unwrap());
+    let a_start = started_request(&a, "left");
+    assert_eq!(
+        callback(&host, &a, "started", &a_start).await.0,
+        StatusCode::OK
+    );
+    let stage = NativeDeltaStage {
+        object_version: "stage-version".into(),
+        sha256: "a".repeat(64),
+        byte_size: 50,
+    };
+    assert_eq!(
+        host.native_delta_claim(&a.envelope.task_id, &a.envelope.task_token, &a_start)
+            .await
+            .unwrap()
+            .generation,
+        a.generation
+    );
+    clock.jump(13);
+    host.advance().await.unwrap();
+    clock.jump(31);
+    host.advance().await.unwrap();
+    let b = grant(host.claim("right", "attempt-b").await.unwrap());
+    assert_eq!(b.envelope.attempt, 2);
+    assert!(matches!(
+        host.authorize_native_delta(
+            &a.envelope.task_id,
+            &a.envelope.task_token,
+            &a_start,
+            &stage,
+            "abandoned"
+        )
+        .await,
+        Err(PullError::Conflict(_))
+    ));
+    assert!(host.pending_native_delta().await.unwrap().is_none());
+    let b_start = started_request(&b, "right");
+    assert_eq!(
+        callback(&host, &b, "started", &b_start).await.0,
+        StatusCode::OK
+    );
+    let intent = host
+        .authorize_native_delta(
+            &b.envelope.task_id,
+            &b.envelope.task_token,
+            &b_start,
+            &stage,
+            "owner-key",
+        )
+        .await
+        .unwrap();
+    assert!(!host.close_native_delta_admission().await.unwrap());
+    drop(host);
+    let restarted = reopen();
+    assert!(!restarted.close_native_delta_admission().await.unwrap());
+    clock.jump(13);
+    restarted
+        .cancel_run(CancelRunRequest {
+            run_id: b.envelope.run_id.clone(),
+            reason: None,
+            requested_by: "operator".into(),
+        })
+        .await
+        .unwrap();
+    restarted.advance().await.unwrap();
+    assert!(matches!(
+        restarted.claim("left", "after-cancel").await.unwrap(),
+        ClaimReply::Busy
+    ));
+    assert_eq!(
+        restarted.pending_native_delta().await.unwrap(),
+        Some(intent.clone())
+    );
+    let log = DeltaLogIdentity {
+        version: 1,
+        path: "delta/1.json".into(),
+        object_version: "log-version".into(),
+        etag: Some("log-etag".into()),
+        sha256: "b".repeat(64),
+    };
+    let receipt = restarted.finish_native_delta(&intent, &log).await.unwrap();
+    assert_eq!(receipt.attempt, 2);
+    assert_eq!(receipt.generation, b.generation);
+    assert_eq!(
+        reopen().finish_native_delta(&intent, &log).await.unwrap(),
+        receipt
+    );
+    assert!(restarted.pending_native_delta().await.unwrap().is_none());
+    assert!(restarted.close_native_delta_admission().await.unwrap());
+    let (selected, _) = restarted.compactor.load_state().await.unwrap();
+    assert_eq!(selected.worker_pull.unwrap().permits, [None]);
+}
+
+#[tokio::test]
+async fn native_delta_closure_fences_a_previously_read_claim_and_survives_restart() {
+    let storage = storage();
+    let clock = ManualClock::new();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let reopen = || {
+        clock.attach(
+            WorkerPull::new(storage.clone(), config())
+                .unwrap()
+                .with_native_delta_table(table.into()),
+        )
+    };
+    let host = reopen();
+    let accepted = native_plan("native", table);
+    host.accept_plan(&accepted).await.unwrap();
+    let claim = grant(host.claim("left", "preparing").await.unwrap());
+    let start = started_request(&claim, "left");
+    assert_eq!(
+        callback(&host, &claim, "started", &start).await.0,
+        StatusCode::OK
+    );
+    let task = &claim.envelope;
+    host.native_delta_claim(&task.task_id, &task.task_token, &start)
+        .await
+        .unwrap();
+    assert!(reopen().close_native_delta_admission().await.unwrap());
+    let stage = NativeDeltaStage {
+        object_version: "stage-version".into(),
+        sha256: "a".repeat(64),
+        byte_size: 50,
+    };
+    assert!(matches!(
+        host.authorize_native_delta(&task.task_id, &task.task_token, &start, &stage, "late")
+            .await,
+        Err(PullError::Conflict(
+            "native Delta publication admission is closed"
+        ))
+    ));
+    let restarted = reopen();
+    assert!(restarted.close_native_delta_admission().await.unwrap());
+    assert!(restarted.pending_native_delta().await.unwrap().is_none());
+    let revision = restarted
+        .compactor
+        .selected_worker_pull_manifest()
+        .await
+        .unwrap()
+        .unwrap()
+        .revision_ulid;
+    assert_eq!(restarted.accept_plan(&accepted).await.unwrap(), revision);
+    assert!(matches!(
+        restarted.accept_plan(&native_plan("late", table)).await,
+        Err(PullError::Conflict(
+            "native Delta publication admission is closed"
+        ))
+    ));
+    restarted.accept_plan(&plan("synthetic", 1)).await.unwrap();
 }
 
 #[tokio::test]

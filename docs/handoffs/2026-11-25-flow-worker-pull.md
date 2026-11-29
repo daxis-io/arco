@@ -18,6 +18,12 @@ Call operator-authenticated `POST /run` on the pull router for one control invoc
 
 The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
 
+## Managed Delta root revocation
+
+For an allocated pilot table, an authorized `DELETE /api/2.1/unity-catalog/storage-governance/managed-roots/{root_id}` closes native publication admission in the selected Flow manifest. If an intent is already selected, DELETE returns `409 managed_root_native_delta_draining` and leaves the root active. The recurring `/worker-pull/run` wake can complete the selected append and release its permit. Retry DELETE after the drain. A `200` response means the root is revoked, and a repeated DELETE returns the same tombstone.
+
+Use this contract for the configured pilot table and route its managed-root revocation through replicas running the same pilot configuration. The gate orders Delta log publication and root revocation. It does not cover direct writers, other catalog mutations, or intents already stranded by a root revoked before this protocol.
+
 ## Reproduce
 
 Run the Rust checks from the isolated checkout.

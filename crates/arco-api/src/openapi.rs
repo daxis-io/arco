@@ -44,6 +44,8 @@ use utoipa::{Modify, OpenApi};
         crate::routes::browser::mint_urls,
         crate::routes::delta::stage_commit_payload,
         crate::routes::delta::commit_staged,
+        crate::routes::delta::ensure_managed_delta,
+        crate::routes::delta::probe_managed_delta_storage,
         crate::routes::orchestration::trigger_run,
         crate::routes::orchestration::list_runs,
         crate::routes::orchestration::get_run,
@@ -215,6 +217,7 @@ struct EventStreamAddon;
 impl Modify for EventStreamAddon {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
         openapi.merge(arco_uc::EventStreamApiDoc::openapi());
+        openapi.merge(arco_uc::UsageApiDoc::openapi());
     }
 }
 

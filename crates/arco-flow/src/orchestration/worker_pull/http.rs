@@ -22,16 +22,37 @@ struct ClaimRequest {
 impl WorkerPull {
     /// Serves the pull, worker callback, and manual control routes.
     pub fn router(&self) -> Router {
-        Router::new()
+        Self::execution_routes()
             .route("/run", post(advance))
+            .with_state(self.clone())
+    }
+
+    /// Serves execution routes for a host that handles owner recovery before advancing.
+    pub fn execution_router(&self) -> Router {
+        Self::execution_routes().with_state(self.clone())
+    }
+
+    fn execution_routes() -> Router<Self> {
+        Router::new()
             .route("/api/v1/tasks/claim", post(claim))
             .route("/api/v1/tasks/:task_id/started", post(started))
             .route("/api/v1/tasks/:task_id/heartbeat", post(heartbeat))
             .route("/api/v1/tasks/:task_id/completed", post(completed))
             .layer(DefaultBodyLimit::max(64 * 1024))
-            .with_state(self.clone())
     }
 
+    /// Checks the configured control credential before owner reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an authorization error for a different credential.
+    pub fn authorize_control(&self, token: &str) -> PullResult<()> {
+        if self.credential_matches(&self.config.control_token, token) {
+            Ok(())
+        } else {
+            Err(PullError::Unauthorized)
+        }
+    }
     fn credential_matches(&self, expected: &str, actual: &str) -> bool {
         let mut verifier = hmac(&self.config.claim_key);
         verifier.update(b"arco/flow/worker-pull/session/v1");
@@ -80,9 +101,7 @@ async fn advance(
     State(host): State<WorkerPull>,
     headers: HeaderMap,
 ) -> PullResult<Json<AdvanceReply>> {
-    if !host.credential_matches(&host.config.control_token, bearer(&headers)?) {
-        return Err(PullError::Unauthorized);
-    }
+    host.authorize_control(bearer(&headers)?)?;
     host.advance().await.map(Json)
 }
 

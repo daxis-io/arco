@@ -8,8 +8,13 @@
 mod advance;
 mod callbacks;
 mod http;
+mod native_delta;
 #[cfg(test)]
 mod tests;
+
+pub use native_delta::{
+    DeltaLogIdentity, NativeDeltaClaim, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,8 +33,8 @@ use ulid::Ulid;
 
 use super::{
     accepted_plan::{
-        ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, RETRY_POLICY_LABEL, RIVERS_RETRY_PROFILE,
-        load_accepted_run_plan, populate_accepted_payload,
+        ACCEPTED_PLAN_SHA256_LABEL, AcceptedRunPlan, NativeDeltaTarget, RETRY_POLICY_LABEL,
+        RIVERS_RETRY_PROFILE, load_accepted_run_plan, populate_accepted_payload,
     },
     compactor::{
         DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
@@ -193,9 +198,21 @@ struct Receipt {
     completion: Option<Completion>,
     ended_at: Option<DateTime<Utc>>,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_delta_intent: Option<NativeDeltaIntent>,
+    #[serde(
+        default,
+        rename = "native_delta_receipt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    native_publication: Option<NativeDeltaReceipt>,
 }
 
 impl Receipt {
+    fn publishing_native_delta(&self) -> bool {
+        self.native_delta_intent.is_some() && self.native_publication.is_none()
+    }
+
     fn task<'a>(&self, fold: &'a FoldState) -> Option<&'a TaskRow> {
         let row = &self.dispatch;
         fold.tasks.get(&(row.run_id.clone(), row.task_key.clone()))
@@ -215,6 +232,8 @@ struct AcceptedIdentity {
     tasks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_delta: Option<NativeDeltaTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +243,8 @@ pub(crate) struct PullState {
     last_generation: u64,
     accepted_runs: BTreeMap<String, AcceptedIdentity>,
     receipts: BTreeMap<String, Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_delta_admission_closed: bool,
     // Exact events accepted by this immutable successor.
     pub(crate) events: Vec<OrchestrationEvent>,
 }
@@ -290,7 +311,11 @@ impl PullState {
         let slot = self
             .permits
             .get_mut(receipt.permit)
-            .filter(|slot| **slot == Some(receipt.generation) && receipt.phase == Phase::Active)
+            .filter(|slot| {
+                **slot == Some(receipt.generation)
+                    && receipt.phase == Phase::Active
+                    && !receipt.publishing_native_delta()
+            })
             .ok_or(PullError::Retryable("claim and execution permit diverged"))?;
         *slot = None;
         receipt.phase = phase;
@@ -391,6 +416,7 @@ pub struct WorkerPull {
     config: Arc<WorkerPullConfig>,
     config_id: String,
     clock: Clock,
+    native_delta_table: Option<String>,
 }
 
 impl WorkerPull {
@@ -430,7 +456,20 @@ impl WorkerPull {
             config: Arc::new(config),
             config_id: hex::encode(mac.finalize().into_bytes()),
             clock: Arc::new(Utc::now),
+            native_delta_table: None,
         })
+    }
+
+    /// Enables native publication to one operator-configured table in a fresh workspace.
+    #[must_use]
+    pub fn with_native_delta_table(mut self, table_id: String) -> Self {
+        let mut mac = hmac(&self.config.claim_key);
+        mac.update(b"arco/flow/worker-pull/native-delta/v1");
+        mac.update(self.config_id.as_bytes());
+        mac.update(table_id.as_bytes());
+        self.config_id = hex::encode(mac.finalize().into_bytes());
+        self.native_delta_table = Some(table_id);
+        self
     }
 
     fn initial_state(&self) -> PullState {
@@ -440,6 +479,7 @@ impl WorkerPull {
             last_generation: 0,
             accepted_runs: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            native_delta_admission_closed: false,
             events: Vec::new(),
         }
     }
@@ -467,6 +507,13 @@ impl WorkerPull {
             task_count,
             retry_policy,
         } = validate_pull_plan(plan)?;
+        if let Some(target) = &plan.native_delta
+            && self.native_delta_table.as_deref() != Some(target.table_id.as_str())
+        {
+            return Err(PullError::Invalid(
+                "native Delta table is outside this pilot",
+            ));
+        }
         let hash = Self::before(deadline, plan.persist(&self.storage, run_id, plan_id)).await??;
         Self::before(
             deadline,
@@ -481,6 +528,9 @@ impl WorkerPull {
                         return Ok(Decision::unchanged(()));
                     }
                     return Err(PullError::Conflict("run has a different accepted plan"));
+                }
+                if plan.native_delta.is_some() {
+                    state.require_native_delta_admission()?;
                 }
                 if state.accepted_runs.values().any(|run| run.key == key)
                     || events
@@ -501,6 +551,7 @@ impl WorkerPull {
                         key: key.to_owned(),
                         tasks: task_count,
                         retry_policy: retry_policy.map(str::to_owned),
+                        native_delta: plan.native_delta.clone(),
                     },
                 );
                 Ok(Decision::changed((), events.clone(), None))
@@ -702,6 +753,8 @@ impl WorkerPull {
                 completion: None,
                 ended_at: None,
                 phase: Phase::Active,
+                native_delta_intent: None,
+                native_publication: None,
             },
         );
         Ok(Decision::changed(false, Vec::new(), Some(start_before)))
@@ -1068,9 +1121,7 @@ fn validate_pull_plan(plan: &AcceptedRunPlan) -> PullResult<PullPlan<'_>> {
     if !valid_id(run_id)
         || tasks.is_empty()
         || tasks.len() > MAX_TASKS
-        || tasks
-            .iter()
-            .any(|task| task.requires_visible_output || task.heartbeat_timeout_sec == 0)
+        || tasks.iter().any(|task| task.heartbeat_timeout_sec == 0)
         || run_event.event_id >= plan_event.event_id
         || plan.events.iter().any(|event| {
             event.event_id.parse::<Ulid>().is_err()
@@ -1080,6 +1131,27 @@ fn validate_pull_plan(plan: &AcceptedRunPlan) -> PullResult<PullPlan<'_>> {
         return Err(PullError::Invalid(
             "invalid local Flow plan or native output requirement",
         ));
+    }
+    let native_valid = plan.native_delta.as_ref().map_or_else(
+        || tasks.iter().all(|task| !task.requires_visible_output),
+        |target| {
+            tasks
+                .iter()
+                .filter(|task| task.requires_visible_output)
+                .count()
+                == 1
+                && valid_id(&target.table_id)
+                && !target.principal.is_empty()
+                && ScopedStorage::validate_path(&target.table_root).is_ok()
+                && !target.table_root.is_empty()
+                && target
+                    .analytical_location
+                    .as_ref()
+                    .is_none_or(|location| location.len() <= 1024 && location.starts_with("s3://"))
+        },
+    );
+    if !native_valid {
+        return Err(PullError::Invalid("invalid native Delta output plan"));
     }
     let mut keys = BTreeSet::new();
     for task in tasks {

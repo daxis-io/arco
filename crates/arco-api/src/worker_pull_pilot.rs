@@ -13,12 +13,15 @@ use arco_flow::orchestration::worker_pull::{WorkerPull, WorkerPullConfig};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 pub const MOUNT: &str = "/worker-pull";
+
+pub mod native_delta;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,12 +30,14 @@ struct PilotFile {
     workspace: String,
     storage_prefix: Option<String>,
     host: WorkerPullConfig,
+    native_delta_table_id: Option<Uuid>,
 }
 
 pub struct WorkerPullPilot {
     tenant: String,
     workspace: String,
     pub(crate) host: WorkerPull,
+    pub(crate) native_delta_table_id: Option<Uuid>,
 }
 
 impl WorkerPullPilot {
@@ -55,6 +60,7 @@ impl WorkerPullPilot {
             workspace,
             storage_prefix,
             host,
+            native_delta_table_id,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let callback: axum::http::Uri = host.callback_base_url.parse().map_err(|_| invalid())?;
         if !valid_segment(&tenant)
@@ -71,13 +77,17 @@ impl WorkerPullPilot {
             None => backend,
         };
         let storage = ScopedStorage::new(Arc::clone(&backend), &tenant, &workspace)?;
-        let host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        let mut host = WorkerPull::new(storage, host).map_err(|_| invalid())?;
+        if let Some(table_id) = native_delta_table_id {
+            host = host.with_native_delta_table(table_id.to_string());
+        }
         Ok((
             backend,
             Self {
                 tenant,
                 workspace,
                 host,
+                native_delta_table_id,
             },
         ))
     }
@@ -137,12 +147,7 @@ pub struct ExecutionLimits {
 }
 
 impl ExecutionLimits {
-    pub(crate) fn parse(execution: &Value, io: &Value) -> ApiResult<Self> {
-        if !io.is_null() && !io.as_object().is_some_and(serde_json::Map::is_empty) {
-            return Err(ApiError::bad_request(
-                "worker-pull pilot assets must omit native I/O declarations",
-            ));
-        }
+    pub(crate) fn parse(execution: &Value) -> ApiResult<Self> {
         if execution.is_null() {
             return Ok(Self::default());
         }
@@ -157,15 +162,41 @@ impl ExecutionLimits {
         Ok(limits)
     }
 
-    pub(crate) fn apply(self, task: &mut TaskDef) {
+    pub(crate) fn apply(self, task: &mut TaskDef, requires_visible_output: bool) {
         if let Some(max_attempts) = self.max_attempts {
             task.max_attempts = max_attempts;
         }
         if let Some(timeout) = self.heartbeat_timeout_sec {
             task.heartbeat_timeout_sec = timeout;
         }
-        task.requires_visible_output = false;
+        task.requires_visible_output = requires_visible_output;
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeltaOutput {
+    format: String,
+    table_id: Uuid,
+}
+
+pub fn native_output(io: &Value, configured: Option<Uuid>) -> ApiResult<Option<Uuid>> {
+    if io.is_null() || io.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(None);
+    }
+    let Some(configured) = configured else {
+        return Err(ApiError::bad_request(
+            "worker-pull pilot assets must omit native I/O declarations",
+        ));
+    };
+    let output = DeltaOutput::deserialize(io)
+        .map_err(|_| ApiError::bad_request("native Delta output requires format and tableId"))?;
+    if output.format != "delta" || output.table_id != configured {
+        return Err(ApiError::bad_request(
+            "native Delta output must match the configured table",
+        ));
+    }
+    Ok(Some(configured))
 }
 
 // Translate object keys while preserving the provider's original conditional-write tokens.

@@ -17,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use arco_catalog::CatalogAuthority;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
 use arco_catalog::authz::privileges::Privilege;
+use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
+use arco_catalog::{CatalogAuthority, WriteOptions};
+use arco_core::storage::WritePrecondition;
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
 
@@ -30,6 +32,9 @@ use crate::server::AppState;
 
 const MAX_DELTA_STAGE_BYTES: usize = 5 * 1024 * 1024;
 
+#[cfg(test)]
+mod probe_tests;
+
 /// Creates Delta routes.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -39,6 +44,168 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/delta/tables/:table_id/commits", post(commit_staged))
         .layer(DefaultBodyLimit::max(MAX_DELTA_STAGE_BYTES))
+        .route(
+            "/managed-delta/ensure",
+            post(ensure_managed_delta).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/managed-delta/storage",
+            post(probe_managed_delta_storage).layer(DefaultBodyLimit::max(4096)),
+        )
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedDeltaStorageProbeRequest {
+    /// Original `UUIDv7` operation identity.
+    operation_id: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct ManagedDeltaStorageProbeResponse {
+    /// Passed after the scoped write, metadata read, payload read, and cleanup.
+    state: &'static str,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/managed-delta/storage",
+    tag = "Delta",
+    request_body = ManagedDeltaStorageProbeRequest,
+    responses(
+        (status = 200, description = "Analytical storage access verified", body = ManagedDeltaStorageProbeResponse),
+        (status = 400, description = "Invalid operation identity", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid authentication", body = ApiErrorBody),
+        (status = 403, description = "Allocation privilege or managed root denied", body = ApiErrorBody),
+        (status = 500, description = "Storage access or integrity check failed", body = ApiErrorBody),
+        (status = 503, description = "Storage unavailable or probe contention exhausted retries", body = ApiErrorBody),
+    ),
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn probe_managed_delta_storage(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ManagedDeltaStorageProbeRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
+    let operation_id = request
+        .operation_id
+        .parse::<Uuid>()
+        .ok()
+        .filter(|id| id.get_version_num() == 7)
+        .ok_or_else(|| ApiError::bad_request("operation_id must be a UUIDv7"))?;
+    require_managed_delta_create_table(&state, &ctx).await?;
+    let root = state.managed_delta_storage.as_ref().ok_or_else(|| {
+        ApiError::from_status_and_message(503, "managed_delta_storage_unavailable")
+    })?;
+    let catalog = ctx.scoped_storage(state.storage_backend()?)?;
+    let (storage, path) = root.probe_target(&catalog, operation_id).await?;
+    let backend_failure = |error: arco_core::Error| {
+        tracing::warn!(%error, "managed Delta storage probe failed");
+        ApiError::internal("managed storage probe failed")
+    };
+    let payload = Bytes::from_static(b"arco-managed-delta-storage-probe-v1");
+
+    for _ in 0..3 {
+        storage
+            .put_raw(&path, payload.clone(), WritePrecondition::DoesNotExist)
+            .await
+            .map_err(backend_failure)?;
+        let observed = async {
+            let Some(meta) = storage.head_raw(&path).await.map_err(backend_failure)? else {
+                return Ok(false);
+            };
+            if meta.size != payload.len() as u64 {
+                return Err(ApiError::internal("managed storage probe size mismatch"));
+            }
+            match storage.get_raw(&path).await {
+                Ok(bytes) if bytes == payload => Ok(true),
+                Ok(_) => Err(ApiError::internal("managed storage probe payload mismatch")),
+                Err(arco_core::Error::NotFound(_)) => Ok(false),
+                Err(error) => Err(backend_failure(error)),
+            }
+        }
+        .await;
+        match observed {
+            // Another request can delete the key while this request is reading it.
+            Ok(false) => {}
+            result => {
+                storage.delete(&path).await.map_err(backend_failure)?;
+                result?;
+                return Ok((
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    Json(ManagedDeltaStorageProbeResponse { state: "passed" }),
+                ));
+            }
+        }
+    }
+    Err(ApiError::managed_storage_probe_busy())
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/managed-delta/ensure",
+    tag = "Delta",
+    request_body(content = Object, description = "UUIDv7 operation_id, authenticated owner, and provisioning_fingerprint"),
+    responses(
+        (status = 200, description = "Allocated managed Delta fixture or identical replay"),
+        (status = 400, description = "Invalid allocation intent"),
+        (status = 401, description = "Missing or invalid authentication"),
+        (status = 403, description = "Allocation privilege or managed root denied"),
+        (status = 409, description = "Intent or table incarnation conflict"),
+        (status = 503, description = "Approved analytical storage or governance unavailable"),
+    ),
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn ensure_managed_delta(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    Json(intent): Json<ManagedDeltaAllocation>,
+) -> Result<impl IntoResponse, ApiError> {
+    catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
+    let root = state.managed_delta_storage.as_ref().ok_or_else(|| {
+        ApiError::from_status_and_message(503, "managed_delta_storage_unavailable")
+    })?;
+    if ctx.user_id.as_deref() != Some(&intent.owner) {
+        return Err(ApiError::forbidden(
+            "managed_delta_owner_must_match_principal",
+        ));
+    }
+    require_managed_delta_create_table(&state, &ctx).await?;
+    let CatalogAuthority::Legacy { writer, .. } = catalog_authority::resolve(&state, &ctx).await?
+    else {
+        return Err(ApiError::catalog_table_commit_disabled());
+    };
+    let placement = writer
+        .allocate_managed_delta(
+            root,
+            &intent,
+            WriteOptions::default()
+                .with_actor(&intent.owner)
+                .with_request_id(&ctx.request_id),
+        )
+        .await?;
+    require_managed_delta_create_table(&state, &ctx).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "id": placement.table_id,
+            "catalog": managed_delta::CATALOG,
+            "schema": managed_delta::SCHEMA,
+            "table": managed_delta::TABLE,
+            "location": placement.location,
+            "table_type": "MANAGED",
+            "format": "delta",
+            "schema_digest": placement.schema_digest,
+            "properties": {
+                "table_type": "MANAGED",
+                "format": "delta",
+                "owner": placement.allocation.owner,
+                "schema_digest": placement.schema_digest,
+                "provisioning_fingerprint": placement.allocation.provisioning_fingerprint
+            }
+        })),
+    ))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -89,13 +256,14 @@ pub(crate) async fn stage_commit_payload(
     let storage = ctx.scoped_storage(backend)?;
     reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
     let authority = catalog_authority::resolve_read(&state, &ctx)?;
-    let paths = resolve_delta_table_paths(&authority, &ctx.tenant, &ctx.workspace, table_id)
+    let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
-    reject_stream_table_alias(&state, &ctx, &storage, &paths).await?;
     require_delta_modify(&state, &ctx, table_id).await?;
 
-    let coordinator = arco_delta::DeltaCommitCoordinator::with_paths(storage, paths);
+    let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
+        .await?
+        .coordinator;
     let staged = coordinator
         .stage_commit_payload(Bytes::from(req.payload))
         .await
@@ -175,12 +343,11 @@ pub(crate) async fn commit_staged(
     };
 
     let authority = catalog_authority::resolve_read(&state, &ctx)?;
-    let paths =
-        resolve_delta_table_paths(&authority, &ctx.tenant, &ctx.workspace, table_id).await?;
-    let committed = if let Some(paths) = paths {
-        reject_stream_table_alias(&state, &ctx, &storage, &paths).await?;
+    let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
         require_delta_modify(&state, &ctx, table_id).await?;
-        let coordinator = arco_delta::DeltaCommitCoordinator::with_paths(storage, paths);
+        let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
+            .await?
+            .coordinator;
         if let Some(replayed) = coordinator.replay_committed(&commit_request).await? {
             replayed
         } else {
@@ -191,6 +358,9 @@ pub(crate) async fn commit_staged(
         require_delta_modify(&state, &ctx, table_id)
             .await
             .map_err(|_| not_found())?;
+        if managed_delta::has_placement(&storage, table_id).await? {
+            return Err(not_found());
+        }
         arco_delta::DeltaCommitCoordinator::new(storage, table_id)
             .replay_finalized_commit(&commit_request)
             .await?
@@ -211,7 +381,42 @@ async fn require_delta_modify(
     ctx: &RequestContext,
     table_id: Uuid,
 ) -> Result<(), ApiError> {
-    let denied = || ApiError::forbidden("delta_modify_required");
+    require_catalog_privilege(
+        state,
+        ctx,
+        &table_id.to_string(),
+        "TABLE",
+        Privilege::Modify,
+        "delta_modify_required",
+    )
+    .await
+}
+
+async fn require_managed_delta_create_table(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<(), ApiError> {
+    let schema_id = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
+    require_catalog_privilege(
+        state,
+        ctx,
+        &schema_id,
+        "SCHEMA",
+        Privilege::CreateTable,
+        "managed_delta_create_table_required",
+    )
+    .await
+}
+
+async fn require_catalog_privilege(
+    state: &AppState,
+    ctx: &RequestContext,
+    object_id: &str,
+    object_type: &str,
+    privilege: Privilege,
+    reason: &str,
+) -> Result<(), ApiError> {
+    let denied = || ApiError::forbidden(reason);
     let principal = ctx.user_id.as_deref().ok_or_else(denied)?;
     let permissions = state
         .catalog_permissions
@@ -225,7 +430,7 @@ async fn require_delta_modify(
             );
             denied()
         })?;
-    let request = AuthzRequest::new(principal, table_id.to_string(), "TABLE", Privilege::Modify)
+    let request = AuthzRequest::new(principal, object_id, object_type, privilege)
         .with_request_id(&ctx.request_id);
     if AuthzDecision::evaluate(&request, &permissions).outcome == DecisionOutcome::Deny {
         return Err(denied());
@@ -239,6 +444,15 @@ async fn reject_event_stream_target(
     storage: &ScopedStorage,
     table_id: Uuid,
 ) -> Result<(), ApiError> {
+    if state
+        .config
+        .usage_bindings
+        .table_id(&ctx.tenant, &ctx.workspace)
+        == Some(table_id)
+        || arco_uc::is_usage_table(storage, table_id).await?
+    {
+        return Err(ApiError::forbidden("usage_table_requires_owner_api"));
+    }
     let configured = state
         .config
         .event_tables_in_scope(&ctx.tenant, &ctx.workspace)
@@ -263,12 +477,10 @@ async fn reject_stream_table_alias(
     Ok(())
 }
 
-async fn resolve_delta_table_paths(
+async fn resolve_delta_table(
     authority: &CatalogAuthority,
-    tenant: &str,
-    workspace: &str,
     table_id: Uuid,
-) -> Result<Option<DeltaPaths>, ApiError> {
+) -> Result<Option<arco_catalog::writer::Table>, ApiError> {
     let Some(table) = authority
         .get_table_by_id(&table_id.to_string())
         .await
@@ -289,9 +501,99 @@ async fn resolve_delta_table_paths(
         )));
     }
 
-    DeltaPaths::from_table_location(table_id, table.location.as_deref(), tenant, workspace)
-        .map(Some)
-        .map_err(ApiError::from)
+    Ok(Some(table))
+}
+
+pub(crate) struct BoundDeltaTable {
+    pub(crate) paths: DeltaPaths,
+    pub(crate) data: ScopedStorage,
+    pub(crate) coordinator: arco_delta::DeltaCommitCoordinator,
+    pub(crate) analytical_location: Option<String>,
+}
+
+pub(crate) enum DeltaPublicationAccess {
+    Authorize,
+    ResumeSelected,
+}
+
+pub(crate) async fn resolve_native_delta_table(
+    state: &AppState,
+    ctx: &RequestContext,
+    table_id: Uuid,
+    access: DeltaPublicationAccess,
+) -> Result<BoundDeltaTable, ApiError> {
+    catalog_authority::reject_table_commit_for_control_v1(state, ctx)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    reject_event_stream_target(state, ctx, &storage, table_id).await?;
+    let authority = catalog_authority::resolve_read(state, ctx)?;
+    let table = resolve_delta_table(&authority, table_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
+    if !table
+        .table_type
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("managed"))
+    {
+        return Err(ApiError::conflict(
+            "worker-pull output requires a managed Delta table",
+        ));
+    }
+
+    // The selected Flow intent already carries MODIFY authority for this append.
+    // Root governance and placement are resolved on every owner invocation.
+    if matches!(access, DeltaPublicationAccess::Authorize) {
+        require_delta_modify(state, ctx, table_id).await?;
+    }
+    let bound = bind_delta_table(state, ctx, storage, &table, table_id).await?;
+    if bound.paths != DeltaPaths::legacy(table_id) {
+        return Err(ApiError::conflict(
+            "worker-pull output requires the canonical managed Delta root",
+        ));
+    }
+    Ok(bound)
+}
+
+async fn bind_delta_table(
+    state: &AppState,
+    ctx: &RequestContext,
+    storage: ScopedStorage,
+    table: &arco_catalog::writer::Table,
+    table_id: Uuid,
+) -> Result<BoundDeltaTable, ApiError> {
+    let analytical = managed_delta::resolve_analytical_storage(
+        state.managed_delta_storage.as_ref(),
+        &storage,
+        table,
+    )
+    .await?;
+    let paths = if analytical.is_some() {
+        DeltaPaths::legacy(table_id)
+    } else {
+        DeltaPaths::from_table_location(
+            table_id,
+            table.location.as_deref(),
+            &ctx.tenant,
+            &ctx.workspace,
+        )?
+    };
+    reject_stream_table_alias(state, ctx, &storage, &paths).await?;
+    let analytical_location =
+        if analytical.is_some() {
+            Some(table.location.clone().ok_or_else(|| {
+                ApiError::conflict("verified Delta placement has no table location")
+            })?)
+        } else {
+            None
+        };
+    let data = analytical.unwrap_or_else(|| storage.clone());
+    let coordinator = arco_delta::DeltaCommitCoordinator::with_paths(storage, paths.clone())
+        .with_log_storage(data.clone());
+    Ok(BoundDeltaTable {
+        paths,
+        data,
+        coordinator,
+        analytical_location,
+    })
 }
 
 impl From<arco_delta::DeltaError> for ApiError {

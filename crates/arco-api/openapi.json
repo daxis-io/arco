@@ -1112,6 +1112,15 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "pinId",
+            "in": "query",
+            "description": "Arco-issued pin. Use in place of publishedVersion",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1147,6 +1156,16 @@
           },
           "403": {
             "description": "Missing stream binding or table SELECT grant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pin was not found in this Workspace",
             "content": {
               "application/json": {
                 "schema": {
@@ -1307,6 +1326,112 @@
         ]
       }
     },
+    "/api/v1/event-streams/{streamId}/pins": {
+      "post": {
+        "tags": [
+          "event-streams"
+        ],
+        "operationId": "create",
+        "parameters": [
+          {
+            "name": "streamId",
+            "in": "path",
+            "description": "Approved Workspace stream ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePin"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Durable pin for one finalized stream version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamPin"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Requested version is invalid or unpublished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "JWT authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing stream binding or table SELECT grant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Stream or pin identity conflicts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Tenant rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Event stream is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/lineage/edges": {
       "post": {
         "tags": [
@@ -1416,6 +1541,135 @@
           },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/managed-delta/ensure": {
+      "post": {
+        "tags": [
+          "Delta"
+        ],
+        "operationId": "ensure_managed_delta",
+        "requestBody": {
+          "description": "UUIDv7 operation_id, authenticated owner, and provisioning_fingerprint",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Allocated managed Delta fixture or identical replay"
+          },
+          "400": {
+            "description": "Invalid allocation intent"
+          },
+          "401": {
+            "description": "Missing or invalid authentication"
+          },
+          "403": {
+            "description": "Allocation privilege or managed root denied"
+          },
+          "409": {
+            "description": "Intent or table incarnation conflict"
+          },
+          "503": {
+            "description": "Approved analytical storage or governance unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/managed-delta/storage": {
+      "post": {
+        "tags": [
+          "Delta"
+        ],
+        "operationId": "probe_managed_delta_storage",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedDeltaStorageProbeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Analytical storage access verified",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedDeltaStorageProbeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Allocation privilege or managed root denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage access or integrity check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Storage unavailable or probe contention exhausted retries",
             "content": {
               "application/json": {
                 "schema": {
@@ -2504,6 +2758,204 @@
         "security": [
           {
             "taskAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/usage/hourly": {
+      "get": {
+        "tags": [
+          "usage"
+        ],
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "hour_start_ms",
+            "in": "query",
+            "description": "UTC hour start in milliseconds",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "published_version",
+            "in": "query",
+            "description": "Exact Usage table version",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "Continuation offset in the pinned hour and version",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size from 1 to 50, default 25",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One hour from the selected Delta version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsagePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid hour, page, or version"
+          },
+          "401": {
+            "description": "JWT authentication required"
+          },
+          "403": {
+            "description": "Missing Workspace binding or table SELECT grant"
+          },
+          "409": {
+            "description": "Committed output identity mismatch"
+          },
+          "503": {
+            "description": "Usage owner unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "usage"
+        ],
+        "operationId": "publish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UsagePublishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Finalized Delta replacement receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid publication request"
+          },
+          "401": {
+            "description": "JWT authentication required"
+          },
+          "403": {
+            "description": "Missing Workspace binding or table MODIFY grant"
+          },
+          "404": {
+            "description": "Flow run, task, or stream pin unavailable in the Workspace"
+          },
+          "409": {
+            "description": "Attempt, artifact, binding, source version, or destination head conflicts"
+          },
+          "413": {
+            "description": "Materialization exceeds the supported size"
+          },
+          "503": {
+            "description": "Usage owner unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/usage/hourly/receipt": {
+      "get": {
+        "tags": [
+          "usage"
+        ],
+        "operationId": "read_receipt",
+        "parameters": [
+          {
+            "name": "hour_start_ms",
+            "in": "query",
+            "description": "UTC hour start in milliseconds",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "source_delta_version",
+            "in": "query",
+            "description": "Activity table version of the original publication",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original finalized receipt for the hour and source version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid hour or source version"
+          },
+          "401": {
+            "description": "JWT authentication required"
+          },
+          "403": {
+            "description": "Missing Workspace binding or table SELECT grant"
+          },
+          "404": {
+            "description": "The requested replacement has not finalized"
+          },
+          "503": {
+            "description": "Usage owner unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
           }
         ]
       }
@@ -5436,6 +5888,19 @@
           }
         }
       },
+      "CreatePin": {
+        "type": "object",
+        "properties": {
+          "publishedVersion": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateSchemaRequest": {
         "type": "object",
         "description": "Request to create a schema in a catalog.",
@@ -6294,6 +6759,31 @@
                 "description": "Filter by tick status."
               }
             ]
+          }
+        }
+      },
+      "ManagedDeltaStorageProbeRequest": {
+        "type": "object",
+        "required": [
+          "operation_id"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "description": "Original `UUIDv7` operation identity."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ManagedDeltaStorageProbeResponse": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "description": "Passed after the scoped write, metadata read, payload read, and cleanup."
           }
         }
       },
@@ -8115,6 +8605,22 @@
           }
         }
       },
+      "StreamPin": {
+        "type": "object",
+        "required": [
+          "pinId",
+          "publishedVersion"
+        ],
+        "properties": {
+          "pinId": {
+            "type": "string"
+          },
+          "publishedVersion": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "StreamReceipt": {
         "type": "object",
         "required": [
@@ -9057,6 +9563,150 @@
           }
         }
       },
+      "UsagePage": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "published_version",
+          "rows"
+        ],
+        "properties": {
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "published_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "receipt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UsageReceipt"
+              }
+            ]
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageRow"
+            }
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "UsagePublishRequest": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "attempt_id"
+        ],
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsageReceipt": {
+        "type": "object",
+        "required": [
+          "table_id",
+          "table_version",
+          "source_table_id",
+          "source_delta_version",
+          "hour_start_ms",
+          "run_id",
+          "attempt_id"
+        ],
+        "properties": {
+          "attempt_id": {
+            "type": "string"
+          },
+          "hour_start_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "source_delta_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "source_table_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "table_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "table_version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UsageRow": {
+        "type": "object",
+        "required": [
+          "surface_id",
+          "admitted",
+          "admission_denied",
+          "executed",
+          "execution_failed",
+          "delivery_authorized",
+          "delivery_denied"
+        ],
+        "properties": {
+          "admission_denied": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "admitted": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delivery_authorized": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delivery_denied": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "executed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "execution_failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "release_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "type": "string"
+          }
+        }
+      },
       "WorkerOutcome": {
         "type": "string",
         "description": "Worker-reported task outcome.",
@@ -9128,6 +9778,10 @@
     {
       "name": "event-streams",
       "description": "Workspace-bound typed event streams"
+    },
+    {
+      "name": "usage",
+      "description": "Cataloged hourly Logfood usage"
     }
   ]
 }

@@ -72,7 +72,7 @@ impl WorkerPull {
         let active = state
             .receipts
             .values()
-            .filter(|receipt| receipt.phase == Phase::Active);
+            .filter(|receipt| receipt.phase == Phase::Active && !receipt.publishing_native_delta());
         let next_deadline = active
             .map(|receipt| receipt.deadline)
             .chain(
@@ -88,7 +88,11 @@ impl WorkerPull {
         AdvanceReply {
             observed_revision,
             advanced,
-            immediate_work: Self::advance_due(fold, state, now),
+            immediate_work: Self::advance_due(fold, state, now)
+                || state
+                    .receipts
+                    .values()
+                    .any(Receipt::publishing_native_delta),
             next_deadline,
         }
     }
@@ -180,6 +184,9 @@ impl WorkerPull {
     }
 
     fn due_release(fold: &FoldState, receipt: &Receipt, now: DateTime<Utc>) -> Option<Phase> {
+        if receipt.publishing_native_delta() {
+            return None;
+        }
         if !Self::run_open(fold, &receipt.dispatch.run_id)
             && (receipt.started_at.is_none() || receipt.deadline <= now)
         {

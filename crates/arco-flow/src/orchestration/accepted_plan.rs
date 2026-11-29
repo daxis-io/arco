@@ -29,6 +29,21 @@ pub struct AcceptedManifestRef {
     pub sha256: String,
 }
 
+/// Managed Delta destination and submitting principal frozen with a native output plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDeltaTarget {
+    /// Registered table ID.
+    pub table_id: String,
+    /// Scope-relative registered table root.
+    pub table_root: String,
+    /// Verified physical table URI for an allocated analytical placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analytical_location: Option<String>,
+    /// Principal whose current write authority gates publication authorization.
+    pub principal: String,
+}
+
 /// Versioned plan containing the exact accepted events and worker payloads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +52,9 @@ pub struct AcceptedRunPlan {
     pub version: u32,
     /// Immutable deployed manifest, absent for legacy-derived reruns.
     pub manifest: Option<AcceptedManifestRef>,
+    /// The single native output destination, when the scoped pilot enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_delta: Option<NativeDeltaTarget>,
     /// Original run and plan events, in publication order.
     pub events: Vec<OrchestrationEvent>,
     /// Exact execution, code, resources and I/O declarations by task key.

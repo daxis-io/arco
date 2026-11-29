@@ -344,7 +344,7 @@ fn require_audience_claim(
     Ok(())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = header_string(headers, "Authorization")?;
     let token = raw.strip_prefix("Bearer ")?;
     Some(token.to_string())

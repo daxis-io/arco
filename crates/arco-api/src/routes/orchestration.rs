@@ -4348,7 +4348,9 @@ async fn publish_accepted_plan(
     .map(|_| ())
 }
 
-fn pilot_acceptance_error(error: &arco_flow::orchestration::worker_pull::PullError) -> ApiError {
+pub(crate) fn pilot_acceptance_error(
+    error: &arco_flow::orchestration::worker_pull::PullError,
+) -> ApiError {
     use arco_flow::orchestration::worker_pull::PullError;
     match error {
         PullError::Invalid(message) => ApiError::bad_request(*message),
@@ -4588,6 +4590,7 @@ pub(crate) async fn trigger_run(
         .ok_or_else(|| ApiError::internal("missing plan context"))?;
     let mut tasks =
         build_task_defs_for_request(context, &request, resolved_partition_key.canonical())?;
+    let mut native_table = None;
     let task_payloads = tasks
         .iter_mut()
         .map(|task| {
@@ -4596,24 +4599,59 @@ pub(crate) async fn trigger_run(
                 .get(&task.key)
                 .cloned()
                 .ok_or_else(|| ApiError::internal("accepted task lacks execution declaration"))?;
-            if pilot {
+            if let Some(pull) = state.worker_pull_pilot() {
                 let asset = payload
                     .get("asset")
                     .ok_or_else(|| ApiError::internal("accepted task lacks asset declaration"))?;
+                let output = crate::worker_pull_pilot::native_output(
+                    asset.get("io").unwrap_or(&serde_json::Value::Null),
+                    pull.native_delta_table_id,
+                )?;
+                native_table = output.or(native_table);
                 crate::worker_pull_pilot::ExecutionLimits::parse(
                     asset.get("execution").unwrap_or(&serde_json::Value::Null),
-                    asset.get("io").unwrap_or(&serde_json::Value::Null),
                 )?
-                .apply(task);
+                .apply(task, output.is_some());
             }
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
+    let native_delta = if let Some(table_id) = native_table {
+        if tasks
+            .iter()
+            .filter(|task| task.requires_visible_output)
+            .count()
+            != 1
+        {
+            return Err(ApiError::bad_request(
+                "configure exactly one native Delta output",
+            ));
+        }
+        let bound = super::delta::resolve_native_delta_table(
+            &state,
+            &ctx,
+            table_id,
+            super::delta::DeltaPublicationAccess::Authorize,
+        )
+        .await?;
+        Some(arco_flow::orchestration::accepted_plan::NativeDeltaTarget {
+            table_id: table_id.to_string(),
+            table_root: bound.paths.table_root().to_owned(),
+            analytical_location: bound.analytical_location,
+            principal: ctx
+                .user_id
+                .clone()
+                .ok_or_else(|| ApiError::forbidden("delta_modify_required"))?,
+        })
+    } else {
+        None
+    };
     let run_event_id = Ulid::new().to_string();
     let plan_event_id = Ulid::new().to_string();
     let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
         version: 1,
         manifest: Some(context.accepted_manifest.clone()),
+        native_delta,
         task_payloads,
         events: build_run_events(
             &ctx.tenant,
@@ -4921,6 +4959,7 @@ pub(crate) async fn rerun_run(
     let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
         version: 1,
         manifest: parent_plan.and_then(|p| p.manifest),
+        native_delta: None,
         task_payloads,
         events: build_run_events(
             &ctx.tenant,
@@ -9280,6 +9319,7 @@ mod tests {
         let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: Some(context.accepted_manifest),
+            native_delta: None,
             task_payloads: context.task_payloads,
             events: build_run_events(
                 &ctx.tenant,

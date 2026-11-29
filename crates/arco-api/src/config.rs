@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use arco_catalog::{CatalogAuthorityBinding, CatalogAuthorityBindings};
 pub use arco_core::TaskTokenConfig;
 use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Result};
+pub use arco_uc::GovernedCatalogReadConfig;
 
 use crate::rate_limit::RateLimitConfig;
 
@@ -259,6 +260,13 @@ pub struct Config {
     /// Operator-approved event streams in authenticated Workspace scopes.
     #[serde(default)]
     pub event_streams: arco_uc::EventStreamBindings,
+    /// Approved hourly usage destinations and transforms.
+    #[serde(default)]
+    pub usage_bindings: arco_uc::UsageBindings,
+
+    /// Serve only governed catalog discovery and pinned table reads.
+    #[serde(default)]
+    pub governed_catalog_read: Option<GovernedCatalogReadConfig>,
 
     /// Optional exact synthetic metastore root bound to `control/v1`.
     ///
@@ -433,6 +441,8 @@ impl Default for Config {
             iceberg: IcebergApiConfig::default(),
             unity_catalog: UnityCatalogApiConfig::default(),
             event_streams: arco_uc::EventStreamBindings::default(),
+            usage_bindings: arco_uc::UsageBindings::default(),
+            governed_catalog_read: None,
             catalog_control_v1_root: None,
             catalog_control_v1_cursor_key: None,
             audit: AuditConfig::default(),
@@ -606,6 +616,9 @@ pub struct StorageConfig {
     /// In GCS deployments this is injected via Terraform as `ARCO_STORAGE_BUCKET`.
     #[serde(default)]
     pub bucket: Option<String>,
+    /// Approved S3 bucket and prefix for Arco-owned managed Delta allocations.
+    #[serde(default)]
+    pub managed_delta_root: Option<String>,
 }
 
 impl Config {
@@ -638,6 +651,7 @@ impl Config {
     /// - `ARCO_TASK_TOKEN_AUDIENCE`
     /// - `ARCO_TASK_TOKEN_TTL_SECS`
     /// - `ARCO_STORAGE_BUCKET`
+    /// - `ARCO_MANAGED_DELTA_ROOT`
     /// - `ARCO_COMPACTOR_URL`
     /// - `ARCO_COMPACTOR_AUTH_MODE` (`none` | `static_bearer` | `gcp_id_token`)
     /// - `ARCO_COMPACTOR_AUTH_STATIC_BEARER_TOKEN`
@@ -660,7 +674,9 @@ impl Config {
     /// - `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`
     /// - `ARCO_ACTIVITY_TABLE_BINDINGS`
     /// - `ARCO_EVENT_STREAM_BINDINGS`
+    /// - `ARCO_USAGE_TABLE_BINDINGS`
     /// - `ARCO_UNITY_CATALOG_MOUNT_PREFIX`
+    /// - `ARCO_GOVERNED_CATALOG_READ` (JSON object with `tenant_id`, `workspace_id` and `table_ids`)
     /// - `ARCO_CATALOG_CONTROL_V1_TENANT_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID`
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
@@ -768,6 +784,7 @@ impl Config {
         if let Some(bucket) = env_string("ARCO_STORAGE_BUCKET") {
             config.storage.bucket = Some(bucket);
         }
+        config.storage.managed_delta_root = env_string("ARCO_MANAGED_DELTA_ROOT");
         if let Some(url) = env_string("ARCO_COMPACTOR_URL") {
             config.compactor_url = Some(url);
         }
@@ -854,8 +871,29 @@ impl Config {
                 Error::InvalidInput(format!("invalid ARCO_EVENT_STREAM_BINDINGS: {error}"))
             })?;
         }
+        if let Some(bindings) = env_string("ARCO_USAGE_TABLE_BINDINGS") {
+            config.usage_bindings = serde_json::from_str(&bindings).map_err(|error| {
+                Error::InvalidInput(format!("invalid ARCO_USAGE_TABLE_BINDINGS: {error}"))
+            })?;
+        }
         if let Some(prefix) = env_string("ARCO_UNITY_CATALOG_MOUNT_PREFIX") {
             config.unity_catalog.mount_prefix = prefix;
+        }
+        match std::env::var("ARCO_GOVERNED_CATALOG_READ") {
+            Ok(value) => {
+                config.governed_catalog_read =
+                    Some(serde_json::from_str(&value).map_err(|_| {
+                        Error::InvalidInput(
+                            "ARCO_GOVERNED_CATALOG_READ must be a profile object".to_string(),
+                        )
+                    })?);
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(Error::InvalidInput(
+                    "ARCO_GOVERNED_CATALOG_READ must be valid UTF-8".to_string(),
+                ));
+            }
         }
 
         let control_tenant = env_string("ARCO_CATALOG_CONTROL_V1_TENANT_ID");
@@ -918,9 +956,14 @@ impl Config {
     }
 
     pub(crate) fn event_stream_bindings(&self) -> Result<arco_uc::EventStreamBindings> {
-        self.event_streams
+        let events = self
+            .event_streams
             .with_activity_tables(&self.unity_catalog.activity_tables)
-            .map_err(Error::InvalidInput)
+            .map_err(Error::InvalidInput)?;
+        self.usage_bindings
+            .validate_sources(&events)
+            .map_err(|message| Error::InvalidInput(message.to_string()))?;
+        Ok(events)
     }
 
     pub(crate) fn event_tables_in_scope<'a>(

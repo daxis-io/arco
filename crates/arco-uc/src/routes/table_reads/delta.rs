@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
+use arco_catalog::managed_delta::{PLACEMENT_PROPERTY, TABLE_COLUMNS, resolve_analytical_storage};
 use arco_catalog::storage_governance::{PathDecision, path_normalization::GovernedPath};
 use arco_catalog::{Column, Table};
 use arco_core::canonical_json::to_canonical_bytes;
@@ -12,9 +13,11 @@ use arco_core::storage::StorageBackend as _;
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_delta::coordinator::MAX_PINNED_DELTA_VERSION;
 use arco_delta::{DeltaCommitCoordinator, DeltaError};
+use arrow::datatypes::DataType;
 use axum::response::Response;
 use base64::Engine as _;
 use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -26,7 +29,7 @@ use super::{
 };
 use crate::audit;
 use crate::context::UnityCatalogRequestContext;
-use crate::routes::common::scoped_storage;
+use crate::routes::common::{map_catalog_error, scoped_storage};
 use crate::routes::credentials::{
     AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
     revalidate_observed_watermark,
@@ -39,6 +42,76 @@ const MAX_COLUMNS: usize = 128;
 const MAX_DATA_NAME_STEM_BYTES: usize = 120;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTENT_SHA256_TAG: &str = "arco.content.sha256";
+
+/// Checks a proposed data file against the owner-finalized append-only Delta head.
+///
+/// The caller must condition the commit on the same Delta version.
+///
+/// # Errors
+///
+/// Rejects unsupported log history, a changed log object, or an incompatible file.
+pub async fn validate_native_delta_append(
+    coordinator: &DeltaCommitCoordinator,
+    storage: &ScopedStorage,
+    paths: &DeltaPaths,
+    version: i64,
+    file_name: &str,
+    bytes: &Bytes,
+) -> UnityCatalogResult<()> {
+    let digests = coordinator
+        .pinned_log_digests(version)
+        .await
+        .map_err(coordinator_error)?;
+    let mut log = AppendLog::default();
+    for (index, digest) in (0..=version).zip(digests) {
+        let path = paths
+            .delta_log_json(index)
+            .map_err(|err| table_read_storage_error(&err))?;
+        let meta = storage
+            .head_raw(&path)
+            .await
+            .map_err(|err| table_read_storage_error(&err))?
+            .filter(|meta| meta.size > 0 && meta.size <= MAX_LOG_BYTES)
+            .ok_or_else(unsupported_log)?;
+        let entry = storage
+            .get_range(&path, 0..meta.size)
+            .await
+            .map_err(|err| table_read_storage_error(&err))?;
+        if sha256_hex(&entry) != digest {
+            return Err(changed_object());
+        }
+        log.admit(&entry, index == 0)?;
+    }
+    log.admit_add(Add {
+        path: file_name.to_owned(),
+        size: bytes.len() as u64,
+        data_change: true,
+        partition_values: Map::new(),
+        _modification_time: 0,
+        tags: BTreeMap::from([(CONTENT_SHA256_TAG.to_owned(), sha256_hex(bytes))]),
+    })?;
+    preflight_parquet_footer(bytes)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .map_err(|_| bad_request("native_delta_invalid_parquet"))?;
+    let fields = &log.metadata.ok_or_else(unsupported_log)?.fields;
+    let staged = reader.schema().fields();
+    if fields.len() != staged.len()
+        || !fields.iter().zip(staged).all(|(table, file)| {
+            let compatible = matches!(
+                (table.kind.as_str(), file.data_type()),
+                ("date", DataType::Date32)
+                    | ("long", DataType::Int64)
+                    | ("integer", DataType::Int32)
+                    | ("string", DataType::Utf8 | DataType::LargeUtf8)
+                    | ("boolean", DataType::Boolean)
+            );
+            compatible && &table.name == file.name() && (table.nullable || !file.is_nullable())
+        })
+    {
+        return Err(bad_request("native_delta_parquet_schema_mismatch"));
+    }
+    Ok(())
+}
 
 pub(super) enum Disclosure {
     Descriptor,
@@ -89,7 +162,12 @@ async fn disclose_snapshot(
 ) -> UnityCatalogResult<Response> {
     let table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
     let (table, columns) = load_table(state, ctx, table_id).await?;
-    let root = DeltaRoot::resolve(state, ctx, &table)?;
+    let storage = scoped_storage(state, ctx)?;
+    let analytical =
+        resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &table)
+            .await
+            .map_err(map_catalog_error)?;
+    let root = DeltaRoot::resolve(state, ctx, &table, analytical.is_some())?;
     let fingerprint = table_fingerprint(&table, &columns)?;
     let authorization = authorize_path_access(
         state,
@@ -102,28 +180,30 @@ async fn disclose_snapshot(
     )
     .await?;
     let governance = DeltaGovernance::new(&authorization, ctx, &root.uri)?;
-    let storage = scoped_storage(state, ctx)?;
-    let snapshot = load_snapshot(&storage, &root.paths, &governance, version).await?;
-    let manifest = snapshot
-        .objects
-        .iter()
-        .map(|object| &object.identity)
-        .collect::<Vec<_>>();
-    let Value::Object(mut identity) = json!({
-        "format": "delta", "bundle_version": 1, "tenant": ctx.tenant, "workspace": ctx.workspace,
-        "table_id": table.id, "table_fingerprint": fingerprint, "delta_table_id": snapshot.delta_table_id,
-        "delta_version": version, "byte_size": snapshot.byte_size,
-        "manifest_sha256": canonical_digest(&manifest)?,
-    }) else {
-        return Err(identity_unavailable());
-    };
-    let snapshot_id = canonical_digest(&identity)?;
-    identity.insert("snapshot_id".to_string(), json!(snapshot_id));
-    let identity = Value::Object(identity);
+    let snapshot = load_snapshot(
+        &storage,
+        analytical.as_ref().unwrap_or(&storage),
+        &root.paths,
+        &governance,
+        version,
+    )
+    .await?;
+    if analytical.is_some() && !snapshot.matches_allocated_schema() {
+        return Err(bad_request("delta_read_allocated_schema_mismatch"));
+    }
+    let (snapshot_id, identity) = snapshot.identity(ctx, &table.id, &fingerprint, version)?;
 
     let final_table_auth = authorize_table_access(state, ctx, table_id, Privilege::Select).await?;
     let (final_table, final_columns) = load_table(state, ctx, table_id).await?;
     if table_fingerprint(&final_table, &final_columns)? != fingerprint {
+        return Err(table_read_conflict());
+    }
+    if resolve_analytical_storage(state.managed_delta_storage.as_ref(), &storage, &final_table)
+        .await
+        .map_err(map_catalog_error)?
+        .is_some()
+        != analytical.is_some()
+    {
         return Err(table_read_conflict());
     }
     let final_authorization = authorize_path_access(
@@ -146,11 +226,13 @@ async fn disclose_snapshot(
             message: "table_read_snapshot_mismatch".to_string(),
         });
     }
-    audit::emit_credentials_allow(
+    audit::emit_table_read_allow(
         state,
         ctx,
-        &root.uri,
-        &final_authorization.decision.reason_code,
+        table_id,
+        &snapshot_id,
+        &final_authorization.observed.published.ledger_watermark,
+        &final_authorization.decision,
     );
 
     match disclosure {
@@ -185,6 +267,7 @@ impl DeltaRoot {
         state: &UnityCatalogState,
         ctx: &UnityCatalogRequestContext,
         table: &Table,
+        allocated: bool,
     ) -> UnityCatalogResult<Self> {
         if TableFormat::effective(table.format.as_deref()).ok() != Some(TableFormat::Delta)
             || !table
@@ -196,16 +279,23 @@ impl DeltaRoot {
         }
         if table.properties.as_ref().is_some_and(|properties| {
             properties.keys().any(|name| {
-                !matches!(
+                !(matches!(
                     name.as_str(),
                     "arco.dataset.grain"
                         | "arco.dataset.units"
                         | "arco.dataset.loaded_at"
                         | "arco.dataset.source_data_cutoff"
-                )
+                ) || allocated && name == PLACEMENT_PROPERTY)
             })
         }) {
             return Err(bad_request("delta_read_unsupported_table_properties"));
+        }
+        let id = Uuid::parse_str(&table.id)
+            .map_err(|_| bad_request("delta_read_invalid_table_id_or_version"))?;
+        let paths = DeltaPaths::legacy(id);
+        if allocated {
+            let uri = table.location.clone().ok_or_else(path_denied)?;
+            return Ok(Self { paths, uri });
         }
         let bucket = state
             .config
@@ -215,9 +305,6 @@ impl DeltaRoot {
             .ok_or_else(|| UnityCatalogError::ServiceUnavailable {
                 message: "delta_read_storage_mapping_unavailable".to_string(),
             })?;
-        let id = Uuid::parse_str(&table.id)
-            .map_err(|_| bad_request("delta_read_invalid_table_id_or_version"))?;
-        let paths = DeltaPaths::legacy(id);
         let uri = format!(
             "{bucket}/tenant={}/workspace={}/{}/",
             ctx.tenant,
@@ -298,13 +385,50 @@ struct Snapshot {
     byte_size: u64,
 }
 
+impl Snapshot {
+    fn matches_allocated_schema(&self) -> bool {
+        self.fields.len() == TABLE_COLUMNS.len()
+            && self
+                .fields
+                .iter()
+                .zip(TABLE_COLUMNS)
+                .all(|(field, name)| field.name == name && field.kind == "long" && !field.nullable)
+    }
+
+    fn identity(
+        &self,
+        ctx: &UnityCatalogRequestContext,
+        table_id: &str,
+        fingerprint: &str,
+        version: i64,
+    ) -> UnityCatalogResult<(String, Value)> {
+        let manifest = self
+            .objects
+            .iter()
+            .map(|object| &object.identity)
+            .collect::<Vec<_>>();
+        let Value::Object(mut identity) = json!({
+            "format": "delta", "bundle_version": 1, "tenant": ctx.tenant, "workspace": ctx.workspace,
+            "table_id": table_id, "table_fingerprint": fingerprint, "delta_table_id": self.delta_table_id,
+            "delta_version": version, "byte_size": self.byte_size,
+            "manifest_sha256": canonical_digest(&manifest)?,
+        }) else {
+            return Err(identity_unavailable());
+        };
+        let snapshot_id = canonical_digest(&identity)?;
+        identity.insert("snapshot_id".to_string(), json!(snapshot_id));
+        Ok((snapshot_id, Value::Object(identity)))
+    }
+}
+
 async fn load_snapshot(
+    catalog: &ScopedStorage,
     storage: &ScopedStorage,
     paths: &DeltaPaths,
     governance: &DeltaGovernance<'_>,
     version: i64,
 ) -> UnityCatalogResult<Snapshot> {
-    let digests = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone())
+    let digests = DeltaCommitCoordinator::with_paths(catalog.clone(), paths.clone())
         .pinned_log_digests(version)
         .await
         .map_err(coordinator_error)?;

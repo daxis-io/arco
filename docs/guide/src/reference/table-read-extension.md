@@ -4,6 +4,47 @@ Arco serves two owner read profiles on the same endpoints. Use an explicit
 `delta_version` for a [pinned managed Delta snapshot](#pinned-managed-delta-snapshot).
 The request shape below selects the single-object Parquet profile.
 
+## Governed catalog read deployment
+
+Set `ARCO_GOVERNED_CATALOG_READ` to a JSON object with an exact tenant,
+workspace and 1–64 distinct stable table UUIDs approved by the operator for
+full-table disclosure. This profile uses an S3-compatible bucket and the
+existing workspace-scoped catalog authority. The JWT issuer and audience are
+required. Use a dedicated reader audience and give the deployment a read-only
+storage role restricted to the admitted workspace and readiness key.
+
+```sh
+export ARCO_GOVERNED_CATALOG_READ='{"tenant_id":"acme","workspace_id":"analytics","table_ids":["019b0000-0000-7000-8000-000000000001"]}'
+```
+
+Under the configured UC mount prefix, the HTTP listener serves the following
+authenticated catalog operations.
+
+| Method and path | Result |
+|---|---|
+| `GET /extensions/tables?catalog_name=default&schema_name=analytics` | Lists admitted IDs, table names and formats in that schema for the authenticated principal. |
+| `POST /extensions/table-descriptors/{table_id}` | Describes one admitted object or explicit managed Delta version. |
+| `POST /extensions/table-reads/{table_id}` | Returns bytes when the request supplies the matching `expected_snapshot_id`. |
+
+The authenticated tenant and workspace must match the deployment profile.
+Discovery uses current table-level `BROWSE` or `SELECT` and returns the
+entire bounded visible set, sorted by name. A schema with zero visible tables
+returns an empty list. Descriptors and bytes require current `SELECT` and
+the governed storage binding. A stale permissions or governance view
+prevents disclosure. A rename keeps the table ID and grants and changes the
+snapshot fingerprint. Replacement under the same name requires a new admission.
+
+The process also serves `/health`, `/ready` and `/version`. It opens only
+the HTTP listener. Provision tables and republish governance through the
+owner's separately authenticated service. Complete and govern that publication
+before attempting a reader request.
+
+Approve only datasets whose policy permits every row and column to reach the
+authorized reader. Remove approval when the classification changes. The
+read profile supplies a policy decision and snapshot identity at disclosure.
+The consuming engine owns its private materializations, result policy and
+retention after disclosure.
+
 ## Single-object Parquet profile
 
 `POST /api/2.1/unity-catalog/extensions/table-reads/{table_id}` is an
@@ -195,6 +236,35 @@ against the returned bytes, including on the first descriptor request.
 Historical coordinator state without these log digests, data files without
 committed digests, and custom roots lack the identity this profile requires.
 
+### Approve an analytical root and allocate a table
+
+Set `ARCO_MANAGED_DELTA_ROOT` to the approved S3 bucket and nonempty prefix.
+Arco derives the workspace path from authenticated tenant and workspace
+claims and stores approval in the metastore. The approval endpoints require
+current `MANAGE` on the metastore.
+
+- Send `PUT /api/2.1/unity-catalog/storage-governance/managed-roots/{root_id}`
+  with a canonical UUIDv7 and an empty body. A new approval returns 201 and
+  the managed root record. Identical retries return 200 with the same
+  record. Each workspace can have one active managed root.
+- Send `DELETE` to the same path to revoke the exact root incarnation. The
+  response returns the record with lifecycle state `deleted`. The call also
+  works after the analytical root configuration is removed. Use a fresh root
+  ID for a new approval. Tables bound to the revoked root stay blocked.
+
+Both operations publish the current storage-governance projection before
+returning success. A retry also repairs publication after a committed event
+whose publication failed.
+
+The first allocation profile uses `POST /api/v1/managed-delta/ensure` to
+create `turntable.verification.managed_delta_fixture` with non-null BIGINT
+columns `id` and `amount`. Send the same `operation_id` (UUIDv7), `owner`
+(authenticated principal), and `provisioning_fingerprint` on retry. The
+owner needs `CREATE_TABLE` on the schema. Keep the returned table ID and
+exact location. Native stage and commit require `MODIFY`, and the reads
+below require `SELECT`. The catalog retains placement and coordinator
+state while the approved analytical prefix holds the Delta log and data.
+
 ### Describe and read
 
 1. POST `/api/2.1/unity-catalog/extensions/table-descriptors/{table_id}` with
@@ -356,6 +426,20 @@ a page, pass its `publishedVersion` and use `nextBeforeVersion` as
 `beforeVersion`. Version 0 represents an empty stream. The watermark measures
 finalized Arco commits. The current write profile commits one event at a time.
 
+### Pin a stream for a Flow run
+
+Send `POST /api/v1/event-streams/{streamId}/pins` with `{}` to pin the
+current published version, or send `{"publishedVersion":16}` to select
+an exact version. Arco returns `pinId` and `publishedVersion`. Repeating
+the request for the same version of the same stream returns the same pin.
+
+Read `GET /api/v1/event-streams/{streamId}/events?pinId=<pin-id>` and
+continue with the same pin and `beforeVersion` from `nextBeforeVersion`.
+Every page checks the reader's current `TABLE SELECT` and storage
+governance. The pin binds the version to the Workspace stream, table,
+schema and storage root. This uses the event reader's page limit and works
+beyond the bounded Delta descriptor's version limit.
+
 ### Turntable query activity
 
 Use `{"profile":"logfood_v1"}` with stream ID `query-activity` and a managed
@@ -371,3 +455,51 @@ nullable. The schema version is 1. The supported stage and outcome pairs are
 `admission` with `admitted` or `denied`, `execution` with `succeeded` or
 `failed`, and `delivery` with `authorized` or `denied`. Delivery records the
 server decision. Turntable owns its investigation grant and capture coverage.
+
+## Hourly Logfood Usage
+
+Register a governed, managed Delta table named `surface_usage_hourly` in
+the same Workspace as `query-activity`. Its column order matches the Flow
+artifact. Use `string` for `workspace_id`, `surface_id`, and `release_id`,
+and `long` for the remaining columns. Only `release_id` is nullable.
+
+```text
+workspace_id, hour_start_ms, surface_id, release_id, source_delta_version,
+admitted, admission_denied, executed, execution_failed, delivery_authorized, delivery_denied
+```
+
+Set `ARCO_USAGE_TABLE_BINDINGS` to a JSON array with `tenant`, `workspace`,
+`table_id`, and `transform_sha256` for each destination. Use the SHA-256 of
+the approved transform and a distinct `query-activity` source table. Apply
+the binding on every writer. Grant the publisher `TABLE MODIFY` and the
+Usage reader `TABLE SELECT` on the destination table.
+
+For a manual materialization, pin `query-activity` and set the execution
+payload for `analytics.surface_usage_hourly` before triggering the Flow run.
+The accepted plan preserves these values for every attempt.
+
+```json
+{"streamPinId":"<pin-id>","hourStartMs":1800000000000,"transformSha256":"<approved-sha256>"}
+```
+
+The worker reads all pages at that pin under its own Activity reader
+credential. Existing plans can still use `inputIdentity` and `inputSha256`.
+After the worker completes, send `POST /api/v1/usage/hourly` with
+`{"run_id":"…","attempt_id":"…"}`. Arco checks the pinned Activity scope
+and version, the approved transform, and the visible, successful attempt
+with its verified Parquet artifact. A single Delta commit selects the new file
+and removes the previous file for that UTC hour. Other hours retain their selected files.
+The receipt includes the source and destination table versions and the Flow
+attempt. Repeat a publication to retrieve its original receipt. A stale
+attempt, an older unpublished source version, or a changed output for a
+published source version returns `409`.
+
+`GET /api/v1/usage/hourly` reads the latest published hour by default. Pass
+`hour_start_ms` and `published_version` to read a specific hour from a fixed
+Delta snapshot. Continue with its `next_offset` and the same hour and version.
+The default page size is 25 and the maximum is 50. Use `GET
+/api/v1/usage/hourly/receipt?hour_start_ms=…&source_delta_version=…` to look up
+an original finalized receipt. The Usage watermark tracks committed
+materializations. The source watermark tracks the Activity rows included in
+the calculation. The initial profile supports up to 4,096 groups per hour and
+an 8 MiB Parquet artifact.

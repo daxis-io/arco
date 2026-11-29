@@ -11,12 +11,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use hmac::Mac;
 use sha2::{Digest, Sha256};
 
-struct Callback<'a> {
-    task_id: &'a str,
-    session: &'a str,
-    attempt: u32,
-    attempt_id: &'a str,
-    token: &'a str,
+pub(super) struct Callback<'a> {
+    pub(super) task_id: &'a str,
+    pub(super) session: &'a str,
+    pub(super) attempt: u32,
+    pub(super) attempt_id: &'a str,
+    pub(super) token: &'a str,
 }
 
 impl WorkerPull {
@@ -181,7 +181,10 @@ impl WorkerPull {
             .transact(deadline, true, None, |fold, state, now, _| {
                 let (id, receipt) = self.authenticate(state, &callback, now)?;
                 if let Some(completion) = &receipt.completion {
-                    if completion.digest != digest {
+                    let native_replay = receipt.native_publication.is_some()
+                        && request.outcome == WorkerOutcome::Succeeded
+                        && request.output.is_none();
+                    if completion.digest != digest && !native_replay {
                         return Err(PullError::Conflict(
                             "completion differs from the accepted callback",
                         ));
@@ -191,6 +194,9 @@ impl WorkerPull {
                 let task = Self::current_task(fold, state, receipt, now)?;
                 if receipt.started_at.is_none() {
                     return Err(PullError::Conflict("task has not started"));
+                }
+                if receipt.publishing_native_delta() {
+                    return Err(PullError::Conflict("native Delta publication is pending"));
                 }
                 let outcome = if fold
                     .runs
@@ -205,6 +211,9 @@ impl WorkerPull {
                         WorkerOutcome::Cancelled => TaskOutcome::Cancelled,
                     }
                 };
+                if task.requires_visible_output && outcome == TaskOutcome::Succeeded {
+                    return Err(PullError::Conflict("task requires an owner Delta receipt"));
+                }
                 let deadline = receipt.deadline;
                 let event = self.event(
                     Self::finish_fact(fold, task, receipt, outcome, Some(request))?,
@@ -241,7 +250,7 @@ impl WorkerPull {
         })
     }
 
-    fn authenticate<'a>(
+    pub(super) fn authenticate<'a>(
         &self,
         state: &'a PullState,
         callback: &Callback<'_>,
@@ -278,7 +287,7 @@ impl WorkerPull {
         Ok((request.clone(), receipt))
     }
 
-    fn current_task<'a>(
+    pub(super) fn current_task<'a>(
         fold: &'a FoldState,
         state: &PullState,
         receipt: &Receipt,
@@ -348,8 +357,7 @@ impl WorkerPull {
                 .as_ref()
                 .map(|error| error.message.clone())
                 .or_else(|| {
-                    request
-                        .is_none()
+                    (request.is_none() && outcome != TaskOutcome::Succeeded)
                         .then(|| "execution lease expired".to_string())
                 }),
             output,

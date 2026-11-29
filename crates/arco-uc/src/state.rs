@@ -11,10 +11,80 @@ use arco_catalog::metastore::publish::PublishedStorageGovernanceCache;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::context::UnityCatalogRequestContext;
+use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::event_streams::EventStreamBindings;
 use crate::permissions::CompiledPermissionSource;
 use arco_core::audit::AuditEmitter;
 use arco_core::storage::StorageBackend;
+use arco_core::{ControlPlaneScope, Error, Result, ScopedStorage};
+
+/// An operator-approved bounded inventory of whole-table reads in one workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GovernedCatalogReadConfig {
+    /// Exact authenticated tenant ID.
+    pub tenant_id: String,
+    /// Exact authenticated workspace ID.
+    pub workspace_id: String,
+    /// Stable IDs of tables approved for whole-table delivery.
+    pub table_ids: Vec<String>,
+}
+
+impl GovernedCatalogReadConfig {
+    /// Validates the exact scope and bounded table inventory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid scope, inventory size, or table ID.
+    pub fn validate(&self) -> Result<()> {
+        ControlPlaneScope::workspace_alias(&self.tenant_id, &self.workspace_id)?;
+        if self.table_ids.is_empty() || self.table_ids.len() > 64 {
+            return Err(Error::InvalidInput(
+                "governed catalog read requires between 1 and 64 table IDs".to_string(),
+            ));
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        for id in &self.table_ids {
+            if !Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id) || !unique.insert(id)
+            {
+                return Err(Error::InvalidInput(
+                    "governed catalog read requires distinct canonical table UUIDs".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_scope(&self, ctx: &UnityCatalogRequestContext) -> UnityCatalogResult<()> {
+        if ctx.tenant != self.tenant_id || ctx.workspace != self.workspace_id {
+            return Err(catalog_read_denied());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admits(&self, table_id: &str) -> bool {
+        self.table_ids.iter().any(|id| id == table_id)
+    }
+
+    pub(crate) fn require_table(
+        &self,
+        ctx: &UnityCatalogRequestContext,
+        table_id: &str,
+    ) -> UnityCatalogResult<()> {
+        self.require_scope(ctx)?;
+        if !self.admits(table_id) {
+            return Err(catalog_read_denied());
+        }
+        Ok(())
+    }
+}
+
+fn catalog_read_denied() -> UnityCatalogError {
+    UnityCatalogError::Forbidden {
+        message: "governed_catalog_access_denied".to_string(),
+    }
+}
 
 /// Operator-approved activity tables keyed by `tenant/workspace`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,8 +112,24 @@ pub struct UnityCatalogConfig {
     pub table_read_storage_root: Option<String>,
     /// Approved event streams, including the existing Logfood table bindings.
     pub event_streams: Arc<EventStreamBindings>,
+    /// Approved hourly usage table destinations.
+    pub usage_bindings: Arc<crate::UsageBindings>,
     /// Whether the verified JWT ingress serves the native activity extension.
     pub activity_events_enabled: bool,
+}
+
+/// Coordinates managed-root revocation with a deployment's active publication authority.
+#[async_trait::async_trait]
+pub trait ManagedRootRevocationGuard: Send + Sync + 'static {
+    /// Prepares an authorized root for revocation before the governance mutation is committed.
+    ///
+    /// # Errors
+    /// Returns an error while publication is draining or the decision cannot be confirmed.
+    async fn prepare_revocation(
+        &self,
+        storage: &ScopedStorage,
+        root_id: &str,
+    ) -> UnityCatalogResult<()>;
 }
 
 /// Shared state for Unity Catalog facade handlers.
@@ -71,6 +157,10 @@ pub struct UnityCatalogState {
     pub audit_emitter: Option<AuditEmitter>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
+    /// Arco-owned analytical storage for allocated Delta tables.
+    pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    /// Optional publication guard for managed-root revocation.
+    pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
 }
 
 impl UnityCatalogState {
@@ -85,6 +175,8 @@ impl UnityCatalogState {
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
+            managed_delta_storage: None,
+            managed_root_revocation: None,
         }
     }
 
@@ -99,7 +191,29 @@ impl UnityCatalogState {
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
+            managed_delta_storage: None,
+            managed_root_revocation: None,
         }
+    }
+
+    /// Sets the deployment's approved analytical storage.
+    #[must_use]
+    pub fn with_managed_delta_storage(
+        mut self,
+        storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    ) -> Self {
+        self.managed_delta_storage = storage;
+        self
+    }
+
+    /// Installs the managed-root revocation guard for this deployment.
+    #[must_use]
+    pub fn with_managed_root_revocation(
+        mut self,
+        guard: Arc<dyn ManagedRootRevocationGuard>,
+    ) -> Self {
+        self.managed_root_revocation = Some(guard);
+        self
     }
 
     /// Adds a compiled permission view for UC compatibility routes.

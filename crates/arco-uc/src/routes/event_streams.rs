@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
-use arco_catalog::metastore::publish::ObservedStorageGovernance;
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
 use arco_core::{DeltaPaths, ScopedStorage};
@@ -40,7 +39,7 @@ use crate::event_streams::{
 };
 use crate::routes::common::{reject_table_commit_for_control_v1, scoped_storage};
 use crate::routes::credentials::{
-    authorize_path_access, authorize_table_access, revalidate_observed_watermark,
+    AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
 };
 use crate::routes::table_reads::{delta::DeltaRoot, json_response, load_table};
 use crate::state::UnityCatalogState;
@@ -292,7 +291,7 @@ async fn authorize(
     binding: &StreamBinding,
     privilege: Privilege,
     operation: CredentialOperation,
-) -> UnityCatalogResult<(DeltaRoot, ObservedStorageGovernance)> {
+) -> UnityCatalogResult<(DeltaRoot, AuthorizedCredentialPath)> {
     reject_table_commit_for_control_v1(state, ctx)?;
     let table_auth =
         authorize_table_access(state, ctx, &binding.table_id.to_string(), privilege).await?;
@@ -307,7 +306,7 @@ async fn authorize(
         DEFAULT_CREDENTIAL_TTL,
     )
     .await?;
-    Ok((root, auth.observed))
+    Ok((root, auth))
 }
 
 fn binding_for<'a>(
@@ -422,7 +421,7 @@ async fn append(
     mut event: Event,
 ) -> UnityCatalogResult<StreamReceipt> {
     let binding = binding_for(state, ctx, stream_id)?;
-    let (root, observed) = authorize(
+    let (root, authorization) = authorize(
         state,
         ctx,
         binding,
@@ -444,7 +443,7 @@ async fn append(
     if head >= 0 {
         verify_bootstrap(&storage, &root.paths, &initial).await?;
     }
-    revalidate_observed_watermark(state, ctx, &observed).await?;
+    authorization.revalidate(state, ctx).await?;
     validate_binding(&storage, &stream_binding_path(binding), &fingerprint, true).await?;
     validate_binding(
         &storage,
@@ -462,7 +461,7 @@ async fn append(
             return Err(unavailable());
         }
     }
-    revalidate_observed_watermark(state, ctx, &observed).await?;
+    authorization.revalidate(state, ctx).await?;
 
     let row = BoundEvent {
         workspace_id: ctx.workspace.clone(),
@@ -559,7 +558,7 @@ async fn read_page(
         return Err(bad_request("event_page_invalid"));
     }
     let binding = binding_for(state, ctx, stream_id)?;
-    let (root, observed) = authorize(
+    let (root, authorization) = authorize(
         state,
         ctx,
         binding,
@@ -598,7 +597,7 @@ async fn read_page(
         );
     }
     load_stream_root(state, ctx, binding).await?;
-    revalidate_observed_watermark(state, ctx, &observed).await?;
+    authorization.revalidate(state, ctx).await?;
     Ok(ActivityPage {
         events,
         published_version: through,

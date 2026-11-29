@@ -30,7 +30,6 @@ use crate::context::UnityCatalogRequestContext;
 use crate::routes::common::{map_catalog_error, scoped_storage};
 use crate::routes::credentials::{
     AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
-    revalidate_observed_watermark,
 };
 use crate::state::UnityCatalogState;
 
@@ -148,7 +147,7 @@ async fn disclose_snapshot(
     for object in &snapshot.objects {
         final_governance.check(&object.identity.path)?;
     }
-    revalidate_observed_watermark(state, ctx, &final_authorization.observed).await?;
+    final_authorization.revalidate(state, ctx).await?;
     if expected_snapshot_id.is_some_and(|expected| expected != snapshot_id) {
         return Err(UnityCatalogError::Conflict {
             message: "table_read_snapshot_mismatch".to_string(),

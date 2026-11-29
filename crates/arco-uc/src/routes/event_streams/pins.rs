@@ -4,8 +4,7 @@ use super::{
     CredentialOperation, DeltaRoot, Extension, Json, JsonRejection, Path, Privilege, Response,
     ScopedStorage, State, StreamBinding, StreamError, StreamErrorBody, UnityCatalogError,
     UnityCatalogRequestContext, UnityCatalogResult, UnityCatalogState, authorize, bad_request,
-    binding_for, json_response, published_head, revalidate_observed_watermark, scoped_storage,
-    unavailable,
+    binding_for, json_response, published_head, scoped_storage, unavailable,
 };
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
@@ -59,7 +58,7 @@ pub(super) async fn create(
 ) -> Result<Response, StreamError> {
     let Json(request) = request.map_err(|_| bad_request("event_pin_invalid"))?;
     let binding = binding_for(&state, &ctx, &stream_id)?;
-    let (root, observed) = authorize(
+    let (root, authorization) = authorize(
         &state,
         &ctx,
         binding,
@@ -79,7 +78,7 @@ pub(super) async fn create(
     };
     let bytes = to_canonical_bytes(&record).map_err(|_| unavailable())?;
     let pin_id = digest(&bytes);
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     let result = storage
         .put_raw(
             &pin_path(&pin_id),
@@ -91,7 +90,7 @@ pub(super) async fn create(
     if !matches!(result, WriteResult::Success { .. }) {
         load_pin(&storage, binding, &root, &pin_id).await?;
     }
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     json_response(&StreamPin {
         pin_id,
         published_version,

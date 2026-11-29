@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::CatalogError;
+use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::privileges::Privilege;
 use arco_core::TableFormat;
 use axum::Router;
@@ -19,7 +20,7 @@ use crate::routes::common::{
     authoritative_catalog_reader, authz_context_denial_reason_for_watermark,
     authz_denial_reason_for_watermark, resolve_compiled_permissions, scoped_storage,
 };
-use crate::routes::credentials::revalidate_observed_watermark;
+use crate::routes::credentials::revalidate_disclosure_authority;
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
 /// Mounts the table inventory handler for the governed read profile.
@@ -111,7 +112,10 @@ async fn list_visible_tables(
         }));
     }
     visible.sort_unstable_by(|left, right| left.name.cmp(&right.name));
-    revalidate_observed_watermark(&state, &ctx, &observed)
+    let tenant_identity_cut = permissions
+        .as_deref()
+        .and_then(CompiledPermissionSet::tenant_identity_cut);
+    revalidate_disclosure_authority(&state, &ctx, &observed, tenant_identity_cut)
         .await
         .map_err(|_| discovery_unavailable())?;
     audit::emit_permissions_allow(&state, &ctx, "TABLE", "discovery");

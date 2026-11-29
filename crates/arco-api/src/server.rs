@@ -1300,6 +1300,26 @@ impl Server {
         self.create_router(state, None)
     }
 
+    /// Creates a signed request test router with a supplied catalog permission source.
+    #[doc(hidden)]
+    #[cfg(feature = "test-utils")]
+    #[allow(
+        clippy::expect_used,
+        reason = "invalid fixture configuration or state ownership is a test bug"
+    )]
+    pub fn test_router_with_catalog_permissions(
+        &self,
+        permissions: Arc<dyn CompiledPermissionSource>,
+    ) -> Router {
+        let mut state = self
+            .create_state()
+            .expect("valid server fixture configuration");
+        Arc::get_mut(&mut state)
+            .expect("new fixture state is uniquely owned")
+            .catalog_permissions = permissions;
+        self.create_router(state, None)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate_config(&self) -> Result<()> {
         self.config.catalog_authority_bindings()?;

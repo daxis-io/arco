@@ -9,18 +9,22 @@ Arco implements a subset of the Apache Iceberg REST Catalog API. Enable it
 with `ARCO_ICEBERG_ENABLED=true`. See the [Iceberg REST Catalog protocol](https://iceberg.apache.org/docs/latest/rest-protocol/).
 
 - Read endpoints include namespace and table listing, lookup, and existence checks.
-- Namespace creation, property updates, and deletion require `allow_namespace_crud`.
-- Table creation, registration, rename, and drop require `allow_table_crud`.
-  Drop removes the catalog entry. Requests to purge data files are rejected.
-- Single-table metadata commits use compare-and-swap and require `allow_write`.
-  Commit updates can set and remove branch and tag snapshot references.
+- Namespace creation, property updates, and deletion require `allow_namespace_crud`
+  (`ARCO_ICEBERG_ALLOW_NAMESPACE_CRUD`).
+- Table creation, registration, rename, and drop require `allow_table_crud`
+  (`ARCO_ICEBERG_ALLOW_TABLE_CRUD`). Drop removes the catalog entry.
+  Requests to purge data files are rejected.
+- Single-table metadata commits use compare-and-swap and require `allow_write`
+  (`ARCO_ICEBERG_ALLOW_WRITE`). Commit updates can set and remove branch and
+  tag snapshot references.
 
 All three write flags default to off.
 
-`Idempotency-Key` is optional for single-table Iceberg REST commits. When a
-client provides a UUIDv7 key, Arco uses it for durable retry replay. When a
-client omits the header, Arco generates a fresh UUIDv7 for each request. Use
-the same key and payload on retries to deduplicate them.
+`Idempotency-Key` is optional for single-table Iceberg REST commits. Arco
+generates a fresh UUIDv7 for each request that omits the header. A supplied
+key must be a canonical UUIDv7. An invalid key returns HTTP 400. Use the same
+key and payload on retries to deduplicate them. Catalog configuration
+advertises an `idempotency-key-lifetime` of `PT1H` (one hour).
 
 ## Compatibility Matrix
 
@@ -35,7 +39,10 @@ the same key and payload on retries to deduplicate them.
 - **Unverified** means Arco has no verified version range for that engine.
 - **Not tested in CI** means no CI workflow runs the engine against Arco.
 
-Arco tests Rust request handlers in process. The Spark-named cases in
+[`iceberg_rest_catalog.rs`](../crates/arco-integration-tests/tests/iceberg_rest_catalog.rs)
+starts an Iceberg REST server in the Rust test process and uses the Rust
+Iceberg REST client to list namespaces and tables and load a table over
+loopback HTTP. The Spark-named cases in
 [`delta_engine_smoke.rs`](../crates/arco-integration-tests/tests/delta_engine_smoke.rs)
 send in-process Unity Catalog and native Delta requests. CI coverage with real
 engines is planned.
@@ -44,13 +51,22 @@ engines is planned.
 
 For production, use a JWT accepted by Arco as the catalog bearer token.
 Arco reads the tenant, workspace, and principal from the configured JWT
-claims, which default to `tenant`, `workspace`, and `sub`. For local
-development only, a server in dev posture with debug enabled reads
-`X-Tenant-Id` and `X-Workspace-Id` from request headers.
+claims, which default to `tenant`, `workspace`, and `sub`. In dev posture
+with debug enabled, Arco ignores the bearer JWT on protected requests and
+requires both `X-Tenant-Id` and `X-Workspace-Id`. A missing header returns
+HTTP 401 with a message such as `missing X-Tenant-Id header (debug mode)`.
 
 The examples illustrate client settings for unverified integrations.
 Configure the engine's file I/O separately with access to the table's
 storage.
+
+Arco's Iceberg REST catalog has no `/v1/oauth/tokens` endpoint. Clients
+configured to refresh a supplied JWT through the catalog may need to disable
+automatic refresh and supply a new JWT before it expires. These settings are
+unverified against live engines.
+
+- Spark can set `spark.sql.catalog.arco.token-refresh-enabled=false`.
+- Trino can set `iceberg.rest-catalog.oauth2.token-refresh-enabled=false`.
 
 ### Apache Spark
 
@@ -111,18 +127,26 @@ table = catalog.load_table("my_namespace.my_table")
 ## Known Limitations
 
 - The REST API has no view endpoints.
-- Multi-table commits require both `allow_write` and
-  `allow_multi_table_transactions`, plus a client-supplied UUIDv7
-  `Idempotency-Key`.
+- Table renames are limited to the same namespace.
+- Stored branch and tag references contain only `snapshot-id` and `type`.
+  Commits discard `max-ref-age-ms`, `max-snapshot-age-ms`, and
+  `min-snapshots-to-keep`.
+- Multi-table commits require both `allow_write` (`ARCO_ICEBERG_ALLOW_WRITE`)
+  and `allow_multi_table_transactions`
+  (`ARCO_ICEBERG_ALLOW_MULTI_TABLE_TRANSACTIONS`), plus a client-supplied
+  UUIDv7 `Idempotency-Key`.
 - Catalog scopes in the control/v1 catalog DDL pilot reject Iceberg metadata
-  commits.
+  commits with HTTP 503 and `Retry-After: 5`. Clients may retry, and the
+  rejection persists while the scope remains bound to the pilot.
 
 ### Credential Vending
 
 Credential vending is disabled by default. The API server can wire the GCS
 provider, and it has no Iceberg credential provider for S3 or Azure.
-The provider state determines what happens when a table request reaches the
-vending handler with `X-Iceberg-Access-Delegation: vended-credentials`.
+Table requests can select vending with
+`X-Iceberg-Access-Delegation: vended-credentials`. The table credentials
+endpoint (`GET .../credentials`) selects vending by default when the header
+is absent. The provider state determines the response.
 
 - With no credential provider installed, Arco returns HTTP 400
   (`Credential vending is not enabled`).
@@ -150,7 +174,7 @@ uses a value other than the default `arco`.
 # Check catalog configuration
 curl https://arco.example.com/iceberg/v1/config
 
-# List namespaces
+# List namespaces with production auth
 curl -H "Authorization: Bearer <arco-jwt>" \
      https://arco.example.com/iceberg/v1/arco/namespaces
 ```

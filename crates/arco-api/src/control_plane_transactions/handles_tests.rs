@@ -3495,6 +3495,37 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             Some(tx_id.as_str())
         );
         assert_eq!(backend.list_calls(), 0);
+
+        // Resume and root locks live inside the request scope, never at the
+        // bucket root. The catalog writer already takes a scoped lock.
+        let recovery_lock_path = match domain {
+            ControlPlaneTxDomain::Catalog => None,
+            ControlPlaneTxDomain::Orchestration => Some(format!(
+                "locks/transactions/orchestration/{tx_id}.repair.lock.json"
+            )),
+            ControlPlaneTxDomain::Root => Some(ControlPlaneTxPaths::root_lock()),
+        };
+        if let Some(lock_path) = recovery_lock_path {
+            let scoped = request_context()
+                .scoped_storage(erased.clone())
+                .expect("scoped storage");
+            assert!(
+                scoped
+                    .head_raw(&lock_path)
+                    .await
+                    .expect("head scoped recovery lock")
+                    .is_some(),
+                "{domain} recovery must lock inside the request scope"
+            );
+            assert!(
+                erased
+                    .head(&lock_path)
+                    .await
+                    .expect("head bucket-root recovery lock")
+                    .is_none(),
+                "{domain} recovery must not lock at the bucket root"
+            );
+        }
     }
 }
 

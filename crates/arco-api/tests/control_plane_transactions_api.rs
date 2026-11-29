@@ -1816,7 +1816,7 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     assert_eq!(replay_receipt.events_processed, 1);
 
     let after_retry = load_idempotency_record(
-        backend,
+        backend.clone(),
         ControlPlaneTxDomain::Orchestration,
         "idem-orch-ambiguous-stored-paths",
     )
@@ -1825,6 +1825,81 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     assert!(after_retry.visible_at.is_some());
     assert!(after_retry.tx_record.is_some());
 
+    // The repair lock lives inside the request scope, never at the bucket
+    // root where every tenant and workspace would share it.
+    let repair_lock_path = format!(
+        "locks/transactions/orchestration/{}.repair.lock.json",
+        idempotency.tx_id
+    );
+    assert!(
+        scoped_storage(backend.clone())
+            .head_raw(&repair_lock_path)
+            .await?
+            .is_some(),
+        "orchestration repair must lock inside the request scope"
+    );
+    assert!(
+        backend.head(&repair_lock_path).await?.is_none(),
+        "orchestration repair must not lock at the bucket root"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let root_lock_path = ControlPlaneTxPaths::root_lock();
+    // A live lock at the bucket-root key stands in for another workspace's
+    // root transaction, or for a replica that still locks there. It must not
+    // block a root commit in this workspace.
+    let bucket_root_lock =
+        arco_core::DistributedLock::new(backend.clone(), root_lock_path.as_str());
+    let bucket_root_guard = bucket_root_lock
+        .acquire(Duration::from_secs(3600), 1)
+        .await
+        .context("hold the bucket-root root lock")?;
+
+    let router = test_router_with_backend(backend.clone());
+    let request = root_request(
+        "idem-root-lock-scope-01",
+        "req-root-lock-scope-01",
+        "root-lock-scope",
+        "run-root-lock-scope-01",
+    );
+    let (_status, response): (_, CommitRootTransactionResponse) = post_protobuf(
+        router,
+        "/api/v1/transactions/commitRootTransaction",
+        &request,
+        "idem-root-lock-scope-01",
+        "req-root-lock-scope-01",
+    )
+    .await?;
+    let receipt = response.receipt.context("root receipt missing")?;
+
+    // Only the physical lock object moves: the stored record keeps the
+    // scope-relative lock path, like every other persisted path.
+    let stored = load_root_tx_record(backend.clone(), &receipt.tx_id).await?;
+    assert_eq!(stored.lock_path, root_lock_path);
+
+    let scoped_lock_info = arco_core::DistributedLock::new(
+        backend.clone(),
+        format!("tenant={TENANT}/workspace={WORKSPACE}/{root_lock_path}"),
+    )
+    .read_lock_info()
+    .await?
+    .context("root lock must be written inside the request scope")?;
+    assert_ne!(scoped_lock_info.holder_id, bucket_root_lock.holder_id());
+    assert_eq!(scoped_lock_info.sequence_number, stored.fencing_token);
+
+    let bucket_root_info = bucket_root_lock
+        .read_lock_info()
+        .await?
+        .context("bucket-root lock disappeared")?;
+    assert_eq!(bucket_root_info.holder_id, bucket_root_lock.holder_id());
+    assert!(!bucket_root_info.is_expired());
+
+    bucket_root_guard.release().await?;
     Ok(())
 }
 

@@ -545,7 +545,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         handle_owned: bool,
     ) -> Result<TxExecutionOutcome<RootTxReceipt>, ApiError> {
         let root_lock_path = ControlPlaneTxPaths::root_lock();
-        let root_lock = DistributedLock::new(self.storage.backend().clone(), &root_lock_path);
+        let root_lock = self.scoped_lock(&root_lock_path);
         let guard = root_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1267,7 +1267,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1367,7 +1367,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -2106,6 +2106,17 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .sync_compactor()
             .unwrap_or_else(|| Arc::new(Tier1Compactor::new(self.storage.clone())));
         Ok(CatalogWriter::new(self.storage.clone()).with_sync_compactor(compactor))
+    }
+
+    /// Builds a distributed lock whose object lives under this request's
+    /// tenant/workspace scope.
+    ///
+    /// `DistributedLock` writes the exact key it is given, so a scope-relative
+    /// key on the raw backend would create one bucket-root object shared by
+    /// every tenant and workspace. Persisted `lock_path` fields keep the
+    /// scope-relative key, like every other stored path.
+    fn scoped_lock(&self, lock_path: &str) -> DistributedLock<ScopedStorage> {
+        DistributedLock::new(Arc::new(self.storage.clone()), lock_path)
     }
 
     fn catalog_write_options(

@@ -354,8 +354,13 @@ struct VersionBackend {
     live_buffers: Arc<AtomicUsize>,
     pause: AtomicBool,
     release: tokio::sync::Notify,
+    index_heads: Mutex<Vec<String>>,
+    stale_index: Mutex<Option<String>>,
 }
 impl VersionBackend {
+    fn take_index_heads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.index_heads.lock().unwrap())
+    }
     async fn measured_backend<T>(&self, operation: impl Future<Output = T>) -> T {
         let mut operation = std::pin::pin!(operation);
         std::future::poll_fn(|context| {
@@ -428,6 +433,12 @@ impl StorageBackend for VersionBackend {
             }
         }
         if path.contains("/indexes/") {
+            self.index_heads.lock().unwrap().push(path.to_owned());
+            if let Some(meta) = &mut meta
+                && self.stale_index.lock().unwrap().as_deref() == Some(path)
+            {
+                meta.version.push_str("-replaced");
+            }
             let observation = self.heads.fetch_add(1, Ordering::Relaxed);
             let mode = self.mode.load(Ordering::Relaxed);
             if mode == 2 || (mode == 3 && observation % 2 == 1) {
@@ -591,6 +602,119 @@ async fn bounded_physical_read_checks_each_version_once_after_reading() {
         );
         assert_eq!(backend.heads.load(Ordering::Relaxed), 1);
     }
+}
+
+/// Commits `key = old` and returns the segment index that a read of `key` checks.
+async fn seed_deferred(backend: &VersionBackend, store: &ControlMvpStateStore) -> String {
+    let mut seed = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    seed.set_logical_operation("deferred-seed", "test", &"ce".repeat(32))
+        .unwrap();
+    seed.put(b"key", Bytes::from_static(b"old")).await.unwrap();
+    seed.commit_v2().await.unwrap();
+    backend.take_index_heads();
+    let mut reader = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(reader.get(b"key").await.unwrap().is_some());
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.len(), 1);
+    heads.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn bounded_commit_checks_each_bound_version_once_before_publication() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let base_index = seed_deferred(&backend, &store).await;
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("deferred", "test", &"cf".repeat(32))
+            .unwrap();
+        assert!(txn.get(b"key").await.unwrap().is_some());
+        txn.put(b"key", Bytes::from_static(b"new")).await.unwrap();
+        backend.take_index_heads();
+        txn.commit_v2().await.unwrap();
+        let heads = backend.take_index_heads();
+        // The commit re-reads `key` for its precondition, rewrites that leaf and
+        // verifies the old and new leaves: three resolves of the base index, and
+        // one check after all of them.
+        assert_eq!(heads.iter().filter(|path| **path == base_index).count(), 1);
+        // The new index is HEAD'd once after writing, to learn its version, and
+        // once in the deferred check.
+        let new = heads
+            .iter()
+            .filter(|path| **path != base_index)
+            .collect::<Vec<_>>();
+        assert_eq!(new.len(), 2);
+        assert_eq!(new[0], new[1]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_commit_rejects_a_replaced_version_before_any_candidate_artifact() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap();
+    let base_index = seed_deferred(&backend, &store).await;
+    let candidates = || async {
+        backend
+            .inner
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|meta| {
+                ["/transitions/", "/prepared/", "/manifests/"]
+                    .iter()
+                    .any(|class| meta.path.contains(class))
+            })
+            .count()
+    };
+    let before = candidates().await;
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    txn.set_logical_operation("deferred-stale", "test", &"d0".repeat(32))
+        .unwrap();
+    assert!(txn.get(b"key").await.unwrap().is_some());
+    txn.put(b"key", Bytes::from_static(b"new")).await.unwrap();
+    *backend.stale_index.lock().unwrap() = Some(base_index.clone());
+    backend.take_index_heads();
+    let result = txn.commit_v2().await;
+    assert!(matches!(
+        result,
+        Err(CatalogError::InvariantViolation { ref message })
+            if message == "selected physical object version or size changed"
+    ));
+    // The replaced index failed its single deferred check, after every read of
+    // the commit and before it wrote a transition, manifest or prepared candidate.
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.iter().filter(|path| **path == base_index).count(), 1);
+    assert_eq!(candidates().await, before);
+    *backend.stale_index.lock().unwrap() = None;
+    assert_eq!(
+        store.pin_bounded_base().await.unwrap().logical_sequence(),
+        1
+    );
 }
 
 #[tokio::test]

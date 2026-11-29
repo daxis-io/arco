@@ -1020,6 +1020,7 @@ async fn publish_manifest_candidate(
     manifest: Manifest8,
     guard: &mut LockGuard<RootStorage>,
 ) -> Result<StateToken> {
+    physical::ensure_versions_checked()?;
     manifest.validate(&store.scope, &manifest.manifest_id)?;
     let manifest_path = store.paths.manifest_object(&manifest.manifest_id);
     let manifest_bytes =
@@ -3217,7 +3218,9 @@ impl ControlMvpStateStore {
         )
         .await
         .map_err(CatalogError::from)?;
-        let result = self.commit_bounded_locked(txn, &mut guard).await;
+        let result =
+            physical::defer_version_checks(Box::pin(self.commit_bounded_locked(txn, &mut guard)))
+                .await;
         let release = guard.release().await.map_err(CatalogError::from);
         match (result, release) {
             (Ok(outcome), Ok(())) => Ok(outcome),
@@ -3432,6 +3435,9 @@ impl ControlMvpStateStore {
             None,
         )
         .await?;
+        // Every physical object this commit read is HEAD-checked once, after all of
+        // its reads and before any candidate artifact exists.
+        self.check_deferred_versions().await?;
         let transition_path = format!(
             "{}/transitions/{}.json",
             self.paths.base_prefix(),

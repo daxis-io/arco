@@ -1,5 +1,11 @@
 //! Integration tests for credential vending.
 
+#[path = "support/authz.rs"]
+#[allow(dead_code, clippy::expect_used)]
+mod authz;
+
+use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
+use arco_catalog::authz::privileges::Privilege;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,14 +89,7 @@ async fn test_iceberg_state_with_credentials() {
 async fn test_mock_provider_returns_gcs_credentials() {
     let provider = MockGcsCredentialProvider::new("ya29.test-token");
 
-    let request = CredentialRequest {
-        table: TableInfo {
-            ident: TableIdent::simple("db", "orders"),
-            table_id: "table-123".to_string(),
-            location: Some("gs://my-bucket/warehouse/db/orders/".to_string()),
-        },
-        delegation: AccessDelegation::VendedCredentials,
-    };
+    let request = credential_request("gs://my-bucket/warehouse/db/orders/");
 
     let creds = provider.vended_credentials(request).await.unwrap();
 
@@ -106,17 +105,29 @@ async fn test_mock_provider_returns_gcs_credentials() {
 async fn test_mock_provider_returns_empty_for_non_gcs() {
     let provider = MockGcsCredentialProvider::new("token");
 
-    let request = CredentialRequest {
-        table: TableInfo {
-            ident: TableIdent::simple("db", "orders"),
-            table_id: "table-123".to_string(),
-            location: Some("s3://my-bucket/warehouse/".to_string()),
-        },
-        delegation: AccessDelegation::VendedCredentials,
-    };
+    let request = credential_request("s3://my-bucket/warehouse/");
 
     let creds = provider.vended_credentials(request).await.unwrap();
     assert!(creds.is_empty());
+}
+
+fn credential_request(location: &str) -> CredentialRequest {
+    let authorization_request =
+        AuthzRequest::new(authz::PRINCIPAL, "table-123", "TABLE", Privilege::Select);
+    let authorization_decision = AuthzDecision::evaluate(
+        &authorization_request,
+        &authz::compile(&[authz::owned("table-123", "TABLE")]),
+    );
+    CredentialRequest {
+        table: TableInfo {
+            ident: TableIdent::simple("db", "orders"),
+            table_id: "table-123".to_string(),
+            location: Some(location.to_string()),
+        },
+        delegation: AccessDelegation::VendedCredentials,
+        authorization_request,
+        authorization_decision,
+    }
 }
 
 #[test]

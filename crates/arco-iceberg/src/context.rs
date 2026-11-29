@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_core::ScopedStorage;
 use arco_core::storage::StorageBackend;
 
@@ -16,13 +17,17 @@ use crate::error::{IcebergError, IcebergResult};
 /// Header name for request IDs.
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
-/// Per-request context derived from headers.
+/// Per-request scope and authorization inputs supplied by trusted middleware.
 #[derive(Debug, Clone)]
 pub struct IcebergRequestContext {
     /// Tenant identifier.
     pub tenant: String,
     /// Workspace identifier.
     pub workspace: String,
+    /// Principal established by the embedding server's authentication middleware.
+    pub principal: Option<String>,
+    /// Compiled grants from the authority for this request's tenant and workspace.
+    pub permissions: Option<Arc<CompiledPermissionSet>>,
     /// Request ID for tracing/correlation.
     pub request_id: String,
     /// Optional idempotency key (safe retries).
@@ -59,6 +64,8 @@ impl IcebergRequestContext {
         Ok(Self {
             tenant,
             workspace,
+            principal: None,
+            permissions: None,
             request_id,
             idempotency_key: header_string(headers, "Idempotency-Key"),
         })
@@ -133,10 +140,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("X-Tenant-Id", HeaderValue::from_static("acme"));
         headers.insert("X-Workspace-Id", HeaderValue::from_static("prod"));
+        headers.insert("X-User-Id", HeaderValue::from_static("untrusted"));
 
         let ctx = IcebergRequestContext::from_headers(&headers).expect("context");
         assert_eq!(ctx.tenant, "acme");
         assert_eq!(ctx.workspace, "prod");
+        assert!(ctx.principal.is_none());
+        assert!(ctx.permissions.is_none());
         assert!(ctx.request_id.len() >= 26);
     }
 

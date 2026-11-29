@@ -18,6 +18,10 @@ use crate::routes;
 use crate::state::IcebergState;
 
 /// Creates the Iceberg REST Catalog router.
+///
+/// Mount protected routes behind middleware that authenticates the principal
+/// and supplies an [`IcebergRequestContext`](crate::context::IcebergRequestContext)
+/// with the compiled grants for that request scope.
 pub fn iceberg_router(state: IcebergState) -> Router {
     let request_timeout = state.config.request_timeout;
     let concurrency_limit = state.config.concurrency_limit;

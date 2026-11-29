@@ -8,6 +8,10 @@
 // conflict with test ergonomics here; production code keeps them active.
 #![allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
 
+#[path = "support/authz.rs"]
+#[allow(dead_code)]
+mod authz;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -783,12 +787,7 @@ impl SingleTableHttpFixture {
             .await
             .expect("put pointer");
 
-        let app = Router::new()
-            .nest("/v1/:prefix", arco_iceberg::routes::catalog::routes())
-            .layer(axum::middleware::from_fn(
-                arco_iceberg::context::context_middleware,
-            ))
-            .with_state(state);
+        let app = authz::authorized_router(state);
 
         Self {
             app,
@@ -859,6 +858,9 @@ struct MultiTableHttpFixture {
     tenant: String,
     workspace: String,
     table_names: Vec<String>,
+    table_ids: Vec<String>,
+    storage: ScopedStorage,
+    state: IcebergState,
 }
 
 impl MultiTableHttpFixture {
@@ -883,6 +885,7 @@ impl MultiTableHttpFixture {
             .expect("create namespace");
 
         let table_names = vec!["orders".to_string(), "customers".to_string()];
+        let mut table_ids = Vec::new();
         for name in &table_names {
             let table_location = format!("tenant={tenant}/workspace={workspace}/warehouse/{name}");
 
@@ -901,6 +904,7 @@ impl MultiTableHttpFixture {
                 .await
                 .expect("register table");
 
+            table_ids.push(table.id.clone());
             let table_uuid = Uuid::parse_str(&table.id).expect("parse table uuid");
             let metadata_location = format!("{table_location}/metadata/00000.metadata.json");
 
@@ -929,18 +933,16 @@ impl MultiTableHttpFixture {
                 .expect("put pointer");
         }
 
-        let app = Router::new()
-            .nest("/v1/:prefix", arco_iceberg::routes::catalog::routes())
-            .layer(axum::middleware::from_fn(
-                arco_iceberg::context::context_middleware,
-            ))
-            .with_state(state);
+        let app = authz::authorized_router(state.clone());
 
         Self {
             app,
             tenant,
             workspace,
             table_names,
+            table_ids,
+            storage: catalog_storage,
+            state,
         }
     }
 
@@ -1009,6 +1011,46 @@ impl MultiTableHttpFixture {
             .await
             .expect("response")
     }
+}
+
+#[tokio::test]
+async fn multi_table_transaction_requires_modify_on_every_table_before_writing() {
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..Default::default()
+    })
+    .await;
+    let versions = || async {
+        fixture
+            .storage
+            .backend()
+            .list("")
+            .await
+            .expect("list storage")
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = versions().await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/arco/transactions/commit")
+        .header("X-Tenant-Id", &fixture.tenant)
+        .header("X-Workspace-Id", &fixture.workspace)
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", Uuid::now_v7().to_string())
+        .body(Body::from(fixture.multi_table_request_body().to_string()))
+        .expect("request");
+    let response = authz::call_with_grants(
+        arco_iceberg::iceberg_router(fixture.state.clone()),
+        req,
+        &[authz::owned(&fixture.table_ids[0], "TABLE")],
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(versions().await, before);
 }
 
 #[tokio::test]

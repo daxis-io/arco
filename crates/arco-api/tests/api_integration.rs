@@ -2768,14 +2768,59 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn release_iceberg_crud_uses_local_tier1_compaction() -> Result<()> {
+        use std::collections::BTreeMap;
         use std::sync::Arc;
 
+        use arco_catalog::metastore::events::{
+            CatalogObjectRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind,
+            PrincipalRecord,
+        };
+        use arco_catalog::metastore::ledger::MetastoreLedger;
         use arco_core::storage::{MemoryBackend, StorageBackend};
+        use arco_core::{ControlPlaneScope, ScopedStorage};
 
         let mut config = release_config(None);
         config.iceberg.enabled = true;
         config.iceberg.allow_namespace_crud = true;
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let scope = ControlPlaneScope::workspace_alias("test-tenant", "test-workspace")?;
+        let ledger = MetastoreLedger::new(ScopedStorage::new(
+            Arc::clone(&backend),
+            "test-tenant",
+            "test-workspace",
+        )?)?;
+        ledger
+            .append_event(&MetastoreEvent::new_scoped(
+                &scope,
+                "iceberg-fixture-principal",
+                1,
+                MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                    principal_id: TEST_USER_ID.to_string(),
+                    name: TEST_USER_ID.to_string(),
+                    principal_kind: PrincipalKind::User,
+                    owner: TEST_USER_ID.to_string(),
+                    lifecycle_state: LifecycleState::Active,
+                    updated_at_ms: 0,
+                    properties: BTreeMap::new(),
+                }),
+            ))
+            .await?;
+        ledger
+            .append_event(&MetastoreEvent::new_scoped(
+                &scope,
+                "iceberg-fixture-catalog",
+                2,
+                MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+                    object_id: "default".to_string(),
+                    object_type: "CATALOG".to_string(),
+                    qualified_name: "default".to_string(),
+                    owner: TEST_USER_ID.to_string(),
+                    lifecycle_state: LifecycleState::Active,
+                    updated_at_ms: 0,
+                    properties: BTreeMap::new(),
+                }),
+            ))
+            .await?;
         let router = Server::with_storage_backend(config, backend).test_router();
         let jwt = make_test_jwt("test-tenant", "test-workspace")?;
         let response = router

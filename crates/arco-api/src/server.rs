@@ -392,7 +392,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
 /// Auth middleware for Iceberg REST requests.
 ///
-/// Allows `/v1/config` without auth; all other endpoints require valid auth and
+/// Allows public protocol discovery; all object endpoints require valid auth and
 /// inject an [`IcebergRequestContext`] based on the existing `RequestContext`.
 async fn iceberg_auth_middleware(
     State(state): State<Arc<AppState>>,
@@ -438,19 +438,194 @@ async fn iceberg_auth_middleware(
 
     crate::audit::emit_auth_allow(&state, &ctx, &resource);
 
-    let iceberg_ctx = IcebergRequestContext {
-        tenant: ctx.tenant.clone(),
-        workspace: ctx.workspace.clone(),
-        request_id: ctx.request_id.clone(),
-        idempotency_key: ctx.idempotency_key.clone(),
-    };
-    parts.extensions.insert(iceberg_ctx);
-
     if let Some(response) = iceberg_rate_limit_response(&state, &ctx, &resource).await {
         return response;
     }
 
+    let permissions = if ctx.user_id.is_some() {
+        let source = &state.catalog_permissions;
+        match source
+            .compiled_permissions(&ctx.tenant, &ctx.workspace)
+            .await
+        {
+            Ok(view) => {
+                let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
+                let valid_cut = view.tenant_identity_cut().map_or(!required, |cut| {
+                    required
+                        && cut.logical_sequence() > 0
+                        && matches!(cut.scope().root(), arco_core::AuthorityRoot::TenantIdentity)
+                        && cut.scope().domain() == "principals"
+                        && cut.scope().tenant_id() == ctx.tenant
+                });
+                valid_cut.then_some(view)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    internal_error = %error,
+                    request_id = %ctx.request_id,
+                    "Iceberg permissions unavailable"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    parts.extensions.insert(IcebergRequestContext {
+        tenant: ctx.tenant,
+        workspace: ctx.workspace,
+        principal: ctx.user_id,
+        permissions,
+        request_id: ctx.request_id,
+        idempotency_key: ctx.idempotency_key,
+    });
+
     next.run(Request::from_parts(parts, body)).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn verified_iceberg_principal_controls_create_and_conditional_load() -> anyhow::Result<()> {
+    use arco_catalog::metastore::events::{
+        CatalogObjectRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind,
+        PrincipalRecord,
+    };
+    use arco_catalog::metastore::ledger::MetastoreLedger;
+    use arco_catalog::{CatalogWriter, Tier1Compactor, WriteOptions};
+    use arco_core::storage::MemoryBackend;
+    use arco_core::{ControlPlaneScope, ScopedStorage};
+    use jsonwebtoken::{EncodingKey, Header, encode};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    let backend = Arc::new(MemoryBackend::new());
+    let scope = ControlPlaneScope::workspace_alias("acme", "analytics")?;
+    let storage = ScopedStorage::new(backend.clone(), "acme", "analytics")?;
+    let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
+    let writer = CatalogWriter::new(storage.clone()).with_sync_compactor(compactor);
+    writer.initialize().await?;
+    writer
+        .create_namespace("sales", None, WriteOptions::default())
+        .await?;
+
+    let ledger = MetastoreLedger::new(storage)?;
+    let append = |sequence, mutation| {
+        let event =
+            MetastoreEvent::new_scoped(&scope, ulid::Ulid::new().to_string(), sequence, mutation);
+        let ledger = &ledger;
+        async move { ledger.append_event(&event).await }
+    };
+    append(
+        1,
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: "owner".to_string(),
+            name: "owner".to_string(),
+            principal_kind: PrincipalKind::User,
+            owner: "owner".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+        }),
+    )
+    .await?;
+    let object = |object_id: &str, object_type: &str, qualified_name: &str| {
+        MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            qualified_name: qualified_name.to_string(),
+            owner: "owner".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+        })
+    };
+    append(2, object("default.sales", "SCHEMA", "default.sales")).await?;
+
+    let key = "iceberg-adapter-test-secret";
+    let config = Config {
+        debug: false,
+        jwt: crate::config::JwtConfig {
+            hs256_secret: Some(key.to_string()),
+            ..Default::default()
+        },
+        iceberg: crate::config::IcebergApiConfig {
+            enabled: true,
+            allow_table_crud: true,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let app = Server::with_storage_backend(config, backend).test_router();
+    let request = |method, path, principal| -> anyhow::Result<_> {
+        let token = encode(
+            &Header::default(),
+            &json!({
+                "sub": principal,
+                "tenant": "acme",
+                "workspace": "analytics",
+                "exp": chrono::Utc::now().timestamp() + 3600
+            }),
+            &EncodingKey::from_secret(key.as_bytes()),
+        )?;
+        Ok(Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-User-Id", "owner"))
+    };
+    let create = |principal| -> anyhow::Result<_> {
+        Ok(request(
+            Method::POST,
+            "/iceberg/v1/arco/namespaces/sales/tables",
+            principal,
+        )?
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "orders",
+                "schema": {"type": "struct", "schema-id": 0, "fields": []}
+            })
+            .to_string(),
+        ))?)
+    };
+
+    let denied = app.clone().oneshot(create("reader")?).await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let created = app.clone().oneshot(create("owner")?).await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(created.into_body(), 65_536).await?;
+    let created: Value = serde_json::from_slice(&bytes)?;
+    let uuid = created["metadata"]["table-uuid"]
+        .as_str()
+        .expect("table UUID");
+    append(3, object(uuid, "TABLE", "default.sales.orders")).await?;
+
+    let table = "/iceberg/v1/arco/namespaces/sales/tables/orders";
+    let loaded = app
+        .clone()
+        .oneshot(request(Method::GET, table, "owner")?.body(Body::empty())?)
+        .await?;
+    assert_eq!(loaded.status(), StatusCode::OK);
+    let etag = loaded.headers().get(header::ETAG).expect("ETag");
+
+    let denied = app
+        .oneshot(
+            request(Method::GET, table, "reader")?
+                .header(header::IF_NONE_MATCH, etag)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(!denied.headers().contains_key(header::ETAG));
+    let bytes = axum::body::to_bytes(denied.into_body(), 65_536).await?;
+    let denied: Value = serde_json::from_slice(&bytes)?;
+    assert!(denied.get("metadata").is_none());
+    assert!(denied.get("metadata-location").is_none());
+    assert!(denied.get("storage-credentials").is_none());
+    Ok(())
 }
 
 fn iceberg_public_route(method: &Method, path: &str) -> bool {
@@ -2063,9 +2238,10 @@ mod tests {
         let server = builder.debug(true).iceberg_enabled(true).build();
         let router = server.test_router();
 
+        // A denied object request still consumes its tenant's rate-limit budget.
         for (tenant, expected) in [
-            ("acme", StatusCode::NOT_FOUND),
-            ("bravo", StatusCode::NOT_FOUND),
+            ("acme", StatusCode::FORBIDDEN),
+            ("bravo", StatusCode::FORBIDDEN),
             ("acme", StatusCode::TOO_MANY_REQUESTS),
         ] {
             let response = router

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use tracing::instrument;
 
 use arco_catalog::RegisterTableInSchemaRequest;
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::write_options::WriteOptions;
 
 use crate::audit::{
@@ -41,11 +42,11 @@ use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
 use crate::pointer::{IcebergTablePointer, UpdateSource, resolve_effective_metadata_location};
 use crate::pointer_store::IcebergPointerStore;
-use crate::routes::authority;
 use crate::routes::utils::{
-    catalog_list_request, commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
-    paginate, parse_namespace,
+    catalog_list_request, commit_idempotency_key, ensure_prefix, join_namespace, paginate,
+    parse_namespace,
 };
+use crate::routes::{authority, authz};
 use crate::state::{CredentialRequest, IcebergState, TableInfo};
 use crate::transactions::TransactionStoreImpl;
 use crate::types::{
@@ -129,11 +130,14 @@ async fn list_tables(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authz::require_catalog(&ctx, Privilege::UseCatalog)?;
+    authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
     let catalog = authority::read(&state, &ctx)?;
 
     let (tables, next) = if authority::is_control_v1(&state, &ctx) {
         list_control_tables_page(
             &catalog,
+            &ctx,
             &namespace_name,
             &namespace_ident,
             query.page_token,
@@ -146,7 +150,7 @@ async fn list_tables(
             .await
             .map_err(IcebergError::from)?
             .into_iter()
-            .filter(|table| is_iceberg_table(table.format.as_deref()))
+            .filter(|table| authz::can_discover_table(&ctx, table))
             .map(|table| TableIdent::new(namespace_ident.clone(), table.name))
             .collect::<Vec<_>>();
         tables.sort_by(|left, right| left.name.cmp(&right.name));
@@ -161,6 +165,7 @@ async fn list_tables(
 
 async fn list_control_tables_page(
     catalog: &arco_catalog::CatalogAuthority,
+    ctx: &IcebergRequestContext,
     namespace_name: &str,
     namespace_ident: &NamespaceIdent,
     mut page_token: Option<String>,
@@ -183,7 +188,7 @@ async fn list_control_tables_page(
         tables.extend(
             page.into_items()
                 .into_iter()
-                .filter(|table| is_iceberg_table(table.format.as_deref()))
+                .filter(|table| authz::can_discover_table(ctx, table))
                 .map(|table| TableIdent::new(namespace_ident.clone(), table.name)),
         );
         if tables.len() == page_limit || next.is_none() {
@@ -240,6 +245,22 @@ async fn create_table(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authz::require_namespace(&ctx, &namespace_name, Privilege::CreateTable)?;
+    let delegation_header = headers.get("X-Iceberg-Access-Delegation");
+    let delegation = access_delegation(delegation_header);
+    let credential_authorization = delegation
+        .map(|mode| {
+            authz::require_namespace(&ctx, &namespace_name, Privilege::Modify)
+                .map(|authorization| (mode, authorization))
+        })
+        .transpose()?;
+    if delegation_header.is_some() && state.credential_provider.is_none() {
+        return Err(IcebergError::BadRequest {
+            message: "Credential vending is not enabled".to_string(),
+            error_type: "BadRequestException",
+        });
+    }
+
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::write(&state, &ctx).await?;
 
@@ -281,14 +302,6 @@ async fn create_table(
     // governed authorities exactly like the advertised location. Ungoverned
     // scopes are untouched.
     validate_location_bearing_table_properties(&storage, &ctx.workspace, &req.properties).await?;
-
-    let delegation_header = headers.get("X-Iceberg-Access-Delegation");
-    if delegation_header.is_some() && state.credential_provider.is_none() {
-        return Err(IcebergError::BadRequest {
-            message: "Credential vending is not enabled".to_string(),
-            error_type: "BadRequestException",
-        });
-    }
 
     let table = catalog
         .register_native_table(
@@ -410,18 +423,24 @@ async fn create_table(
         }
     };
 
-    let storage_credentials = maybe_vended_credentials(
-        &state,
-        &ctx,
-        headers.get("X-Iceberg-Access-Delegation"),
-        None,
-        TableInfo {
-            ident: TableIdent::new(namespace_ident, req.name),
-            table_id: table.id,
-            location: Some(table_location),
-        },
-    )
-    .await?;
+    let storage_credentials = if let Some((delegation, authorization)) = credential_authorization {
+        Some(
+            vended_credentials(
+                &state,
+                &ctx,
+                delegation,
+                TableInfo {
+                    ident: TableIdent::new(namespace_ident, req.name),
+                    table_id: table.id,
+                    location: Some(table_location),
+                },
+                authorization,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let response = LoadTableResponse {
         metadata_location,
@@ -479,12 +498,14 @@ async fn load_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read(&state, &ctx)?;
 
-    let table = catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    let (table, authorization) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &path.table,
+        Privilege::Select,
+    )
+    .await?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
         message: format!("Invalid table UUID: {}", table.id),
@@ -566,18 +587,25 @@ async fn load_table(
             .retain(|s| referenced_ids.contains(&s.snapshot_id));
     }
 
-    let storage_credentials = maybe_vended_credentials(
-        &state,
-        &ctx,
-        headers.get("X-Iceberg-Access-Delegation"),
-        None,
-        TableInfo {
-            ident: TableIdent::new(namespace_ident, table.name.clone()),
-            table_id: table.id.clone(),
-            location: table.location.clone(),
-        },
-    )
-    .await?;
+    let storage_credentials =
+        if let Some(delegation) = access_delegation(headers.get("X-Iceberg-Access-Delegation")) {
+            Some(
+                vended_credentials(
+                    &state,
+                    &ctx,
+                    delegation,
+                    TableInfo {
+                        ident: TableIdent::new(namespace_ident, table.name),
+                        table_id: table.id,
+                        location: table.location,
+                    },
+                    authorization,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
     let mut config = HashMap::new();
     let has_credentials = storage_credentials
@@ -642,21 +670,20 @@ async fn head_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read(&state, &ctx)?;
 
-    let table = catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()));
+    let (table, _) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &path.table,
+        Privilege::Select,
+    )
+    .await?;
 
-    let exists = if let Some(table) = table {
-        let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
-            message: format!("Invalid table UUID: {}", table.id),
-        })?;
-        let pointer_store = IcebergPointerStore::new(Arc::new(storage.clone()));
-        pointer_store.exists(&table_uuid).await?
-    } else {
-        false
-    };
+    let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
+        message: format!("Invalid table UUID: {}", table.id),
+    })?;
+    let pointer_store = IcebergPointerStore::new(Arc::new(storage));
+    let exists = pointer_store.exists(&table_uuid).await?;
 
     let status = if exists {
         StatusCode::NO_CONTENT
@@ -756,12 +783,14 @@ async fn commit_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read(&state, &ctx)?;
 
-    let table = catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    let (table, _) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &path.table,
+        Privilege::Modify,
+    )
+    .await?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
         message: format!("Invalid table UUID: {}", table.id),
@@ -774,7 +803,7 @@ async fn commit_table(
 
     let source = UpdateSource::IcebergRest {
         client_info,
-        principal: None,
+        principal: ctx.principal.clone(),
     };
 
     let governance = TableLocationGovernance::new(storage.clone(), ctx.workspace.clone());
@@ -919,12 +948,14 @@ async fn drop_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
     let catalog = authority::read(&state, &ctx)?;
-    let table = catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    let (table, _) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &path.table,
+        Privilege::Manage,
+    )
+    .await?;
 
     let catalog = authority::write(&state, &ctx).await?;
 
@@ -1007,29 +1038,28 @@ async fn get_credentials(
 
     let catalog = authority::read(&state, &ctx)?;
 
-    let table = catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    let (table, authorization) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &path.table,
+        Privilege::Select,
+    )
+    .await?;
 
-    let credentials = maybe_vended_credentials(
+    let credentials = vended_credentials(
         &state,
         &ctx,
-        headers.get("X-Iceberg-Access-Delegation"),
-        Some(AccessDelegation::VendedCredentials),
+        access_delegation(headers.get("X-Iceberg-Access-Delegation"))
+            .unwrap_or(AccessDelegation::VendedCredentials),
         TableInfo {
             ident: TableIdent::new(namespace_ident, table.name),
             table_id: table.id,
             location: table.location,
         },
+        authorization,
     )
-    .await?
-    .ok_or_else(|| IcebergError::BadRequest {
-        message: "Credential vending is not enabled".to_string(),
-        error_type: "BadRequestException",
-    })?;
+    .await?;
 
     Ok(Json(TableCredentialsResponse {
         storage_credentials: credentials,
@@ -1082,12 +1112,12 @@ async fn report_metrics(
 
     let catalog = authority::read(&state, &ctx)?;
 
-    catalog
-        .get_native_table(&namespace_name, &path.table)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &path.table))?;
+    let privilege = if req.report_type == "scan-report" {
+        Privilege::Select
+    } else {
+        Privilege::Modify
+    };
+    authz::require_table(&ctx, &catalog, &namespace_name, &path.table, privilege).await?;
 
     Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -1141,6 +1171,24 @@ async fn register_table(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
+    authz::require_namespace(&ctx, &namespace_name, Privilege::CreateTable)?;
+    let catalog = authority::read(&state, &ctx)?;
+    let existing = catalog
+        .get_native_table(&namespace_name, &req.name)
+        .await
+        .map_err(IcebergError::from)?;
+
+    if existing.is_some() && !req.overwrite {
+        return Err(IcebergError::Conflict {
+            message: format!("Table already exists: {}.{}", namespace_name, req.name),
+            error_type: "AlreadyExistsException",
+        });
+    }
+
+    if let Some(table) = &existing {
+        authz::require(&ctx, &table.id, "TABLE", Privilege::Manage)?;
+    }
+
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
     let metadata_path = resolve_metadata_path(&req.metadata_location, &ctx.tenant, &ctx.workspace)?;
@@ -1158,19 +1206,6 @@ async fn register_table(
             message: format!("Invalid metadata file: {e}"),
             error_type: "BadRequestException",
         })?;
-
-    let catalog = authority::read(&state, &ctx)?;
-    let existing = catalog
-        .get_native_table(&namespace_name, &req.name)
-        .await
-        .map_err(IcebergError::from)?;
-
-    if existing.is_some() && !req.overwrite {
-        return Err(IcebergError::Conflict {
-            message: format!("Table already exists: {}.{}", namespace_name, req.name),
-            error_type: "AlreadyExistsException",
-        });
-    }
 
     // #358: a registered metadata file is entirely client-controlled and is
     // persisted wholesale, so both of its location channels must satisfy
@@ -1344,21 +1379,19 @@ fn normalize_etag(value: &str) -> &str {
     value.trim_matches('"')
 }
 
-async fn maybe_vended_credentials(
-    state: &IcebergState,
-    ctx: &IcebergRequestContext,
-    delegation_header: Option<&HeaderValue>,
-    default_delegation: Option<AccessDelegation>,
-    table: TableInfo,
-) -> IcebergResult<Option<Vec<crate::types::StorageCredential>>> {
-    let delegation = delegation_header
+fn access_delegation(header: Option<&HeaderValue>) -> Option<AccessDelegation> {
+    header
         .and_then(|value| value.to_str().ok())
         .and_then(AccessDelegation::from_header)
-        .or(default_delegation);
+}
 
-    let Some(delegation) = delegation else {
-        return Ok(None);
-    };
+async fn vended_credentials(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    delegation: AccessDelegation,
+    table: TableInfo,
+    (authorization_request, authorization_decision): authz::ObjectAuthorization,
+) -> IcebergResult<Vec<crate::types::StorageCredential>> {
     if !delegation.is_supported() {
         if let Some(emitter) = state.audit() {
             emit_cred_vend_deny(
@@ -1388,6 +1421,8 @@ async fn maybe_vended_credentials(
         .vended_credentials(CredentialRequest {
             table: table.clone(),
             delegation,
+            authorization_request,
+            authorization_decision,
         })
         .await
     {
@@ -1410,7 +1445,7 @@ async fn maybe_vended_credentials(
         emit_cred_vend_allow(emitter, ctx, &table);
     }
 
-    Ok(Some(credentials))
+    Ok(credentials)
 }
 
 #[cfg(test)]
@@ -1659,12 +1694,7 @@ mod tests {
     }
 
     fn app(state: IcebergState) -> Router {
-        Router::new()
-            .nest("/v1/:prefix", routes())
-            .layer(axum::middleware::from_fn(
-                crate::context::context_middleware,
-            ))
-            .with_state(state)
+        crate::test_authz::authorized_router(state)
     }
 
     #[tokio::test]
@@ -1729,7 +1759,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_tables_namespace_not_found_returns_404() {
+    async fn list_tables_filters_ungranted_tables_before_pagination() {
+        let state = build_state();
+        seed_table(&state, "sales", "hidden").await;
+        let visible_id = register_table_with_format(&state, "sales", "visible", "iceberg").await;
+        let req = Request::builder()
+            .uri("/v1/arco/namespaces/sales/tables?pageSize=1")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .body(Body::empty())
+            .expect("request");
+
+        let response = crate::test_authz::call_with_grants(
+            crate::iceberg_router(state),
+            req,
+            &[
+                crate::test_authz::owned("default", "CATALOG"),
+                crate::test_authz::owned("default.sales", "SCHEMA"),
+                crate::test_authz::owned(visible_id, "TABLE"),
+            ],
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .expect("body");
+        let payload: ListTablesResponse = serde_json::from_slice(&body).expect("table list");
+        let [visible] = payload.identifiers.as_slice() else {
+            panic!("expected only the granted table");
+        };
+        assert_eq!(visible.namespace, ["sales"]);
+        assert_eq!(visible.name, "visible");
+        assert!(payload.next_page_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_tables_namespace_not_found_is_forbidden() {
         let state = build_state();
 
         let app = app(state);
@@ -1745,7 +1811,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1851,7 +1917,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_load_table_missing_returns_404() {
+    async fn load_table_denies_without_select_even_when_etag_matches() {
+        let state = build_state();
+        seed_table(&state, "sales", "orders").await;
+        let uri = "/v1/arco/namespaces/sales/tables/orders";
+        let request = || {
+            Request::builder()
+                .uri(uri)
+                .header("X-Tenant-Id", "acme")
+                .header("X-Workspace-Id", "analytics")
+        };
+        let allowed = app(state.clone())
+            .oneshot(request().body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let etag = allowed.headers().get("ETag").expect("etag");
+
+        for if_none_match in [None, Some(etag)] {
+            let mut denied_request = request();
+            if let Some(tag) = if_none_match {
+                denied_request = denied_request.header("If-None-Match", tag);
+            }
+            let denied = crate::test_authz::call_with_grants(
+                crate::iceberg_router(state.clone()),
+                denied_request.body(Body::empty()).expect("request"),
+                &[crate::test_authz::owned("default.sales", "SCHEMA")],
+            )
+            .await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert!(!denied.headers().contains_key("ETag"));
+            let bytes = axum::body::to_bytes(denied.into_body(), 65536)
+                .await
+                .expect("response body");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("response JSON");
+            assert!(body.get("metadata").is_none());
+            assert!(body.get("metadata-location").is_none());
+            assert!(body.get("storage-credentials").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_and_load_require_select_before_vending() {
+        use arco_catalog::authz::decision::DecisionOutcome;
+
+        #[derive(Default)]
+        struct RecordingProvider(std::sync::Mutex<Vec<CredentialRequest>>);
+
+        #[async_trait]
+        impl crate::CredentialProvider for RecordingProvider {
+            async fn vended_credentials(
+                &self,
+                request: CredentialRequest,
+            ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
+                self.0.lock().expect("provider log").push(request);
+                Ok(vec![])
+            }
+        }
+
+        let provider = Arc::new(RecordingProvider::default());
+        let state = build_state().with_credentials(provider.clone());
+        let table_id = seed_table(&state, "sales", "orders").await;
+        let router = crate::iceberg_router(state);
+        let request = |suffix| {
+            Request::builder()
+                .uri(format!("/v1/arco/namespaces/sales/tables/orders{suffix}"))
+                .header("X-Tenant-Id", "acme")
+                .header("X-Workspace-Id", "analytics")
+                .header("X-Iceberg-Access-Delegation", "vended-credentials")
+                .body(Body::empty())
+                .expect("request")
+        };
+        for suffix in ["", "/credentials"] {
+            let denied =
+                crate::test_authz::call_with_grants(router.clone(), request(suffix), &[]).await;
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert!(provider.0.lock().expect("provider log").is_empty());
+        }
+        for suffix in ["", "/credentials"] {
+            let allowed = crate::test_authz::call_with_grants(
+                router.clone(),
+                request(suffix),
+                &[crate::test_authz::owned(&table_id, "TABLE")],
+            )
+            .await;
+            assert_eq!(allowed.status(), StatusCode::OK);
+        }
+
+        let calls = provider.0.lock().expect("provider log");
+        assert_eq!(calls.len(), 2);
+        for call in calls.iter() {
+            assert_eq!(
+                call.authorization_request.principal_id,
+                crate::test_authz::PRINCIPAL
+            );
+            assert_eq!(call.authorization_request.object_id, table_id);
+            assert_eq!(call.authorization_request.privilege, Privilege::Select);
+            assert_eq!(call.authorization_decision.outcome, DecisionOutcome::Allow);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_load_table_missing_is_forbidden() {
         let state = build_state();
         seed_namespace_only(&state, "sales").await;
 
@@ -1868,7 +2035,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1898,7 +2065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_head_table_missing_returns_not_found_and_no_body() {
+    async fn test_head_table_missing_is_forbidden_and_no_body() {
         let state = build_state();
         seed_namespace_only(&state, "sales").await;
 
@@ -1916,7 +2083,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .expect("body");
@@ -2013,6 +2180,129 @@ mod tests {
             .create_namespace(namespace, None, WriteOptions::default())
             .await
             .expect("create namespace");
+    }
+
+    #[tokio::test]
+    async fn object_endpoints_reject_an_authenticated_principal_without_grants() {
+        let mut state = build_state_with_table_crud_and_write_enabled();
+        state.config.allow_namespace_crud = true;
+        state.config.allow_multi_table_transactions = true;
+        seed_table(&state, "sales", "orders").await;
+        let router = crate::iceberg_router(state);
+        let namespace = "/v1/arco/namespaces/sales";
+        let tables = format!("{namespace}/tables");
+        let table = format!("{tables}/orders");
+        let commit = serde_json::json!({"updates": [], "requirements": []});
+        let requests = [
+            ("GET", "/v1/arco/namespaces".to_string(), None),
+            ("GET", "/v1/arco/namespaces?parent=sales".to_string(), None),
+            (
+                "POST",
+                "/v1/arco/namespaces".to_string(),
+                Some(serde_json::json!({"namespace": ["new"], "properties": {}})),
+            ),
+            ("GET", namespace.to_string(), None),
+            ("HEAD", namespace.to_string(), None),
+            ("DELETE", namespace.to_string(), None),
+            (
+                "POST",
+                format!("{namespace}/properties"),
+                Some(serde_json::json!({"updates": {"comment": "denied"}})),
+            ),
+            ("GET", tables.clone(), None),
+            (
+                "POST",
+                tables,
+                Some(serde_json::json!({
+                    "name": "new",
+                    "schema": {"type": "struct", "schema-id": 0, "fields": []}
+                })),
+            ),
+            ("GET", table.clone(), None),
+            ("HEAD", table.clone(), None),
+            ("POST", table.clone(), Some(commit)),
+            ("DELETE", table.clone(), None),
+            ("GET", format!("{table}/credentials"), None),
+            (
+                "POST",
+                format!("{table}/metrics"),
+                Some(serde_json::json!({"report-type": "scan-report", "metrics": {}})),
+            ),
+            (
+                "POST",
+                format!("{namespace}/register"),
+                Some(serde_json::json!({
+                    "name": "new", "metadata-location": "warehouse/new.metadata.json"
+                })),
+            ),
+            (
+                "POST",
+                "/v1/arco/tables/rename".to_string(),
+                Some(serde_json::json!({
+                    "source": {"namespace": ["sales"], "name": "orders"},
+                    "destination": {"namespace": ["sales"], "name": "new"}
+                })),
+            ),
+            (
+                "POST",
+                "/v1/arco/transactions/commit".to_string(),
+                Some(serde_json::json!({"table-changes": [{
+                    "identifier": {"namespace": ["sales"], "name": "orders"},
+                    "requirements": [],
+                    "updates": []
+                }]})),
+            ),
+        ];
+        for (method, uri, body) in requests {
+            let req = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header("X-Tenant-Id", "acme")
+                .header("X-Workspace-Id", "analytics")
+                .header("Content-Type", "application/json")
+                .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                .expect("request");
+            let response = crate::test_authz::call_with_grants(router.clone(), req, &[]).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_table_without_create_table_grant_leaves_storage_unchanged() {
+        let state = build_state_with_table_crud_enabled();
+        seed_namespace_only(&state, "sales").await;
+        let before = state.storage.list("").await.expect("initial storage");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/arco/namespaces/sales/tables")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "name": "denied",
+                    "schema": {"type": "struct", "schema-id": 0, "fields": []}
+                })
+                .to_string(),
+            ))
+            .expect("request");
+
+        let response = crate::test_authz::call_with_grants(
+            crate::iceberg_router(state.clone()),
+            req,
+            &[crate::test_authz::owned("default", "CATALOG")],
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let after = state.storage.list("").await.expect("storage after denial");
+        let versions = |objects: Vec<ObjectMeta>| {
+            objects
+                .into_iter()
+                .map(|object| (object.path, object.version))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(versions(before), versions(after));
     }
 
     #[tokio::test]
@@ -2336,7 +2626,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_drop_table_not_found() {
+    async fn test_drop_table_is_forbidden() {
         let state = build_state_with_table_crud_enabled();
         seed_namespace_only(&state, "sales").await;
 
@@ -2354,7 +2644,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -2756,6 +3046,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_table_with_credentials_requires_schema_modify_before_writing() {
+        struct NeverVends;
+
+        #[async_trait]
+        impl crate::CredentialProvider for NeverVends {
+            async fn vended_credentials(
+                &self,
+                _request: CredentialRequest,
+            ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
+                Err(IcebergError::Internal {
+                    message: "provider called without MODIFY".to_string(),
+                })
+            }
+        }
+
+        let state =
+            build_state_with_table_crud_and_write_enabled().with_credentials(Arc::new(NeverVends));
+        seed_namespace_only(&state, "sales").await;
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/arco/namespaces/sales/tables")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .header("X-Iceberg-Access-Delegation", "vended-credentials")
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "name": "denied",
+                    "schema": {"type": "struct", "schema-id": 0, "fields": []}
+                })
+                .to_string(),
+            ))
+            .expect("request");
+        crate::test_authz::grant(&mut req, "default.sales", "SCHEMA", Privilege::CreateTable);
+
+        let response = crate::iceberg_router(state.clone())
+            .oneshot(req)
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let storage = ScopedStorage::new(state.storage, "acme", "analytics").expect("scope");
+        assert!(
+            CatalogReader::new(storage)
+                .get_table("sales", "denied")
+                .await
+                .expect("table lookup")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn test_create_table_with_cred_vending_header_but_disabled_returns_400_before_writes() {
         let state = build_state_with_table_crud_and_write_enabled();
         seed_namespace_only(&state, "cred_test").await;
@@ -2996,7 +3338,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_report_metrics_returns_404_for_missing_table() {
+    async fn test_report_metrics_is_forbidden_for_missing_table() {
         let state = build_state();
         seed_namespace_only(&state, "sales").await;
 
@@ -3022,7 +3364,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

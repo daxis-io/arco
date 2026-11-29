@@ -193,15 +193,15 @@ const REGISTRY: &[UcOperationSupport] = &[
         "GET",
         "/permissions/{securable_type}/{full_name}",
         "Grants",
-        "injected compiled permission view",
-        "compiled permissions are injected application state, not yet a manifest-published grant projection with writer-backed mutations",
+        "current compiled permission view for the workspace",
+        "production workspace permission compilation exposes direct grants and ownership without synthesizing ancestor inheritance",
         true,
     ),
     known_unsupported(
         "PATCH",
         "/permissions/{securable_type}/{full_name}",
         "Grants",
-        "writer-backed grant persistence, grant-option enforcement, and grant mutation audit remain pending",
+        "general UC permission mutations, grant-option enforcement, and grant mutation audit remain pending",
     ),
     partial(
         "POST",

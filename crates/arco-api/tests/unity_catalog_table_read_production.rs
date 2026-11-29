@@ -48,6 +48,8 @@ use uuid::Uuid;
 mod event_streams;
 #[path = "support/governed_catalog_read.rs"]
 mod governed_catalog_read;
+#[path = "support/table_select_admin.rs"]
+mod table_select_admin;
 
 #[path = "support/usage.rs"]
 mod usage;

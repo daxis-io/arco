@@ -46,6 +46,56 @@ cargo check --workspace --all-features
    ```
 6. Open a pull request with summary, motivation, risk, and verification notes.
 
+## Running storage integration tests locally
+
+The S3, Azure, and GCS adapters have opt-in (`#[ignore]`) conformance tests.
+They run against a real bucket when credentials are supplied, or against the
+local emulators in the root `docker-compose.yml`, which the `Storage Emulators`
+CI workflow also uses. You need Docker with Compose v2. The emulator settings
+below are fixed public values, not secrets. Not every emulator implements
+every semantic Arco relies on; see the
+[storage emulator fidelity reference](docs/guide/src/reference/storage-emulator-fidelity.md)
+before you add a test to an emulator lane.
+
+S3 (MinIO-compatible server):
+
+```bash
+docker compose up -d --wait minio-init
+ARCO_TEST_S3_BUCKET=arco-conformance \
+AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true AWS_REGION=us-east-1 \
+AWS_ACCESS_KEY_ID=arco-emulator AWS_SECRET_ACCESS_KEY=arco-emulator-password \
+  cargo test -p arco-storage-s3 --test live_conformance \
+    s3_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+Azure Blob Storage (Azurite):
+
+```bash
+docker compose up -d --wait azurite-init
+ARCO_TEST_AZURE_CONTAINER=arco-conformance AZURE_STORAGE_USE_EMULATOR=true \
+  cargo test -p arco-storage-azure --test live_conformance \
+    azure_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+GCS (fake-gcs-server). It cannot run the conditional-write suite through the
+adapter, so this lane runs the read-path subset and checks the known gaps:
+
+```bash
+docker compose up -d --wait fake-gcs
+ARCO_TEST_GCS_BUCKET=arco-conformance \
+GOOGLE_SERVICE_ACCOUNT_KEY='{"gcs_base_url":"http://localhost:4443","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}' \
+  cargo test -p arco-storage-gcs --test fake_gcs_emulator -- --ignored --nocapture
+```
+
+Stop the emulators and discard their data with `docker compose down -v`.
+
+To run the same suites against real cloud storage, use a dedicated, disposable
+bucket or container and point the standard provider environment at it
+(`AWS_*`, `AZURE_STORAGE_*`, or `GOOGLE_APPLICATION_CREDENTIALS`) instead of
+the emulator values. For GCS, run `gcs_backend_satisfies_storage_conformance`
+in `--test live_conformance`. Only those real-provider runs count as provider
+qualification.
+
 ## Pull Request Expectations
 
 - CI must pass before merge.

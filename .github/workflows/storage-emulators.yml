@@ -1,0 +1,143 @@
+name: Storage Emulators
+
+# Provider lanes against local storage emulators, gated on pull requests.
+#
+# Each lane starts one emulator from the root docker-compose.yml and runs the
+# provider conformance tests that emulator implements faithfully. No cloud
+# account, credential, or secret is used: every value below is a fixed, public
+# emulator setting.
+#
+# This lane does NOT certify a provider. Certification still requires the
+# live-cloud workflows (s3-conformance.yml, azure-conformance.yml,
+# adr-034-gcs-conformance.yml, r2-provider-qualification.yml) to pass against
+# real buckets. What each emulator does and does not cover, with evidence, is
+# in docs/guide/src/reference/storage-emulator-fidelity.md. In particular,
+# fake-gcs-server cannot run the GCS conditional-write or bounded-list
+# conformance through the adapter, so the GCS lane runs only the subset it
+# serves faithfully and pins the known gaps.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/storage-emulators.yml'
+      - 'docker-compose.yml'
+      - 'scripts/storage-emulators/**'
+      - 'crates/arco-core/**'
+      - 'crates/arco-storage-*/**'
+      - 'vendor/object_store-0.11.2/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/storage-emulators.yml'
+      - 'docker-compose.yml'
+      - 'scripts/storage-emulators/**'
+      - 'crates/arco-core/**'
+      - 'crates/arco-storage-*/**'
+      - 'vendor/object_store-0.11.2/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  emulator:
+    name: Storage emulator (${{ matrix.provider }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: s3
+            service: minio-init
+            package: arco-storage-s3
+            target: live_conformance
+            test: s3_backend_satisfies_storage_conformance
+          - provider: azure
+            service: azurite-init
+            package: arco-storage-azure
+            target: live_conformance
+            test: azure_backend_satisfies_storage_conformance
+          - provider: gcs
+            service: fake-gcs
+            package: arco-storage-gcs
+            target: fake_gcs_emulator
+            test: gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps
+    env:
+      PACKAGE: ${{ matrix.package }}
+      TARGET: ${{ matrix.target }}
+      TEST: ${{ matrix.test }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.88
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
+        with:
+          key: storage-emulators-${{ matrix.provider }}
+
+      - name: Start ${{ matrix.provider }} emulator
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: docker compose up --detach --wait --wait-timeout 180 "$SERVICE"
+
+      # `--exact` with a renamed test would run zero tests and pass green, so
+      # require exactly one discovered test before running it.
+      - name: Verify emulator test discovery
+        run: |
+          discovered_tests="$(
+            cargo test --locked -p "$PACKAGE" --test "$TARGET" -- --ignored --list |
+              grep -Fxc "$TEST: test"
+          )"
+          test "$discovered_tests" -eq 1
+
+      - name: Run S3 conformance against MinIO-compatible emulator
+        if: matrix.provider == 's3'
+        env:
+          ARCO_TEST_S3_BUCKET: arco-conformance
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ALLOW_HTTP: 'true'
+          AWS_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: arco-emulator
+          AWS_SECRET_ACCESS_KEY: arco-emulator-password
+          AWS_EC2_METADATA_DISABLED: 'true'
+        run: cargo test --locked -p "$PACKAGE" --test "$TARGET" "$TEST" -- --ignored --exact --nocapture
+
+      - name: Run Azure conformance against Azurite
+        if: matrix.provider == 'azure'
+        env:
+          ARCO_TEST_AZURE_CONTAINER: arco-conformance
+          AZURE_STORAGE_USE_EMULATOR: 'true'
+        run: cargo test --locked -p "$PACKAGE" --test "$TARGET" "$TEST" -- --ignored --exact --nocapture
+
+      - name: Run GCS emulator subset against fake-gcs-server
+        if: matrix.provider == 'gcs'
+        env:
+          ARCO_TEST_GCS_BUCKET: arco-conformance
+          # An emulator service-account key: gcs_base_url redirects the client
+          # and disable_oauth skips token exchange. Not a credential.
+          GOOGLE_SERVICE_ACCOUNT_KEY: '{"gcs_base_url":"http://localhost:4443","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}'
+        run: cargo test --locked -p "$PACKAGE" --test "$TARGET" "$TEST" -- --ignored --exact --nocapture
+
+      - name: Emulator logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop emulators
+        if: always()
+        run: docker compose down --volumes

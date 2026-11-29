@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Root `docker-compose.yml` with digest-pinned S3 (MinIO-compatible), Azurite, and fake-gcs-server emulators, and a pull-request `Storage Emulators` workflow. It runs the S3 and Azure conformance suites and the fake-gcs-server subset with no cloud credentials. The live-cloud workflows remain the provider qualification gate (`docs/guide/src/reference/storage-emulator-fidelity.md`).
+
+### Changed
+- `GcsStorageBackend::new` now reads the `GOOGLE_*` environment configuration of the upstream GCS builder, as the S3 and Azure adapters already do for `AWS_*` and `AZURE_*`. Examples are `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`, `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. Previously it ignored all of them, including `GOOGLE_APPLICATION_CREDENTIALS`, and fell back to the gcloud user credentials file or instance metadata. Nothing changes when no `GOOGLE_*` variable is set. A `GOOGLE_APPLICATION_CREDENTIALS` file the vendored client cannot read, such as an `external_account` workload-identity-federation file, now fails backend construction instead of being skipped. The bucket argument still overrides `GOOGLE_BUCKET`, and the unprefixed `SERVICE_ACCOUNT` alias is not read.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

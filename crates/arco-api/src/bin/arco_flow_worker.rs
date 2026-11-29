@@ -1,6 +1,9 @@
 //! Minimal Cloud Run worker used by the live pipeline smoke path.
+//!
+//! Service mode drains on `SIGTERM`/`SIGINT` (an in-flight `/dispatch`
+//! finishes within `ARCO_SHUTDOWN_TIMEOUT_SECONDS`), serves `/ready`, and can
+//! expose `/metrics` on the internal `ARCO_METRICS_ADDR` listener.
 
-use std::net::SocketAddr;
 use std::{io::Write as _, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,6 +28,7 @@ use arco_core::ScopedStorage;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
+use arco_flow::service::{FlowService, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 const DEFAULT_ASSET_NAMESPACE: &str = "pipeline";
@@ -1013,6 +1017,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let lifecycle = lifecycle_from_env().context("worker lifecycle settings")?;
+    let port = resolve_port()?;
     let state = AppState {
         client: reqwest::Client::new(),
         config: Arc::new(config),
@@ -1023,13 +1029,18 @@ async fn main() -> Result<()> {
         .route("/dispatch", post(dispatch_handler))
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], resolve_port()?));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("failed to bind worker listener")?;
-    axum::serve(listener, app)
-        .await
-        .context("worker server failed")
+    serve(
+        &lifecycle,
+        FlowService {
+            name: "arco-flow-worker",
+            port,
+            app,
+            metrics: None,
+            background: Vec::new(),
+        },
+    )
+    .await
+    .context("worker server failed")
 }
 
 fn print_json_response<T: Serialize>(response: &T) -> Result<()> {

@@ -11,8 +11,9 @@ It focuses on how `/metrics` is exposed (or intentionally not exposed) in differ
 
 ## Decision Summary
 
-- API `/metrics` is intentionally unavailable in `Posture::Public` (HTTP 404) to prevent exposing attacker-amplifiable, high-cardinality metrics surfaces on a public endpoint.
-- API `/metrics` remains available (unauthenticated) in `Posture::Dev` and `Posture::Private` where the service is not publicly reachable.
+- API `/metrics` is intentionally unavailable on the API listener in `Posture::Public` (HTTP 404) to prevent exposing attacker-amplifiable, high-cardinality metrics surfaces on a public endpoint.
+- API `/metrics` remains available in `Posture::Dev` and `Posture::Private` where the service is not publicly reachable. It is gated by `ARCO_METRICS_SECRET` when that is set.
+- Every service binary can serve `/metrics`, `/health` and `/ready` on a separate internal operations listener (`ARCO_METRICS_ADDR`, off by default). In `Posture::Public` this is the scrape path for API metrics. See [Internal operations listener](#internal-operations-listener-arco_metrics_addr).
 - Compactor `/metrics` is mounted with an optional auth gate in code, and is protected via infrastructure controls:
   - Internal-only ingress
   - Cloud Run IAM (restrict which principals can invoke the service)
@@ -37,7 +38,7 @@ Source: `crates/arco-api/src/server.rs` (handler and router wiring).
 Notes:
 
 - The API currently exports Prometheus-formatted metrics via the `metrics_exporter_prometheus` recorder (`crates/arco-api/src/metrics.rs`).
-- In `Posture::Public`, the API does not provide an alternate authenticated metrics endpoint; it is simply not available via HTTP.
+- In `Posture::Public`, the API listener never serves `/metrics`. Enable the internal operations listener to scrape a public API.
 
 ## Compactor: `/metrics` Access Model
 
@@ -129,11 +130,47 @@ Required mitigations in non-Cloud-Run environments:
 - If untrusted scrapes are possible, enforce an explicit scrape rate limit at the ingress/LB (treat `/metrics` as a DoS surface).
 - Do not expose `/metrics` directly on a public interface.
 
+## Internal operations listener (`ARCO_METRICS_ADDR`)
+
+Source: `crates/arco-core/src/lifecycle.rs` (settings), with the per-service routers in `crates/arco-api/src/server.rs`, `crates/arco-compactor/src/main.rs` and `crates/arco-flow/src/service.rs`.
+
+Setting `ARCO_METRICS_ADDR` to an `IP:PORT` literal starts a second listener on that address in `arco-api`, `arco-compactor serve`, every Flow service binary and `arco_flow_worker`. It serves:
+
+| Route | Behavior |
+|---|---|
+| `GET /metrics` | Prometheus text, in every posture. `arco-api` keeps its `ARCO_METRICS_SECRET` gate (401 without the secret). `arco-compactor` keeps its gate (403 without the secret). |
+| `GET /health` | Liveness, always 200. |
+| `GET /ready` | The service's readiness check, or `503 shutting down` once a shutdown signal has arrived. |
+
+The listener is off by default. Startup fails if the address is invalid or cannot be bound.
+
+Network requirement: bind it to an internal interface only. Use loopback for a sidecar collector, or a pod or private network address that no ingress, load balancer or public port mapping exposes. Do not publish this port the way the API port is published. Treat it like the compactor's `/metrics`, a scrape-amplifiable surface. Setting `ARCO_METRICS_SECRET` adds a code-level gate as defense in depth.
+
+The listener closes last during shutdown. While the service drains, `/ready` returns 503 and `/metrics` stays scrapeable, so the drain itself is observable.
+
+Example (public API, collector in the same private network):
+
+```bash
+export ARCO_API_PUBLIC=true
+export ARCO_METRICS_ADDR=10.0.0.12:9464        # private interface, not exposed by the ingress
+export ARCO_METRICS_SECRET="your-shared-secret"  # optional defense in depth
+```
+
+```yaml
+scrape_configs:
+  - job_name: arco-api
+    static_configs:
+      - targets: ['10.0.0.12:9464']
+    authorization:
+      type: Bearer
+      credentials: 'your-shared-secret'
+```
+
 ## Operational Guidance: Public Deployments
 
 ### What changes in Public posture
 
-- API `/metrics` returns 404 in `Posture::Public` and cannot be scraped, even from internal networks.
+- API `/metrics` returns 404 on the API listener in `Posture::Public`. Scrape the internal operations listener (`ARCO_METRICS_ADDR`) instead.
 - Compactor `/metrics` is intended to remain private (internal-only) and can still be scraped internally if the network path exists.
 
 ### Recommended collection strategy
@@ -151,8 +188,9 @@ Important reality check:
 
 As a result, collecting API metrics in `Posture::Public` requires one of the following operational approaches:
 
-1. Preferred (future-facing): Add OTLP metric export from services and configure the collector to receive OTLP.
-2. Alternative (private-only): Keep API in `Posture::Private` (not internet-facing) so an internal collector can scrape `/metrics`.
+1. Preferred today: enable the internal operations listener (`ARCO_METRICS_ADDR`) on a private interface and scrape it from a trusted network. See above.
+2. Future-facing: add OTLP metric export from services and configure the collector to receive OTLP.
+3. Alternative (private-only): keep the API in `Posture::Private` (not internet-facing) so an internal collector can scrape `/metrics` on the API listener.
 
 ### OTLP push pipeline (operator steps)
 
@@ -191,6 +229,8 @@ Even in public API deployments, you can typically keep scraping compactor metric
 ## Troubleshooting
 
 - API in Public posture returns 404 for `/metrics`:
-  - This is expected. Do not treat it as an outage; use a public-safe metrics strategy instead.
+  - This is expected on the API listener. Do not treat it as an outage. Scrape `ARCO_METRICS_ADDR` instead.
+- Internal operations listener unreachable:
+  - Check that `ARCO_METRICS_ADDR` names an address the collector can route to. A loopback address is reachable only from the same host or pod. The startup log line `internal operations listener enabled` confirms the bind.
 - Compactor metrics unexpectedly reachable from the internet:
   - Treat as a security incident. Verify ingress settings and IAM restrictions in `infra/terraform/cloud_run.tf` and any external load balancers.

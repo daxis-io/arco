@@ -1,6 +1,8 @@
 //! Arco Flow automation reconciler service.
+//!
+//! Drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose `/metrics`
+//! on the internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -29,6 +31,7 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::service::{FlowService, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 const DEFAULT_WORKER_QUEUE: &str = "default-queue";
@@ -383,6 +386,7 @@ fn log_format_from_env() -> LogFormat {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
 
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
@@ -406,12 +410,15 @@ async fn main() -> Result<()> {
         .route("/run", post(run_handler))
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    serve(
+        &lifecycle,
+        FlowService {
+            name: "arco-flow-automation-reconciler",
+            port,
+            app,
+            metrics: None,
+            background: Vec::new(),
+        },
+    )
+    .await
 }

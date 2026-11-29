@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Graceful shutdown for every service binary (`arco-api`, `arco-compactor serve`, the Flow dispatcher, sweeper, timer ingest, automation reconciler and orchestration compactor, and `arco_flow_worker`). On `SIGTERM` or `SIGINT`, listeners stop accepting connections, including the API's gRPC listener. Background compaction and repair loops start no new cycle. In-flight requests and the running cycle get up to `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30, 1 to 3600, validated at startup), and then the process exits 0. A second signal exits immediately. `arco_control_store_worker` lets its current run finish within the same window, and an abandoned run exits non-zero (`docs/guide/src/reference/configuration.md`).
+- `arco-api healthcheck` and `arco-compactor healthcheck` subcommands probe the local `/health` (`--ready` for `/ready`) with a short timeout. They exit 0 or 1 and need no `curl` in the image.
+- Optional internal operations listener `ARCO_METRICS_ADDR` (off by default) in every service binary, serving `/metrics`, `/health` and `/ready`. In `Posture::Public` it is the scrape path for API metrics, while the API listener keeps returning 404 for `/metrics`. Existing `ARCO_METRICS_SECRET` gates apply. Bind it to an internal interface only (`docs/runbooks/metrics-access.md`).
+- `GET /ready` on the Flow service binaries: 200 while serving, 503 once shutdown has begun.
+- `arco_api::server::Server::bind` and `BoundServer` bind listeners (port 0 allowed) and run under an explicit `arco_core::lifecycle::Lifecycle`. The shared shutdown, drain and healthcheck helpers live in `arco_core::lifecycle` and `arco_flow::service`.
+
+### Changed
+- `Server::serve` now reads `ARCO_SHUTDOWN_TIMEOUT_SECONDS` and `ARCO_METRICS_ADDR`, installs signal handlers, and returns `Ok(())` after a drain instead of running until the process is killed.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

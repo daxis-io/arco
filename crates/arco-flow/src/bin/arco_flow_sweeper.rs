@@ -1,6 +1,8 @@
 //! Arco Flow orchestration anti-entropy sweeper service.
+//!
+//! Drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose `/metrics`
+//! on the internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arco_core::observability::{LogFormat, init_logging};
@@ -19,6 +21,7 @@ use arco_flow::error::{Error, Result};
 use arco_flow::orchestration::sweeper_service::{
     SweeperServiceConfig, SweeperServiceState, router,
 };
+use arco_flow::service::{FlowService, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 fn required_env(key: &str) -> Result<String> {
@@ -134,6 +137,7 @@ async fn build_cloud_tasks(config: CloudTasksConfig) -> Result<CloudTasksDispatc
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
 
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
@@ -213,14 +217,17 @@ async fn main() -> Result<()> {
 
     let app = router(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    serve(
+        &lifecycle,
+        FlowService {
+            name: "arco-flow-sweeper",
+            port,
+            app,
+            metrics: None,
+            background: Vec::new(),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

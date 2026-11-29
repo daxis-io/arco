@@ -1,19 +1,28 @@
 //! Standalone `arco-api` binary entrypoint.
 //!
 //! Loads configuration from environment variables and starts the HTTP server.
+//!
+//! `arco-api healthcheck [--ready] [--addr HOST:PORT | --port PORT]
+//! [--timeout-secs SECONDS]` probes the local `/health` (or `/ready`) endpoint
+//! and exits 0 when it answers 2xx, 1 otherwise. It reads only
+//! `ARCO_HTTP_PORT` (default 8080), so it works in images without `curl`.
 
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use arco_api::config::Config;
 use arco_api::server::Server;
+use arco_core::lifecycle::{HealthcheckArgs, Lifecycle, run_healthcheck};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_storage::from_bucket;
+
+const DEFAULT_HTTP_PORT: u16 = 8080;
 
 fn choose_log_format(config: &Config) -> LogFormat {
     if config.debug {
@@ -23,11 +32,46 @@ fn choose_log_format(config: &Config) -> LogFormat {
     }
 }
 
+fn healthcheck_port() -> Result<u16> {
+    match std::env::var("ARCO_HTTP_PORT") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .with_context(|| format!("ARCO_HTTP_PORT must be a u16, got {raw:?}")),
+        _ => Ok(DEFAULT_HTTP_PORT),
+    }
+}
+
+async fn healthcheck(args: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = healthcheck_port()
+        .and_then(|port| HealthcheckArgs::parse(args, port).map_err(anyhow::Error::from));
+    match parsed {
+        Ok(args) => ExitCode::from(run_healthcheck(&args).await),
+        Err(error) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "arco-api healthcheck: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("healthcheck") {
+        return Ok(healthcheck(args).await);
+    }
+
     let config = Config::from_env()?;
 
     init_logging(choose_log_format(&config));
+
+    // Validate ARCO_SHUTDOWN_TIMEOUT_SECONDS / ARCO_METRICS_ADDR before any
+    // other startup work, and drain cleanly even if a signal arrives during it.
+    let lifecycle = Lifecycle::from_env()?;
+    lifecycle
+        .install_signal_handlers()
+        .context("install shutdown signal handlers")?;
 
     let storage: Arc<dyn StorageBackend> = if let Some(bucket) = config.storage.bucket.as_deref() {
         let backend = if bucket.trim().starts_with("s3://") || bucket.trim().starts_with("s3a://") {
@@ -48,6 +92,6 @@ async fn main() -> Result<()> {
     };
 
     let server = Server::with_storage_backend(config, storage);
-    server.serve().await?;
-    Ok(())
+    server.bind(lifecycle).await?.run().await?;
+    Ok(ExitCode::SUCCESS)
 }

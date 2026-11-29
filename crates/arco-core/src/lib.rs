@@ -47,6 +47,7 @@ pub mod flow_paths;
 pub mod id;
 pub mod identity_storage;
 pub mod internal_oidc;
+pub mod lifecycle;
 pub mod lock;
 pub mod observability;
 pub mod orchestration_compaction;

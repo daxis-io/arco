@@ -2,8 +2,10 @@
 //!
 //! This service receives Cloud Tasks timer callbacks and appends `TimerFired`
 //! facts to the orchestration ledger.
+//!
+//! Drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose `/metrics`
+//! on the internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -23,6 +25,7 @@ use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::fold::TimerType as FoldTimerType;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TimerType};
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::service::{FlowService, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 #[derive(Clone)]
@@ -260,6 +263,7 @@ async fn internal_auth_middleware(
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
 
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
@@ -293,14 +297,17 @@ async fn main() -> Result<()> {
         .route("/internal/timers/fired", timer_route)
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    serve(
+        &lifecycle,
+        FlowService {
+            name: "arco-flow-timer-ingest",
+            port,
+            app,
+            metrics: None,
+            background: Vec::new(),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

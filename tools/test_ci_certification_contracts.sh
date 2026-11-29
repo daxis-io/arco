@@ -59,8 +59,8 @@ require_literal "${release_process}" 'started on the same UTC day as the tag pus
   "RELEASE.md must require a Security Audit run started on the day the tag is pushed"
 require_literal "${release_process}" '.github/workflows/independent-integration-profile.yml' \
   "RELEASE.md must require the packaged integration profile before tagging"
-require_literal "${release_process}" 'live R2 campaign on the exact commit to be tagged' \
-  "RELEASE.md must require a live R2 campaign on the exact tagged commit before a release claims R2"
+require_literal "${release_process}" 'live campaign on the exact commit to be tagged' \
+  "RELEASE.md must require a live campaign on the exact tagged commit before a release claims a live provider profile"
 
 require_literal "${ci_workflow}" 'bash tools/test_ci_certification_contracts.sh' \
   "normal CI must guard the provider-certification workflow contracts"

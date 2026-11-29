@@ -13,7 +13,7 @@
 - Release gate results for the release commit (required; here or in the GitHub release description):
   - Security Audit run URL:
   - Independent integration profile run URL:
-  - Live R2 qualification evidence, or a statement that R2 is unqualified for this release:
+  - Live provider qualification evidence (for example R2), or a statement that the profile is unqualified for this release:
 - Release assets (required):
   - SPDX JSON asset URL:
   - CycloneDX JSON asset URL:

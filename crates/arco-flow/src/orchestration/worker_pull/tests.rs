@@ -102,26 +102,18 @@ fn native_plan(run: &str, table: &str) -> AcceptedRunPlan {
     accepted.with_rivers_retry_policy().unwrap()
 }
 
-#[tokio::test]
-async fn native_delta_intent_orders_with_reassignment_and_keeps_the_permit_until_receipt() {
-    let storage = storage();
-    let clock = ManualClock::new();
-    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
-    let reopen = || {
-        clock.attach(
-            WorkerPull::new(storage.clone(), config())
-                .unwrap()
-                .with_native_delta_table(table.into()),
-        )
-    };
-    let host = reopen();
+async fn select_replacement_native_intent(
+    host: &WorkerPull,
+    clock: &ManualClock,
+    table: &str,
+) -> (Box<ClaimGrant>, NativeDeltaIntent) {
     host.accept_plan(&native_plan("native", table))
         .await
         .unwrap();
     let a = grant(host.claim("left", "attempt-a").await.unwrap());
     let a_start = started_request(&a, "left");
     assert_eq!(
-        callback(&host, &a, "started", &a_start).await.0,
+        callback(host, &a, "started", &a_start).await.0,
         StatusCode::OK
     );
     let stage = NativeDeltaStage {
@@ -156,7 +148,7 @@ async fn native_delta_intent_orders_with_reassignment_and_keeps_the_permit_until
     assert!(host.pending_native_delta().await.unwrap().is_none());
     let b_start = started_request(&b, "right");
     assert_eq!(
-        callback(&host, &b, "started", &b_start).await.0,
+        callback(host, &b, "started", &b_start).await.0,
         StatusCode::OK
     );
     let intent = host
@@ -169,6 +161,23 @@ async fn native_delta_intent_orders_with_reassignment_and_keeps_the_permit_until
         )
         .await
         .unwrap();
+    (b, intent)
+}
+
+#[tokio::test]
+async fn native_delta_intent_orders_with_reassignment_and_keeps_the_permit_until_receipt() {
+    let storage = storage();
+    let clock = ManualClock::new();
+    let table = "9122e377-55dd-4a31-9e54-3e37bb2e5a0b";
+    let reopen = || {
+        clock.attach(
+            WorkerPull::new(storage.clone(), config())
+                .unwrap()
+                .with_native_delta_table(table.into()),
+        )
+    };
+    let host = reopen();
+    let (b, intent) = Box::pin(select_replacement_native_intent(&host, &clock, table)).await;
     assert!(!host.close_native_delta_admission().await.unwrap());
     drop(host);
     let restarted = reopen();

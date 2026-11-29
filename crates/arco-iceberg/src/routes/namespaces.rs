@@ -20,14 +20,15 @@ use std::collections::HashMap;
 use tracing::instrument;
 
 use arco_catalog::SchemaPatch;
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::write_options::WriteOptions;
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
-use crate::routes::authority;
 use crate::routes::utils::{
     catalog_list_request, ensure_prefix, join_namespace, paginate, parse_namespace,
 };
+use crate::routes::{authority, authz};
 use crate::state::{IcebergConfig, IcebergState};
 use crate::types::{
     CreateNamespaceRequest, CreateNamespaceResponse, GetNamespaceResponse, ListNamespacesQuery,
@@ -100,6 +101,7 @@ async fn list_namespaces(
 ) -> IcebergResult<Json<ListNamespacesResponse>> {
     ensure_prefix(&path.prefix, &state.config)?;
     let separator = state.config.namespace_separator_decoded();
+    authz::require_catalog(&ctx, Privilege::UseCatalog)?;
     let catalog = authority::read(&state, &ctx)?;
 
     let parent_filter = query
@@ -112,6 +114,9 @@ async fn list_namespaces(
         .as_deref()
         .map(|parent| join_namespace(parent, &separator))
         .transpose()?;
+    if let Some(parent_name) = parent_name.as_deref() {
+        authz::require_namespace(&ctx, parent_name, Privilege::UseSchema)?;
+    }
     if !authority::is_control_v1(&state, &ctx)
         && let Some(parent_name) = parent_name.as_deref()
     {
@@ -129,6 +134,7 @@ async fn list_namespaces(
     let (namespaces, next) = if authority::is_control_v1(&state, &ctx) {
         list_control_namespaces_page(
             &catalog,
+            &ctx,
             &separator,
             parent_filter.as_deref(),
             parent_name.as_deref(),
@@ -142,6 +148,9 @@ async fn list_namespaces(
             .await
             .map_err(IcebergError::from)?
             .into_iter()
+            .filter(|schema| {
+                authz::require_namespace(&ctx, &schema.name, Privilege::UseSchema).is_ok()
+            })
             .map(|schema| parse_namespace(&schema.name, &separator))
             .collect::<IcebergResult<Vec<_>>>()?
             .into_iter()
@@ -159,6 +168,7 @@ async fn list_namespaces(
 
 async fn list_control_namespaces_page(
     catalog: &arco_catalog::CatalogAuthority,
+    ctx: &IcebergRequestContext,
     separator: &str,
     parent: Option<&[String]>,
     parent_name: Option<&str>,
@@ -180,6 +190,9 @@ async fn list_control_namespaces_page(
             .map_err(IcebergError::from)?;
         let next = page.next_page_token().map(str::to_string);
         for schema in page.into_items() {
+            if authz::require_namespace(ctx, &schema.name, Privilege::UseSchema).is_err() {
+                continue;
+            }
             let ident = parse_namespace(&schema.name, separator)?;
             if namespace_matches_parent(&ident, parent) {
                 namespaces.push(ident);
@@ -232,6 +245,7 @@ pub(crate) async fn create_namespace(
 
     let separator = state.config.namespace_separator_decoded();
     let namespace_name = join_namespace(&req.namespace, &separator)?;
+    authz::require_catalog(&ctx, Privilege::Manage)?;
     let description = req.properties.get("comment").cloned();
 
     let catalog = authority::write(&state, &ctx).await?;
@@ -290,6 +304,8 @@ async fn get_namespace(
     let separator = state.config.namespace_separator_decoded();
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
+    authz::require_catalog(&ctx, Privilege::UseCatalog)?;
+    authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
 
     let catalog = authority::read(&state, &ctx)?;
 
@@ -337,6 +353,8 @@ async fn head_namespace(
     let separator = state.config.namespace_separator_decoded();
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
+    authz::require_catalog(&ctx, Privilege::UseCatalog)?;
+    authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
 
     let catalog = authority::read(&state, &ctx)?;
 
@@ -395,6 +413,7 @@ pub(crate) async fn delete_namespace(
     let separator = state.config.namespace_separator_decoded();
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
+    authz::require_namespace(&ctx, &namespace_name, Privilege::Manage)?;
 
     let catalog = authority::write(&state, &ctx).await?;
 
@@ -465,6 +484,7 @@ pub(crate) async fn update_namespace_properties(
     let separator = state.config.namespace_separator_decoded();
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
+    authz::require_namespace(&ctx, &namespace_name, Privilege::Modify)?;
 
     let catalog = authority::read(&state, &ctx)?;
 
@@ -608,12 +628,7 @@ mod tests {
     }
 
     fn app(state: IcebergState) -> Router {
-        Router::new()
-            .nest("/v1/:prefix", routes())
-            .layer(axum::middleware::from_fn(
-                crate::context::context_middleware,
-            ))
-            .with_state(state)
+        crate::test_authz::authorized_router(state)
     }
 
     #[tokio::test]
@@ -771,7 +786,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_namespaces_parent_not_found_returns_404() {
+    async fn test_list_namespaces_parent_not_found_is_forbidden() {
         let state = build_state();
         seed_namespace(&state, "sales").await;
 
@@ -788,12 +803,12 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
         let payload: serde_json::Value = serde_json::from_slice(&body).expect("deserialize error");
-        assert_eq!(payload["error"]["type"], "NoSuchNamespaceException");
+        assert_eq!(payload["error"]["type"], "ForbiddenException");
     }
 
     #[tokio::test]
@@ -945,7 +960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_namespace_non_existent_returns_404() {
+    async fn test_get_namespace_non_existent_is_forbidden() {
         let app = app(build_state());
         let response = app
             .oneshot(
@@ -959,7 +974,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -1020,7 +1035,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_head_namespace_not_found() {
+    async fn test_head_namespace_is_forbidden() {
         let app = app(build_state());
         let response = app
             .oneshot(
@@ -1035,7 +1050,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");
@@ -1178,7 +1193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_namespace_not_found() {
+    async fn test_delete_namespace_is_forbidden() {
         let state = build_state_with_crud_enabled();
         let app = app(state);
 
@@ -1195,7 +1210,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

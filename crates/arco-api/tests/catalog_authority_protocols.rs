@@ -9,9 +9,12 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use arco_api::config::{Config, ControlV1CatalogRootConfig, ControlV1CursorKeyConfig};
 use arco_api::server::Server;
+use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::{CatalogAuthorityBindings, CatalogProjectionMaterializer};
 use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::{IcebergConfig, IcebergState, iceberg_router};
 use arco_uc::{UnityCatalogState, unity_catalog_router};
 use axum::Router;
@@ -93,6 +96,46 @@ fn request_in_scope(
     };
     let body = body.map_or_else(Body::empty, |value| Body::from(value.to_string()));
     builder.body(body).context("build request")
+}
+
+// These cross-protocol cases start at the standalone router's trusted auth boundary.
+fn authenticated_iceberg_router(state: IcebergState, grants: &[(&str, &str, Privilege)]) -> Router {
+    const PRINCIPAL: &str = "iceberg-protocol-fixture";
+    let rows = grants
+        .iter()
+        .map(|&(id, kind, privilege)| CompiledPermissionRow {
+            principal_id: PRINCIPAL.to_string(),
+            object_id: id.to_string(),
+            object_type: kind.to_string(),
+            privilege,
+            source: "grant".to_string(),
+            source_grant_id: None,
+            source_principal_id: PRINCIPAL.to_string(),
+            source_object_id: id.to_string(),
+            inheritance_path: id.to_string(),
+            grant_option: false,
+            group_snapshot_version: "fixture".to_string(),
+        })
+        .collect();
+    let permissions = Arc::new(CompiledPermissionSet::new("fixture", "fixture", true, rows));
+    iceberg_router(state).layer(axum::middleware::from_fn(
+        move |mut request: Request<Body>, next: axum::middleware::Next| {
+            let idempotency_key = request
+                .headers()
+                .get("Idempotency-Key")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            request.extensions_mut().insert(IcebergRequestContext {
+                tenant: TENANT.to_string(),
+                workspace: WORKSPACE.to_string(),
+                principal: Some(PRINCIPAL.to_string()),
+                permissions: Some(Arc::clone(&permissions)),
+                request_id: ulid::Ulid::new().to_string(),
+                idempotency_key,
+            });
+            async move { next.run(request).await }
+        },
+    ))
 }
 
 async fn call_request(
@@ -318,8 +361,16 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
     assert_eq!(uc_value["tables"][0]["data_source_format"], "ICEBERG");
     assert!(!String::from_utf8_lossy(&uc_body).contains("StateToken"));
 
-    let iceberg =
-        iceberg_router(IcebergState::new(backend).with_catalog_authority_bindings(bindings));
+    let native_table: Value = serde_json::from_slice(&native_body)?;
+    let table_id = native_table["id"].as_str().context("Iceberg table ID")?;
+    let iceberg = authenticated_iceberg_router(
+        IcebergState::new(backend).with_catalog_authority_bindings(bindings),
+        &[
+            ("default", "CATALOG", Privilege::UseCatalog),
+            ("default.sales", "SCHEMA", Privilege::UseSchema),
+            (table_id, "TABLE", Privilege::Select),
+        ],
+    );
     let (status, iceberg_body) = call(
         iceberg,
         Method::GET,
@@ -368,7 +419,7 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
     let uc = unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
-    let iceberg = iceberg_router(
+    let iceberg = authenticated_iceberg_router(
         IcebergState::with_config(
             backend,
             IcebergConfig {
@@ -377,6 +428,15 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
             },
         )
         .with_catalog_authority_bindings(bindings),
+        &[
+            ("default", "CATALOG", Privilege::UseCatalog),
+            ("default.a", "SCHEMA", Privilege::UseSchema),
+            ("default.a.b", "SCHEMA", Privilege::UseSchema),
+            ("default.a.c", "SCHEMA", Privilege::UseSchema),
+            ("default.other", "SCHEMA", Privilege::UseSchema),
+            ("default.other.x", "SCHEMA", Privilege::UseSchema),
+            ("default.other.y", "SCHEMA", Privilege::UseSchema),
+        ],
     );
 
     let (status, first_body) = call(
@@ -497,17 +557,22 @@ async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy(
     let uc = unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
-    let iceberg = iceberg_router(
-        IcebergState::with_config(
-            backend.clone(),
-            IcebergConfig {
-                allow_write: true,
-                allow_namespace_crud: true,
-                allow_table_crud: true,
-                ..IcebergConfig::default()
-            },
-        )
-        .with_catalog_authority_bindings(bindings),
+    let iceberg_state = IcebergState::with_config(
+        backend.clone(),
+        IcebergConfig {
+            allow_write: true,
+            allow_namespace_crud: true,
+            allow_table_crud: true,
+            ..IcebergConfig::default()
+        },
+    )
+    .with_catalog_authority_bindings(bindings);
+    let iceberg = authenticated_iceberg_router(
+        iceberg_state.clone(),
+        &[
+            ("default", "CATALOG", Privilege::Manage),
+            ("default.iceberg_owned", "SCHEMA", Privilege::CreateTable),
+        ],
     );
 
     let (status, headers, body) = call_request(
@@ -606,6 +671,17 @@ async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy(
     );
     assert_no_internal_state_token(&headers, &body);
 
+    let iceberg_table: Value = serde_json::from_slice(&body)?;
+    let table_id = iceberg_table["metadata"]["table-uuid"]
+        .as_str()
+        .context("Iceberg table ID")?;
+    let iceberg = authenticated_iceberg_router(
+        iceberg_state,
+        &[
+            ("default.iceberg_owned", "SCHEMA", Privilege::CreateTable),
+            (table_id, "TABLE", Privilege::Manage),
+        ],
+    );
     let (status, headers, body) = call_request(
         iceberg.clone(),
         request_in_scope(
@@ -1081,8 +1157,9 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
     let uc = unity_catalog_router(
         UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
     );
-    let iceberg = iceberg_router(
+    let iceberg = authenticated_iceberg_router(
         IcebergState::new(backend.clone()).with_catalog_authority_bindings(bindings),
+        &[("default", "CATALOG", Privilege::UseCatalog)],
     );
     let (status, _) = call(native.clone(), Method::GET, "/catalogs", None).await?;
     assert_eq!(status, StatusCode::OK);

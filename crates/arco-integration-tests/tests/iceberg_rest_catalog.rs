@@ -11,10 +11,13 @@ use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
 
+use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, RegisterTableRequest, Tier1Compactor};
 use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+use arco_iceberg::context::IcebergRequestContext;
 use arco_iceberg::pointer::IcebergTablePointer;
 use arco_iceberg::router::iceberg_router;
 use arco_iceberg::state::IcebergState;
@@ -29,7 +32,7 @@ use iceberg_catalog_rest::{
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) {
+async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) -> String {
     let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics")
         .expect("scoped storage");
     let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
@@ -117,15 +120,53 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
         )
         .await
         .expect("put metadata");
+    table_record.id
+}
+
+fn fixture_context(table_id: &str) -> IcebergRequestContext {
+    const PRINCIPAL: &str = "iceberg-roundtrip";
+    let rows = [
+        ("default", "CATALOG", Privilege::UseCatalog),
+        ("default.sales", "SCHEMA", Privilege::UseSchema),
+        (table_id, "TABLE", Privilege::Select),
+    ]
+    .into_iter()
+    .map(|(id, kind, privilege)| CompiledPermissionRow {
+        principal_id: PRINCIPAL.to_string(),
+        object_id: id.to_string(),
+        object_type: kind.to_string(),
+        privilege,
+        source: "grant".to_string(),
+        source_grant_id: None,
+        source_principal_id: PRINCIPAL.to_string(),
+        source_object_id: id.to_string(),
+        inheritance_path: id.to_string(),
+        grant_option: false,
+        group_snapshot_version: "fixture".to_string(),
+    })
+    .collect();
+    IcebergRequestContext {
+        tenant: "acme".to_string(),
+        workspace: "analytics".to_string(),
+        principal: Some(PRINCIPAL.to_string()),
+        permissions: Some(Arc::new(CompiledPermissionSet::new(
+            "fixture", "fixture", true, rows,
+        ))),
+        request_id: "iceberg-roundtrip".to_string(),
+        idempotency_key: None,
+    }
 }
 
 #[tokio::test]
 async fn test_rest_catalog_roundtrip() {
     let storage: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let state = IcebergState::new(Arc::clone(&storage));
-    seed_iceberg_table(&state, "sales", "orders").await;
+    let table_id = seed_iceberg_table(&state, "sales", "orders").await;
 
-    let app = axum::Router::new().nest("/iceberg", iceberg_router(state));
+    // The loopback fixture supplies the identity at the router's trusted boundary.
+    let app = axum::Router::new()
+        .nest("/iceberg", iceberg_router(state))
+        .layer(axum::Extension(fixture_context(&table_id)));
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -151,8 +192,6 @@ async fn test_rest_catalog_roundtrip() {
             REST_CATALOG_PROP_WAREHOUSE.to_string(),
             "memory://localhost".to_string(),
         ),
-        ("header.x-tenant-id".to_string(), "acme".to_string()),
-        ("header.x-workspace-id".to_string(), "analytics".to_string()),
     ]);
     let catalog = RestCatalogBuilder::default()
         .load("arco", props)

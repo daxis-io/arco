@@ -11,6 +11,10 @@
 // conflict with test ergonomics here; production code keeps them active.
 #![allow(clippy::default_trait_access, clippy::needless_collect)]
 
+#[path = "support/authz.rs"]
+#[allow(dead_code)]
+mod authz;
+
 use std::sync::Arc;
 
 use arco_catalog::write_options::WriteOptions;
@@ -19,7 +23,6 @@ use arco_core::ScopedStorage;
 use arco_core::audit::{AuditAction, AuditEmitter, TestAuditSink};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
 use arco_iceberg::pointer::IcebergTablePointer;
-use arco_iceberg::router::iceberg_router;
 use arco_iceberg::state::{IcebergConfig, IcebergState, Tier1CompactorFactory};
 use arco_iceberg::types::{
     CommitTableRequest, PartitionSpec, Schema, SchemaField, SortOrder, TableMetadata, TableUuid,
@@ -247,7 +250,7 @@ async fn setup_state_with_table_write_enabled(
 async fn test_credential_vend_deny_emits_audit_when_disabled() {
     let sink = Arc::new(TestAuditSink::new());
     let (state, _) = setup_state_with_table(sink.clone()).await;
-    let app = iceberg_router(state);
+    let app = authz::authorized_router(state);
 
     let request = Request::builder()
         .method("GET")
@@ -291,7 +294,7 @@ async fn test_credential_vend_deny_emits_audit_when_disabled() {
 async fn test_load_table_does_not_emit_audit() {
     let sink = Arc::new(TestAuditSink::new());
     let (state, _) = setup_state_with_table(sink.clone()).await;
-    let app = iceberg_router(state);
+    let app = authz::authorized_router(state);
 
     let request = Request::builder()
         .method("GET")
@@ -338,7 +341,7 @@ async fn test_load_table_does_not_emit_audit() {
 async fn test_commit_with_wrong_uuid_emits_deny_audit() {
     let sink = Arc::new(TestAuditSink::new());
     let (state, table_uuid) = setup_state_with_table_write_enabled(sink.clone()).await;
-    let app = iceberg_router(state);
+    let app = authz::authorized_router(state);
 
     let wrong_uuid = uuid::Uuid::new_v4();
     assert_ne!(wrong_uuid, table_uuid, "UUIDs should differ for test");

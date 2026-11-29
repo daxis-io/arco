@@ -1,34 +1,56 @@
 # Iceberg Engine Compatibility Matrix
 
-This document describes the query engines tested and supported with Arco's Iceberg REST Catalog implementation.
+This document describes Arco's Iceberg REST Catalog endpoints and the current
+state of engine verification.
 
 ## Overview
 
-Arco implements the [Apache Iceberg REST Catalog API](https://iceberg.apache.org/spec/#rest-catalog) with the following features:
+Arco implements a subset of the Apache Iceberg REST Catalog API. Enable it
+with `ARCO_ICEBERG_ENABLED=true`. See the [Iceberg REST Catalog protocol](https://iceberg.apache.org/docs/latest/rest-protocol/).
 
-- Namespace CRUD operations
-- Table CRUD operations (create, register, drop)
-- Table commits with CAS-based concurrency control
-- Credential vending negotiation via `X-Iceberg-Access-Delegation` header
-- Optional idempotent operations with `Idempotency-Key` header
+- Read endpoints include namespace and table listing, lookup, and existence checks.
+- Namespace creation, property updates, and deletion require `allow_namespace_crud`.
+- Table creation, registration, rename, and drop require `allow_table_crud`.
+  Drop removes the catalog entry. Requests to purge data files are rejected.
+- Single-table metadata commits use compare-and-swap and require `allow_write`.
+  Commit updates can set and remove branch and tag snapshot references.
+
+All three write flags default to off.
 
 `Idempotency-Key` is optional for single-table Iceberg REST commits. When a
 client provides a UUIDv7 key, Arco uses it for durable retry replay. When a
-standard Iceberg REST client omits the header, Arco generates a server-side
-UUIDv7 for that request so the commit remains protocol-compatible, but client
-retry deduplication is not available for that missing-header request.
+client omits the header, Arco generates a fresh UUIDv7 for each request. Use
+the same key and payload on retries to deduplicate them.
 
 ## Compatibility Matrix
 
-| Engine | Version | Status | Notes |
-|--------|---------|--------|-------|
-| Apache Spark | 3.4+ | Tested | Full support without storage credential vending |
-| Trino | 440+ | Tested | Full support |
-| DuckDB | 0.9+ | Partial | Read-only; no credential vending support |
-| PyIceberg | 0.5+ | Tested | Full support |
-| Flink | 1.18+ | Untested | Expected to work |
+| Engine | Version coverage | Status |
+|--------|------------------|--------|
+| Apache Spark | Unverified | Not tested in CI |
+| Trino | Unverified | Not tested in CI |
+| DuckDB | Unverified | Not tested in CI |
+| PyIceberg | Unverified | Not tested in CI |
+| Flink | Unverified | Not tested in CI |
+
+- **Unverified** means Arco has no verified version range for that engine.
+- **Not tested in CI** means no CI workflow runs the engine against Arco.
+
+Arco tests Rust request handlers in process. The Spark-named cases in
+[`delta_engine_smoke.rs`](../crates/arco-integration-tests/tests/delta_engine_smoke.rs)
+send in-process Unity Catalog and native Delta requests. CI coverage with real
+engines is planned.
 
 ## Connection Configuration
+
+For production, use a JWT accepted by Arco as the catalog bearer token.
+Arco reads the tenant, workspace, and principal from the configured JWT
+claims, which default to `tenant`, `workspace`, and `sub`. For local
+development only, a server in dev posture with debug enabled reads
+`X-Tenant-Id` and `X-Workspace-Id` from request headers.
+
+The examples illustrate client settings for unverified integrations.
+Configure the engine's file I/O separately with access to the table's
+storage.
 
 ### Apache Spark
 
@@ -36,13 +58,11 @@ retry deduplication is not available for that missing-header request.
 spark.sql.catalog.arco=org.apache.iceberg.spark.SparkCatalog
 spark.sql.catalog.arco.type=rest
 spark.sql.catalog.arco.uri=https://arco.example.com/iceberg
-spark.sql.catalog.arco.credential=<oauth-token>
-spark.sql.catalog.arco.header.X-Tenant-Id=<tenant-id>
-spark.sql.catalog.arco.header.X-Workspace-Id=<workspace-id>
-
-# Request credential vending when downscoped provider credentials are available
-spark.sql.catalog.arco.header.X-Iceberg-Access-Delegation=vended-credentials
+spark.sql.catalog.arco.token=<arco-jwt>
 ```
+
+See the [Iceberg Spark catalog settings](https://iceberg.apache.org/docs/latest/spark-configuration/#catalogs)
+and [Iceberg REST authentication settings](https://iceberg.apache.org/docs/latest/rest-catalog/#oauth2-auth-properties).
 
 ### Trino
 
@@ -51,30 +71,22 @@ connector.name=iceberg
 iceberg.catalog.type=rest
 iceberg.rest-catalog.uri=https://arco.example.com/iceberg
 iceberg.rest-catalog.security=OAUTH2
-iceberg.rest-catalog.oauth2.token=<oauth-token>
-
-# Custom headers (requires Trino 440+)
-iceberg.rest-catalog.additional-headers.X-Tenant-Id=<tenant-id>
-iceberg.rest-catalog.additional-headers.X-Workspace-Id=<workspace-id>
+iceberg.rest-catalog.oauth2.token=<arco-jwt>
+iceberg.rest-catalog.vended-credentials-enabled=false
 ```
+
+See the [Trino REST catalog settings](https://trino.io/docs/current/object-storage/metastores.html#rest-catalog).
 
 ### DuckDB
 
-```sql
-INSTALL iceberg;
-LOAD iceberg;
-
--- DuckDB uses direct storage access (no REST catalog)
--- Tables must be accessed via their storage location
-SELECT * FROM iceberg_scan('gs://bucket/warehouse/db/table');
-```
-
-Note: DuckDB's Iceberg extension uses direct storage access rather than the REST catalog API. This means:
-- No automatic schema discovery from catalog
-- No credential vending support
-- Requires direct storage credentials
+DuckDB's Iceberg extension can attach a REST catalog or scan a table directly
+from storage. Attaching Arco is unverified. See the
+[DuckDB Iceberg extension documentation](https://duckdb.org/docs/current/core_extensions/iceberg/overview).
 
 ### PyIceberg
+
+An empty delegation header overrides PyIceberg's default vending request.
+See the [PyIceberg REST catalog settings](https://py.iceberg.apache.org/configuration/#rest-catalog).
 
 ```python
 from pyiceberg.catalog import load_catalog
@@ -84,10 +96,8 @@ catalog = load_catalog(
     **{
         "type": "rest",
         "uri": "https://arco.example.com/iceberg",
-        "credential": "<oauth-token>",
-        "header.X-Tenant-Id": "<tenant-id>",
-        "header.X-Workspace-Id": "<workspace-id>",
-        "header.X-Iceberg-Access-Delegation": "vended-credentials",
+        "token": "<arco-jwt>",
+        "header.X-Iceberg-Access-Delegation": "",
     }
 )
 
@@ -100,77 +110,48 @@ table = catalog.load_table("my_namespace.my_table")
 
 ## Known Limitations
 
-### All Engines
-
-- **Views**: View operations are not currently supported
-- **Transactions**: Single-table commits are supported by default. Multi-table
-  transactions are experimental and require both `allow_write` and
-  `allow_multi_table_transactions`; unlike single-table commits, multi-table
-  requests must provide a UUIDv7 `Idempotency-Key`.
-- **Branching**: Branch/tag operations are not exposed via REST API
+- The REST API has no view endpoints.
+- Multi-table commits require both `allow_write` and
+  `allow_multi_table_transactions`, plus a client-supplied UUIDv7
+  `Idempotency-Key`.
+- Catalog scopes in the control/v1 catalog DDL pilot reject Iceberg metadata
+  commits.
 
 ### Credential Vending
 
-- Credentials are valid for up to 1 hour (configurable)
-- GCS credential vending is currently fail-closed until downscoped credentials are implemented
-- S3 and Azure credential vending are planned
+Credential vending is disabled by default. The API server can wire the GCS
+provider, and it has no Iceberg credential provider for S3 or Azure.
+The provider state determines what happens when a table request reaches the
+vending handler with `X-Iceberg-Access-Delegation: vended-credentials`.
 
-#### Security Considerations
+- With no credential provider installed, Arco returns HTTP 400
+  (`Credential vending is not enabled`).
+- With the GCS provider installed, Arco returns HTTP 503 for valid GCS
+  locations because downscoped credentials are unimplemented. A missing
+  table location or an invalid GCS location returns HTTP 400. Other storage
+  locations return an empty credential list.
 
-Credential vending provides storage access tokens to query engines. Understanding the security model is critical for production deployments:
-
-**Current Implementation (GCS Downscoped Credentials Required)**
-
-Arco does not vend raw platform OAuth2 access tokens. GCS credential vending returns a service-unavailable error until enforceable downscoped credentials are implemented for the requested table prefix.
-
-1. **Downscoped Tokens (Required)**: GCP Credential Access Boundaries must constrain tokens to the exact governed bucket/prefix and operation mode before Arco can return GCS credentials.
-
-2. **Per-Tenant Service Accounts**: Per-tenant GCP service accounts or IAM Conditions can reduce blast radius for Arco itself, but they are not a substitute for downscoped credentials in the vending path.
-
-3. **Shared Service Account with IAM Conditions**: A shared service account must still be paired with enforceable per-request credential scoping before vending is enabled.
-
-**Production Checklist**
-
-- [ ] Keep credential vending disabled until downscoped provider credentials are available
-- [ ] Verify the Arco service account can ONLY access intended storage prefixes
-- [ ] Use separate service accounts per tenant or configure IAM Conditions as defense in depth
-- [ ] Enable audit logging for storage access
-- [ ] Set credential TTL to minimum acceptable value
-- [ ] Monitor `iceberg_credential_vending_*` metrics for anomalies
-
-**What Credential Vending Does NOT Provide**
-
-- Table-level authorization (any authenticated request in a tenant/workspace can request credentials)
-- Raw platform OAuth2 token vending
-- Automatic prefix isolation without downscoped provider credentials
-
-#### Enabling Credential Vending
-
-Credential vending is disabled by default. To enable:
-
-1. Build with GCP feature: `cargo build --features gcp`
-2. Set environment variable: `ARCO_ICEBERG_ENABLE_CREDENTIAL_VENDING=true`
-3. Configure a downscoped credential implementation before returning provider credentials to clients
+Use the engine's own storage credentials and disable delegation requests in
+the client.
 
 ### Namespace Separator
 
-Arco uses ASCII Unit Separator (0x1F) as the namespace separator, which differs from the common `.` separator. This is transparent to most clients but may affect some edge cases.
+Arco defaults to ASCII Unit Separator (0x1F) between namespace components.
+The separator is configurable and advertised in `overrides.namespace-separator`
+in the catalog configuration response.
 
 ## Testing Your Integration
 
-To verify connectivity:
+Check the public configuration endpoint, then use a bearer JWT for the
+namespace request. Use the prefix from `overrides.prefix` if your deployment
+uses a value other than the default `arco`.
 
 ```bash
 # Check catalog configuration
-curl -H "Authorization: Bearer <token>" \
-     -H "X-Tenant-Id: <tenant>" \
-     -H "X-Workspace-Id: <workspace>" \
-     https://arco.example.com/iceberg/v1/config
+curl https://arco.example.com/iceberg/v1/config
 
 # List namespaces
-curl -H "Authorization: Bearer <token>" \
-     -H "X-Tenant-Id: <tenant>" \
-     -H "X-Workspace-Id: <workspace>" \
+curl -H "Authorization: Bearer <arco-jwt>" \
      https://arco.example.com/iceberg/v1/arco/namespaces
 ```
 

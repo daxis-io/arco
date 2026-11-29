@@ -21,11 +21,14 @@ yanked = "deny"
 # Use "workspace" to only fail on direct workspace dependencies.
 unmaintained = "workspace"
 # Advisory exceptions are granted, never permanent. Each entry must carry a
-# tracking issue, granted date, and review-by date. CI enforces the shape and
-# the scheduled audit enforces expiry; see docs/runbooks/advisory-exceptions.md.
+# tracking issue, granted date, and review-by date. CI enforces the shape, and
+# the scheduled audit and release-tag CI enforce expiry; see
+# docs/runbooks/advisory-exceptions.md.
 ignore = [
-    { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml <0.41; reachable through XML responses from operator-configured authenticated storage endpoints, including R2; a hostile provider remains a denial-of-service risk; fresh lockfile-only probes are blocked by quick-xml ^0.37 in object_store and ^0.38 in opendal; remove when both accept >=0.41; tracking #327; granted 2026-10-21; review-by 2026-11-20" },
-    { id = "RUSTSEC-2026-0195", reason = "unbounded namespace allocation in quick-xml <0.41; same operator-configured authenticated storage response boundary and hostile-provider denial-of-service risk; fresh lockfile-only probes are blocked by quick-xml ^0.37 in object_store and ^0.38 in opendal; remove when both accept >=0.41; tracking #327; granted 2026-10-21; review-by 2026-11-20" },
+    { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml <0.41. Production-reachable: the vendored object_store 0.11.2 requires ^0.37 and resolves registry quick-xml 0.37.5 for the S3/R2, Azure and GCS adapters, so XML responses from operator-configured authenticated storage endpoints reach the parser. A hostile provider remains a denial-of-service risk. reqsign 0.16.5 (^0.37) and opendal 0.55.0 (^0.38, locking 0.38.4) are test-only dependents through the iceberg 0.8 client. Fresh lockfile probes on 2026-11-29 are blocked by those requirements; no release in the locked ranges accepts >=0.41, and iceberg 0.9 needs Rust 1.92. Raising the vendored object_store requirement to 0.41 narrows this to test-only reachability. Remove when no locked quick-xml is below 0.41. tracking #327, granted 2026-11-29, review-by 2027-01-28" },
+    { id = "RUSTSEC-2026-0195", reason = "unbounded namespace allocation in quick-xml <0.41. Production-reachable: the vendored object_store 0.11.2 requires ^0.37 and resolves registry quick-xml 0.37.5 for the S3/R2, Azure and GCS adapters, so XML responses from operator-configured authenticated storage endpoints reach the parser. A hostile provider remains a denial-of-service risk. reqsign 0.16.5 (^0.37) and opendal 0.55.0 (^0.38, locking 0.38.4) are test-only dependents through the iceberg 0.8 client. Fresh lockfile probes on 2026-11-29 are blocked by those requirements; no release in the locked ranges accepts >=0.41, and iceberg 0.9 needs Rust 1.92. Raising the vendored object_store requirement to 0.41 narrows this to test-only reachability. Remove when no locked quick-xml is below 0.41. tracking #327, granted 2026-11-29, review-by 2027-01-28" },
+    { id = "RUSTSEC-2026-0543", reason = "Chrono maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). 15 workspace crates declare chrono directly for RFC 3339 parsing, timestamp serialization and scheduling, with 990 chrono references in 203 Rust files. Remove when the workspace uses a maintained time dependency or RustSec recognizes a maintained Chrono release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
+    { id = "RUSTSEC-2026-0555", reason = "Chrono TZ maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). Only arco-api, which validates user-supplied schedule time zones, and arco-flow, which evaluates schedules with IANA data, declare chrono-tz directly. Remove when those paths use a maintained time zone dependency or RustSec recognizes a maintained Chrono TZ release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
 ]
 
 [licenses]
@@ -45,6 +48,10 @@ allow = [
 confidence-threshold = 0.93
 exceptions = [
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    # Build-time dependency of const-random, reached through the Arrow/Parquet
+    # ahash and the Iceberg test client's credential parser; keep CC0 scoped to
+    # the reviewed version.
+    { allow = ["CC0-1.0"], crate = "tiny-keccak@2.0.2" },
 ]
 
 # Workspace crates are private (not published) - exempt from license checks

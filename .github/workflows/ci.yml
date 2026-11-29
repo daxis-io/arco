@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
 
 # Explicit permissions - principle of least privilege
 permissions:
@@ -46,6 +46,11 @@ jobs:
           fetch-depth: 0
       - name: Validate changelog + release notes for release tag
         run: bash tools/check-release-tag-discipline.sh --tag "${GITHUB_REF_NAME}"
+      # Release SBOM publishes only after this job succeeds, so a tag cannot
+      # ship an advisory suppression that is past its review-by date.
+      - name: Release carries no lapsed advisory exceptions
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry
 
   gates:
     name: Gates
@@ -153,6 +158,8 @@ jobs:
           tmpdir="$(mktemp -d)"
           cp -R vendor/thrift-0.17.1 "$tmpdir/thrift-0.17.1"
           cargo test --manifest-path "$tmpdir/thrift-0.17.1/Cargo.toml" read_bytes_rejects -- --nocapture
+      - name: Test vendored Arrow run-end validation
+        run: cargo test --locked -p arrow-data@54.3.1 --lib
   test-api-flow:
     name: API and Flow Tests
     runs-on: ubuntu-latest

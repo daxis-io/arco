@@ -1,6 +1,6 @@
-# Authority-8 deferred commit version checks (2026-11-29)
+# Authority-8 deferred commit version checks and transaction read memo (2026-11-29)
 
-Status: implemented on branch `feat/authority8-request-version-memo`, stacked on
+Status: implemented on branch `feat/authority8-request-version-memo` as two commits, stacked on
 [resolver version checks](2026-11-29-authority8-resolver-version-checks.md). Authority 8
 remains test-only. No format, protocol or accepted-object change.
 
@@ -90,5 +90,81 @@ Against the thresholds:
    all targets and features, `cargo doc -D warnings` and `cargo fmt --check` also passed.
 
 `rename-table` at 1,048,576 rows with the default cache goes from 268 to 240 requests.
-Against `782fee8f`, narrow-commit requests on the larger axes are now 18.0 times lower
-(158,225 to 8,773).
+
+## Transaction read memo (relaxes the per-read guarantee)
+
+This is a separate commit so it can be dropped on its own. It is the one part of this
+work that weakens a guarantee.
+
+### Change
+
+Each `ControlMvpTxn` owns a `CheckedVersions` memo. Its reads run inside
+`physical::memoize_version_checks`:
+- point reads (`base_value`);
+- active-ID lookups (`base_outbox_record`);
+- range reads;
+- prefix scans;
+- `trim_projection_intents_v2`'s live-intent checks.
+
+Inside that scope, a resolve HEADs only the endpoints this transaction has not yet
+checked at the same size and version, and records them once they pass. A transaction
+that sees two versions of one path fails. The memo lives on the transaction, never on
+a `Base`, because a `Base` can outlive a request (`ControlMvpRetainedSource::Bounded`).
+
+### What it relaxes
+
+Before, every transaction read proved its objects existed at their bound versions
+after that read. Now only the first read of each object in a transaction does.
+
+A later read of the same object is not re-proven, but its bytes are still
+digest-checked against the transaction's pinned base. So it returns a value of that
+snapshot, as an earlier read could have. If the object was replaced in between, the
+second read still returns the pinned value
+(`bounded_transaction_memo_relaxes_reads_but_not_its_commit`).
+
+### What it does not relax
+
+- **Commits.** The commit's deferred check takes precedence over the memo. The commit
+  re-reads every transaction read for its preconditions and HEADs each object it read
+  once more, so the commit in the test above fails.
+- **Other transactions.** The memo is per transaction, so a new transaction checks
+  again.
+- **Reads outside a transaction.** Snapshot readers, projection pages and
+  reconciliation check after every read, as before.
+
+### Results
+
+| Axis | HEADs before | HEADs after | Requests before | Requests after |
+| --- | ---: | ---: | ---: | ---: |
+| 65,536 and 1,048,576 | 1,802 | 1,536 | 8,773 | 8,507 |
+| 4,096 | 906 | 768 | 3,752 | 3,614 |
+
+- PUT and GET attempts are again identical in all 90 samples, and no sample has more
+  HEADs.
+- Two resolves of one leaf in a transaction HEAD its index once, with and without the
+  cache, and another transaction HEADs it again
+  (`bounded_transaction_reads_check_each_version_once_per_transaction`).
+- The wrapper boxes the read, so it adds a pointer, not the read's state, to the
+  caller's future.
+- The suite passed: 41 targets, 1,866 passed, 0 failed, 35 ignored. Strict clippy,
+  `cargo doc -D warnings` and `cargo fmt --check` also passed.
+- The frozen GC gate is unchanged at 75,428 calls and 201,892 fixture PUTs.
+
+## Combined
+
+From the resolver-version-check baseline, the two commits cut HEADs on the larger axes
+from 2,566 to 1,536 and requests from 9,537 to 8,507. `rename-table` at 1,048,576 rows
+with the default cache goes from 268 to 228 requests.
+
+Against `782fee8f`, narrow-commit requests on the larger axes are 18.6 times lower
+(158,225 to 8,507), and 4.1 times lower on 4,096 rows (14,776 to 3,614).
+
+What remains above one HEAD per distinct object:
+- the commit's final check re-HEADs objects that the transaction's reads already
+  checked, before the lock;
+- new segments are HEAD'd once after writing and once in the final check;
+- the rest are HEADs outside the physical resolver, such as HEAD-pointer pins, which
+  this work does not change.
+
+Removing any of these would rely on checks made before the commit's own reads, so it
+is left out.

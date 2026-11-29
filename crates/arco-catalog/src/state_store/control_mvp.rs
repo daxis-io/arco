@@ -974,6 +974,7 @@ impl ControlMvpStateStore {
             outbox: Vec::new(),
             outbox_trim: Vec::new(),
             projection_intents: Vec::new(),
+            checked_versions: Arc::default(),
         })
     }
 
@@ -6194,6 +6195,7 @@ pub struct ControlMvpTxn {
     outbox: Vec<ControlMvpProjectionOutboxRecord>,
     outbox_trim: Vec<ControlMvpOutboxTrimEntry>,
     projection_intents: Vec<StagedProjectionIntent>,
+    checked_versions: Arc<physical::CheckedVersions>,
 }
 
 struct StagedProjectionIntent {

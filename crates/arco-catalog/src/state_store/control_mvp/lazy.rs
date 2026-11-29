@@ -5,6 +5,7 @@ use super::TxnOptions;
 use super::build_scan_page;
 use super::cost;
 use super::hash_tag;
+use super::physical;
 use super::{
     ArcoStateTxn, BTreeMap, BTreeSet, BlockScanBudget, BlockScanCursor, Bytes, CatalogError,
     CommitOutcome, ControlMvpBase, ControlMvpManifest, ControlMvpProjectionOutboxRecord,
@@ -729,7 +730,11 @@ impl ControlMvpTxn {
             return Ok(value.clone());
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            let value = base.get(&self.store, key).await?;
+            let value = physical::memoize_version_checks(
+                &self.checked_versions,
+                base.get(&self.store, key),
+            )
+            .await?;
             return self.reads.point(key, value);
         }
         let value = match self.base.manifest() {
@@ -756,7 +761,11 @@ impl ControlMvpTxn {
                 .cloned());
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            return base.active(&self.store, id).await;
+            return physical::memoize_version_checks(
+                &self.checked_versions,
+                base.active(&self.store, id),
+            )
+            .await;
         }
         match self.base.manifest() {
             None => Ok(None),
@@ -846,9 +855,11 @@ impl ControlMvpTxn {
             return Ok(*result);
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            let rows = base
-                .range(&self.store, range.start(), Some(range.end()))
-                .await?;
+            let rows = physical::memoize_version_checks(
+                &self.checked_versions,
+                base.range(&self.store, range.start(), Some(range.end())),
+            )
+            .await?;
             let mut hasher = Sha256::new();
             hash_bytes(&mut hasher, range.start());
             hash_bytes(&mut hasher, range.end());
@@ -967,13 +978,15 @@ impl ControlMvpTxn {
         let after = request.effective_start_after();
         let mut stream = if let TransactionBase::Bounded(base) = &self.base {
             let end = prefix_end(request.prefix());
-            let rows = base
-                .range(
+            let rows = physical::memoize_version_checks(
+                &self.checked_versions,
+                base.range(
                     &self.store,
                     after.unwrap_or_else(|| request.prefix()),
                     end.as_deref(),
-                )
-                .await?;
+                ),
+            )
+            .await?;
             ResolvedRows {
                 bounded: rows
                     .into_iter()

@@ -12,7 +12,7 @@ use super::{
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(any(test, feature = "test-utils"))]
 use bytes::Bytes;
@@ -22,6 +22,7 @@ const DEFERRED_CHECK_CONCURRENCY: usize = 16;
 
 tokio::task_local! {
     static DEFERRED_VERSIONS: DeferredVersions;
+    static CHECKED_VERSIONS: Arc<CheckedVersions>;
 }
 
 /// Exact endpoint versions an open authority-8 commit has bound but not yet checked.
@@ -87,6 +88,63 @@ impl DeferredVersions {
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
+}
+
+/// Exact endpoint versions one transaction's reads have already HEAD-checked.
+///
+/// Inside [`memoize_version_checks`], a resolve HEADs only the endpoints this
+/// transaction has not yet checked at the same size and version. This relaxes the
+/// per-resolve guarantee for transaction reads: a later read of an object the
+/// transaction already checked is not re-proven after its own read. The bytes it
+/// returns are still digest-authenticated against the transaction's pinned base.
+/// The memo never relaxes a commit: the commit's deferred check re-HEADs every
+/// object the commit reads, including each precondition re-read. It lives on the
+/// transaction, never on a [`super::bounded::Base`], which can outlive a request.
+#[derive(Debug, Default)]
+pub(super) struct CheckedVersions {
+    checked: Mutex<BTreeMap<String, (u64, String)>>,
+}
+
+impl CheckedVersions {
+    /// Returns the endpoints not yet checked, failing on a second version of a path.
+    fn unchecked<'a>(
+        &self,
+        objects: &[(String, u64, &'a str)],
+    ) -> Result<Vec<(String, u64, &'a str)>> {
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut unchecked = Vec::with_capacity(objects.len());
+        for (path, size, version) in objects {
+            match checked.get(path) {
+                Some((checked_size, checked_version))
+                    if checked_size == size && checked_version == version => {}
+                Some(_) => {
+                    return Err(invariant_violation(
+                        "one transaction binds two versions of a physical object",
+                    ));
+                }
+                None => unchecked.push((path.clone(), *size, *version)),
+            }
+        }
+        drop(checked);
+        Ok(unchecked)
+    }
+
+    fn record(&self, objects: &[(String, u64, &str)]) {
+        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        for (path, size, version) in objects {
+            checked.insert(path.clone(), (*size, (*version).to_owned()));
+        }
+    }
+}
+
+/// Runs one transaction read with its version checks memoized; see [`CheckedVersions`].
+///
+/// The read is boxed so the scope adds a pointer, not the read's state, to its caller.
+pub(super) fn memoize_version_checks<F: Future>(
+    checked: &Arc<CheckedVersions>,
+    read: F,
+) -> impl Future<Output = F::Output> {
+    CHECKED_VERSIONS.scope(Arc::clone(checked), Box::pin(read))
 }
 
 /// Runs one authority-8 commit with its exact-version checks deferred; see [`DeferredVersions`].
@@ -217,7 +275,13 @@ impl ControlMvpStateStore {
             .try_with(|deferred| deferred.bind(&objects))
             .unwrap_or(Ok(false))?;
         if !deferred {
-            self.validate_physical_versions(&objects).await?;
+            if let Ok(checked) = CHECKED_VERSIONS.try_with(Arc::clone) {
+                let unchecked = checked.unchecked(&objects)?;
+                self.validate_physical_versions(&unchecked).await?;
+                checked.record(&unchecked);
+            } else {
+                self.validate_physical_versions(&objects).await?;
+            }
         }
         read_cache::validate_rows(&descriptor.segment, &rows)?;
         if role != Role::Kv {

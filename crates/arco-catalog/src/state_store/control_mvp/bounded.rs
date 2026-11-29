@@ -2884,7 +2884,11 @@ impl ControlMvpTxn {
                     "V2 projection trim is duplicate or conflicts with a staged intent",
                 ));
             }
-            base.validate_live_intent(&self.store, intent).await?;
+            physical::memoize_version_checks(
+                &self.checked_versions,
+                base.validate_live_intent(&self.store, intent),
+            )
+            .await?;
             reserved = reserved
                 .checked_add(intent.intent_id().len() + 96)
                 .ok_or_else(|| CatalogError::MaintenanceBackpressure {

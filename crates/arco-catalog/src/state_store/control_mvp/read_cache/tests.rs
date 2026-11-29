@@ -717,6 +717,99 @@ async fn bounded_commit_rejects_a_replaced_version_before_any_candidate_artifact
     );
 }
 
+/// Commits two keys into one leaf and returns its segment index.
+async fn seed_memo(backend: &VersionBackend, store: &ControlMvpStateStore) -> String {
+    let mut seed = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    seed.set_logical_operation("memo-seed", "test", &"d1".repeat(32))
+        .unwrap();
+    seed.put(b"a", Bytes::from_static(b"one")).await.unwrap();
+    seed.put(b"b", Bytes::from_static(b"two")).await.unwrap();
+    seed.commit_v2().await.unwrap();
+    backend.take_index_heads();
+    let mut reader = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(reader.get(b"a").await.unwrap().is_some());
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.len(), 1);
+    heads.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn bounded_transaction_reads_check_each_version_once_per_transaction() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let index = seed_memo(&backend, &store).await;
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        assert!(txn.get(b"a").await.unwrap().is_some());
+        assert!(txn.get(b"b").await.unwrap().is_some());
+        // Two resolves of one leaf in one transaction check its index once.
+        assert_eq!(backend.take_index_heads(), vec![index.clone()]);
+        // The memo belongs to the transaction: another one checks again.
+        let mut other = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        assert!(other.get(b"b").await.unwrap().is_some());
+        assert_eq!(backend.take_index_heads(), vec![index]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_transaction_memo_relaxes_reads_but_not_its_commit() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap();
+    let index = seed_memo(&backend, &store).await;
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    txn.set_logical_operation("memo-stale", "test", &"d2".repeat(32))
+        .unwrap();
+    assert!(txn.get(b"a").await.unwrap().is_some());
+    assert_eq!(backend.take_index_heads(), vec![index.clone()]);
+    *backend.stale_index.lock().unwrap() = Some(index.clone());
+    // The documented relaxation: a later read of an object this transaction
+    // already checked is not re-proven, so it still returns the pinned value.
+    assert!(txn.get(b"b").await.unwrap().is_some());
+    assert!(backend.take_index_heads().is_empty());
+    // The commit re-reads both keys and checks the index once more, so it fails.
+    txn.put(b"a", Bytes::from_static(b"new")).await.unwrap();
+    assert!(matches!(
+        txn.commit_v2().await,
+        Err(CatalogError::InvariantViolation { ref message })
+            if message == "selected physical object version or size changed"
+    ));
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.iter().filter(|path| **path == index).count(), 1);
+    // A new transaction checks after its first read and sees the replacement.
+    let mut fresh = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(fresh.get(b"b").await.is_err());
+}
+
 #[tokio::test]
 async fn selected_head_get_absence_is_not_genesis() {
     let (backend, store) = version_store();

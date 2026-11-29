@@ -1,5 +1,8 @@
 // Creates the Azure conformance container in Azurite, then stays up so that
 // `docker compose up --wait azurite-init` returns only once it exists.
+// With `--check`, it instead exits 0 only if the container currently exists;
+// the azurite-init health check runs that against the live emulator, so a
+// restarted (empty, in-memory) Azurite shows as unhealthy instead of ready.
 //
 // Azurite does not create containers on demand and the object_store Azure
 // client has no container API, so this signs one Create Container request
@@ -8,13 +11,11 @@
 // Uses only the Node.js standard library in the Azurite image.
 
 import { createHmac } from "node:crypto";
-import { writeFileSync } from "node:fs";
 
 const ACCOUNT = "devstoreaccount1";
 const ACCOUNT_KEY =
   "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 const API_VERSION = "2021-08-06";
-const READY_FILE = "/tmp/arco-container-ready";
 
 const endpoint = (
   process.env.AZURITE_BLOB_ENDPOINT ?? `http://127.0.0.1:10000/${ACCOUNT}`
@@ -22,8 +23,9 @@ const endpoint = (
 const container = process.env.ARCO_EMULATOR_CONTAINER ?? "arco-conformance";
 
 function sharedKeyAuthorization(method, url, headers) {
-  // Create Container has no body or standard conditional headers, so every
-  // standard field is empty (see the Azure Storage Shared Key specification).
+  // Create Container and Get Container Properties have no body or standard
+  // conditional headers, so every standard field is empty (see the Azure
+  // Storage Shared Key specification).
   const standard = [method, "", "", "", "", "", "", "", "", "", "", ""];
   const canonicalHeaders = Object.keys(headers)
     .filter((name) => name.startsWith("x-ms-"))
@@ -43,16 +45,29 @@ function sharedKeyAuthorization(method, url, headers) {
   return `SharedKey ${ACCOUNT}:${signature}`;
 }
 
-async function createContainer() {
+async function containerRequest(method) {
   const url = new URL(`${endpoint}/${container}?restype=container`);
   const headers = {
     "x-ms-date": new Date().toUTCString(),
     "x-ms-version": API_VERSION,
   };
-  const response = await fetch(url, {
-    method: "PUT",
-    headers: { ...headers, authorization: sharedKeyAuthorization("PUT", url, headers) },
+  return fetch(url, {
+    method,
+    headers: { ...headers, authorization: sharedKeyAuthorization(method, url, headers) },
   });
+}
+
+if (process.argv.includes("--check")) {
+  // Get Container Properties: 200 only while the container exists.
+  const status = await containerRequest("GET").then(
+    (response) => response.status,
+    () => 0,
+  );
+  process.exit(status === 200 ? 0 : 1);
+}
+
+async function createContainer() {
+  const response = await containerRequest("PUT");
   const body = await response.text();
   if (response.status === 201) {
     return "created";
@@ -80,7 +95,6 @@ for (;;) {
   }
 }
 
-writeFileSync(READY_FILE, `${container}\n`);
 process.on("SIGTERM", () => process.exit(0));
 process.on("SIGINT", () => process.exit(0));
 setInterval(() => {}, 1 << 30);

@@ -32,14 +32,25 @@ each of these semantics through the adapter:
 | 5 | Replace of a missing object loses and creates nothing | As in 3 |
 | 6 | Delete, then create-if-absent, yields a fresh version | As in 1 |
 | 7 | Two concurrent replaces with the same version: exactly one wins | As in 3 |
-| 8 | Bounded ordered listing: lexicographic order, an exclusive `start-after` cursor, and pages within the limit | S3: `ListObjectsV2` with `start-after` and `max-keys`. GCS: XML `list-type=2` with `start-after` and `max-keys`. Azure: not used |
+| 8 | Bounded ordered listing: lexicographic order, an exclusive `start-after` cursor, and pages within the limit | S3: `ListObjectsV2` with `start-after`. GCS: XML `list-type=2` with `start-after`. Azure: not used |
+
+The vendored object_store clients send no `max-keys` on these listings. The
+adapter bounds each page itself, by taking at most `limit` entries from the
+listing stream and validating order and cursor exclusivity, so page size is an
+adapter property rather than an emulator one.
 
 The adapter reports a losing create (409 or 412) or a losing replace (412,
 or 404 for a missing object) as a typed precondition loss, so the result rows
-below record the observed status only as evidence. `assert_storage_conformance` covers semantics 1 to 7.
-`assert_bounded_list_conformance` covers semantic 8. Azure never relies on
-semantic 8: the Azure adapter disables bounded ordered listing, and its
-conformance test asserts that `list_page` fails closed.
+below record the observed status only as evidence.
+
+What each lane exercises through the adapter:
+
+- **S3 and Azure** run the shared `assert_storage_conformance`, which covers
+  semantics 1 to 7 with `If-None-Match: *` and `If-Match` requests.
+- **S3** also runs `assert_bounded_list_conformance` for semantic 8.
+- **Azure** never relies on semantic 8. The Azure adapter disables bounded
+  ordered listing, and its conformance test asserts that `list_page` fails
+  closed as unsupported.
 
 ## Fidelity table
 
@@ -54,7 +65,7 @@ re-runs those tests on every relevant pull request.
 | Azurite 3.38.0 (`mcr.microsoft.com/azure-storage/azurite`, pinned by digest) | 1 to 7 | Pass | Lane `azure` runs `azure_backend_satisfies_storage_conformance`. Spike: new blob 201, existing blob 409, matching `If-Match` 201, stale `If-Match` 412, `If-Match` on a missing blob 412 with nothing created. |
 | Azurite 3.38.0 | 8 | Not applicable | The adapter disables bounded listing; the same test asserts `list_page` fails closed. |
 | fake-gcs-server 1.56.1 (`fsouza/fake-gcs-server`, pinned by digest) | 1 to 7 | **Fail, excluded** | fake-gcs-server routes an XML API object `PUT /<bucket>/<object>` to its JSON upload handler, which answers `400 invalid uploadType` (`fakestorage/upload.go`, `insertObject`). The object_store 0.11 GCS client writes only through that XML API, so no conditional write reaches a precondition check. Generation preconditions do work on the JSON API (`uploadType=media&ifGenerationMatch=`: 200, then 412), but the adapter does not use it. Pinned by `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps`. |
-| fake-gcs-server 1.56.1 | 8 | **Fail, excluded** | `xmlListObjects` ignores `start-after`, `max-keys`, and `continuation-token` and returns every object under the prefix (`fakestorage/object.go`). The adapter's ordered-page validation rejects the non-exclusive page, and the same test asserts that it fails closed. |
+| fake-gcs-server 1.56.1 | 8 | **Fail, excluded** | `xmlListObjects` ignores `start-after` and `continuation-token` and returns every object under the prefix (`fakestorage/object.go`). It also ignores `max-keys`, which the adapter never sends. The adapter's ordered-page validation rejects the non-exclusive page, and the same test asserts that exact error. |
 | fake-gcs-server 1.56.1 | Endpoint override, unauthenticated access, `head`, `get`, `get_range`, unbounded `list` | Pass | Lane `gcs` runs `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps` against an object seeded from `scripts/storage-emulators/fake-gcs-data`. |
 
 ### Candidates not used
@@ -90,10 +101,15 @@ real bucket use the same code path:
   well-known development account and `http://127.0.0.1:10000`. Set
   `AZURITE_BLOB_STORAGE_URL` to use another endpoint.
 - **GCS:** `GOOGLE_SERVICE_ACCOUNT_KEY` holding a key whose JSON sets
-  `gcs_base_url` to the emulator and `disable_oauth` to `true`. The adapter
-  reads `GOOGLE_*` variables as the upstream builder does. With none set, it
-  keeps the upstream defaults. The unit tests in
-  `crates/arco-storage-gcs/src/lib.rs` cover that mapping.
+  `gcs_base_url` to the emulator and `disable_oauth` to `true`, plus
+  `ARCO_GCS_USE_ENV_CONFIG=true`. Without that opt-in, the adapter reads no
+  `GOOGLE_*` variable and keeps the upstream defaults, so production
+  credential precedence is unchanged. With it, the adapter reads `GOOGLE_*`
+  variables as the upstream builder does. It also refuses unauthenticated
+  access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`, and plain
+  HTTP unless `gcs_base_url` names a host other than `storage.googleapis.com`.
+  The unit tests in `crates/arco-storage-gcs/src/lib.rs` cover the default,
+  the opt-in mapping, and each rejection.
 
 `CONTRIBUTING.md` lists the exact commands.
 
@@ -104,7 +120,11 @@ real bucket use the same code path:
 3. Re-check this table. A semantic that starts failing is excluded only with
    a reason recorded here and in the test that pins it. Never relax the
    shared suite to make an emulator pass.
-4. If `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps` fails because
-   a known gap closed, verify the new behavior. Then run
-   `gcs_backend_satisfies_storage_conformance` in the GCS lane in place of
-   the pin, and update this page.
+4. `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps` matches each known
+   gap by its exact failure. The upload must fail with `400 invalid
+   uploadType`, and the listing must fail with the adapter's non-exclusive-path
+   error. If it fails because a gap closed, or because the failure changed,
+   re-probe fake-gcs-server for semantics 1 to 8. If the emulator is now
+   faithful, run `gcs_backend_satisfies_storage_conformance` in the GCS lane
+   in place of the pin, and update this page. Do not loosen the pin to match
+   a new failure without that re-probe.

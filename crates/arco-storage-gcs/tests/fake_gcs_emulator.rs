@@ -10,9 +10,15 @@
 //! This test covers what the emulator does serve faithfully through the
 //! adapter: the endpoint override, unauthenticated emulator access, reads,
 //! metadata, and unbounded listing of seeded objects. It also pins both known
-//! gaps, so an emulator upgrade that closes them fails here and prompts
-//! running the full suite in the emulator lane. See the storage emulator
-//! fidelity reference in the guide for the evidence.
+//! gaps by their exact failure: the emulator's `400 invalid uploadType` for
+//! uploads, and the adapter's non-exclusive-page validation error for
+//! listing. Any other outcome fails the test. In particular, if fake-gcs-server
+//! closes either gap, re-probe it (see the storage emulator fidelity reference
+//! in the guide) and switch the GCS lane to the full `live_conformance` suite
+//! instead of relaxing these assertions.
+//!
+//! Run it with `ARCO_GCS_USE_ENV_CONFIG=true` and an emulator
+//! `GOOGLE_SERVICE_ACCOUNT_KEY`; see CONTRIBUTING.md.
 
 #![allow(clippy::expect_used)]
 
@@ -20,6 +26,15 @@ use arco_core::storage::{StorageBackend, WritePrecondition};
 use arco_storage_gcs::GcsStorageBackend;
 use bytes::Bytes;
 use ulid::Ulid;
+
+/// Renders an error and every source below it, so assertions can match the
+/// upstream cause rather than only the adapter's wrapper message.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" <- ")
+}
 
 /// Seeded by `scripts/storage-emulators/fake-gcs-data` in `docker-compose.yml`.
 const SEED_PATH: &str = "emulator-smoke/seed.txt";
@@ -68,9 +83,9 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
         [SEED_PATH]
     );
 
-    // Known gap 1: fake-gcs-server answers XML API object uploads with
-    // `400 invalid uploadType`, so a conditional create must surface as an
-    // error and must not create the object.
+    // Known gap 1: fake-gcs-server routes XML API object uploads to its JSON
+    // upload handler, which answers `400 invalid uploadType`. The conditional
+    // create must fail with exactly that cause and must not create the object.
     let path = format!("conformance/gcs-emulator/{}/head.json", Ulid::new());
     let write = backend
         .put(
@@ -79,10 +94,18 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
             WritePrecondition::DoesNotExist,
         )
         .await;
+    let upload_failure = match &write {
+        Err(error) => error_chain(error),
+        Ok(result) => panic!(
+            "fake-gcs-server accepted an XML API upload ({result:?}); re-probe its \
+             x-goog-if-generation-match handling and, if faithful, run live_conformance in the \
+             GCS emulator lane"
+        ),
+    };
     assert!(
-        write.is_err(),
-        "fake-gcs-server accepted an XML API upload ({write:?}); check whether it now honours \
-         x-goog-if-generation-match and, if so, run live_conformance in the GCS emulator lane"
+        upload_failure.contains("status 400") && upload_failure.contains("invalid uploadType"),
+        "conditional create failed for a reason other than the known XML upload gap; re-probe \
+         fake-gcs-server before changing this lane: {upload_failure}"
     );
     assert!(
         backend
@@ -92,15 +115,24 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
             .is_none()
     );
 
-    // Known gap 2: fake-gcs-server ignores `start-after` on XML API listing.
-    // The adapter's ordered-page validation must fail closed rather than
-    // return a non-exclusive page.
+    // Known gap 2: fake-gcs-server ignores `start-after` on XML API listing
+    // and returns the cursor object again. The adapter's ordered-page
+    // validation must reject that page with its non-exclusive-path error.
     let page = backend
         .list_page("emulator-smoke/", Some(SEED_PATH), 10)
         .await;
+    let list_failure = match &page {
+        Err(error) => error_chain(error),
+        Ok(page) => panic!(
+            "fake-gcs-server returned an exclusive page after the cursor ({page:?}); re-probe its \
+             start-after handling and, if faithful, run the bounded-list suite in the GCS \
+             emulator lane"
+        ),
+    };
+    let expected = format!("returned non-exclusive path '{SEED_PATH}' after '{SEED_PATH}'");
     assert!(
-        page.is_err(),
-        "fake-gcs-server returned an exclusive page after the cursor ({page:?}); check whether it \
-         now honours start-after and, if so, run the bounded-list suite in the GCS emulator lane"
+        list_failure.contains(&expected),
+        "bounded list failed for a reason other than the known start-after gap; re-probe \
+         fake-gcs-server before changing this lane: {list_failure}"
     );
 }

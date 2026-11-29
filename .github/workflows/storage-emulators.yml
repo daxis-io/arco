@@ -129,8 +129,12 @@ jobs:
         if: matrix.provider == 'gcs'
         env:
           ARCO_TEST_GCS_BUCKET: arco-conformance
+          # The GCS adapter reads GOOGLE_* only with this opt-in.
+          ARCO_GCS_USE_ENV_CONFIG: 'true'
           # An emulator service-account key: gcs_base_url redirects the client
-          # and disable_oauth skips token exchange. Not a credential.
+          # and disable_oauth skips token exchange. The adapter accepts
+          # disable_oauth only with a non-production gcs_base_url. Not a
+          # credential.
           GOOGLE_SERVICE_ACCOUNT_KEY: '{"gcs_base_url":"http://localhost:4443","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}'
         run: cargo test --locked -p "$PACKAGE" --test "$TARGET" "$TEST" -- --ignored --exact --nocapture
 

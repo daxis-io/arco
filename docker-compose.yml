@@ -36,8 +36,10 @@ services:
       timeout: 2s
       retries: 30
 
-  # Creates the conformance bucket, then stays up (healthy) so that
-  # `docker compose up --wait minio-init` returns only once it exists.
+  # Creates the conformance bucket, then stays up so that
+  # `docker compose up --wait minio-init` returns only once it exists. Its
+  # health check lists the bucket on the live server, so it stays accurate if
+  # minio is recreated.
   minio-init:
     image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     depends_on:
@@ -52,11 +54,10 @@ services:
       - |
         mc alias set emulator http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
         mc mb --ignore-existing emulator/arco-conformance
-        touch /tmp/arco-bucket-ready
         trap 'exit 0' TERM INT
         while :; do sleep 3600 & wait $$!; done
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/arco-bucket-ready"]
+      test: ["CMD", "mc", "ls", "emulator/arco-conformance"]
       interval: 1s
       timeout: 2s
       retries: 60
@@ -86,9 +87,12 @@ services:
       timeout: 2s
       retries: 30
 
-  # Azurite does not create containers on demand, so this one-shot service
-  # creates the conformance container and then stays up (healthy) so that
-  # `docker compose up --wait azurite-init` returns only once it exists.
+  # Azurite does not create containers on demand, so this service creates the
+  # conformance container and then stays up so that
+  # `docker compose up --wait azurite-init` returns only once it exists. Its
+  # health check asks the live Azurite whether the container exists. Azurite
+  # keeps data in memory, so after Azurite restarts this service reports
+  # unhealthy; run `docker compose down -v` and start the lane again.
   azurite-init:
     image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     depends_on:
@@ -103,7 +107,7 @@ services:
       - node
       - /arco-storage-emulators/azurite-create-container.mjs
     healthcheck:
-      test: ["CMD", "test", "-f", "/tmp/arco-container-ready"]
+      test: ["CMD", "node", "/arco-storage-emulators/azurite-create-container.mjs", "--check"]
       interval: 1s
       timeout: 2s
       retries: 60

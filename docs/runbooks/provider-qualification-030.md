@@ -10,7 +10,7 @@ cloud credentials; only the opt-in live lane can produce R2 provider evidence.
 | Profile | Status | Evidence |
 |---|---|---|
 | Deterministic S3-compatible adapter | Runnable in ordinary CI | Local HTTP fault probe plus object-store CAS, range, and paging tests |
-| Cloudflare R2 | Passed on `e9181eb1`; requalification required after dependency changes | [Owner-reviewed campaign](https://github.com/daxis-io/arco/actions/runs/39173326683), including storage, credential scope, owner recovery and all 13 native API/Flow cases |
+| Cloudflare R2 | Passed for v0.3.0 on `7eb60dcf`; later commits are unqualified until an owner-reviewed campaign passes on the exact release commit | [v0.3.0 campaign](https://github.com/daxis-io/arco/actions/runs/40127320254), owner-reviewed for the release, covering storage, credential scope, owner recovery and all 13 native API/Flow cases; the earlier [native campaign](https://github.com/daxis-io/arco/actions/runs/39173326683) on `e9181eb1` covered the same scope |
 | Amazon S3 | Separate existing gate | `.github/workflows/s3-conformance.yml`; its result does not qualify R2 |
 | GCS and Azure | Separate existing gates | Provider-owned workflows and adapters; their results do not qualify R2 |
 
@@ -41,7 +41,16 @@ within its 512-call/32 MiB limits. All 13 native process cases passed. Both atte
 of the [earlier scope-failing campaign](https://github.com/daxis-io/arco/actions/runs/38500363914)
 remain retained; updated bucket-scoped credentials resolved that failure without
 changing the guard. The certificate dependency changes in the security follow-up
-require a new campaign; this passing receipt does not qualify new binaries.
+required a new campaign, which [passed](https://github.com/daxis-io/arco/actions/runs/40127320254)
+on the v0.3.0 tag commit `7eb60dcf1e8a3f3906b238d45ea66cf436ffd93b` and was owner-reviewed
+for the release with the same storage, scope, owner-recovery and 13-case native coverage.
+Neither receipt qualifies later binaries.
+
+Changes merged after v0.3.0 are unqualified on R2. They update `Cargo.lock` (#463, #466),
+replace the HEAD-then-GET range read in the shared object-store adapter that the R2 profile
+uses with a single ranged GET (#463), and change native Delta authorization and coordinator
+roots (#469, #470). A release that claims the R2 profile needs a new owner-reviewed campaign
+on its exact commit; `RELEASE.md` lists the release gates.
 
 ## CI profiles
 
@@ -136,9 +145,10 @@ outside the campaign.
    objects must be reconciled before retry.
 
 Passing only the limited storage probe does not pass the native gates. The reviewed
-campaign on `e9181eb1` has the following results; repeat them for changed dependencies:
+campaigns on `e9181eb1` and the v0.3.0 tag commit `7eb60dcf` have the following results;
+repeat them on the exact commit of each release that claims the R2 profile:
 
-| Gate | Owner-reviewed status on `e9181eb1` |
+| Gate | Owner-reviewed status on `e9181eb1` and `7eb60dcf` |
 |---|---|
 | Native accepted-CAS response loss, fresh caches and retained-reader recovery | Passed; client-boundary response loss only |
 | Authorization and credential-scope enforcement | Passed; fresh owner attestation plus typed denied-bucket response |

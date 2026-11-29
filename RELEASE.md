@@ -43,13 +43,21 @@ bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
 
 Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow` before final tagging.
 
+## Release Gates
+
+`release-sbom.yml` waits for the tag's `ci.yml` run and its Release Tag Discipline job. That run includes `cargo deny check advisories` and the advisory-exception shape check, but not the exception expiry check, the Python audits, the packaged integration profile or live R2 qualification. Before pushing a tag, confirm that each gate below passed for the exact commit to be tagged, and link the evidence in the release notes or the GitHub release description.
+
+1. Security Audit: a passing `.github/workflows/security-audit.yml` run whose head is the release commit (scheduled or `workflow_dispatch`). It runs `cargo deny check advisories`, `python3 .github/scripts/check_advisory_exceptions.py --check-expiry`, the bans, licenses and sources policy, and both Python audits. An advisory exception past its `review-by` date fails this gate; renew it with fresh evidence or remove it before tagging (`docs/runbooks/advisory-exceptions.md`).
+2. Packaged integration profile: a passing `.github/workflows/independent-integration-profile.yml` run on the release commit, from its push to `main` or from `workflow_dispatch`.
+3. Live R2 qualification: a release that claims the R2 profile needs an owner-run, owner-reviewed live R2 campaign on the exact commit to be tagged. Without one, the release notes must state that R2 is unqualified for that release. `docs/runbooks/provider-qualification-030.md` records the current status and the campaign procedure.
+
 ## Release Steps
 
 1. Prepare release docs:
    - Update `CHANGELOG.md` with `## [X.Y.Z] - YYYY-MM-DD`.
    - Add/update `release_notes/vX.Y.Z.md` using `release_notes/TEMPLATE.md`.
 2. Open a PR with the release-doc updates and ensure required checks pass.
-3. Merge the PR to `main`, then validate release-tag discipline:
+3. Merge the PR to `main`, confirm the [release gates](#release-gates) for the merge commit, then validate release-tag discipline:
    ```bash
    bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
    ```

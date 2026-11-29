@@ -261,7 +261,7 @@ async fn compact_orchestration_events_with_fencing(
 
     if let Some(url) = config.orchestration_compactor_url.as_ref() {
         let response = compact_orchestration_events_fenced(
-            url,
+            url.expose_str(),
             event_paths,
             fencing_token,
             lock_path,
@@ -656,7 +656,7 @@ mod tests {
 
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -692,7 +692,7 @@ mod tests {
         let url = spawn_capture_server(Arc::clone(&captured_request)).await;
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -732,7 +732,7 @@ mod tests {
         );
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(authed_url),
+            orchestration_compactor_url: Some(authed_url.into()),
             ..Config::default()
         };
 
@@ -758,7 +758,7 @@ mod tests {
         .await;
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -793,7 +793,7 @@ mod tests {
         let url = spawn_delay_server(Duration::from_secs(10)).await;
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 

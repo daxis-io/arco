@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{Error, Redacted, Result};
 
 /// Default task-token TTL in seconds.
 pub const DEFAULT_TASK_TOKEN_TTL_SECONDS: u64 = 3_600;
@@ -26,8 +26,8 @@ pub const MIN_TASK_TOKEN_SECRET_BYTES: usize = 32;
 #[serde(rename_all = "camelCase")]
 pub struct TaskTokenConfig {
     /// HS256 secret for signing and validating tokens.
-    #[serde(default)]
-    pub hs256_secret: String,
+    #[serde(default, skip_serializing)]
+    pub hs256_secret: Redacted<String>,
     /// Optional issuer (`iss`) to enforce.
     #[serde(default)]
     pub issuer: Option<String>,
@@ -42,7 +42,7 @@ pub struct TaskTokenConfig {
 impl Default for TaskTokenConfig {
     fn default() -> Self {
         Self {
-            hs256_secret: String::new(),
+            hs256_secret: Redacted::default(),
             issuer: None,
             audience: None,
             ttl_seconds: default_task_token_ttl_seconds(),
@@ -64,7 +64,7 @@ impl TaskTokenConfig {
     /// Returns true when task tokens are configured.
     #[must_use]
     pub fn is_configured(&self) -> bool {
-        !self.hs256_secret.trim().is_empty()
+        !self.hs256_secret.expose_str().trim().is_empty()
     }
 
     /// Validates configuration sanity.
@@ -73,12 +73,12 @@ impl TaskTokenConfig {
     ///
     /// Returns an error when required fields are missing or out of range.
     pub fn validate(&self) -> Result<()> {
-        if self.hs256_secret.trim().is_empty() {
+        if self.hs256_secret.expose_str().trim().is_empty() {
             return Err(Error::InvalidInput(
                 "task_token.hs256_secret is required".to_string(),
             ));
         }
-        if self.hs256_secret.trim().len() < MIN_TASK_TOKEN_SECRET_BYTES {
+        if self.hs256_secret.expose_str().trim().len() < MIN_TASK_TOKEN_SECRET_BYTES {
             return Err(Error::InvalidInput(format!(
                 "task_token.hs256_secret must be at least {MIN_TASK_TOKEN_SECRET_BYTES} bytes"
             )));
@@ -194,7 +194,7 @@ pub struct TaskTokenClaims {
 #[derive(Debug, Clone)]
 pub struct MintedTaskToken {
     /// Signed JWT.
-    pub token: String,
+    pub token: Redacted<String>,
     /// Token expiry timestamp.
     pub expires_at: DateTime<Utc>,
 }
@@ -235,11 +235,14 @@ fn mint_task_token_with_scope(
     let token = jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &claims,
-        &EncodingKey::from_secret(config.hs256_secret.as_bytes()),
+        &EncodingKey::from_secret(config.hs256_secret.expose_str().as_bytes()),
     )
     .map_err(|e| Error::InvalidInput(format!("task token minting failed: {e}")))?;
 
-    Ok(MintedTaskToken { token, expires_at })
+    Ok(MintedTaskToken {
+        token: token.into(),
+        expires_at,
+    })
 }
 
 /// Mints a task-scoped callback token.
@@ -318,7 +321,7 @@ pub fn decode_task_token(config: &TaskTokenConfig, token: &str) -> Result<TaskTo
 
     let data = jsonwebtoken::decode::<TaskTokenClaims>(
         token,
-        &DecodingKey::from_secret(config.hs256_secret.as_bytes()),
+        &DecodingKey::from_secret(config.hs256_secret.expose_str().as_bytes()),
         &validation,
     )
     .map_err(|e| Error::InvalidInput(format!("invalid task token: {e}")))?;
@@ -328,14 +331,43 @@ pub fn decode_task_token(config: &TaskTokenConfig, token: &str) -> Result<TaskTo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_token_config_diagnostics_redact_secret() {
+        let sentinel = "task-token-config-sentinel";
+        let config: TaskTokenConfig =
+            serde_json::from_value(serde_json::json!({ "hs256Secret": sentinel }))
+                .expect("configuration input");
+        let error = config.validate().expect_err("short signing key");
+        assert!(!format!("{error:?} {error}").contains(sentinel));
+        assert!(!format!("{config:?}").contains(sentinel));
+        assert_eq!(format!("{}", config.hs256_secret), "[REDACTED]");
+        assert!(
+            !serde_json::to_string(&config)
+                .expect("diagnostic JSON")
+                .contains(sentinel)
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn minted_token_diagnostics_redact_bearer() {
+        let sentinel = "minted-task-token-sentinel";
+        let minted = MintedTaskToken {
+            token: sentinel.into(),
+            expires_at: Utc::now(),
+        };
+        assert!(!format!("{minted:?}").contains(sentinel));
+        assert_eq!(format!("{}", minted.token), "[REDACTED]");
+        assert_eq!(minted.token.expose_str(), sentinel);
+    }
 
     const TEST_TASK_TOKEN_SECRET: &str = "test-task-token-secret-at-least-32-bytes";
 
     #[test]
     fn mint_and_decode_task_token_round_trip() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 60,
@@ -345,7 +377,7 @@ mod tests {
         let minted =
             mint_task_token(&config, "task-123", "tenant-1", "workspace-1", now).expect("mint");
 
-        let claims = decode_task_token(&config, &minted.token).expect("decode");
+        let claims = decode_task_token(&config, minted.token.expose_str()).expect("decode");
 
         assert_eq!(claims.task_id, "task-123");
         assert_eq!(claims.tenant_id, "tenant-1");
@@ -356,7 +388,7 @@ mod tests {
     #[test]
     fn mint_and_decode_scoped_task_token_round_trip() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 60,
@@ -375,7 +407,7 @@ mod tests {
         )
         .expect("mint");
 
-        let claims = decode_task_token(&config, &minted.token).expect("decode");
+        let claims = decode_task_token(&config, minted.token.expose_str()).expect("decode");
 
         assert_eq!(claims.task_id, "task-123");
         assert_eq!(claims.tenant_id, "tenant-1");
@@ -389,7 +421,7 @@ mod tests {
     #[test]
     fn legacy_task_token_decodes_without_scope_claims() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 60,
@@ -398,7 +430,7 @@ mod tests {
         let minted = mint_task_token(&config, "task-123", "tenant-1", "workspace-1", Utc::now())
             .expect("mint");
 
-        let claims = decode_task_token(&config, &minted.token).expect("decode");
+        let claims = decode_task_token(&config, minted.token.expose_str()).expect("decode");
 
         assert_eq!(claims.run_id, None);
         assert_eq!(claims.attempt, None);
@@ -415,7 +447,7 @@ mod tests {
     #[test]
     fn validate_rejects_short_hs256_secret() {
         let config = TaskTokenConfig {
-            hs256_secret: "guessable-development-key".to_string(),
+            hs256_secret: "guessable-development-key".into(),
             issuer: Some("https://arco.dev/task-token".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: DEFAULT_TASK_TOKEN_TTL_SECONDS,
@@ -430,7 +462,7 @@ mod tests {
     #[test]
     fn validate_for_dispatch_rejects_short_ttl_for_timeout_budget() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 900,
@@ -445,7 +477,7 @@ mod tests {
     #[test]
     fn validate_for_dispatch_requires_issuer_and_audience_when_strict() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: None,
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 3_600,
@@ -460,7 +492,7 @@ mod tests {
     #[test]
     fn validate_for_dispatch_accepts_valid_budget_and_claim_contract() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 3_600,

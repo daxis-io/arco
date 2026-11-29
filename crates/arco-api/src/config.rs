@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use arco_catalog::{CatalogAuthorityBinding, CatalogAuthorityBindings};
 pub use arco_core::TaskTokenConfig;
-use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Result};
+use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Redacted, Result};
 pub use arco_uc::GovernedCatalogReadConfig;
 
 use crate::rate_limit::RateLimitConfig;
@@ -64,34 +64,20 @@ impl Default for CompactorAuthMode {
 }
 
 /// Compactor auth configuration.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CompactorAuthConfig {
     /// Auth mode.
     #[serde(default)]
     pub mode: CompactorAuthMode,
     /// Static bearer token for `static_bearer` mode.
-    #[serde(default)]
-    pub static_bearer_token: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub static_bearer_token: Option<Redacted<String>>,
     /// Audience override for `gcp_id_token` mode.
     #[serde(default)]
     pub audience: Option<String>,
     /// Metadata URL override for `gcp_id_token` mode (primarily tests).
-    #[serde(default)]
-    pub metadata_url: Option<String>,
-}
-
-impl std::fmt::Debug for CompactorAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompactorAuthConfig")
-            .field("mode", &self.mode)
-            .field(
-                "static_bearer_token",
-                &self.static_bearer_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("audience", &self.audience)
-            .field("metadata_url", &self.metadata_url)
-            .finish()
-    }
+    #[serde(default, skip_serializing)]
+    pub metadata_url: Option<Redacted<String>>,
 }
 
 impl CompactorAuthConfig {
@@ -111,7 +97,7 @@ impl CompactorAuthConfig {
     pub fn static_bearer(token: impl Into<String>) -> Self {
         Self {
             mode: CompactorAuthMode::StaticBearer,
-            static_bearer_token: Some(token.into()),
+            static_bearer_token: Some(Redacted::new(token.into())),
             audience: None,
             metadata_url: None,
         }
@@ -131,7 +117,7 @@ impl CompactorAuthConfig {
     /// Test helper to override metadata URL.
     #[must_use]
     pub fn with_metadata_url(mut self, metadata_url: impl Into<String>) -> Self {
-        self.metadata_url = Some(metadata_url.into());
+        self.metadata_url = Some(Redacted::new(metadata_url.into()));
         self
     }
 
@@ -144,7 +130,8 @@ impl CompactorAuthConfig {
         if self.mode == CompactorAuthMode::StaticBearer
             && self
                 .static_bearer_token
-                .as_deref()
+                .as_ref()
+                .map(Redacted::expose_str)
                 .is_none_or(|token| token.trim().is_empty())
         {
             return Err(Error::InvalidInput(
@@ -162,6 +149,8 @@ impl CompactorAuthConfig {
 }
 
 /// Configuration for the Arco API server.
+///
+/// Serialized diagnostics omit credential inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// HTTP server port.
@@ -177,8 +166,8 @@ pub struct Config {
     /// - `Authorization: Bearer <secret>`
     ///
     /// Empty/whitespace values are treated as unset.
-    #[serde(default)]
-    pub metrics_secret: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub metrics_secret: Option<Redacted<String>>,
 
     /// Enable debug mode.
     ///
@@ -214,16 +203,16 @@ pub struct Config {
     pub storage: StorageConfig,
 
     /// Compactor base URL for sync compaction (e.g., `<http://compactor:8081>`).
-    #[serde(default)]
-    pub compactor_url: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub compactor_url: Option<Redacted<String>>,
 
     /// Compactor auth mode/token/audience for sync compaction calls.
     #[serde(default)]
     pub compactor_auth: CompactorAuthConfig,
 
     /// Orchestration compactor base URL for sync compaction (e.g., `<http://arco-flow-compactor:8080>`).
-    #[serde(default)]
-    pub orchestration_compactor_url: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub orchestration_compactor_url: Option<Redacted<String>>,
 
     /// Cutoff timestamp for strict `run_key` fingerprint validation (RFC3339).
     ///
@@ -271,7 +260,7 @@ pub struct Config {
     ///
     /// Required whenever the pilot root is configured. Private deployment
     /// tooling must supply the same secret to every replica and restart.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub catalog_control_v1_cursor_key: Option<ControlV1CursorKeyConfig>,
 
     /// Audit configuration for security event logging.
@@ -329,7 +318,7 @@ fn default_idempotency_stale_timeout_secs() -> u64 {
 }
 
 /// Audit configuration for security event logging.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AuditConfig {
     /// HMAC key for pseudonymizing actor identifiers (base64-encoded).
     ///
@@ -339,24 +328,14 @@ pub struct AuditConfig {
     ///
     /// If unset, plain SHA-256 is used (less secure, vulnerable to
     /// dictionary attacks if logs leak).
-    pub actor_hmac_key: Option<String>,
+    #[serde(skip_serializing)]
+    pub actor_hmac_key: Option<Redacted<String>>,
 
     #[serde(skip)]
-    actor_hmac_key_bytes: Option<Arc<[u8]>>,
+    actor_hmac_key_bytes: Option<Redacted<Arc<[u8]>>>,
 
     #[serde(skip)]
     actor_hmac_key_invalid: bool,
-}
-
-impl std::fmt::Debug for AuditConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditConfig")
-            .field(
-                "actor_hmac_key",
-                &self.actor_hmac_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish_non_exhaustive()
-    }
 }
 
 impl AuditConfig {
@@ -364,13 +343,13 @@ impl AuditConfig {
         self.actor_hmac_key_bytes = None;
         self.actor_hmac_key_invalid = false;
 
-        let Some(key_b64) = self.actor_hmac_key.as_deref() else {
+        let Some(key_b64) = self.actor_hmac_key.as_ref().map(Redacted::expose_str) else {
             return;
         };
 
         match STANDARD.decode(key_b64) {
             Ok(key) => {
-                self.actor_hmac_key_bytes = Some(Arc::from(key));
+                self.actor_hmac_key_bytes = Some(Redacted::new(Arc::from(key)));
             }
             Err(_) => {
                 self.actor_hmac_key_invalid = true;
@@ -379,7 +358,9 @@ impl AuditConfig {
     }
 
     pub(crate) fn actor_hmac_key_bytes(&self) -> Option<&[u8]> {
-        self.actor_hmac_key_bytes.as_deref()
+        self.actor_hmac_key_bytes
+            .as_ref()
+            .map(|key| key.expose().as_ref())
     }
 
     pub(crate) const fn actor_hmac_key_invalid(&self) -> bool {
@@ -453,19 +434,19 @@ pub struct ControlV1CatalogRootConfig {
 }
 
 /// Redacted deployment-stable key used only for sealed control list cursors.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
-pub struct ControlV1CursorKeyConfig(String);
+pub struct ControlV1CursorKeyConfig(Redacted<String>);
 
 impl ControlV1CursorKeyConfig {
     /// Wraps one base64-encoded key without exposing it through debug output.
     #[must_use]
     pub fn new(encoded: impl Into<String>) -> Self {
-        Self(encoded.into())
+        Self(Redacted::new(encoded.into()))
     }
 
     fn decode(&self) -> Result<[u8; 32]> {
-        let bytes = STANDARD.decode(&self.0).map_err(|_| {
+        let bytes = STANDARD.decode(self.0.expose_str()).map_err(|_| {
             Error::InvalidInput("ARCO_CATALOG_CONTROL_V1_CURSOR_KEY must be base64".to_string())
         })?;
         bytes.try_into().map_err(|_| {
@@ -473,12 +454,6 @@ impl ControlV1CursorKeyConfig {
                 "ARCO_CATALOG_CONTROL_V1_CURSOR_KEY must decode to exactly 32 bytes".to_string(),
             )
         })
-    }
-}
-
-impl std::fmt::Debug for ControlV1CursorKeyConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ControlV1CursorKeyConfig(<redacted>)")
     }
 }
 
@@ -683,7 +658,7 @@ impl Config {
         if let Some(port) = env_u16("ARCO_GRPC_PORT")? {
             config.grpc_port = port;
         }
-        config.metrics_secret = env_string("ARCO_METRICS_SECRET");
+        config.metrics_secret = env_string("ARCO_METRICS_SECRET").map(Redacted::new);
         if let Some(debug) = env_bool("ARCO_DEBUG")? {
             config.debug = debug;
         }
@@ -698,10 +673,10 @@ impl Config {
         }
 
         if let Some(secret) = env_string("ARCO_JWT_SECRET") {
-            config.jwt.hs256_secret = Some(secret);
+            config.jwt.hs256_secret = Some(secret.into());
         }
         if let Some(pem) = env_string("ARCO_JWT_PUBLIC_KEY_PEM") {
-            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem));
+            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem).into());
         }
         if let Some(path) = env_string("ARCO_JWT_PUBLIC_KEY_PATH") {
             if config.jwt.rs256_public_key_pem.is_some() {
@@ -715,7 +690,7 @@ impl Config {
                     "ARCO_JWT_PUBLIC_KEY_PATH failed to read {path}: {e}"
                 ))
             })?;
-            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem));
+            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem).into());
         }
         if let Some(issuer) = env_string("ARCO_JWT_ISSUER") {
             config.jwt.issuer = Some(issuer);
@@ -736,7 +711,7 @@ impl Config {
             config.jwt.groups_claim = claim;
         }
         if let Some(secret) = env_string("ARCO_TASK_TOKEN_SECRET") {
-            config.task_token.hs256_secret = secret;
+            config.task_token.hs256_secret = secret.into();
         }
         if let Some(issuer) = env_string("ARCO_TASK_TOKEN_ISSUER") {
             config.task_token.issuer = Some(issuer);
@@ -763,23 +738,23 @@ impl Config {
         }
         config.storage.managed_delta_root = env_string("ARCO_MANAGED_DELTA_ROOT");
         if let Some(url) = env_string("ARCO_COMPACTOR_URL") {
-            config.compactor_url = Some(url);
+            config.compactor_url = Some(url.into());
         }
         if let Some(mode) = env_string("ARCO_COMPACTOR_AUTH_MODE") {
             config.compactor_auth.mode =
                 parse_compactor_auth_mode("ARCO_COMPACTOR_AUTH_MODE", &mode)?;
         }
         if let Some(token) = env_string("ARCO_COMPACTOR_AUTH_STATIC_BEARER_TOKEN") {
-            config.compactor_auth.static_bearer_token = Some(token);
+            config.compactor_auth.static_bearer_token = Some(token.into());
         }
         if let Some(audience) = env_string("ARCO_COMPACTOR_AUTH_AUDIENCE") {
             config.compactor_auth.audience = Some(audience);
         }
         if let Some(metadata_url) = env_string("ARCO_COMPACTOR_GCP_METADATA_URL") {
-            config.compactor_auth.metadata_url = Some(metadata_url);
+            config.compactor_auth.metadata_url = Some(metadata_url.into());
         }
         if let Some(url) = env_string("ARCO_ORCH_COMPACTOR_URL") {
-            config.orchestration_compactor_url = Some(url);
+            config.orchestration_compactor_url = Some(url.into());
         }
         if let Some(cutoff) = env_datetime("ARCO_RUN_KEY_FINGERPRINT_CUTOFF")? {
             config.run_key_fingerprint_cutoff = Some(cutoff);
@@ -892,7 +867,7 @@ impl Config {
             env_string("ARCO_CATALOG_CONTROL_V1_CURSOR_KEY").map(ControlV1CursorKeyConfig::new);
 
         if let Some(key) = env_string("ARCO_AUDIT_ACTOR_HMAC_KEY") {
-            config.audit.actor_hmac_key = Some(key);
+            config.audit.actor_hmac_key = Some(key.into());
         }
 
         if let Some(secs) = env_u64("ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS")? {
@@ -1144,13 +1119,13 @@ pub struct JwtConfig {
     ///
     /// In production this should be delivered via secret manager / env var,
     /// not checked into config files.
-    #[serde(default)]
-    pub hs256_secret: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub hs256_secret: Option<Redacted<String>>,
     /// RS256 public key in PEM format for verifying bearer tokens.
     ///
     /// Prefer `ARCO_JWT_PUBLIC_KEY_PATH` to avoid multiline env vars.
-    #[serde(default)]
-    pub rs256_public_key_pem: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub rs256_public_key_pem: Option<Redacted<String>>,
 
     /// Optional issuer (`iss`) to enforce.
     #[serde(default)]
@@ -1221,6 +1196,104 @@ fn normalize_pem(pem: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn api_secret_config_diagnostics_redact_secrets() {
+        use crate::server::AppState;
+        use arco_core::storage::MemoryBackend;
+        use serde_json::{from_value, json, to_string};
+
+        let jwt = "api-jwt-config-sentinel";
+        let metrics = "api-metrics-config-sentinel";
+        let task = "api-task-config-sentinel-at-least-32-bytes";
+        let bearer = "api-compactor-bearer-sentinel";
+        let audit = STANDARD.encode("api-audit-key-sentinel");
+        let cursor = STANDARD.encode("api-cursor-key-sentinel-32-bytes");
+        let pem = "misconfigured-api-key-pem-sentinel";
+        let compactor_url = "https://user:compactor-url-password-sentinel@compactor.example";
+        let orchestration_url = "https://bearer:orchestration-url-token-sentinel@compactor.example";
+        let metadata_url = "https://user:metadata-url-password-sentinel@metadata.example";
+        let mut input = serde_json::to_value(Config::default()).expect("config defaults");
+        input["debug"] = json!(true);
+        input["jwt"]["hs256_secret"] = json!(jwt);
+        input["jwt"]["rs256_public_key_pem"] = json!(pem);
+        input["compactor_url"] = json!(compactor_url);
+        input["orchestration_compactor_url"] = json!(orchestration_url);
+        input["metrics_secret"] = json!(metrics);
+        input["task_token"]["hs256Secret"] = json!(task);
+        input["compactor_auth"] = json!({
+            "mode": "static_bearer",
+            "static_bearer_token": bearer,
+            "metadata_url": metadata_url
+        });
+        input["audit"]["actor_hmac_key"] = json!(audit);
+        input["catalog_control_v1_root"] = json!({
+            "tenant_id": "pilot-tenant",
+            "workspace_id": "pilot-workspace"
+        });
+        input["catalog_control_v1_cursor_key"] = json!(cursor);
+        let config: Config = from_value(input).expect("config input");
+        config
+            .task_token
+            .validate()
+            .expect("valid task token config");
+        config
+            .compactor_auth
+            .validate(config.debug)
+            .expect("valid compactor auth");
+        assert_eq!(config.jwt.hs256_secret.as_ref().unwrap().expose_str(), jwt);
+        assert_eq!(
+            config
+                .catalog_control_v1_cursor_key
+                .as_ref()
+                .unwrap()
+                .decode()
+                .unwrap(),
+            *b"api-cursor-key-sentinel-32-bytes"
+        );
+        let error = config
+            .compactor_auth
+            .validate(false)
+            .expect_err("metadata URL requires debug mode");
+        assert!(!format!("{error:?} {error}").contains("metadata-url-password-sentinel"));
+        let dump = to_string(&config).expect("diagnostic JSON");
+        let debug = format!("{config:?}");
+        let state = AppState::new(config, Arc::new(MemoryBackend::new()));
+        let state_debug = format!("{state:?}");
+        for sentinel in [
+            jwt,
+            metrics,
+            task,
+            bearer,
+            &audit,
+            &cursor,
+            pem,
+            "compactor-url-password-sentinel",
+            "orchestration-url-token-sentinel",
+            "metadata-url-password-sentinel",
+        ] {
+            assert!(!debug.contains(sentinel));
+            assert!(!state_debug.contains(sentinel));
+            assert!(!dump.contains(sentinel));
+        }
+    }
+
+    #[test]
+    fn api_secret_config_validation_redacts_malformed_key() {
+        let sentinel = "invalid-cursor-config-sentinel";
+        let config = Config {
+            catalog_control_v1_root: Some(ControlV1CatalogRootConfig {
+                tenant_id: "pilot-tenant".into(),
+                workspace_id: "pilot-workspace".into(),
+            }),
+            catalog_control_v1_cursor_key: Some(ControlV1CursorKeyConfig::new(sentinel)),
+            ..Config::default()
+        };
+        let error = config
+            .catalog_authority_bindings()
+            .expect_err("malformed key");
+        assert!(!format!("{error:?} {error}").contains(sentinel));
+    }
+
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;

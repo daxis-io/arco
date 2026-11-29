@@ -570,7 +570,7 @@ async fn operator_catalog_urls_use_verified_jwt_scope() {
     release.posture = Posture::Private;
     release.catalog_control_v1_root = None;
     release.catalog_control_v1_cursor_key = None;
-    release.jwt.hs256_secret = Some("test-jwt-secret".to_string());
+    release.jwt.hs256_secret = Some("test-jwt-secret".into());
     release.jwt.issuer = Some("test-issuer".to_string());
     release.jwt.audience = Some("test-audience".to_string());
     let router = Server::with_storage_backend(release, backend).test_router();

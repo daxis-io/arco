@@ -351,8 +351,8 @@ impl From<CatalogError> for ApiError {
                 )
                 .with_retry_after(1)
             }
-            CatalogError::AmbiguousAuthorityOutcome { message } => {
-                tracing::warn!(internal_error = %message, "ambiguous catalog authority outcome");
+            CatalogError::AmbiguousAuthorityOutcome { .. } => {
+                tracing::warn!("ambiguous catalog authority outcome");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNKNOWN_OUTCOME",
@@ -386,8 +386,8 @@ impl From<CatalogError> for ApiError {
             // detail (object paths, ledger event IDs, object versions, raw
             // provider errors). Correlate them in logs; expose only the stable
             // `INTERNAL` code and a fixed message.
-            CatalogError::Storage { message } => {
-                tracing::warn!(internal_error = %message, "redacted catalog storage error");
+            CatalogError::Storage { .. } => {
+                tracing::warn!("catalog storage error");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNAVAILABLE",
@@ -431,9 +431,10 @@ impl From<CoreError> for ApiError {
                 Self::not_found(format!("{resource_type} not found: {id}"))
             }
             CoreError::PreconditionFailed { message } => Self::precondition_failed(message),
-            CoreError::Storage { message, .. }
-            | CoreError::Serialization { message }
-            | CoreError::Internal { message } => Self::internal(message),
+            CoreError::Storage { .. } => Self::internal("Storage operation failed"),
+            CoreError::Serialization { message } | CoreError::Internal { message } => {
+                Self::internal(message)
+            }
             error => Self::internal(error.to_string()),
         }
     }
@@ -441,6 +442,33 @@ impl From<CoreError> for ApiError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn storage_error_diagnostics_redact_provider_details() {
+        use std::io::{Read, Seek};
+
+        let sentinel = "storage-error-url-sentinel";
+        let message = format!("request to https://storage.example/object?sig={sentinel} failed");
+        let core = ApiError::from(CoreError::storage(&message));
+        assert_eq!(core.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!format!("{core:?}").contains(sentinel));
+
+        let mut log_file = tempfile::tempfile().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log_file.try_clone().expect("log writer"))
+            .without_time()
+            .finish();
+        let catalog = tracing::subscriber::with_default(subscriber, || {
+            ApiError::from(CatalogError::Storage { message })
+        });
+        assert_eq!(catalog.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!format!("{catalog:?}").contains(sentinel));
+        let mut logs = String::new();
+        log_file.rewind().expect("rewind logs");
+        log_file.read_to_string(&mut logs).expect("read logs");
+        assert!(logs.contains("catalog storage error"));
+        assert!(!logs.contains(sentinel));
+    }
+
     use super::*;
 
     #[test]

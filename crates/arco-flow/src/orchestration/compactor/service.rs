@@ -41,7 +41,7 @@ use arco_core::control_plane_transactions::{
 use arco_core::publish::{
     SnapshotPointerDurability, SnapshotPointerPublishOutcome, publish_snapshot_pointer_transaction,
 };
-use arco_core::{DistributedLock, ScopedStorage, WritePrecondition, WriteResult};
+use arco_core::{DistributedLock, Redacted, ScopedStorage, WritePrecondition, WriteResult};
 use metrics::{counter, gauge, histogram};
 
 use crate::error::{Error, Result};
@@ -342,7 +342,7 @@ impl From<arco_core::error::Error> for PublishManifestError {
 #[derive(Clone)]
 pub struct MicroCompactor {
     storage: ScopedStorage,
-    tenant_secret: Vec<u8>,
+    tenant_secret: Redacted<Vec<u8>>,
     durability_mode: DurabilityMode,
     retention_limits: RetentionLimits,
     tombstone_mode: DeltaTombstoneMode,
@@ -373,7 +373,7 @@ impl MicroCompactor {
     pub fn new(storage: ScopedStorage) -> Self {
         Self {
             storage,
-            tenant_secret: Vec::new(),
+            tenant_secret: Redacted::default(),
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
@@ -385,7 +385,7 @@ impl MicroCompactor {
     pub fn with_tenant_secret(storage: ScopedStorage, tenant_secret: Vec<u8>) -> Self {
         Self {
             storage,
-            tenant_secret,
+            tenant_secret: tenant_secret.into(),
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),

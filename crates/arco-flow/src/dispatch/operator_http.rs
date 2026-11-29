@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 pub struct OperatorHttpEnqueuer {
     client: reqwest::Client,
     ingress_url: String,
-    token: String,
+    token: arco_core::Redacted<String>,
 }
 
 #[derive(Serialize)]
@@ -50,7 +50,7 @@ impl OperatorHttpEnqueuer {
         Ok(Self {
             client,
             ingress_url,
-            token,
+            token: token.into(),
         })
     }
 }
@@ -85,7 +85,7 @@ impl HttpTaskEnqueuer for OperatorHttpEnqueuer {
         let response = self
             .client
             .post(&self.ingress_url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.expose_str())
             .json(&task)
             .send()
             .await

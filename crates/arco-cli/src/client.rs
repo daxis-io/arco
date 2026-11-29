@@ -11,7 +11,7 @@ use crate::Config;
 pub struct ApiClient {
     client: Client,
     base_url: String,
-    token: Option<String>,
+    token: Option<arco_core::Redacted<String>>,
 }
 
 impl ApiClient {
@@ -47,7 +47,7 @@ impl ApiClient {
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;
@@ -74,7 +74,7 @@ impl ApiClient {
 
         let mut req = self.client.get(&url);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;
@@ -106,7 +106,7 @@ impl ApiClient {
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;
@@ -137,7 +137,7 @@ impl ApiClient {
 
         let mut req = self.client.get(&url);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;
@@ -168,7 +168,7 @@ impl ApiClient {
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;
@@ -199,7 +199,7 @@ impl ApiClient {
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
         let response = req.send().await.context("Failed to send request")?;

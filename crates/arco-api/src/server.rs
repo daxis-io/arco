@@ -42,8 +42,8 @@ use crate::error::ApiError;
 use crate::grpc_transactions;
 use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
-use arco_core::Result;
 use arco_core::audit::AuditEmitter;
+use arco_core::{Redacted, Result};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
@@ -537,8 +537,10 @@ async fn event_stream_context(
     next.run(request).await
 }
 
-fn normalize_metrics_secret(secret: Option<&str>) -> Option<&str> {
-    secret.map(str::trim).filter(|secret| !secret.is_empty())
+fn normalize_metrics_secret(secret: Option<&Redacted<String>>) -> Option<&str> {
+    secret
+        .map(|value| value.expose_str().trim())
+        .filter(|secret| !secret.is_empty())
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -569,7 +571,7 @@ fn metrics_request_authorized(headers: &HeaderMap, secret: &str) -> bool {
 }
 
 async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(secret) = normalize_metrics_secret(state.config.metrics_secret.as_deref())
+    if let Some(secret) = normalize_metrics_secret(state.config.metrics_secret.as_ref())
         && !metrics_request_authorized(&headers, secret)
     {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -1535,7 +1537,7 @@ impl ServerBuilder {
     /// Required when `debug` is false.
     #[must_use]
     pub fn jwt_hs256_secret(mut self, secret: impl Into<String>) -> Self {
-        self.config.jwt.hs256_secret = Some(secret.into());
+        self.config.jwt.hs256_secret = Some(Redacted::new(secret.into()));
         self
     }
 
@@ -1646,7 +1648,7 @@ mod tests {
     #[tokio::test]
     async fn configured_metrics_secret_enforces_documented_headers() -> Result<()> {
         let mut builder = ServerBuilder::new();
-        builder.config.metrics_secret = Some("  metrics-test-secret  ".to_string());
+        builder.config.metrics_secret = Some("  metrics-test-secret  ".into());
         let router = builder.build().test_router();
 
         let denied = router
@@ -1705,7 +1707,7 @@ mod tests {
     async fn public_posture_hides_metrics_even_with_configured_secret() -> Result<()> {
         let mut builder = ServerBuilder::new();
         builder.config.posture = Posture::Public;
-        builder.config.metrics_secret = Some("metrics-test-secret".to_string());
+        builder.config.metrics_secret = Some("metrics-test-secret".into());
         let router = builder.build().test_router();
 
         let response = router
@@ -1739,10 +1741,9 @@ mod tests {
         builder.config.debug = false;
         builder.config.posture = Posture::Private;
         builder.config.storage.bucket = Some("test-bucket".to_string());
-        builder.config.compactor_url = Some("http://compactor:8081".to_string());
-        builder.config.jwt.hs256_secret = Some("test-secret".to_string());
-        builder.config.task_token.hs256_secret =
-            "test-task-token-secret-at-least-32-bytes".to_string();
+        builder.config.compactor_url = Some("http://compactor:8081".into());
+        builder.config.jwt.hs256_secret = Some("test-secret".into());
+        builder.config.task_token.hs256_secret = "test-task-token-secret-at-least-32-bytes".into();
         builder.config.task_token.issuer = Some("task-issuer".to_string());
         builder.config.task_token.audience = Some("task-audience".to_string());
     }
@@ -1770,7 +1771,7 @@ mod tests {
             ..Config::default()
         };
         config.storage.bucket = Some("s3://governed-bucket".to_string());
-        config.jwt.hs256_secret = Some("reader-test-secret".to_string());
+        config.jwt.hs256_secret = Some("reader-test-secret".into());
         config.jwt.issuer = Some("reader-test-issuer".to_string());
         config.jwt.audience = Some("reader-test-audience".to_string());
         let validate = |config: &Config| Server::new(config.clone()).validate_config();

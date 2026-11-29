@@ -20,7 +20,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::error::Error;
+use crate::{Error, Redacted};
 
 const DEFAULT_GOOGLE_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
 const DEFAULT_JWKS_TTL_SECS: u64 = 300;
@@ -52,9 +52,9 @@ pub struct InternalOidcConfig {
     /// Whether auth failures should hard-deny requests.
     pub enforce: bool,
     /// JWKS endpoint URL.
-    pub jwks_url: String,
+    pub jwks_url: Redacted<String>,
     /// Optional HS256 secret (primarily for tests/dev).
-    pub hs256_secret: Option<String>,
+    pub hs256_secret: Option<Redacted<String>>,
     /// JWKS cache TTL.
     pub jwks_cache_ttl: Duration,
 }
@@ -66,8 +66,8 @@ struct InternalOidcSettings {
     audience: Option<String>,
     allowed_subs: BTreeSet<String>,
     allowed_emails: BTreeSet<String>,
-    jwks_url: Option<String>,
-    hs256_secret: Option<String>,
+    jwks_url: Option<Redacted<String>>,
+    hs256_secret: Option<Redacted<String>>,
     allow_hs256: bool,
     jwks_cache_ttl_secs: Option<u64>,
 }
@@ -98,8 +98,8 @@ impl InternalOidcConfig {
             audience: env_string("ARCO_INTERNAL_AUTH_AUDIENCE"),
             allowed_subs: parse_csv_set(env_string("ARCO_INTERNAL_AUTH_ALLOWED_SUBS")),
             allowed_emails: parse_csv_set(env_string("ARCO_INTERNAL_AUTH_ALLOWED_EMAILS")),
-            jwks_url: env_string("ARCO_INTERNAL_AUTH_JWKS_URL"),
-            hs256_secret: env_string("ARCO_INTERNAL_AUTH_HS256_SECRET"),
+            jwks_url: env_string("ARCO_INTERNAL_AUTH_JWKS_URL").map(Redacted::new),
+            hs256_secret: env_string("ARCO_INTERNAL_AUTH_HS256_SECRET").map(Redacted::new),
             allow_hs256: parse_env_opt_bool(ALLOW_HS256_ENV)?.unwrap_or(false),
             jwks_cache_ttl_secs: parse_env_opt_u64("ARCO_INTERNAL_AUTH_JWKS_CACHE_TTL_SECS")?,
         })
@@ -165,7 +165,7 @@ impl InternalOidcConfig {
             allowed_subs,
             allowed_emails,
             enforce: enforce.unwrap_or(true),
-            jwks_url: jwks_url.unwrap_or_else(|| DEFAULT_GOOGLE_JWKS_URL.to_string()),
+            jwks_url: jwks_url.unwrap_or_else(|| DEFAULT_GOOGLE_JWKS_URL.into()),
             hs256_secret,
             jwks_cache_ttl: Duration::from_secs(
                 jwks_cache_ttl_secs.unwrap_or(DEFAULT_JWKS_TTL_SECS),
@@ -189,8 +189,8 @@ impl InternalOidcConfig {
             allowed_subs,
             allowed_emails,
             enforce,
-            jwks_url: DEFAULT_GOOGLE_JWKS_URL.to_string(),
-            hs256_secret: Some(secret.into()),
+            jwks_url: DEFAULT_GOOGLE_JWKS_URL.into(),
+            hs256_secret: Some(Redacted::new(secret.into())),
             jwks_cache_ttl: Duration::from_secs(DEFAULT_JWKS_TTL_SECS),
         }
     }
@@ -255,7 +255,8 @@ impl InternalOidcVerifier {
                 "at least one internal oidc allowlist is required".to_string(),
             ));
         }
-        if config.hs256_secret.is_some() && config.jwks_url != DEFAULT_GOOGLE_JWKS_URL {
+        if config.hs256_secret.is_some() && config.jwks_url.expose_str() != DEFAULT_GOOGLE_JWKS_URL
+        {
             return Err(Error::InvalidInput(
                 "internal oidc HS256 secret and custom JWKS URL must not be configured together"
                     .to_string(),
@@ -315,11 +316,12 @@ impl InternalOidcVerifier {
     ///
     /// Returns an error when decoding fails or the resulting principal is not allowlisted.
     pub async fn verify_token(&self, token: &str) -> Result<VerifiedPrincipal, InternalOidcError> {
-        let claims = if let Some(secret) = self.config.hs256_secret.as_deref() {
-            self.decode_hs256(token, secret)?
-        } else {
-            self.decode_with_jwks(token).await?
-        };
+        let claims =
+            if let Some(secret) = self.config.hs256_secret.as_ref().map(Redacted::expose_str) {
+                self.decode_hs256(token, secret)?
+            } else {
+                self.decode_with_jwks(token).await?
+            };
 
         self.extract_and_validate_principal(&claims)
     }
@@ -446,15 +448,15 @@ impl InternalOidcVerifier {
     async fn refresh_jwks(&self) -> Result<(), InternalOidcError> {
         let set = self
             .http
-            .get(&self.config.jwks_url)
+            .get(self.config.jwks_url.expose_str())
             .send()
             .await
-            .map_err(|e| InternalOidcError::JwksRefresh(e.to_string()))?
+            .map_err(|e| InternalOidcError::JwksRefresh(e.without_url().to_string()))?
             .error_for_status()
-            .map_err(|e| InternalOidcError::JwksRefresh(e.to_string()))?
+            .map_err(|e| InternalOidcError::JwksRefresh(e.without_url().to_string()))?
             .json::<JwkSet>()
             .await
-            .map_err(|e| InternalOidcError::JwksRefresh(e.to_string()))?;
+            .map_err(|e| InternalOidcError::JwksRefresh(e.without_url().to_string()))?;
 
         *self.jwks_cache.write().await = Some(CachedJwks {
             set: Arc::new(set),
@@ -522,6 +524,49 @@ fn parse_env_opt_u64(key: &str) -> Result<Option<u64>, Error> {
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::iter_on_single_items, clippy::needless_pass_by_value)]
 mod tests {
+    #[test]
+    fn internal_oidc_diagnostics_redact_secret() {
+        let sentinel = "internal-oidc-config-sentinel";
+        let settings = InternalOidcSettings {
+            hs256_secret: Some(sentinel.into()),
+            ..configured_settings()
+        };
+        let error = InternalOidcConfig::from_settings(settings.clone())
+            .expect_err("HS256 needs explicit opt-in");
+        assert!(!format!("{error:?} {error}").contains(sentinel));
+        assert!(!format!("{settings:?}").contains(sentinel));
+
+        let config = InternalOidcConfig::from_settings(InternalOidcSettings {
+            allow_hs256: true,
+            ..settings
+        })
+        .expect("settings are valid")
+        .expect("auth enabled");
+        assert!(!format!("{config:?}").contains(sentinel));
+        let verifier = InternalOidcVerifier::new(config).expect("verifier");
+        assert!(!format!("{verifier:?}").contains(sentinel));
+    }
+
+    #[tokio::test]
+    async fn jwks_diagnostics_redact_url_credentials() {
+        let sentinel = "internal-oidc-jwks-url-sentinel";
+        let settings = InternalOidcSettings {
+            jwks_url: Some(format!("ftp://user:{sentinel}@issuer.example/jwks").into()),
+            ..configured_settings()
+        };
+        assert!(!format!("{settings:?}").contains(sentinel));
+        let config = InternalOidcConfig::from_settings(settings)
+            .expect("settings are valid")
+            .expect("auth enabled");
+        assert!(!format!("{config:?}").contains(sentinel));
+        let verifier = InternalOidcVerifier::new(config).expect("verifier");
+        let error = verifier
+            .refresh_jwks()
+            .await
+            .expect_err("unsupported URL scheme");
+        assert!(!format!("{error:?} {error}").contains(sentinel));
+    }
+
     use super::*;
     use jsonwebtoken::{EncodingKey, Header};
 
@@ -570,7 +615,7 @@ mod tests {
     #[test]
     fn hs256_secret_requires_explicit_development_opt_in() {
         let settings = InternalOidcSettings {
-            hs256_secret: Some("shared-secret".to_string()),
+            hs256_secret: Some("shared-secret".into()),
             ..configured_settings()
         };
         let error = InternalOidcConfig::from_settings(settings)
@@ -581,8 +626,8 @@ mod tests {
     #[test]
     fn explicit_jwks_and_hs256_sources_are_rejected_as_ambiguous() {
         let settings = InternalOidcSettings {
-            jwks_url: Some("https://issuer.example/jwks".to_string()),
-            hs256_secret: Some("shared-secret".to_string()),
+            jwks_url: Some("https://issuer.example/jwks".into()),
+            hs256_secret: Some("shared-secret".into()),
             allow_hs256: true,
             ..configured_settings()
         };
@@ -598,14 +643,17 @@ mod tests {
     #[test]
     fn hs256_is_accepted_only_with_explicit_opt_in_and_no_explicit_jwks() {
         let settings = InternalOidcSettings {
-            hs256_secret: Some("shared-secret".to_string()),
+            hs256_secret: Some("shared-secret".into()),
             allow_hs256: true,
             ..configured_settings()
         };
         let config = InternalOidcConfig::from_settings(settings)
             .expect("settings are valid")
             .expect("internal auth is enabled");
-        assert_eq!(config.hs256_secret.as_deref(), Some("shared-secret"));
+        assert_eq!(
+            config.hs256_secret.as_ref().map(Redacted::expose_str),
+            Some("shared-secret")
+        );
     }
 
     #[test]
@@ -618,7 +666,7 @@ mod tests {
             BTreeSet::new(),
             true,
         );
-        config.jwks_url = "https://issuer.example/jwks".to_string();
+        config.jwks_url = "https://issuer.example/jwks".into();
         let error = InternalOidcVerifier::new(config)
             .expect_err("verifier must not choose one configured signature source over another");
         assert!(

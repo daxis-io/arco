@@ -1109,7 +1109,7 @@ mod tests {
 
     fn test_task_token_config() -> TaskTokenConfig {
         TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: None,
             audience: None,
             ttl_seconds: 900,
@@ -1197,7 +1197,7 @@ mod tests {
     #[test]
     fn test_jwt_task_token_validator_accepts_valid_token() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: None,
             audience: None,
             ttl_seconds: 900,
@@ -1232,7 +1232,7 @@ mod tests {
     #[test]
     fn test_jwt_task_token_validator_rejects_task_id_mismatch() {
         let config = TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: None,
             audience: None,
             ttl_seconds: 900,
@@ -1376,7 +1376,7 @@ mod tests {
             debug: false,
             ..Default::default()
         };
-        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.to_string();
+        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.into();
         let state = Arc::new(AppState::with_memory_storage(config));
 
         let app = Router::new()
@@ -1405,7 +1405,7 @@ mod tests {
             debug: false,
             ..Default::default()
         };
-        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.to_string();
+        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.into();
         let state = Arc::new(AppState::with_memory_storage(config));
 
         let app = Router::new()
@@ -1504,7 +1504,7 @@ mod tests {
             posture: Posture::Private,
             ..Default::default()
         };
-        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.to_string();
+        config.task_token.hs256_secret = TEST_TASK_TOKEN_SECRET.into();
         let state = Arc::new(AppState::with_memory_storage(config));
 
         let app = Router::new()

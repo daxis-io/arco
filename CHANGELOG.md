@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Redact authentication secrets in configuration and service state diagnostics. Public storage errors omit raw provider details.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

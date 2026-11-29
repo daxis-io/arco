@@ -18,7 +18,7 @@ const DEFAULT_GCP_IDENTITY_METADATA_URL: &str =
 /// HTTP client for invoking the compactor service.
 #[derive(Clone)]
 pub struct CompactorClient {
-    base_url: String,
+    base_url: arco_core::Redacted<String>,
     client: reqwest::Client,
     auth: CompactorAuthConfig,
 }
@@ -27,12 +27,15 @@ impl CompactorClient {
     /// Creates a new client targeting the given base URL.
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
-        Self::new_with_auth(base_url, CompactorAuthConfig::default())
+        Self::new_with_auth(base_url.into(), CompactorAuthConfig::default())
     }
 
     /// Creates a new client targeting the given base URL with auth configuration.
     #[must_use]
-    pub fn new_with_auth(base_url: impl Into<String>, auth: CompactorAuthConfig) -> Self {
+    pub fn new_with_auth(
+        base_url: impl Into<arco_core::Redacted<String>>,
+        auth: CompactorAuthConfig,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()
@@ -47,7 +50,7 @@ impl CompactorClient {
     fn sync_compact_url(&self) -> String {
         format!(
             "{}/internal/sync-compact",
-            self.base_url.trim_end_matches('/')
+            self.base_url.expose_str().trim_end_matches('/')
         )
     }
 
@@ -58,7 +61,8 @@ impl CompactorClient {
                 let token = self
                     .auth
                     .static_bearer_token
-                    .as_deref()
+                    .as_ref()
+                    .map(arco_core::Redacted::expose_str)
                     .ok_or_else(|| CatalogError::Storage {
                         message: "sync compactor static bearer token is not configured".to_string(),
                     })?
@@ -82,12 +86,11 @@ impl CompactorClient {
             .auth
             .audience
             .as_deref()
-            .unwrap_or_else(|| self.base_url.trim_end_matches('/'));
-        let metadata_url = self
-            .auth
-            .metadata_url
-            .as_deref()
-            .unwrap_or(DEFAULT_GCP_IDENTITY_METADATA_URL);
+            .unwrap_or_else(|| self.base_url.expose_str().trim_end_matches('/'));
+        let metadata_url = self.auth.metadata_url.as_ref().map_or(
+            DEFAULT_GCP_IDENTITY_METADATA_URL,
+            arco_core::Redacted::expose_str,
+        );
         let response = self
             .client
             .get(metadata_url)
@@ -96,15 +99,18 @@ impl CompactorClient {
             .send()
             .await
             .map_err(|e| CatalogError::Storage {
-                message: format!("failed fetching GCP id token for sync compaction: {e}"),
+                message: format!(
+                    "failed fetching GCP id token for sync compaction: {}",
+                    e.without_url()
+                ),
             })?;
         let status = response.status();
         let body = response.text().await.map_err(|e| CatalogError::Storage {
-            message: format!("failed reading GCP id token response: {e}"),
+            message: format!("failed reading GCP id token response: {}", e.without_url()),
         })?;
         if !status.is_success() {
             return Err(CatalogError::Storage {
-                message: format!("failed fetching GCP id token ({status}): {body}"),
+                message: format!("failed fetching GCP id token ({status})"),
             });
         }
         let token = body.trim();
@@ -128,20 +134,23 @@ impl SyncCompactor for CompactorClient {
             builder = builder.header("Authorization", header);
         }
         let response = builder.send().await.map_err(|e| CatalogError::Storage {
-            message: format!("sync compaction request failed: {e}"),
+            message: format!("sync compaction request failed: {}", e.without_url()),
         })?;
 
         if response.status().is_success() {
             return response.json::<SyncCompactResponse>().await.map_err(|e| {
                 CatalogError::Serialization {
-                    message: format!("invalid sync compaction response: {e}"),
+                    message: format!("invalid sync compaction response: {}", e.without_url()),
                 }
             });
         }
 
         let status = response.status();
         let body = response.bytes().await.map_err(|e| CatalogError::Storage {
-            message: format!("failed reading sync compaction error body: {e}"),
+            message: format!(
+                "failed reading sync compaction error body: {}",
+                e.without_url()
+            ),
         })?;
         let message = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()

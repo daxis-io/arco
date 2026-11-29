@@ -30,7 +30,8 @@
 pub mod client;
 pub mod commands;
 
-use clap::{Parser, Subcommand};
+use arco_core::Redacted;
+use clap::{Parser, Subcommand, builder::TypedValueParser};
 
 /// Arco CLI - Orchestration command-line interface.
 #[derive(Debug, Parser)]
@@ -46,8 +47,9 @@ pub struct Cli {
     pub workspace_id: Option<String>,
 
     /// API authentication token.
-    #[arg(long, env = "ARCO_API_TOKEN")]
-    pub api_token: Option<String>,
+    #[arg(long, env = "ARCO_API_TOKEN", hide_env_values = true,
+          value_parser = clap::builder::StringValueParser::new().map(Redacted::new))]
+    pub api_token: Option<Redacted<String>>,
 
     /// Output format.
     #[arg(long, default_value = "text")]
@@ -108,13 +110,23 @@ pub struct Config {
     /// Workspace ID.
     pub workspace_id: Option<String>,
     /// API authentication token.
-    pub api_token: Option<String>,
+    pub api_token: Option<Redacted<String>>,
     /// Output format.
     pub format: OutputFormat,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_diagnostics_redact_api_token() {
+        let sentinel = "cli-api-token-sentinel";
+        let cli = Cli::parse_from(["arco", "--api-token", sentinel, "status", "--list"]);
+        assert!(!format!("{cli:?}").contains(sentinel));
+        let config = cli.config();
+        assert!(!format!("{config:?}").contains(sentinel));
+        assert_eq!(config.api_token.as_ref().unwrap().expose_str(), sentinel);
+    }
+
     use super::*;
 
     #[test]
@@ -136,7 +148,10 @@ mod tests {
         let config = cli.config();
         assert_eq!(config.api_url, "https://api.example.com");
         assert_eq!(config.workspace_id.as_deref(), Some("workspace-123"));
-        assert_eq!(config.api_token.as_deref(), Some("token-abc"));
+        assert_eq!(
+            config.api_token.as_ref().map(Redacted::expose_str),
+            Some("token-abc")
+        );
         assert!(matches!(config.format, OutputFormat::Json));
     }
 

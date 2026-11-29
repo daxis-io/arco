@@ -256,7 +256,7 @@ async fn http_mode_refuses_timer_without_an_enqueue_acknowledgement() {
 fn dispatch_config() -> DispatcherServiceConfig {
     DispatcherServiceConfig {
         orch_compactor_url: None,
-        worker_dispatch_headers: HashMap::new(),
+        worker_dispatch_headers: arco_core::Redacted::default(),
         dispatch_target_url: "https://worker.example/dispatch".into(),
         dispatch_target_audience: "https://worker.example".into(),
         callback_base_url: "https://api.example".into(),
@@ -300,7 +300,7 @@ fn operator_sweeper_accepts_a_queue_and_rejects_metastore_root() {
         Arc::new(OperatorQueue::default()),
         SweeperServiceConfig {
             orch_compactor_url: None,
-            worker_dispatch_headers: HashMap::new(),
+            worker_dispatch_headers: arco_core::Redacted::default(),
             dispatch_target_url: "https://worker.example/dispatch".into(),
             dispatch_target_audience: "https://worker.example".into(),
             callback_base_url: "https://api.example".into(),
@@ -318,7 +318,7 @@ fn operator_sweeper_accepts_a_queue_and_rejects_metastore_root() {
         Arc::new(OperatorQueue::default()),
         SweeperServiceConfig {
             orch_compactor_url: None,
-            worker_dispatch_headers: HashMap::new(),
+            worker_dispatch_headers: arco_core::Redacted::default(),
             dispatch_target_url: "https://worker.example/dispatch".into(),
             dispatch_target_audience: "https://worker.example".into(),
             callback_base_url: "https://api.example".into(),

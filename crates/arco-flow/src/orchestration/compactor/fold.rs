@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use arco_core::Redacted;
 use chrono::{DateTime, Utc};
 use metrics::counter;
 use ulid::Ulid;
@@ -1223,7 +1224,7 @@ pub struct FoldState {
     // ========================================================================
     /// Tenant secret for HMAC-based `run_id` generation.
     /// Default is empty (for testing); should be set in production.
-    pub tenant_secret: Vec<u8>,
+    pub tenant_secret: Redacted<Vec<u8>>,
 }
 
 impl FoldState {
@@ -2902,7 +2903,12 @@ impl FoldState {
         }
 
         let run_id = run_key.as_deref().map(|run_key| {
-            run_id_from_run_key(tenant_id, workspace_id, run_key, &self.tenant_secret)
+            run_id_from_run_key(
+                tenant_id,
+                workspace_id,
+                run_key,
+                self.tenant_secret.expose(),
+            )
         });
 
         self.schedule_ticks.insert(
@@ -3098,7 +3104,12 @@ impl FoldState {
         }
 
         // Generate deterministic run_id using HMAC
-        let run_id = run_id_from_run_key(tenant_id, workspace_id, run_key, &self.tenant_secret);
+        let run_id = run_id_from_run_key(
+            tenant_id,
+            workspace_id,
+            run_key,
+            self.tenant_secret.expose(),
+        );
 
         // Create run_key_index entry (the actual RunRow is created by RunTriggered)
         self.run_key_index.insert(
@@ -3989,6 +4000,17 @@ pub fn merge_backfill_chunk_rows(rows: Vec<BackfillChunkRow>) -> Option<Backfill
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::cognitive_complexity, clippy::manual_let_else)]
 mod tests {
+    #[test]
+    fn fold_state_diagnostics_redact_tenant_key() {
+        let sentinel = b"fold-tenant-key-sentinel".to_vec();
+        let raw_debug = format!("{sentinel:?}");
+        let state = FoldState {
+            tenant_secret: sentinel.into(),
+            ..FoldState::default()
+        };
+        assert!(!format!("{state:?}").contains(&raw_debug));
+    }
+
     use super::*;
     use crate::orchestration::callbacks::{ErrorCategory, TaskError};
     use crate::orchestration::compactor::manifest::Watermarks;

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
-use arco_core::{ScopedStorage, VisibilityStatus};
+use arco_core::{Redacted, ScopedStorage, VisibilityStatus};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -468,7 +468,7 @@ pub struct OrchestrationStateService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestrationStateServiceOptions {
     /// Optional remote orchestration compactor base URL.
-    pub orchestration_compactor_url: Option<String>,
+    pub orchestration_compactor_url: Option<Redacted<String>>,
     /// Optional request identifier forwarded to remote compaction.
     pub request_id: Option<String>,
     /// Maximum service-level list limit accepted by API adapters.
@@ -503,7 +503,7 @@ impl OrchestrationStateService {
 
     /// Configures a remote orchestration compactor URL for mutations.
     #[must_use]
-    pub fn with_orchestration_compactor_url(mut self, url: impl Into<String>) -> Self {
+    pub fn with_orchestration_compactor_url(mut self, url: impl Into<Redacted<String>>) -> Self {
         self.options.orchestration_compactor_url = Some(url.into());
         self
     }
@@ -692,7 +692,12 @@ impl OrchestrationStateService {
         fencing_token: u64,
         lock_path: &str,
     ) -> StateServiceResult<()> {
-        if let Some(url) = self.options.orchestration_compactor_url.as_deref() {
+        if let Some(url) = self
+            .options
+            .orchestration_compactor_url
+            .as_ref()
+            .map(Redacted::expose_str)
+        {
             let response = compact_orchestration_events_fenced(
                 url,
                 event_paths,
@@ -1317,7 +1322,7 @@ mod tests {
     use std::sync::Arc;
 
     use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
-    use arco_core::{MemoryBackend, ScopedStorage, WritePrecondition};
+    use arco_core::{MemoryBackend, Redacted, ScopedStorage, WritePrecondition};
     use bytes::Bytes;
     use chrono::{TimeZone, Utc};
 
@@ -2283,7 +2288,11 @@ mod tests {
             .with_max_run_list_limit(50);
 
         assert_eq!(
-            service.options.orchestration_compactor_url.as_deref(),
+            service
+                .options
+                .orchestration_compactor_url
+                .as_ref()
+                .map(Redacted::expose_str),
             Some("https://compactor.example")
         );
         assert_eq!(service.options.request_id.as_deref(), Some("req-123"));

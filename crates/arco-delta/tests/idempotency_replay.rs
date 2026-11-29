@@ -358,6 +358,162 @@ async fn owner_recovery_rejects_mismatched_log_beyond_pinned_versions() {
 }
 
 #[tokio::test]
+async fn owner_append_group_recovers_one_version_and_every_member_receipt() {
+    for interrupted_at in ["log", "member_receipt", "finalize"] {
+        let backend = Arc::new(FailOnceBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+        let analytical_backend = Arc::new(FailOnceBackend::new());
+        let log_storage =
+            ScopedStorage::new(analytical_backend.clone(), TENANT, WORKSPACE).unwrap();
+        let table_id = Uuid::now_v7();
+        let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id)
+            .with_log_storage(log_storage.clone());
+        coordinator.ensure_root_authority().await.unwrap();
+        let mut events = [
+            (
+                Uuid::now_v7(),
+                Bytes::from_static(b"{\"add\":{\"path\":\"first.parquet\"}}\n"),
+            ),
+            (
+                Uuid::now_v7(),
+                Bytes::from_static(b"{\"add\":{\"path\":\"second.parquet\"}}\n"),
+            ),
+        ];
+        events.sort_by_key(|(id, _)| *id);
+        let log_path = delta_log_relative_path(table_id, 0);
+        let marker = idempotency_record_relative_path(table_id, &events[1].0.to_string());
+        match interrupted_at {
+            "log" => analytical_backend.fail_next_put_on_exact_path(&scoped_path(&log_path)),
+            "member_receipt" => backend.fail_next_put_on_exact_path(&scoped_path(&marker)),
+            "finalize" => backend.fail_future_put_on_exact_path(
+                &scoped_path(&coordinator_state_relative_path(table_id)),
+                2,
+            ),
+            _ => unreachable!(),
+        }
+        assert!(
+            coordinator
+                .commit_owner_appends(&events, Utc::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            coordinator.finalized_version().await.unwrap(),
+            -1,
+            "{interrupted_at}"
+        );
+        assert_native_commit_rejects_owner_batch(&coordinator, &storage, table_id).await;
+
+        let other = (
+            Uuid::now_v7(),
+            Bytes::from_static(b"{\"add\":{\"path\":\"third.parquet\"}}\n"),
+        );
+        let next = DeltaCommitCoordinator::new(storage.clone(), table_id)
+            .with_log_storage(log_storage.clone());
+        let overlap = next
+            .commit_owner_appends(&[events[1].clone(), other.clone()], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(overlap[&events[1].0].version, 0, "{interrupted_at}");
+        assert_eq!(overlap[&other.0].version, 1);
+        let replays = next
+            .commit_owner_appends(&events, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(replays[&events[0].0], overlap[&events[1].0]);
+        assert_eq!(replays[&events[1].0], overlap[&events[1].0]);
+        assert_eq!(next.finalized_version().await.unwrap(), 1);
+
+        assert!(storage.head_raw(&log_path).await.unwrap().is_none());
+        let published = log_storage.get_raw(&log_path).await.unwrap();
+        assert_eq!(
+            published.as_ref(),
+            [events[0].1.as_ref(), events[1].1.as_ref()].concat()
+        );
+        let ids = [events[0].0, events[1].0];
+        next.verify_owner_appends(&ids, 0, &published)
+            .await
+            .unwrap();
+        assert!(matches!(
+            next.verify_owner_appends(&ids[..1], 0, &events[0].1).await,
+            Err(DeltaError::Conflict { .. })
+        ));
+        assert!(matches!(
+            next.commit_owner_appends(&[(events[1].0, other.1.clone())], Utc::now())
+                .await,
+            Err(DeltaError::Conflict { .. })
+        ));
+    }
+}
+
+async fn assert_native_commit_rejects_owner_batch(
+    coordinator: &DeltaCommitCoordinator,
+    storage: &ScopedStorage,
+    table_id: Uuid,
+) {
+    let state: DeltaCoordinatorState = serde_json::from_slice(
+        &storage
+            .get_raw(&coordinator_state_relative_path(table_id))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pending = state.inflight.unwrap();
+    assert!(matches!(
+        coordinator
+            .commit(
+                CommitDeltaRequest {
+                    read_version: -1,
+                    staged_path: pending.staged_path,
+                    staged_version: pending.staged_version,
+                    idempotency_key: pending.commit_id,
+                },
+                Utc::now()
+            )
+            .await,
+        Err(DeltaError::BadRequest { .. })
+    ));
+}
+
+#[tokio::test]
+async fn owner_group_replays_finalized_receipt_during_an_unrelated_reservation() {
+    let backend = Arc::new(FailOnceBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+    let table_id = Uuid::now_v7();
+    let coordinator = DeltaCommitCoordinator::new(storage, table_id);
+    let event = (
+        Uuid::now_v7(),
+        Bytes::from_static(b"{\"add\":{\"path\":\"event.parquet\"}}\n"),
+    );
+    let receipt = coordinator
+        .commit_owner_appends(std::slice::from_ref(&event), Utc::now())
+        .await
+        .unwrap();
+    let pending_log = delta_log_relative_path(table_id, 1);
+    backend.fail_next_put_on_exact_path(&scoped_path(&pending_log));
+    let unrelated = Uuid::now_v7().to_string();
+    assert!(
+        coordinator
+            .commit_owner_append(
+                &unrelated,
+                Bytes::from_static(b"{\"commitInfo\":{\"ts\":1}}\n"),
+                Utc::now(),
+            )
+            .await
+            .is_err()
+    );
+
+    assert_eq!(
+        coordinator
+            .commit_owner_appends(&[event], Utc::now())
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(coordinator.finalized_version().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn crash_after_reservation_before_delta_log_write_replays_same_version_and_path() {
     let backend = Arc::new(FailOnceBackend::new());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");

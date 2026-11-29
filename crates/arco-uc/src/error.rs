@@ -22,7 +22,7 @@ pub struct UnityCatalogErrorResponse {
 }
 
 /// UC facade error type.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum UnityCatalogError {
     /// Request was invalid.

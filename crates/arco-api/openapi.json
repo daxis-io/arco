@@ -1086,7 +1086,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "Page size from 1 to 50, default 25",
+            "description": "Delta versions per page from 1 to 50, default 25",
             "required": false,
             "schema": {
               "type": "integer",
@@ -1310,6 +1310,112 @@
           },
           "503": {
             "description": "Event commit is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/event-streams/{streamId}/events/batch": {
+      "post": {
+        "tags": [
+          "event-streams"
+        ],
+        "operationId": "stream_append_batch",
+        "parameters": [
+          {
+            "name": "streamId",
+            "in": "path",
+            "description": "Approved Workspace stream ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchAppendRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Finalized receipts or individual errors in input order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BatchAppendResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid batch envelope or event count",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "JWT authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing Workspace stream binding",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Batch body exceeds the size limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Tenant rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StreamErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Batch admission is unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -5364,6 +5470,66 @@
           "SUCCEEDED",
           "FAILED",
           "CANCELLED"
+        ]
+      },
+      "BatchAppendRequest": {
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StreamEvent"
+            },
+            "description": "One to eight events for the same stream."
+          }
+        },
+        "additionalProperties": false
+      },
+      "BatchAppendResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BatchEventResult"
+            },
+            "description": "Finalized receipts or errors in input order."
+          }
+        }
+      },
+      "BatchEventResult": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/StreamReceipt"
+          },
+          {
+            "type": "object",
+            "required": [
+              "sourceEventId",
+              "status",
+              "error"
+            ],
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/StreamErrorBody"
+              },
+              "sourceEventId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "status": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              }
+            }
+          }
         ]
       },
       "CallbackErrorResponse": {

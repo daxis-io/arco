@@ -19,6 +19,10 @@ use crate::types::{
     CommitDeltaRequest, CommitDeltaResponse, DeltaCoordinatorState, InflightCommit, StagedCommit,
 };
 
+mod owner_append;
+pub use owner_append::MAX_OWNER_APPEND_EVENTS;
+use owner_append::OwnerAppendBatch;
+
 /// Last version supported by bounded reads that replay from version zero.
 pub const MAX_PINNED_DELTA_VERSION: i64 = 15;
 const MAX_PINNED_COORDINATOR_BYTES: u64 = 16 * 1024;
@@ -38,6 +42,8 @@ struct StoredCoordinatorState {
     // root. Only entries covered by latest_version have finalized.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     canonical_log_sha256: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_append_batch: Option<OwnerAppendBatch>,
 }
 
 /// Coordinator configuration.
@@ -576,26 +582,12 @@ impl DeltaCommitCoordinator {
                 return Ok(recovered.response);
             }
         }
-        let reserved = self.reserve_or_resume_inflight(&req, &payload, now).await?;
+        let reserved = self
+            .reserve_or_resume_inflight(&req, &payload, now, None)
+            .await?;
 
         let delta_log_path = self.paths.delta_log_json(reserved.version)?;
-
-        let write = self
-            .log_storage
-            .put_raw(
-                &delta_log_path,
-                payload.clone(),
-                WritePrecondition::DoesNotExist,
-            )
-            .await?;
-        match write {
-            WriteResult::Success { .. } => {}
-            WriteResult::PreconditionFailed { .. } => {
-                // Another actor may have completed the same commit; verify payload matches.
-                self.require_materialized_log(&delta_log_path, &payload)
-                    .await?;
-            }
-        }
+        self.materialize_log(&delta_log_path, &payload).await?;
 
         let response = CommitDeltaResponse {
             version: reserved.version,
@@ -609,6 +601,19 @@ impl DeltaCommitCoordinator {
             .await?;
 
         Ok(response)
+    }
+
+    async fn materialize_log(&self, path: &str, payload: &Bytes) -> Result<()> {
+        match self
+            .log_storage
+            .put_raw(path, payload.clone(), WritePrecondition::DoesNotExist)
+            .await?
+        {
+            WriteResult::Success { .. } => Ok(()),
+            WriteResult::PreconditionFailed { .. } => {
+                self.require_materialized_log(path, payload).await
+            }
+        }
     }
 
     async fn require_materialized_log(&self, path: &str, payload: &[u8]) -> Result<()> {
@@ -769,34 +774,29 @@ impl DeltaCommitCoordinator {
                 return Ok(None);
             };
 
-            self.validate_staged_path(&inflight.staged_path)?;
+            if state.owner_append_batch.is_some() {
+                self.validate_owner_batch_staging(&inflight)?;
+            } else {
+                self.validate_staged_path(&inflight.staged_path)?;
+            }
 
             let delta_log_path = self.paths.delta_log_json(inflight.version)?;
 
             let commit_exists = self.log_storage.head_raw(&delta_log_path).await?.is_some();
 
-            if commit_exists || now_ms >= inflight.expires_at_ms {
+            if commit_exists
+                || state.owner_append_batch.is_some()
+                || now_ms >= inflight.expires_at_ms
+            {
                 let payload = self
                     .read_staged_payload(&inflight.staged_path, &inflight.staged_version)
                     .await?;
                 self.verify_reserved_log(&state, inflight.version, &payload)?;
-                let compare_log = if commit_exists {
-                    true
-                } else {
-                    // Attempt to materialize the inflight commit from its staged payload.
-                    let write = self
-                        .log_storage
-                        .put_raw(
-                            &delta_log_path,
-                            payload.clone(),
-                            WritePrecondition::DoesNotExist,
-                        )
-                        .await?;
-                    matches!(write, WriteResult::PreconditionFailed { .. })
-                };
-                if compare_log {
+                if commit_exists {
                     self.require_materialized_log(&delta_log_path, &payload)
                         .await?;
+                } else {
+                    self.materialize_log(&delta_log_path, &payload).await?;
                 }
 
                 let read_version = inflight
@@ -814,17 +814,23 @@ impl DeltaCommitCoordinator {
                     delta_log_path: delta_log_path.clone(),
                 };
 
-                self.write_idempotency_record(
-                    &inflight.commit_id,
-                    &recovered_request_hash,
-                    &response,
-                    now,
-                )
-                .await?;
+                if let Some(batch) = &state.owner_append_batch {
+                    self.write_owner_receipts(batch, &payload, &response, now)
+                        .await?;
+                } else {
+                    self.write_idempotency_record(
+                        &inflight.commit_id,
+                        &recovered_request_hash,
+                        &response,
+                        now,
+                    )
+                    .await?;
+                }
 
                 let mut updated = state.clone();
                 updated.core.latest_version = inflight.version.max(state.core.latest_version);
                 updated.core.inflight = None;
+                updated.owner_append_batch = None;
 
                 let put = self.store_state(&updated, Some(current_version)).await?;
                 match put {
@@ -852,6 +858,7 @@ impl DeltaCommitCoordinator {
         req: &CommitDeltaRequest,
         payload: &[u8],
         now: DateTime<Utc>,
+        owner_append_batch: Option<&OwnerAppendBatch>,
     ) -> Result<ReservedCommit> {
         let now_ms = now.timestamp_millis();
         let expires_at_ms = now_ms.saturating_add(
@@ -867,6 +874,7 @@ impl DeltaCommitCoordinator {
                     if inflight.commit_id == req.idempotency_key {
                         if inflight.staged_path != req.staged_path
                             || inflight.staged_version != req.staged_version
+                            || state.owner_append_batch.as_ref() != owner_append_batch
                         {
                             return Err(DeltaError::conflict(
                                 "Idempotency-Key already used with different request body"
@@ -931,6 +939,7 @@ impl DeltaCommitCoordinator {
 
             let mut updated = state;
             updated.core.inflight = Some(inflight);
+            updated.owner_append_batch = owner_append_batch.cloned();
             if new_version <= MAX_PINNED_DELTA_VERSION
                 && usize::try_from(new_version).ok() == Some(updated.canonical_log_sha256.len())
                 && self.is_canonical_root()
@@ -960,6 +969,9 @@ impl DeltaCommitCoordinator {
         version: i64,
         payload: &[u8],
     ) -> Result<()> {
+        if let Some(batch) = &state.owner_append_batch {
+            batch.verify_log(payload)?;
+        }
         let expected = usize::try_from(version)
             .ok()
             .and_then(|index| state.canonical_log_sha256.get(index));
@@ -982,7 +994,7 @@ impl DeltaCommitCoordinator {
                 ));
             };
 
-            if state.core.inflight.is_none() && state.core.latest_version >= committed_version {
+            if state.core.latest_version >= committed_version {
                 return Ok(());
             }
 
@@ -997,6 +1009,7 @@ impl DeltaCommitCoordinator {
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(state.core.latest_version);
             updated.core.inflight = None;
+            updated.owner_append_batch = None;
 
             let put = self.store_state(&updated, Some(&version)).await?;
             match put {
@@ -1041,6 +1054,12 @@ impl DeltaCommitCoordinator {
                 return Ok(());
             }
 
+            if state.owner_append_batch.is_some() {
+                return Err(DeltaError::conflict(
+                    "owner append batch needs its member receipts",
+                ));
+            }
+
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(inflight.version);
             updated.core.inflight = None;
@@ -1081,26 +1100,23 @@ impl DeltaCommitCoordinator {
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let record = DeltaCommitIdempotencyRecord {
-            idempotency_key: key.to_string(),
-            idempotency_key_hash: sha256_hex(key.as_bytes()),
-            request_hash: request_hash.to_string(),
-            version: response.version,
-            delta_log_path: response.delta_log_path.clone(),
-            committed_at_ms: now.timestamp_millis(),
-        };
+        let record = DeltaCommitIdempotencyRecord::new(key, request_hash, response, now);
+        self.put_idempotency_record(&record).await?;
+        Ok(())
+    }
 
-        let path = self.paths.idempotency_marker(key);
-        let json = serde_json::to_vec(&record).map_err(|e| {
+    async fn put_idempotency_record(
+        &self,
+        record: &DeltaCommitIdempotencyRecord,
+    ) -> Result<WriteResult> {
+        let path = self.paths.idempotency_marker(&record.idempotency_key);
+        let json = serde_json::to_vec(record).map_err(|e| {
             DeltaError::serialization(format!("failed to serialize idempotency record: {e}"))
         })?;
-        let put = self
+        Ok(self
             .storage
             .put_raw(&path, Bytes::from(json), WritePrecondition::DoesNotExist)
-            .await?;
-        match put {
-            WriteResult::PreconditionFailed { .. } | WriteResult::Success { .. } => Ok(()),
-        }
+            .await?)
     }
 
     fn validate_staged_path(&self, staged_path: &str) -> Result<()> {
@@ -1140,6 +1156,27 @@ struct DeltaCommitIdempotencyRecord {
     version: i64,
     delta_log_path: String,
     committed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_log_sha256: Option<String>,
+}
+
+impl DeltaCommitIdempotencyRecord {
+    fn new(
+        key: &str,
+        request_hash: &str,
+        response: &CommitDeltaResponse,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            idempotency_key: key.to_string(),
+            idempotency_key_hash: sha256_hex(key.as_bytes()),
+            request_hash: request_hash.to_string(),
+            version: response.version,
+            delta_log_path: response.delta_log_path.clone(),
+            committed_at_ms: now.timestamp_millis(),
+            owner_log_sha256: None,
+        }
+    }
 }
 
 fn request_hash(

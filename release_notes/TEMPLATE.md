@@ -10,9 +10,10 @@
 - CI run URL (required):
 - Release Tag Discipline check URL (required):
 - SBOM workflow run URL (required):
-- Security Audit run URL for the release commit (required):
-- Independent integration profile run URL for the release commit (required):
-- Live R2 qualification evidence for the release commit, or a statement that R2 is unqualified for this release (required):
+- Release gate results for the release commit (required; here or in the GitHub release description):
+  - Security Audit run URL:
+  - Independent integration profile run URL:
+  - Live R2 qualification evidence, or a statement that R2 is unqualified for this release:
 - Release assets (required):
   - SPDX JSON asset URL:
   - CycloneDX JSON asset URL:

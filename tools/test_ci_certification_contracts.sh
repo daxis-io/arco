@@ -55,6 +55,8 @@ require_literal "${s3_workflow}" 'exit 1' \
 release_process="RELEASE.md"
 require_literal "${release_process}" 'check_advisory_exceptions.py --check-expiry' \
   "RELEASE.md must require a Security Audit with unexpired advisory exceptions before tagging"
+require_literal "${release_process}" 'started on the same UTC day as the tag push' \
+  "RELEASE.md must require a Security Audit run started on the day the tag is pushed"
 require_literal "${release_process}" '.github/workflows/independent-integration-profile.yml' \
   "RELEASE.md must require the packaged integration profile before tagging"
 require_literal "${release_process}" 'live R2 campaign on the exact commit to be tagged' \

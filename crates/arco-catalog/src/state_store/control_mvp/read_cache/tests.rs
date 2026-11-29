@@ -547,9 +547,49 @@ async fn bounded_physical_read_cancellation_releases_cache_ownership_and_recheck
             Some(Bytes::from_static(b"value"))
         );
         // The warm index and decoded block cannot hide a changed immutable version.
-        backend.heads.store(0, Ordering::Relaxed);
+        // Mode 4 changes odd observations; start at one so the single post-read
+        // version check of the next read observes the change.
+        backend.heads.store(1, Ordering::Relaxed);
         backend.mode.store(4, Ordering::Relaxed);
         assert!(reader.get(b"key").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn bounded_physical_read_checks_each_version_once_after_reading() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("version-once", "test", &"cd".repeat(32))
+            .unwrap();
+        txn.put(b"key", Bytes::from_static(b"value")).await.unwrap();
+        let token = txn.commit_v2().await.unwrap().token().clone();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let reader = store.read_at(token).await.unwrap();
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        // Warm or cold, one point read resolves one leaf and checks the segment
+        // index version exactly once, after its authenticated reads. The cache is
+        // keyed by the descriptor's bound version, so it adds no lookup probe.
+        backend.heads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        assert_eq!(backend.heads.load(Ordering::Relaxed), 1);
     }
 }
 

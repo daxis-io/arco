@@ -92,8 +92,15 @@ impl ControlMvpStateStore {
                 descriptor.index_version.as_str(),
             ),
         ];
-        self.validate_physical_versions(&objects).await?;
-        let (_, index) = self.load_segment_index(&descriptor.segment).await?;
+        // One exact-version check after the reads, not one before and one after:
+        // index and block bytes are digest-authenticated as they are read, and a
+        // replaced or deleted object never regains its bound version, so a pre-read
+        // check cannot reject anything the post-read check accepts. The post-read
+        // check is what still rejects a warm cache entry whose object changed, so
+        // the cache is keyed by the descriptor's bound versions without probing.
+        let (_, index) = self
+            .load_segment_index_at_version(&descriptor.segment, &descriptor.index_version)
+            .await?;
         if index
             .blocks
             .iter()
@@ -106,7 +113,11 @@ impl ControlMvpStateStore {
             ));
         }
         let rows = self
-            .load_block(&descriptor.segment, &descriptor.block)
+            .load_block_at_version(
+                &descriptor.segment,
+                &descriptor.block,
+                &descriptor.segment_version,
+            )
             .await?;
         self.validate_physical_versions(&objects).await?;
         read_cache::validate_rows(&descriptor.segment, &rows)?;
@@ -183,20 +194,8 @@ impl ControlMvpStateStore {
         )
         .await?;
         let descriptor = self.decode_physical_descriptor(role, leaf, &bytes)?;
-        let objects = [
-            (
-                self.paths.state_object(&descriptor.segment.segment_id),
-                descriptor.segment.segment_size_bytes,
-                descriptor.segment_version.as_str(),
-            ),
-            (
-                self.paths.segment_index(&descriptor.segment.segment_id),
-                descriptor.segment.index_size_bytes,
-                descriptor.index_version.as_str(),
-            ),
-        ];
-        self.validate_physical_versions_bounded(&objects, budget)
-            .await?;
+        // The caller checks exact versions once, after the block read; see
+        // `resolve_physical_block` for why no pre-read check is needed.
         let index = self
             .load_segment_index_bounded(&descriptor.segment, budget)
             .await?;

@@ -1488,6 +1488,37 @@ impl ControlMvpStateStore {
         )
         .await
     }
+    /// Index read keyed by an exact version the caller re-checks after use.
+    async fn load_segment_index_at_version(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        version: &str,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
+        if self.read_cache.is_none() {
+            return self.load_segment_index_direct(reference).await;
+        }
+        cost::selection_read(
+            "maintenance-source-metadata",
+            Box::pin(self.cached_directory_with(reference, Some(version))),
+        )
+        .await
+    }
+    /// Block read keyed by an exact version the caller re-checks after use.
+    async fn load_block_at_version(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        block: &ControlMvpBlock,
+        version: &str,
+    ) -> Result<Vec<ControlMvpSegmentRow>> {
+        if self.read_cache.is_none() {
+            return self.load_block_direct(reference, block).await;
+        }
+        cost::selection_read(
+            "maintenance-selected-data-reads",
+            Box::pin(self.cached_block_with(reference, block, Some(version))),
+        )
+        .await
+    }
     async fn load_tx_metadata(&self, reference: &ControlMvpTxRef) -> Result<ControlMvpTxObject> {
         if self.read_cache.is_none() {
             return self.load_tx_metadata_direct(reference).await;

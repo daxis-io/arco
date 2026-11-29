@@ -11,7 +11,7 @@ use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityKind, CatalogError, StateScope, Tier1Compactor,
 };
-use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
+use arco_core::{AuthorityRoot, CatalogPaths, ControlPlaneScope, ScopedStorage};
 use serde::{Deserialize, Deserializer};
 
 use crate::context::UnityCatalogRequestContext;
@@ -276,7 +276,25 @@ pub(crate) async fn resolve_compiled_permissions(
             .compiled_permissions(ctx.tenant.as_str(), ctx.workspace.as_str())
             .await
         {
-            Ok(permissions) => Some(permissions),
+            Ok(permissions) => {
+                let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
+                let admitted = permissions.tenant_identity_cut().map_or(!required, |cut| {
+                    required
+                        && cut.logical_sequence() > 0
+                        && matches!(cut.scope().root(), AuthorityRoot::TenantIdentity)
+                        && cut.scope().domain() == "principals"
+                        && cut.scope().tenant_id() == ctx.tenant
+                });
+                if admitted {
+                    Some(permissions)
+                } else {
+                    tracing::warn!(
+                        request_id = %ctx.request_id,
+                        "invalid tenant identity cut on a compiled permission view"
+                    );
+                    None
+                }
+            }
             Err(error) => {
                 tracing::warn!(
                     internal_error = %error,
@@ -289,7 +307,10 @@ pub(crate) async fn resolve_compiled_permissions(
     }
     let compiled = state.compiled_permissions.as_ref()?;
     let guard = compiled.read().ok()?;
-    Some(Arc::clone(&guard))
+    guard
+        .tenant_identity_cut()
+        .is_none()
+        .then(|| Arc::clone(&guard))
 }
 
 pub(crate) fn authz_context_denial_reason_for_watermark(

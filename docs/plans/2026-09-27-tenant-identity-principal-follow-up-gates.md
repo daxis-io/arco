@@ -4,6 +4,25 @@ The test-only principal event API proves identity-root mutation and replay. It
 does not route authorization, revoke a metastore privilege, or purge a principal.
 The production identity-root constructor remains closed.
 
+The principal probe can reserve one exact approved issuer and subject together
+with a new stable principal ID. Disablement preserves that reservation and
+removes the subject from current active lookups. The signed Delta proof
+injects a test permission source into the governed reader, with a fixed fixture
+issuer and workspace grant. In that test, disabling the principal blocks the
+pre-issued pin while the workspace grant and its watermark stay fixed.
+
+The UC disclosure boundary records the authenticated tenant identity token
+from an identity-aware permission source and revalidates it alongside the
+metastore watermark before returning data or credentials. The signed Delta
+test also disables the principal during an in-flight request after the last
+path authorization. The final check denies disclosure while the workspace
+watermark stays fixed. The workspace permission source refuses active grants
+that require tenant identity admission.
+
+Production onboarding requires an authenticated tenant administrator,
+verified issuer-and-subject resolution at ingress, and admitted tenant
+identity storage and grant writes.
+
 The test-only native-path probe now admits an active grant at a named identity
 cut, records that cut on the native grant event, witnesses the native ledger
 watermark in a metastore state token, and checks current identity before and

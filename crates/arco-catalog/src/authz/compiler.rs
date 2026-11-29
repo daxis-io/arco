@@ -8,6 +8,7 @@ use crate::error::{CatalogError, Result};
 use crate::identity::memberships::IdentitySnapshot;
 use crate::metastore::events::{LifecycleState, PrincipalKind};
 use crate::metastore::replay::MetastoreState;
+use crate::state_store::StateToken;
 
 use super::grants::ActiveGrant;
 use super::privileges::Privilege;
@@ -95,6 +96,7 @@ pub struct CompiledPermissionSet {
     pub group_snapshot_version: String,
     /// Whether this view is fresh enough for enforcement.
     pub fresh: bool,
+    tenant_identity_cut: Option<StateToken>,
     /// Compiled permission rows.
     rows: Vec<CompiledPermissionRow>,
     by_principal_object: BTreeMap<PermissionIndexKey, Vec<usize>>,
@@ -123,9 +125,23 @@ impl CompiledPermissionSet {
             ledger_watermark: ledger_watermark.into(),
             group_snapshot_version: group_snapshot_version.into(),
             fresh,
+            tenant_identity_cut: None,
             rows,
             by_principal_object,
         }
+    }
+
+    /// Attach the authenticated tenant principal cut used to compile this view.
+    #[must_use]
+    pub fn with_tenant_identity_cut(mut self, cut: StateToken) -> Self {
+        self.tenant_identity_cut = Some(cut);
+        self
+    }
+
+    /// Return the tenant principal cut associated with this permission view.
+    #[must_use]
+    pub fn tenant_identity_cut(&self) -> Option<&StateToken> {
+        self.tenant_identity_cut.as_ref()
     }
 
     /// Returns the compiled permission rows.

@@ -53,6 +53,15 @@ const METASTORE_OBJECT_TYPE: &str = "METASTORE";
 /// state.
 #[async_trait::async_trait]
 pub trait CompiledPermissionSource: Send + Sync + 'static {
+    /// Whether this scope requires permission views bound to tenant identity.
+    ///
+    /// This binding is fixed for the lifetime of the source. An identity-aware
+    /// source must validate the current authenticated identity cut, even on a
+    /// cache hit, and attach the cut actually used to compile each view.
+    fn requires_tenant_identity_cut(&self, _tenant: &str, _workspace: &str) -> bool {
+        false
+    }
+
     /// Returns the compiled permission view for a tenant/workspace scope.
     ///
     /// # Errors
@@ -185,6 +194,14 @@ fn compile_scope_permissions(
     state: &MetastoreState,
     ledger_watermark: &str,
 ) -> Result<CompiledPermissionSet> {
+    if state.grants.values().any(|grant| {
+        grant.lifecycle_state == LifecycleState::Active && grant.identity_cut.is_some()
+    }) {
+        return Err(CatalogError::Validation {
+            message: "active grants require a tenant identity permission source".into(),
+        });
+    }
+
     let mut securables: Vec<SecurableObject> = Vec::new();
     let mut has_metastore_object = false;
 
@@ -254,7 +271,7 @@ mod tests {
     use super::*;
     use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::metastore::events::{
-        CatalogObjectRecord, GrantRecord, PrincipalKind, PrincipalRecord,
+        CatalogObjectRecord, GrantIdentityCut, GrantRecord, PrincipalKind, PrincipalRecord,
     };
 
     fn scope() -> ControlPlaneScope {
@@ -323,6 +340,40 @@ mod tests {
             0,
             "an ungranted principal must compile to no metastore rows"
         );
+    }
+
+    #[test]
+    fn workspace_compiler_rejects_active_tenant_identity_grants() {
+        let scope = scope();
+        let mut state = MetastoreState::empty();
+        state
+            .principals
+            .insert("user_admin".to_string(), principal("user_admin"));
+        state.grants.insert(
+            "grant_admin".to_string(),
+            GrantRecord {
+                grant_id: "grant_admin".to_string(),
+                object_id: scope.metastore_id().to_string(),
+                object_type: METASTORE_OBJECT_TYPE.to_string(),
+                principal_id: "user_admin".to_string(),
+                privilege: "MANAGE".to_string(),
+                owner: "owner".to_string(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 0,
+                properties: BTreeMap::new(),
+                identity_cut: Some(GrantIdentityCut {
+                    tenant_id: "acme".to_string(),
+                    identity_manifest_id: "manifest_005".to_string(),
+                    identity_sequence: 5,
+                    membership_revision: 0,
+                }),
+            },
+        );
+
+        assert!(matches!(
+            compile_scope_permissions(&scope, &state, "event_007"),
+            Err(CatalogError::Validation { .. })
+        ));
     }
 
     #[test]

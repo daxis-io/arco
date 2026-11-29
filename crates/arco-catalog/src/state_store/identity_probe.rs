@@ -251,6 +251,17 @@ pub enum IdentityMutation {
         /// Principal family.
         kind: PrincipalKind,
     },
+    /// Allocate a principal and reserve one approved external identity.
+    Onboard {
+        /// Display name.
+        name: String,
+        /// Principal family eligible to authenticate.
+        kind: PrincipalKind,
+        /// Exact issuer of the approved credential.
+        issuer: String,
+        /// Exact subject within that issuer.
+        subject: String,
+    },
     /// Disable a principal throughout its tenant authority.
     Disable {
         /// Stable principal ID.
@@ -308,9 +319,23 @@ pub struct IdentityState {
     pub events: Vec<IdentityEvent>,
     /// Principals keyed by never-recycled ID.
     pub principals: BTreeMap<String, IdentityPrincipal>,
+    subject_bindings: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl IdentityState {
+    /// Resolve an approved issuer and subject at this identity cut.
+    #[must_use]
+    pub fn resolve_active_principal(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Option<&IdentityPrincipal> {
+        let principal_id = self.subject_bindings.get(issuer)?.get(subject)?;
+        self.principals
+            .get(principal_id)
+            .filter(|principal| principal.active)
+    }
+
     /// Apply a checked event. Duplicate IDs and invalid transitions fail closed.
     ///
     /// # Errors
@@ -335,23 +360,14 @@ impl IdentityState {
         }
         match &event.mutation {
             IdentityMutation::Create { name, kind } => {
-                if name.is_empty() || self.principals.contains_key(&event.principal_id) {
-                    return Err(identity_error(
-                        "principal ID already assigned or name is empty",
-                    ));
-                }
-                self.principals.insert(
-                    event.principal_id.clone(),
-                    IdentityPrincipal {
-                        principal_id: event.principal_id.clone(),
-                        name: name.clone(),
-                        kind: *kind,
-                        active: true,
-                        membership_revision: 0,
-                        group_ids: BTreeSet::new(),
-                    },
-                );
+                self.create_principal(&event.principal_id, name, *kind)?;
             }
+            IdentityMutation::Onboard {
+                name,
+                kind,
+                issuer,
+                subject,
+            } => self.onboard_principal(&event.principal_id, name, *kind, issuer, subject)?,
             IdentityMutation::Disable { principal_id } => {
                 if principal_id != &event.principal_id {
                     return Err(identity_error("principal ID differs from event"));
@@ -400,6 +416,60 @@ impl IdentityState {
             }
         }
         self.events.push(event);
+        Ok(())
+    }
+
+    fn create_principal(
+        &mut self,
+        principal_id: &str,
+        name: &str,
+        kind: PrincipalKind,
+    ) -> Result<()> {
+        if name.is_empty() || self.principals.contains_key(principal_id) {
+            return Err(identity_error(
+                "principal ID already assigned or name is empty",
+            ));
+        }
+        self.principals.insert(
+            principal_id.into(),
+            IdentityPrincipal {
+                principal_id: principal_id.into(),
+                name: name.into(),
+                kind,
+                active: true,
+                membership_revision: 0,
+                group_ids: BTreeSet::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn onboard_principal(
+        &mut self,
+        principal_id: &str,
+        name: &str,
+        kind: PrincipalKind,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<()> {
+        if [issuer, subject].into_iter().any(|value| {
+            value.trim().is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+        }) || matches!(kind, PrincipalKind::Group | PrincipalKind::ExternalSubject)
+        {
+            return Err(identity_error("invalid issuer, subject, or principal kind"));
+        }
+        if self
+            .subject_bindings
+            .get(issuer)
+            .is_some_and(|subjects| subjects.contains_key(subject))
+        {
+            return Err(identity_error("external identity already assigned"));
+        }
+        self.create_principal(principal_id, name, kind)?;
+        self.subject_bindings
+            .entry(issuer.into())
+            .or_default()
+            .insert(subject.into(), principal_id.into());
         Ok(())
     }
 }
@@ -501,7 +571,9 @@ impl PrincipalIdentityStore {
             state.apply_event(event)?;
         }
         let principal_id = match &mutation {
-            IdentityMutation::Create { .. } => uuid::Uuid::new_v4().to_string(),
+            IdentityMutation::Create { .. } | IdentityMutation::Onboard { .. } => {
+                uuid::Uuid::new_v4().to_string()
+            }
             IdentityMutation::Disable { principal_id }
             | IdentityMutation::ReviseMembership { principal_id, .. } => principal_id.clone(),
         };

@@ -13,6 +13,56 @@ use arco_core::{IdentityStorage, MemoryBackend, ScopedStorage};
 use bytes::Bytes;
 
 #[tokio::test]
+async fn approved_subject_resolves_to_a_durable_principal_until_disabled() {
+    let storage = IdentityStorage::new(Arc::new(MemoryBackend::new()), "tenant-a").unwrap();
+    let store = PrincipalIdentityStore::new(storage.clone()).unwrap();
+    let issuer = "https://issuer.example";
+    let subject = "approved-reader";
+    let onboarding = IdentityMutation::Onboard {
+        name: "Revenue reader".into(),
+        kind: PrincipalKind::User,
+        issuer: issuer.into(),
+        subject: subject.into(),
+    };
+    let (created, approval_cut) = store.commit(onboarding.clone(), None).await.unwrap();
+    let restarted = PrincipalIdentityStore::new(storage).unwrap();
+    let approved = restarted.replay().await.unwrap();
+    assert_eq!(
+        approved
+            .resolve_active_principal(issuer, subject)
+            .unwrap()
+            .principal_id,
+        created.principal_id
+    );
+    assert!(
+        approved
+            .resolve_active_principal("https://other-issuer.example", subject)
+            .is_none()
+    );
+    assert!(restarted.commit(onboarding.clone(), None).await.is_err());
+
+    let (_, disable_cut) = restarted
+        .commit(
+            IdentityMutation::Disable {
+                principal_id: created.principal_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let current = restarted.replay_at(disable_cut.clone()).await.unwrap();
+    assert!(current.resolve_active_principal(issuer, subject).is_none());
+    let historical = restarted.replay_at(approval_cut).await.unwrap();
+    assert!(
+        historical
+            .resolve_active_principal(issuer, subject)
+            .is_some()
+    );
+    assert!(restarted.commit(onboarding, None).await.is_err());
+    assert_eq!(restarted.current_token().await.unwrap(), disable_cut);
+}
+
+#[tokio::test]
 async fn replay_and_restart_preserve_creation_disable_and_membership_revisions() {
     let backend = Arc::new(MemoryBackend::new());
     let storage = IdentityStorage::new(backend.clone(), "tenant-a").unwrap();

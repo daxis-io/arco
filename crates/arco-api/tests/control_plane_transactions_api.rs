@@ -1904,6 +1904,118 @@ async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Re
 }
 
 #[tokio::test]
+async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(backend.clone());
+    // Root transactions derive their participants' idempotency keys as
+    // `root:{key}:{domain}` and share each domain's namespace with caller keys.
+    let catalog_child_key = "root:idem-root-squat-01:catalog";
+    let orchestration_child_key = "root:idem-root-squat-01:orchestration";
+    let nested_root_key = "root:idem-root-squat-01";
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/applyCatalogDdl",
+        &catalog_create_default_schema_request(
+            catalog_child_key,
+            "req-root-squat-01",
+            "squatted-schema",
+        ),
+        catalog_child_key,
+        "req-root-squat-01",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &orchestration_request_with_event_id(
+            orchestration_child_key,
+            "req-root-squat-02",
+            "run-root-squat-squatter",
+            "01JTXROOTSQUAT00000000000001",
+        ),
+        orchestration_child_key,
+        "req-root-squat-02",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/commitRootTransaction",
+        &root_request(
+            nested_root_key,
+            "req-root-squat-03",
+            "squatted-root-schema",
+            "run-root-squat-nested",
+        ),
+        nested_root_key,
+        "req-root-squat-03",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let storage = scoped_storage(backend.clone());
+    for (domain, key) in [
+        (ControlPlaneTxDomain::Catalog, catalog_child_key),
+        (ControlPlaneTxDomain::Orchestration, orchestration_child_key),
+        (ControlPlaneTxDomain::Root, nested_root_key),
+    ] {
+        assert!(
+            storage
+                .head_raw(&ControlPlaneTxPaths::idempotency(domain, key))
+                .await?
+                .is_none(),
+            "a rejected caller key must not claim {key}"
+        );
+    }
+
+    let request = root_request(
+        "idem-root-squat-01",
+        "req-root-squat-04",
+        "squat-root",
+        "run-root-squat-01",
+    );
+    let (_status, response): (_, CommitRootTransactionResponse) = post_protobuf(
+        router,
+        "/api/v1/transactions/commitRootTransaction",
+        &request,
+        "idem-root-squat-01",
+        "req-root-squat-04",
+    )
+    .await?;
+    let receipt = response.receipt.context("root receipt missing")?;
+    for (domain, transaction_domain, key) in [
+        (
+            ControlPlaneTxDomain::Catalog,
+            TransactionDomain::Catalog,
+            catalog_child_key,
+        ),
+        (
+            ControlPlaneTxDomain::Orchestration,
+            TransactionDomain::Orchestration,
+            orchestration_child_key,
+        ),
+    ] {
+        let child = load_idempotency_record(backend.clone(), domain, key).await?;
+        assert_eq!(child.request_id, "req-root-squat-04");
+        let commit = receipt
+            .domain_commits
+            .iter()
+            .find(|commit| commit.domain == transaction_domain as i32)
+            .with_context(|| format!("root {domain} participant missing"))?;
+        assert_eq!(commit.tx_id, child.tx_id);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_orchestration_batch_replays_semantically_equivalent_typed_events() -> Result<()> {
     let router = test_router();
     let first = orchestration_request("idem-orch-typed-01", "req-orch-typed-01", "run-typed-01");

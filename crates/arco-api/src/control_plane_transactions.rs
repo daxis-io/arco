@@ -76,6 +76,14 @@ mod handles;
 #[cfg(test)]
 mod handles_tests;
 
+/// Prefix of the idempotency keys root transactions derive for their
+/// participants (`root:{key}:{domain}`).
+///
+/// Derived keys share each domain's idempotency namespace with caller keys,
+/// so callers may not use the prefix. The derived format is persisted in
+/// marker paths and must not change.
+const RESERVED_ROOT_CHILD_KEY_PREFIX: &str = "root:";
+
 /// Service entry point for transaction commit and lookup operations.
 pub struct ControlPlaneTransactionService<'a> {
     state: &'a AppState,
@@ -1811,7 +1819,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tenant: meta.tenant.clone(),
             workspace: meta.workspace.clone(),
             request_id: meta.request_id.clone(),
-            idempotency_key: format!("root:{}:{}", meta.idempotency_key, domain.as_str()),
+            idempotency_key: format!(
+                "{RESERVED_ROOT_CHILD_KEY_PREFIX}{}:{}",
+                meta.idempotency_key,
+                domain.as_str()
+            ),
         }
     }
 
@@ -2146,6 +2158,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .ok_or_else(|| ApiError::bad_request("idempotency_key is required"))?;
         if idempotency_key.is_empty() {
             return Err(ApiError::bad_request("idempotency_key is required"));
+        }
+        if idempotency_key.starts_with(RESERVED_ROOT_CHILD_KEY_PREFIX) {
+            return Err(ApiError::bad_request(format!(
+                "idempotency_key must not use the reserved '{RESERVED_ROOT_CHILD_KEY_PREFIX}' prefix"
+            )));
         }
 
         Ok(ResolvedRequestMetadata {

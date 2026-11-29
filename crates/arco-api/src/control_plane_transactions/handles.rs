@@ -44,8 +44,8 @@ use arco_proto::arco::controlplane::v1::{
 
 use super::{
     CatalogMutation, ControlPlaneTransactionService, OrchestrationBatchMutation,
-    ResolvedRequestMetadata, RootMutation, root_domain_commit_from_catalog,
-    root_domain_commit_from_orchestration, root_request_hash,
+    RESERVED_ROOT_CHILD_KEY_PREFIX, ResolvedRequestMetadata, RootMutation,
+    root_domain_commit_from_catalog, root_domain_commit_from_orchestration, root_request_hash,
 };
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -437,7 +437,10 @@ impl PersistedHandleMutation {
                 HandleClaimIdentity {
                     domain,
                     kind,
-                    idempotency_key: format!("root:{direct}:{}", domain.as_str()),
+                    idempotency_key: format!(
+                        "{RESERVED_ROOT_CHILD_KEY_PREFIX}{direct}:{}",
+                        domain.as_str()
+                    ),
                 }
             }));
         }
@@ -2991,7 +2994,11 @@ impl ControlPlaneTransactionHandleService<'_> {
                     Some(events.as_slice()),
                 ),
             };
-            let key = format!("root:{}:{}", participant.idempotency_key, domain.as_str());
+            let key = format!(
+                "{RESERVED_ROOT_CHILD_KEY_PREFIX}{}:{}",
+                participant.idempotency_key,
+                domain.as_str()
+            );
             let evidence = self
                 .inspect_low_level(
                     &LowLevelExpectation {

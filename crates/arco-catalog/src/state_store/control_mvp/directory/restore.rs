@@ -5,10 +5,10 @@ use super::super::physical::restore_io::{
     write_directory_output,
 };
 use super::{
-    DEPTH, Directory, FANOUT, HEADER_BYTES, INLINE_KEY_BYTES, KEY_V2_FLAG, KEY_V2_HEADER_BYTES,
-    KeyRef, Leaf, MAX_BLOCK_BYTES, Node, PAGE_LIMIT, PAGE_MAGIC_V2, PAGE_PROBE_LIMIT,
-    PUBLICATION_SALT_BYTES, Result, Root, decode_page, invariant_violation, key_contents,
-    key_object_bytes, key_raw_bytes, page_probe_bytes, validate_key_shape, validate_node,
+    DEPTH, Directory, FANOUT, INLINE_KEY_BYTES, KEY_V2_FLAG, KEY_V2_HEADER_BYTES, KeyRef, Leaf,
+    MAX_BLOCK_BYTES, NODE_RESERVATION_BYTES, Node, PAGE_LIMIT, PAGE_MAGIC_V2, PAGE_PROBE_LIMIT,
+    Result, Root, decode_page, invariant_violation, key_contents, key_object_bytes, key_raw_bytes,
+    page_probe_bytes, validate_key_shape, validate_node,
 };
 
 pub(in super::super) struct Position {
@@ -159,7 +159,7 @@ impl NativePathCopy {
             io,
             route,
             Some(DIRECTORY_FIXED_ALLOCATION_BYTES + FANOUT * size_of::<Node>()),
-            || decode_children(&self.directory, self.cursor, bytes.as_slice()),
+            || decode_children(&self.directory, &self.cursor, bytes.as_slice()),
         )?;
         drop(bytes);
         check_order_native(&self.directory, io, route, children.value()).await?;
@@ -283,21 +283,17 @@ impl NativePathCopy {
                 .scratch
                 .get(index)
                 .ok_or_else(|| invariant_violation("notice path child is absent"))?;
-            let added = page_probe_bytes(std::slice::from_ref(&node))? - HEADER_BYTES - 1;
-            if !self.page.is_empty()
-                && (self.page.len() == FANOUT
-                    || page_probe_bytes(&self.page)? + added > PAGE_PROBE_LIMIT)
-            {
+            if self.directory.page_needs_split(&self.page, &node)? {
                 let parent =
                     write_page_native(&self.directory, io, route, depth, &self.page).await?;
-                self.push_pending(parent)?;
+                self.push_pending(&parent)?;
                 self.page.clear();
             }
             self.page.push(node);
         }
         if !self.page.is_empty() {
             let parent = write_page_native(&self.directory, io, route, depth, &self.page).await?;
-            self.push_pending(parent)?;
+            self.push_pending(&parent)?;
         }
         self.write_index = level;
         if level != 0 {
@@ -319,11 +315,11 @@ impl NativePathCopy {
         }
     }
 
-    fn push_pending(&mut self, node: Node) -> Result<()> {
+    fn push_pending(&mut self, node: &Node) -> Result<()> {
         if self.pending.len() == 2 {
             return Err(super::capacity("notice path page split exceeds two pages"));
         }
-        self.pending.push(node);
+        self.pending.push(*node);
         Ok(())
     }
 }
@@ -485,12 +481,12 @@ async fn first_after_inner(
         let bytes = io
             .directory_object(route, false, &node.digest, node.bytes as usize)
             .await?;
-        if size_of::<Node>() > 256 {
+        if size_of::<Node>() > NODE_RESERVATION_BYTES {
             return Err(super::capacity("unqualified directory node layout"));
         }
         let reservation = DIRECTORY_FIXED_ALLOCATION_BYTES + FANOUT * size_of::<Node>();
         let children = decode_with_reservation(io, route, Some(reservation), || {
-            decode_children(directory, node, bytes.as_slice())
+            decode_children(directory, &node, bytes.as_slice())
         })?;
         drop(bytes);
         let mut previous: Option<Fence<'_>> = None;
@@ -567,21 +563,14 @@ async fn first_after_inner(
     })
 }
 
-fn decode_children(directory: &Directory, node: Node, bytes: &[u8]) -> Result<Vec<Node>> {
+fn decode_children(directory: &Directory, node: &Node, bytes: &[u8]) -> Result<Vec<Node>> {
     if bytes.len() != node.bytes as usize || directory.digest(b"pages", bytes) != node.digest {
         return Err(invariant_violation(
             "restore directory page digest or length mismatch",
         ));
     }
     let children = decode_page(bytes, &directory.scope, node.depth)?;
-    if page_probe_bytes(&children)?
-        + if bytes.starts_with(PAGE_MAGIC_V2) {
-            PUBLICATION_SALT_BYTES
-        } else {
-            0
-        }
-        > PAGE_PROBE_LIMIT
-    {
+    if page_probe_bytes(&children, bytes.starts_with(PAGE_MAGIC_V2))? > PAGE_PROBE_LIMIT {
         return Err(invariant_violation(
             "directory page fence-probe budget exceeded",
         ));
@@ -691,11 +680,17 @@ pub(in super::super) async fn overlapping_root(directory: &Directory) -> Root {
     }
 }
 
+/// Fence length that makes every [`dense_eight_level_path`] page the densest
+/// admissible page: all fences external and the probe just under `PAGE_PROBE_LIMIT`.
+#[cfg(test)]
+pub(in super::super) const DENSE_PATH_KEY_BYTES: usize =
+    (PAGE_PROBE_LIMIT - super::HEADER_BYTES - 1 - FANOUT * super::NODE_BYTES) / (2 * FANOUT) - 1;
+
 #[cfg(test)]
 pub(in super::super) async fn dense_eight_level_path(directory: &Directory) -> Root {
     // A path fixture only: unselected subtrees are represented by summaries,
     // as in the existing directory depth test, not 128^8 executed writes.
-    const KEY_BYTES: usize = 16_260;
+    const KEY_BYTES: usize = DENSE_PATH_KEY_BYTES;
     let mut selected: Option<Node> = None;
     for depth in 1_u8..=8 {
         let span = 2 * 128_u64.pow(u32::from(depth - 1));
@@ -725,7 +720,7 @@ pub(in super::super) async fn dense_eight_level_path(directory: &Directory) -> R
             children.push(child);
         }
         assert_eq!(
-            page_probe_bytes(&children).expect("bounded page probes"),
+            page_probe_bytes(&children, false).expect("bounded page probes"),
             4_194_220
         );
         selected = Some(
@@ -752,7 +747,7 @@ pub(in super::super) struct NativeBuilder {
 
 impl NativeBuilder {
     pub(in super::super) fn reservation() -> Result<usize> {
-        if size_of::<Node>() > 256 {
+        if size_of::<Node>() > NODE_RESERVATION_BYTES {
             return Err(super::capacity("unqualified directory builder node layout"));
         }
         Ok(DEPTH * FANOUT * size_of::<Node>() + MAX_BLOCK_BYTES)
@@ -847,7 +842,7 @@ impl NativeBuilder {
         self.push_node(
             io,
             route,
-            Node {
+            &Node {
                 depth: 0,
                 first,
                 last,
@@ -882,21 +877,18 @@ impl NativeBuilder {
         &mut self,
         io: &mut RestorePhysicalIo<'_>,
         route: &mut RestorePhysicalRoute<'_, '_>,
-        mut node: Node,
+        node: &Node,
     ) -> Result<()> {
+        let mut node = *node;
         loop {
             let level = usize::from(node.depth);
             let flush =
                 decode_with_reservation(io, route, Some(DIRECTORY_FIXED_ALLOCATION_BYTES), || {
-                    let added = page_probe_bytes(std::slice::from_ref(&node))? - HEADER_BYTES - 1;
                     let page = self
                         .levels
                         .get_mut(level)
                         .ok_or_else(|| super::capacity("directory depth exceeded"))?;
-                    if !page.is_empty()
-                        && (page.len() == FANOUT
-                            || page_probe_bytes(page)? + added > PAGE_PROBE_LIMIT)
-                    {
+                    if self.directory.page_needs_split(page, &node)? {
                         Ok(true)
                     } else {
                         page.push(node);
@@ -972,7 +964,7 @@ impl NativeBuilder {
             if usize::from(parent.depth) == DEPTH {
                 break parent;
             }
-            self.push_node(io, route, parent).await?;
+            self.push_node(io, route, &parent).await?;
         };
         decode_with_reservation(io, route, Some(DIRECTORY_FIXED_ALLOCATION_BYTES), || {
             Ok(Root {

@@ -10767,11 +10767,20 @@ mod native_directory_tests {
             for (count, key_length) in [
                 (1, 0),
                 (127, 8),
-                (128, 64),
-                (129, 65),
+                (
+                    128,
+                    crate::state_store::control_mvp::directory::INLINE_KEY_BYTES,
+                ),
+                (
+                    129,
+                    crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1,
+                ),
                 (513, 8),
                 (16_385, 8),
-                (1_025, 65),
+                (
+                    1_025,
+                    crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1,
+                ),
                 (33, 131_072),
                 (2, 262_144),
             ] {
@@ -11017,8 +11026,11 @@ mod native_directory_tests {
                 let directory =
                     Directory::new(store.retention.clone(), &store.scope).expect("directory");
                 let fixture = Leaf {
-                    first: vec![1; 65],
-                    last: vec![2; 65],
+                    first: vec![
+                        1;
+                        crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1
+                    ],
+                    last: vec![2; crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1],
                     rows: 1,
                     bytes: 100,
                     digest: [7; 32],
@@ -11233,8 +11245,11 @@ mod native_directory_tests {
                 let directory =
                     Directory::new(store.retention.clone(), &store.scope).expect("directory");
                 let fixture = Leaf {
-                    first: vec![1; 65],
-                    last: vec![2; 65],
+                    first: vec![
+                        1;
+                        crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1
+                    ],
+                    last: vec![2; crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 1],
                     rows: 1,
                     bytes: 100,
                     digest: [7; 32],
@@ -11671,10 +11686,10 @@ mod native_directory_tests {
         right.first = (127_u64 * 4 + 1).to_be_bytes().to_vec();
         right.rows = 1;
         right.digest = [43; 32];
-        let mut dense_last = vec![0; 16_260];
+        let mut dense_last = vec![0; restore::DENSE_PATH_KEY_BYTES];
         dense_last[..8].copy_from_slice(&1_u64.to_be_bytes());
         let dense_leaf = Leaf {
-            first: vec![0; 16_260],
+            first: vec![0; restore::DENSE_PATH_KEY_BYTES],
             last: dense_last,
             ..leaf(0)
         };
@@ -11775,7 +11790,7 @@ mod native_directory_tests {
             .expect("directory")
             .for_publication("restore-candidate")
             .expect("destination identity");
-        let key = vec![b'k'; 100];
+        let key = vec![b'k'; crate::state_store::control_mvp::directory::INLINE_KEY_BYTES + 72];
         let old_leaf = Leaf {
             first: key.clone(),
             last: key.clone(),
@@ -12230,7 +12245,7 @@ mod native_directory_tests {
                 assert!(selected.path.iter().all(|(_, index)| *index == 0));
                 assert_eq!(io.work.range_reads, 2058);
                 assert_eq!(chunk.totals.total_operations, 2058);
-                assert_eq!(chunk.totals.total_io_reservation_bytes, 33_586_282);
+                assert_eq!(chunk.totals.total_io_reservation_bytes, 33_586_154);
                 drop(result);
                 assert!(io.ledger.lock().expect("ledger").report().passing());
             } else {

@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
-use arco_catalog::metastore::publish::ObservedStorageGovernance;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, DeltaPaths, ScopedStorage};
 use arco_delta::{DeltaCommitCoordinator, DeltaError};
@@ -32,7 +31,7 @@ use crate::error::{UnityCatalogError as Error, UnityCatalogResult as Result};
 use crate::event_streams::LOGFOOD_STREAM;
 use crate::routes::common::{reject_table_commit_for_control_v1, scoped_storage};
 use crate::routes::credentials::{
-    authorize_path_access, authorize_table_access, revalidate_observed_watermark,
+    AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
 };
 use crate::routes::event_streams::{load_pin, load_stream_root};
 use crate::routes::table_reads::{
@@ -275,7 +274,7 @@ async fn authorize<'a>(
     ctx: &Context,
     privilege: Privilege,
     operation: CredentialOperation,
-) -> Result<(&'a Binding, DeltaRoot, ObservedStorageGovernance)> {
+) -> Result<(&'a Binding, DeltaRoot, AuthorizedCredentialPath)> {
     let binding = state
         .config
         .usage_bindings
@@ -297,7 +296,7 @@ async fn authorize<'a>(
         DEFAULT_CREDENTIAL_TTL,
     )
     .await?;
-    Ok((binding, root, path.observed))
+    Ok((binding, root, path))
 }
 
 async fn usage_root(
@@ -347,7 +346,7 @@ async fn publish(
     if !valid_id(&request.run_id) || !valid_id(&request.attempt_id) {
         return Err(bad_request("usage_publish_invalid"));
     }
-    let (binding, root, observed) =
+    let (binding, root, authorization) =
         authorize(&state, &ctx, Privilege::Modify, CredentialOperation::Write).await?;
     let storage = scoped_storage(&state, &ctx)?;
     let (pin, publication) = verified_run(&storage, &request).await?;
@@ -362,7 +361,7 @@ async fn publish(
     );
     let effect_key = effect.to_string();
     let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), root.paths.clone());
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     ensure_destination(
         &storage,
         &root.paths,
@@ -382,7 +381,7 @@ async fn publish(
         {
             return Err(conflict("usage_effect_conflict"));
         }
-        revalidate_observed_watermark(&state, &ctx, &observed).await?;
+        authorization.revalidate(&state, &ctx).await?;
         return json_response(&selected.entry.receipt);
     }
     let head = coordinator
@@ -395,7 +394,7 @@ async fn publish(
         if entry.artifact_sha256 != *checksum {
             return Err(conflict("usage_effect_conflict"));
         }
-        revalidate_observed_watermark(&state, &ctx, &observed).await?;
+        authorization.revalidate(&state, &ctx).await?;
         return json_response(&entry.receipt);
     }
     if previous.is_some_and(|entry| entry.receipt.source_delta_version >= source_delta_version) {
@@ -428,7 +427,7 @@ async fn publish(
         row_count: rows.len(),
     };
     let log = stage_replacement(&storage, &root.paths, index, entry, artifact).await?;
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     let committed = coordinator
         .commit_owner_replacement(&effect_key, head, log, Utc::now())
         .await
@@ -677,7 +676,7 @@ async fn read(
     {
         return Err(bad_request("usage_page_invalid"));
     }
-    let (binding, root, observed) =
+    let (binding, root, authorization) =
         authorize(&state, &ctx, Privilege::Select, CredentialOperation::Read).await?;
     let storage = scoped_storage(&state, &ctx)?;
     let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), root.paths.clone());
@@ -738,7 +737,7 @@ async fn read(
         page.receipt = Some(entry.receipt.clone());
     }
     usage_root(&state, &ctx, binding).await?;
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     json_response(&page)
 }
 
@@ -766,7 +765,7 @@ async fn read_receipt(
     if !valid_hour(query.hour_start_ms) || !valid_version(query.source_delta_version) {
         return Err(bad_request("usage_receipt_invalid"));
     }
-    let (binding, root, observed) =
+    let (binding, root, authorization) =
         authorize(&state, &ctx, Privilege::Select, CredentialOperation::Read).await?;
     let storage = scoped_storage(&state, &ctx)?;
     let source = state
@@ -805,7 +804,7 @@ async fn read_receipt(
     if selected.entry.effect != effect || selected.entry.receipt.table_version != version {
         return Err(conflict("usage_receipt_identity_mismatch"));
     }
-    revalidate_observed_watermark(&state, &ctx, &observed).await?;
+    authorization.revalidate(&state, &ctx).await?;
     json_response(&selected.entry.receipt)
 }
 

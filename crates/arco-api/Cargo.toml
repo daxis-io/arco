@@ -17,6 +17,7 @@ workspace = true
 
 [features]
 default = ["jwt-aws-lc"]
+test-utils = ["arco-catalog/test-utils"]
 full = ["gcp", "aws", "azure", "jsonwebtoken/use_pem"]
 gcp = [
     "arco-core/gcp",

@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arco_catalog::storage_governance::managed_roots::ManagedRootRevocationGuard;
+use arco_catalog::{CatalogError, Result as CatalogResult};
 use arco_core::storage::{ObjectMeta, StorageBackend as _};
 use arco_core::{DeltaPaths, ScopedStorage, WritePrecondition, WriteResult};
 use arco_flow::orchestration::accepted_plan::NativeDeltaTarget;
@@ -10,8 +12,6 @@ use arco_flow::orchestration::worker_pull::{
     AdvanceReply, DeltaLogIdentity, NativeDeltaIntent, NativeDeltaReceipt, NativeDeltaStage,
     PullError,
 };
-use arco_uc::error::{UnityCatalogError, UnityCatalogResult};
-use arco_uc::state::ManagedRootRevocationGuard;
 use arco_worker_contract::TaskStartedRequest;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -43,7 +43,7 @@ impl ManagedRootRevocationGuard for WorkerPullPilot {
         &self,
         storage: &ScopedStorage,
         root_id: &str,
-    ) -> UnityCatalogResult<()> {
+    ) -> CatalogResult<()> {
         let Some(table_id) = self
             .native_delta_table_id
             .filter(|_| self.matches(storage.tenant_id(), storage.workspace_id()))
@@ -59,7 +59,8 @@ impl ManagedRootRevocationGuard for WorkerPullPilot {
                 .await
                 .map_err(retry_revocation)?
         {
-            return Err(UnityCatalogError::Conflict {
+            return Err(CatalogError::RequestFailed {
+                http_status: 409,
                 message: "managed_root_native_delta_draining".into(),
             });
         }
@@ -67,9 +68,10 @@ impl ManagedRootRevocationGuard for WorkerPullPilot {
     }
 }
 
-fn retry_revocation(error: impl std::fmt::Display) -> UnityCatalogError {
+fn retry_revocation(error: impl std::fmt::Display) -> CatalogError {
     tracing::warn!(%error, "managed root native Delta drain needs recovery");
-    UnityCatalogError::ServiceUnavailable {
+    CatalogError::RequestFailed {
+        http_status: 503,
         message: "managed_root_native_delta_drain_unavailable".into(),
     }
 }

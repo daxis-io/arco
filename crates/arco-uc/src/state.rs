@@ -8,6 +8,7 @@ use std::time::Duration;
 use arco_catalog::CatalogAuthorityBindings;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::metastore::publish::PublishedStorageGovernanceCache;
+pub use arco_catalog::storage_governance::managed_roots::ManagedRootRevocationGuard;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,7 +18,7 @@ use crate::event_streams::EventStreamBindings;
 use crate::permissions::CompiledPermissionSource;
 use arco_core::audit::AuditEmitter;
 use arco_core::storage::StorageBackend;
-use arco_core::{ControlPlaneScope, Error, Result, ScopedStorage};
+use arco_core::{ControlPlaneScope, Error, Result};
 
 /// An operator-approved bounded inventory of whole-table reads in one workspace.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,20 +117,6 @@ pub struct UnityCatalogConfig {
     pub usage_bindings: Arc<crate::UsageBindings>,
     /// Whether the verified JWT ingress serves the native activity extension.
     pub activity_events_enabled: bool,
-}
-
-/// Coordinates managed-root revocation with a deployment's active publication authority.
-#[async_trait::async_trait]
-pub trait ManagedRootRevocationGuard: Send + Sync + 'static {
-    /// Prepares an authorized root for revocation before the governance mutation is committed.
-    ///
-    /// # Errors
-    /// Returns an error while publication is draining or the decision cannot be confirmed.
-    async fn prepare_revocation(
-        &self,
-        storage: &ScopedStorage,
-        root_id: &str,
-    ) -> UnityCatalogResult<()>;
 }
 
 /// Shared state for Unity Catalog facade handlers.

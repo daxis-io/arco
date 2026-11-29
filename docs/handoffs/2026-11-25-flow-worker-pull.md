@@ -20,7 +20,9 @@ The proof admits up to 128 tasks over the workspace lifetime and retains up to 1
 
 ## Managed Delta root revocation
 
-For an allocated pilot table, an authorized `DELETE /api/2.1/unity-catalog/storage-governance/managed-roots/{root_id}` closes native publication admission in the selected Flow manifest. If an intent is already selected, DELETE returns `409 managed_root_native_delta_draining` and leaves the root active. The recurring `/worker-pull/run` wake can complete the selected append and release its permit. Retry DELETE after the drain. A `200` response means the root is revoked, and a repeated DELETE returns the same tombstone.
+Use `DELETE /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to revoke a managed root, including when the UC API is disabled. The UC-compatible DELETE invokes the same Arco Catalog operation.
+
+For an allocated pilot table, revocation closes native publication admission in the selected Flow manifest. If an intent is already selected, DELETE returns `409` with `managed_root_native_delta_draining` and leaves the root active. The recurring `/worker-pull/run` wake can complete the selected append and release its permit. Retry DELETE after the drain. A `200` response means the root is revoked, and a repeated DELETE returns the same tombstone.
 
 Use this contract for the configured pilot table and route its managed-root revocation through replicas running the same pilot configuration. The gate orders Delta log publication and root revocation. It does not cover direct writers, other catalog mutations, or intents already stranded by a root revoked before this protocol.
 

@@ -148,6 +148,7 @@ pub use logical_v2::ProjectionIntentV2;
 #[allow(dead_code, reason = "authority-8 integration in progress")]
 mod bounded;
 mod lazy;
+mod object_memo;
 #[allow(
     dead_code,
     reason = "physical descriptors await authority-8 integration"

@@ -3222,9 +3222,11 @@ impl ControlMvpStateStore {
         )
         .await
         .map_err(CatalogError::from)?;
-        let result =
-            physical::defer_version_checks(Box::pin(self.commit_bounded_locked(txn, &mut guard)))
-                .await;
+        let result = physical::defer_version_checks(super::object_memo::scope(
+            &std::sync::Arc::default(),
+            self.commit_bounded_locked(txn, &mut guard),
+        ))
+        .await;
         let release = guard.release().await.map_err(CatalogError::from);
         match (result, release) {
             (Ok(outcome), Ok(())) => Ok(outcome),
@@ -3442,6 +3444,8 @@ impl ControlMvpStateStore {
         // Every physical object this commit read is HEAD-checked once, after all of
         // its reads and before any candidate artifact exists.
         self.check_deferred_versions().await?;
+        // Publication and any recovery read storage again.
+        super::object_memo::close();
         let transition_path = format!(
             "{}/transitions/{}.json",
             self.paths.base_prefix(),

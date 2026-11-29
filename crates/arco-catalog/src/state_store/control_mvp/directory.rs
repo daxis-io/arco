@@ -752,15 +752,16 @@ impl Directory {
                 .cloned()
                 .ok_or_else(|| invariant_violation("captured directory proof is incomplete"))?
         } else {
-            self.storage.get_range(&path, 0..probe as u64).await?
+            self.read_memoized(&path, probe).await?
         };
         #[cfg(not(any(test, feature = "test-utils")))]
-        let bytes = self.storage.get_range(&path, 0..probe as u64).await?;
+        let bytes = self.read_memoized(&path, probe).await?;
         if bytes.len() != length || self.digest(kind.as_bytes(), &bytes) != *digest {
             return Err(invariant_violation(
                 "directory object length or digest mismatch",
             ));
         }
+        super::object_memo::retain(&path, &bytes);
         if let Some(paths) = &mut budget.authenticated_paths {
             paths.push(path.clone());
         }
@@ -771,6 +772,14 @@ impl Directory {
                 .or_insert_with(|| Bytes::copy_from_slice(&bytes));
         }
         Ok(bytes)
+    }
+    /// Reads a content-addressed object, or takes the bytes an earlier read in this
+    /// request authenticated; the caller checks length and digest either way.
+    async fn read_memoized(&self, path: &str, probe: usize) -> Result<Bytes> {
+        if let Some(bytes) = super::object_memo::get(path) {
+            return Ok(bytes);
+        }
+        Ok(self.storage.get_range(path, 0..probe as u64).await?)
     }
     async fn read_key(&self, key: KeyRef, budget: &mut ReadBudget<'_>) -> Result<Bytes> {
         validate_key_shape(key)?;

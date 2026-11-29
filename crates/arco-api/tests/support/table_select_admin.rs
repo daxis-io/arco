@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{
-    READER, STORAGE_ROOT, TENANT, WORKSPACE, append_unrelated_principal_with_publication,
-    assert_delta_snapshot, commit_delta, delta_orders_commit, extension_path,
-    managed_delta_fixture, next_fixture_sequence, post_json, table_read_rs256_jwt,
+    READER, STORAGE_ROOT, TENANT, TableReadFixture, WORKSPACE,
+    append_unrelated_principal_with_publication, assert_delta_snapshot, commit_delta,
+    delta_orders_commit, extension_path, managed_delta_fixture, next_fixture_sequence, post_json,
+    table_read_rs256_jwt,
 };
 
 const OWNER: &str = "owner";
@@ -76,50 +77,12 @@ async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Opti
 
     let response = request(&router, Method::DELETE, &grant_path, Some(&owner)).await;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let (status, denied) = post_json(&router, &read_path, &reader, read.clone()).await;
+    let (status, denied) = post_json(&router, &read_path, &reader, read).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     let revoked_at = ledger.latest_watermark().await.unwrap();
-    let foreign_owner = table_read_rs256_jwt(TENANT, "other_workspace", OWNER);
-    for (token, expected) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (Some(reader.as_str()), StatusCode::FORBIDDEN),
-        (Some(foreign_owner.as_str()), StatusCode::FORBIDDEN),
-    ] {
-        let response = request(&router, Method::PUT, &grant_path, token).await;
-        assert_eq!(response.status(), expected);
-    }
-    let unknown = format!(
-        "{}/unknown_principal",
-        extension_path("table-select-grants", table)
-    );
-    let response = request(&router, Method::PUT, &unknown, Some(&owner)).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_rejected_grant_writes(&router, table, &grant_path, &owner, &reader).await;
     assert_eq!(ledger.latest_watermark().await.unwrap(), revoked_at);
-
-    // Model a durable event whose projection publication did not finish.
-    append_unrelated_principal_with_publication(&fixture, false).await;
-    let latest = ledger.latest_watermark().await.unwrap();
-    assert!(
-        load_published_storage_governance(&fixture.storage)
-            .await
-            .is_err()
-    );
-    let response = request(&router, Method::DELETE, &grant_path, Some(&owner)).await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert_eq!(ledger.latest_watermark().await.unwrap(), latest);
-    assert!(
-        load_published_storage_governance(&fixture.storage)
-            .await
-            .is_ok()
-    );
-
-    let response = request(&router, Method::PUT, &grant_path, Some(&owner)).await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let granted_at = ledger.latest_watermark().await.unwrap();
-    assert_ne!(granted_at, latest);
-    let response = request(&router, Method::PUT, &grant_path, Some(&owner)).await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert_eq!(ledger.latest_watermark().await.unwrap(), granted_at);
+    restore_select_after_projection_retry(&router, &fixture, &ledger, &grant_path, &owner).await;
 
     let permissions = assert_reader_select_assignment(&router, &owner).await;
     for result in [(0, 800, 2), (1, 1_100, 3)] {
@@ -141,6 +104,63 @@ async fn exercise(backend: Arc<dyn StorageBackend>, bucket: &str, evidence: Opti
             }),
         );
     }
+}
+
+async fn assert_rejected_grant_writes(
+    router: &Router,
+    table: &str,
+    grant_path: &str,
+    owner: &str,
+    reader: &str,
+) {
+    let foreign_owner = table_read_rs256_jwt(TENANT, "other_workspace", OWNER);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader), StatusCode::FORBIDDEN),
+        (Some(foreign_owner.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let response = request(router, Method::PUT, grant_path, token).await;
+        assert_eq!(response.status(), expected);
+    }
+    let unknown = format!(
+        "{}/unknown_principal",
+        extension_path("table-select-grants", table)
+    );
+    let response = request(router, Method::PUT, &unknown, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+async fn restore_select_after_projection_retry(
+    router: &Router,
+    fixture: &TableReadFixture,
+    ledger: &MetastoreLedger,
+    grant_path: &str,
+    owner: &str,
+) {
+    // Model a durable event whose projection publication did not finish.
+    append_unrelated_principal_with_publication(fixture, false).await;
+    let latest = ledger.latest_watermark().await.unwrap();
+    assert!(
+        load_published_storage_governance(&fixture.storage)
+            .await
+            .is_err()
+    );
+    let response = request(router, Method::DELETE, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ledger.latest_watermark().await.unwrap(), latest);
+    assert!(
+        load_published_storage_governance(&fixture.storage)
+            .await
+            .is_ok()
+    );
+
+    let response = request(router, Method::PUT, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let granted_at = ledger.latest_watermark().await.unwrap();
+    assert_ne!(granted_at, latest);
+    let response = request(router, Method::PUT, grant_path, Some(owner)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ledger.latest_watermark().await.unwrap(), granted_at);
 }
 
 async fn assert_reader_select_assignment(router: &Router, owner: &str) -> Value {

@@ -24,7 +24,7 @@ use support::{
     FailPrefixOnNoneBackend, FailReadsAfterTriggerPutBackend, TENANT, WORKSPACE,
     catalog_create_default_schema_request, load_catalog_tx_record, load_idempotency_record,
     load_orchestration_tx_record, orchestration_request, post_error_json, post_protobuf,
-    test_router_with_backend,
+    test_router_with_backend, test_router_without_grants,
 };
 
 fn scoped_path(path: &str) -> String {
@@ -36,7 +36,7 @@ async fn apply_catalog_ddl_replays_from_cached_visible_record_after_finalize_wri
 -> Result<()> {
     let fail_prefix = format!("tenant={TENANT}/workspace={WORKSPACE}/transactions/catalog/");
     let backend: Arc<dyn StorageBackend> = Arc::new(FailPrefixOnNoneBackend::new(fail_prefix, 1));
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = catalog_create_default_schema_request(
         "idem-cat-finalize-cache-01",
@@ -104,7 +104,7 @@ async fn apply_catalog_ddl_keeps_visible_success_when_pointer_readback_fails() -
         Vec::new(),
         2,
     ));
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = catalog_create_default_schema_request(
         "idem-cat-visible-boundary-01",
@@ -162,7 +162,7 @@ async fn apply_catalog_ddl_repairs_missing_catalog_tx_record_from_visible_idempo
     ));
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = catalog_create_default_schema_request(
         "idem-cat-repair-tx-01",
@@ -228,7 +228,7 @@ async fn apply_catalog_ddl_repairs_missing_visible_idempotency_from_catalog_tx_r
     ));
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = catalog_create_default_schema_request(
         "idem-cat-repair-idem-01",
@@ -307,7 +307,7 @@ async fn commit_orchestration_batch_keeps_visible_success_when_pointer_readback_
         vec![pointer_path],
         2,
     ));
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = orchestration_request(
         "idem-orch-visible-boundary-01",
@@ -366,7 +366,7 @@ async fn commit_orchestration_batch_repairs_missing_visible_idempotency_from_tx_
     let spy = Arc::new(SpyBackend::new(inner));
     spy.set_fail_on_list(true);
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_without_grants(backend.clone());
 
     let first = orchestration_request(
         "idem-orch-repair-idem-01",
@@ -441,7 +441,7 @@ async fn commit_orchestration_batch_repairs_missing_orchestration_tx_record_from
     let spy = Arc::new(SpyBackend::new(inner));
     spy.set_fail_on_list(true);
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_without_grants(backend.clone());
 
     let first = orchestration_request(
         "idem-orch-repair-tx-01",

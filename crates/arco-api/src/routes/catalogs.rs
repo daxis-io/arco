@@ -33,12 +33,13 @@ use arco_catalog::idempotency::{
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
 use arco_core::TableFormat;
+use arco_uc::catalog_access::CatalogAccess;
 
 use super::tables::ColumnDefinition;
 use crate::context::RequestContext;
 use crate::error::{ApiError, ApiErrorBody};
-use crate::routes::catalog_authority;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
+use crate::routes::{catalog_authority, catalog_authz};
 use crate::server::AppState;
 
 fn authority_write_options(ctx: &RequestContext) -> arco_catalog::WriteOptions {
@@ -357,6 +358,16 @@ pub(crate) async fn create_catalog(
         "Creating catalog"
     );
 
+    // CREATE_CATALOG is not modeled: catalog creation is metastore-admin-only.
+    // Authorized before the idempotency marker or any catalog write.
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_catalog(),
+        "create_catalog_denied",
+    )
+    .await?;
+
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
 
@@ -655,6 +666,16 @@ pub(crate) async fn create_schema(
         "Creating schema"
     );
 
+    // CREATE_SCHEMA is not modeled: schema creation requires MANAGE
+    // (ownership) on the parent catalog.
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(&catalog),
+        "create_schema_denied",
+    )
+    .await?;
+
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
 
@@ -927,6 +948,16 @@ pub(crate) async fn register_table_in_schema(
         table = %req.name,
         "Registering table in schema"
     );
+
+    // Authorized before the governed-location check so an unauthorized
+    // principal cannot probe which locations storage governance binds.
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(&catalog, &schema),
+        "create_table_denied",
+    )
+    .await?;
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;

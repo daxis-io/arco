@@ -16,6 +16,11 @@
 //! 6. **TTL bounded**: Maximum 1 hour, default 15 minutes
 //! 7. **No data proxying**: Only URLs returned, never actual data
 //! 8. **Work bounded**: At most 25 submitted paths, deduplicated before signing
+//! 9. **Object grant**: The principal must hold `SELECT` on the scope's
+//!    metastore. Every mintable artifact is a workspace-wide domain snapshot
+//!    (all catalogs/schemas/tables/columns, lineage edges, executions, or
+//!    search postings), so no per-table grant can authorize it. The check runs
+//!    before quota reservation, manifest reads, and signing.
 //!
 //! ## Log Redaction Policy
 //!
@@ -47,11 +52,13 @@ use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
 use arco_core::CatalogDomain;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
 use crate::rate_limit::RateLimitResult;
+use crate::routes::catalog_authz;
 use crate::server::AppState;
 
 /// Maximum TTL for signed URLs (1 hour).
@@ -156,6 +163,8 @@ pub(crate) async fn mint_urls(
         return Err(ApiError::catalog_projection_unavailable());
     }
 
+    authorize_minting(state.as_ref(), &ctx, &req.domain).await?;
+
     // Bound TTL
     let ttl_seconds = req
         .ttl_seconds
@@ -236,6 +245,33 @@ pub(crate) async fn mint_urls(
         .collect();
 
     Ok((StatusCode::OK, Json(MintUrlsResponse { urls, ttl_seconds })))
+}
+
+/// Requires `SELECT` on the scope's metastore, auditing a denial.
+///
+/// Every mintable artifact is a workspace-wide domain snapshot, so the owning
+/// securable is the metastore rather than any single table.
+async fn authorize_minting(
+    state: &AppState,
+    ctx: &RequestContext,
+    domain: &str,
+) -> Result<(), ApiError> {
+    catalog_authz::require(
+        state,
+        ctx,
+        &CatalogAccess::read_catalog_snapshots(),
+        "browser_url_mint_denied",
+    )
+    .await
+    .inspect_err(|_| {
+        crate::audit::emit_url_mint_deny(
+            state.audit(),
+            ctx,
+            domain,
+            crate::audit::REASON_PERMISSION_DENIED,
+            &state.config.audit,
+        );
+    })
 }
 
 fn prepare_mint_paths(

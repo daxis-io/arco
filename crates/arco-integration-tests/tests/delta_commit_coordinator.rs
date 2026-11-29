@@ -51,13 +51,23 @@ struct CreatedTableResponse {
     format: String,
 }
 
-fn make_test_state() -> Arc<AppState> {
+/// Catalog DDL authorizes against compiled grants, so the fixture registers
+/// its principal as a metastore administrator of the test scope.
+async fn make_test_state() -> Arc<AppState> {
     let config = Config {
         debug: true,
         posture: Posture::Dev,
         ..Config::default()
     };
-    Arc::new(AppState::with_memory_storage(config))
+    let state = Arc::new(AppState::with_memory_storage(config));
+    let storage = ScopedStorage::new(
+        state.storage_backend().expect("storage backend"),
+        "acme",
+        "analytics",
+    )
+    .expect("scoped storage");
+    arco_test_utils::seed_metastore_admin(&storage, DELTA_WRITER).await;
+    state
 }
 
 async fn create_catalog_and_schema(
@@ -73,6 +83,7 @@ async fn create_catalog_and_schema(
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", DELTA_WRITER)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({ "name": catalog })).unwrap(),
         ))
@@ -86,6 +97,7 @@ async fn create_catalog_and_schema(
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", DELTA_WRITER)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({ "name": schema })).unwrap(),
         ))
@@ -113,6 +125,7 @@ async fn create_table_in_schema(
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", DELTA_WRITER)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({
                 "name": table_name,
@@ -135,7 +148,7 @@ async fn create_table_in_schema(
 
 #[tokio::test]
 async fn delta_commit_writes_delta_log_enforces_occ_and_replays_idempotency() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -282,7 +295,7 @@ async fn delta_commit_writes_delta_log_enforces_occ_and_replays_idempotency() {
 
 #[tokio::test]
 async fn expired_inflight_commit_is_recovered_but_not_acked_for_unrelated_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -408,7 +421,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 #[tokio::test]
 async fn delta_commit_stage_rejects_missing_table() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let stage_req = Request::builder()
@@ -431,7 +444,7 @@ async fn delta_commit_stage_rejects_missing_table() {
 
 #[tokio::test]
 async fn delta_commit_stage_rejects_non_delta_table() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";

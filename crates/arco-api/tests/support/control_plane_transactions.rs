@@ -19,7 +19,7 @@ use bytes::Bytes;
 use prost::Message;
 use tower::ServiceExt;
 
-use arco_api::server::{Server, ServerBuilder};
+use arco_api::server::Server;
 use arco_core::ScopedStorage;
 use arco_core::control_plane_transactions::{
     CatalogTxRecord, ControlPlaneIdempotencyRecord, ControlPlaneTxDomain, ControlPlaneTxPaths,
@@ -55,19 +55,36 @@ const GET_ROOT_TRANSACTION_REQUEST_PROTO: &str = "arco.controlplane.v1.GetRootTr
 pub const TENANT: &str = "test-tenant";
 pub const WORKSPACE: &str = "test-workspace";
 
-pub fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+/// Principal every fixture request carries.
+///
+/// Catalog DDL participants authorize against the scope's compiled grants, so
+/// each fixture router registers this principal as a metastore administrator.
+pub const TEST_ADMIN: &str = "test-admin";
+
+pub async fn test_router() -> axum::Router {
+    test_router_with_backend(Arc::new(MemoryBackend::new())).await
 }
 
-pub fn test_router_with_backend(backend: Arc<dyn StorageBackend>) -> axum::Router {
-    test_router_with_config_backend(arco_api::config::Config::default(), backend)
+pub async fn test_router_with_backend(backend: Arc<dyn StorageBackend>) -> axum::Router {
+    test_router_with_config_backend(arco_api::config::Config::default(), backend).await
 }
 
-pub fn test_router_with_config_backend(
+/// Router without seeded grants, for orchestration-only tests whose backend
+/// must observe no catalog or metastore traffic (for example, no listing).
+pub fn test_router_without_grants(backend: Arc<dyn StorageBackend>) -> axum::Router {
+    let config = arco_api::config::Config {
+        debug: true,
+        ..arco_api::config::Config::default()
+    };
+    Server::with_storage_backend(config, backend).test_router()
+}
+
+pub async fn test_router_with_config_backend(
     mut config: arco_api::config::Config,
     backend: Arc<dyn StorageBackend>,
 ) -> axum::Router {
     config.debug = true;
+    arco_test_utils::seed_metastore_admin(&scoped_storage(Arc::clone(&backend)), TEST_ADMIN).await;
     Server::with_storage_backend(config, backend).test_router()
 }
 
@@ -118,6 +135,7 @@ fn protobuf_request_with_transport_idempotency<T: Message>(
         .uri(path)
         .header("X-Tenant-Id", TENANT)
         .header("X-Workspace-Id", WORKSPACE)
+        .header("X-User-Id", TEST_ADMIN)
         .header("X-Request-Id", request_id)
         .header(header::CONTENT_TYPE, protobuf_content_type_for_path(path));
     if let Some(idempotency_key) = idempotency_key {

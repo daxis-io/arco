@@ -7,8 +7,18 @@ use axum::http::{Method, Request, header};
 use arco_api::server::ServerBuilder;
 use arco_core::storage::MemoryBackend;
 
-pub fn test_router_with_backend() -> (axum::Router, Arc<MemoryBackend>) {
+/// Principal every fixture request carries; a metastore administrator of the
+/// default test scope.
+pub const TEST_ADMIN: &str = "test-admin";
+
+#[allow(clippy::expect_used, reason = "the fixture scope is a valid constant")]
+pub async fn test_router_with_backend() -> (axum::Router, Arc<MemoryBackend>) {
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in ["test-workspace", "other-workspace"] {
+        let storage = arco_core::ScopedStorage::new(backend.clone(), "test-tenant", workspace)
+            .expect("scope");
+        arco_test_utils::seed_metastore_admin(&storage, TEST_ADMIN).await;
+    }
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -46,6 +56,7 @@ pub mod helpers {
             .uri(uri)
             .header("X-Tenant-Id", tenant)
             .header("X-Workspace-Id", workspace)
+            .header("X-User-Id", TEST_ADMIN)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .context("build request")

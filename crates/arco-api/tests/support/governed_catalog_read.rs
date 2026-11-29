@@ -7,6 +7,7 @@ use super::*;
 
 use arco_api::server::Server;
 use arco_core::audit::{AuditEmitter, TestAuditSink};
+use axum::http::Method;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 const DISCOVERY: &str =
@@ -158,6 +159,84 @@ async fn governed_catalog_exposes_only_the_read_profile_and_requires_a_pin() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// The governed-read profile mounts only the bounded table-read and discovery
+/// surface. Object-level authorization of the full router's catalog DDL and
+/// snapshot minting must not add any of those routes to it: each stays
+/// unmounted (404) for a verified reader, while the read route still answers.
+#[tokio::test]
+async fn governed_catalog_read_surface_excludes_full_router_catalog_mutations() {
+    let backend = Arc::new(MemoryBackend::new());
+    let fixture = seed_table_read_fixture(Arc::clone(&backend)).await;
+    let router = governed_router(backend, &[&fixture.table_id]);
+    let jwt = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+
+    for (method, path) in [
+        (Method::POST, "/api/v1/catalogs"),
+        (Method::POST, "/api/v1/catalogs/default/schemas"),
+        (
+            Method::POST,
+            "/api/v1/catalogs/default/schemas/analytics/tables",
+        ),
+        (Method::POST, "/api/v1/namespaces"),
+        (Method::DELETE, "/api/v1/namespaces/analytics"),
+        (Method::POST, "/api/v1/namespaces/analytics/tables"),
+        (Method::PUT, "/api/v1/namespaces/analytics/tables/orders"),
+        (Method::DELETE, "/api/v1/namespaces/analytics/tables/orders"),
+        (Method::POST, "/api/v1/lineage/edges"),
+        (Method::POST, "/api/v1/browser/urls"),
+        (Method::POST, "/api/v1/transactions/applyCatalogDdl"),
+        (Method::POST, "/api/v1/transactions/commitRootTransaction"),
+        (Method::POST, "/api/2.1/unity-catalog/catalogs"),
+        (Method::PATCH, "/api/2.1/unity-catalog/catalogs/default"),
+        (Method::DELETE, "/api/2.1/unity-catalog/catalogs/default"),
+        (Method::POST, "/api/2.1/unity-catalog/schemas"),
+        (
+            Method::PATCH,
+            "/api/2.1/unity-catalog/schemas/default.analytics",
+        ),
+        (
+            Method::DELETE,
+            "/api/2.1/unity-catalog/schemas/default.analytics",
+        ),
+        (Method::POST, "/api/2.1/unity-catalog/tables"),
+        (
+            Method::DELETE,
+            "/api/2.1/unity-catalog/tables/default.analytics.orders",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    let discovery = get(&router, DISCOVERY, Some(&jwt)).await;
+    assert_eq!(discovery.status(), StatusCode::OK);
+    let read = router
+        .oneshot(table_read_bearer_request(
+            &fixture.table_id,
+            &jwt,
+            &json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read.status(),
+        StatusCode::BAD_REQUEST,
+        "read route still mounted"
+    );
 }
 
 #[tokio::test]

@@ -847,6 +847,7 @@ async fn bounded_commit_reads_each_page_and_descriptor_once() {
         assert!(txn.get(b"a").await.unwrap().is_some());
         let read = backend.take_object_reads();
         assert!(!read.is_empty());
+        assert!(repeated(&read).is_empty(), "{read:?}");
         txn.put(b"a", Bytes::from_static(b"new")).await.unwrap();
         txn.commit_v2().await.unwrap();
         let committed = backend.take_object_reads();
@@ -858,6 +859,37 @@ async fn bounded_commit_reads_each_page_and_descriptor_once() {
             assert!(committed.contains(path), "{path}");
         }
     }
+}
+
+#[tokio::test]
+async fn bounded_transaction_reads_fetch_each_page_and_descriptor_once() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap()
+    .without_read_cache();
+    seed_memo(&backend, &store).await;
+    backend.take_object_reads();
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(txn.get(b"a").await.unwrap().is_some());
+    let first = backend.take_object_reads();
+    assert!(!first.is_empty());
+    assert!(repeated(&first).is_empty(), "{first:?}");
+    // `b` lives in the same leaf: its walk and descriptor come from the memo.
+    assert!(txn.get(b"b").await.unwrap().is_some());
+    assert!(backend.take_object_reads().is_empty());
+    // Another transaction reads storage again.
+    let mut other = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(other.get(b"b").await.unwrap().is_some());
+    assert_eq!(backend.take_object_reads(), first);
 }
 
 #[tokio::test]

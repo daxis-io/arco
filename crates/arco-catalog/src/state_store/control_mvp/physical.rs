@@ -142,7 +142,7 @@ impl CheckedVersions {
 pub(super) fn memoize_version_checks<F: Future>(
     checked: &Arc<CheckedVersions>,
     read: F,
-) -> impl Future<Output = F::Output> {
+) -> impl Future<Output = F::Output> + use<F> {
     CHECKED_VERSIONS.scope(Arc::clone(checked), Box::pin(read))
 }
 

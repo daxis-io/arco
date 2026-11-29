@@ -666,7 +666,7 @@ async fn authority8_post_fence_successor_survives_delayed_long_key_delete() {
         .install_synthetic_genesis("gc-delayed-long-key", 1, 0, [], 0, [])
         .await
         .expect("synthetic authority");
-    let key = vec![b'k'; 100];
+    let key = vec![b'k'; directory::INLINE_KEY_BYTES + 72];
     let directory =
         directory::Directory::new(store.retention.clone(), &store.scope).expect("directory");
     let mut orphan_builder = directory.builder();

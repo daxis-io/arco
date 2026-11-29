@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(any(test, feature = "test-utils"))]
 use bytes::Bytes;
 
 /// Concurrent HEADs in one deferred version check.
@@ -143,7 +142,7 @@ impl CheckedVersions {
 pub(super) fn memoize_version_checks<F: Future>(
     checked: &Arc<CheckedVersions>,
     read: F,
-) -> impl Future<Output = F::Output> {
+) -> impl Future<Output = F::Output> + use<F> {
     CHECKED_VERSIONS.scope(Arc::clone(checked), Box::pin(read))
 }
 
@@ -202,17 +201,7 @@ impl ControlMvpStateStore {
         role: Role,
         leaf: &directory::Leaf,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
-        let path = format!(
-            "{}/physical/descriptors/{}.json",
-            self.paths.base_prefix(),
-            hex::encode(leaf.digest)
-        );
-        let bytes = self.get_json(&path, MAX_CONTROL_JSON_BYTES).await?;
-        validate_raw_checksum(
-            &bytes,
-            Some(&hex::encode(leaf.digest)),
-            "physical descriptor",
-        )?;
+        let bytes = self.read_descriptor(leaf).await?;
         let descriptor: Descriptor = decode_json(&bytes, "physical descriptor")?;
         if descriptor.encoding_version != 1
             || descriptor.scope != self.scope
@@ -303,6 +292,32 @@ impl ControlMvpStateStore {
             ));
         }
         Ok(rows)
+    }
+
+    /// Reads and authenticates one leaf's descriptor. Descriptors are named by
+    /// their digest, so a request reuses the bytes it already authenticated;
+    /// recovery reads keep their evidence accounting and always read storage.
+    async fn read_descriptor(&self, leaf: &directory::Leaf) -> Result<Bytes> {
+        let path = format!(
+            "{}/physical/descriptors/{}.json",
+            self.paths.base_prefix(),
+            hex::encode(leaf.digest)
+        );
+        let memoize = self.bounded_recovery_bytes.is_none();
+        let memoized = memoize.then(|| super::object_memo::get(&path)).flatten();
+        let bytes = match memoized {
+            Some(bytes) => bytes,
+            None => self.get_json(&path, MAX_CONTROL_JSON_BYTES).await?,
+        };
+        validate_raw_checksum(
+            &bytes,
+            Some(&hex::encode(leaf.digest)),
+            "physical descriptor",
+        )?;
+        if memoize {
+            super::object_memo::retain(&path, &bytes);
+        }
+        Ok(bytes)
     }
 
     fn decode_physical_descriptor(

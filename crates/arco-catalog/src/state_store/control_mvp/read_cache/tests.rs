@@ -356,8 +356,13 @@ struct VersionBackend {
     release: tokio::sync::Notify,
     index_heads: Mutex<Vec<String>>,
     stale_index: Mutex<Option<String>>,
+    object_reads: Mutex<Vec<String>>,
 }
 impl VersionBackend {
+    /// Takes the directory page and physical descriptor reads since the last call.
+    fn take_object_reads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.object_reads.lock().unwrap())
+    }
     fn take_index_heads(&self) -> Vec<String> {
         std::mem::take(&mut *self.index_heads.lock().unwrap())
     }
@@ -403,6 +408,9 @@ impl StorageBackend for VersionBackend {
         }
         if path.contains("/indexes/") {
             self.directory_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        if path.contains("/pages/") || path.contains("/physical/descriptors/") {
+            self.object_reads.lock().unwrap().push(path.to_owned());
         }
         if self.pause.load(Ordering::Relaxed)
             && (path.contains("/indexes/") || self.mode.load(Ordering::Relaxed) == 9)
@@ -808,6 +816,80 @@ async fn bounded_transaction_memo_relaxes_reads_but_not_its_commit() {
         .await
         .unwrap();
     assert!(fresh.get(b"b").await.is_err());
+}
+
+fn repeated(reads: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::BTreeSet::new();
+    reads.iter().filter(|path| !seen.insert(*path)).collect()
+}
+
+#[tokio::test]
+async fn bounded_commit_reads_each_page_and_descriptor_once() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        seed_memo(&backend, &store).await;
+        backend.take_object_reads();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("object-memo", "test", &"d3".repeat(32))
+            .unwrap();
+        assert!(txn.get(b"a").await.unwrap().is_some());
+        let read = backend.take_object_reads();
+        assert!(!read.is_empty());
+        assert!(repeated(&read).is_empty(), "{read:?}");
+        txn.put(b"a", Bytes::from_static(b"new")).await.unwrap();
+        txn.commit_v2().await.unwrap();
+        let committed = backend.take_object_reads();
+        // The precondition re-read, the rewrite and both verification walks share
+        // pages and the base descriptor, yet the commit fetches each one once.
+        assert!(repeated(&committed).is_empty(), "{committed:?}");
+        // The commit's memo is its own: it fetches again what the transaction read.
+        for path in &read {
+            assert!(committed.contains(path), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_transaction_reads_fetch_each_page_and_descriptor_once() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap()
+    .without_read_cache();
+    seed_memo(&backend, &store).await;
+    backend.take_object_reads();
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(txn.get(b"a").await.unwrap().is_some());
+    let first = backend.take_object_reads();
+    assert!(!first.is_empty());
+    assert!(repeated(&first).is_empty(), "{first:?}");
+    // `b` lives in the same leaf: its walk and descriptor come from the memo.
+    assert!(txn.get(b"b").await.unwrap().is_some());
+    assert!(backend.take_object_reads().is_empty());
+    // Another transaction reads storage again.
+    let mut other = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(other.get(b"b").await.unwrap().is_some());
+    assert_eq!(backend.take_object_reads(), first);
 }
 
 #[tokio::test]

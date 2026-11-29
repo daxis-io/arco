@@ -148,6 +148,7 @@ pub use logical_v2::ProjectionIntentV2;
 #[allow(dead_code, reason = "authority-8 integration in progress")]
 mod bounded;
 mod lazy;
+mod object_memo;
 #[allow(
     dead_code,
     reason = "physical descriptors await authority-8 integration"
@@ -975,6 +976,7 @@ impl ControlMvpStateStore {
             outbox_trim: Vec::new(),
             projection_intents: Vec::new(),
             checked_versions: Arc::default(),
+            objects: Arc::default(),
         })
     }
 
@@ -6196,6 +6198,7 @@ pub struct ControlMvpTxn {
     outbox_trim: Vec<ControlMvpOutboxTrimEntry>,
     projection_intents: Vec<StagedProjectionIntent>,
     checked_versions: Arc<physical::CheckedVersions>,
+    objects: Arc<object_memo::ObjectMemo>,
 }
 
 struct StagedProjectionIntent {

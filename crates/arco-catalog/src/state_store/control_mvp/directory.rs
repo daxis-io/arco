@@ -19,10 +19,13 @@ use std::collections::BTreeMap;
 pub(super) mod restore;
 pub(super) mod update;
 
-const PAGE_MAGIC: &[u8; 8] = b"ARCODIR1";
-const PAGE_MAGIC_V2: &[u8; 8] = b"ARCODIR2";
+// Wide-fence amendment: references inline fences of up to 128 bytes, so pages and
+// roots carry new magics and the 64-byte-fence layout (`ARCODIR1`/`ARCODIR2`/
+// `ARCOROT1`) fails closed as an unknown version. External key objects are unchanged.
+const PAGE_MAGIC: &[u8; 8] = b"ARCODIR3";
+const PAGE_MAGIC_V2: &[u8; 8] = b"ARCODIR4";
 const KEY_MAGIC_V2: &[u8; 8] = b"ARCOKEY2";
-const ROOT_MAGIC: &[u8; 8] = b"ARCOROT1";
+const ROOT_MAGIC: &[u8; 8] = b"ARCOROT2";
 const FANOUT: usize = 128;
 const DEPTH: usize = 8;
 const PAGE_LIMIT: usize = 64 * 1024;
@@ -30,9 +33,21 @@ const HEADER_BYTES: usize = 43;
 const PUBLICATION_SALT_BYTES: usize = 32;
 const KEY_V2_FLAG: u32 = 1 << 31;
 const KEY_V2_HEADER_BYTES: usize = 8 + PUBLICATION_SALT_BYTES;
-const INLINE_KEY_BYTES: usize = 64;
-const NODE_BYTES: usize = 245;
+// Catalog V2 record keys exceed 64 bytes, so 64-byte inline fences pushed almost
+// every fence into its own external object and made narrow commits read thousands
+// of them. 128 bytes keeps measured catalog fences inline; longer keys stay external.
+pub(in super::super) const INLINE_KEY_BYTES: usize = 128;
+// depth u8, byte length u32, row count u64, two fences (digest32, length u32,
+// inline bytes), child digest32.
+const NODE_BYTES: usize = 1 + 4 + 8 + 2 * (32 + 4 + INLINE_KEY_BYTES) + 32;
 const ROOT_BYTES: usize = 40 + NODE_BYTES;
+/// Width of an encoded root in unpadded URL-safe base64, as restore plans carry it.
+pub(in super::super) const ROOT_B64_LEN: usize = (ROOT_BYTES * 4).div_ceil(3);
+/// Per-node charge in restore reservation models; covers the in-memory [`Node`].
+const NODE_RESERVATION_BYTES: usize = 384;
+const _: () = assert!(NODE_BYTES == 373 && ROOT_BYTES == 413 && ROOT_B64_LEN == 551);
+const _: () = assert!(size_of::<Node>() <= NODE_RESERVATION_BYTES);
+const _: () = assert!(HEADER_BYTES + PUBLICATION_SALT_BYTES + FANOUT * NODE_BYTES <= PAGE_LIMIT);
 const OBJECT_LIMIT: usize = 4096;
 const PAGE_PROBE_LIMIT: usize = 4 * 1024 * 1024;
 const KEY_CACHE_ENTRIES: usize = 1024;
@@ -364,7 +379,7 @@ impl GcWalk {
         }
         let leaf = if node.depth > 0 {
             let children = directory
-                .read_page(node, b"", None, None, &mut budget)
+                .read_page(&node, b"", None, None, &mut budget)
                 .await?;
             if self.stack.len() + children.len() > DEPTH * FANOUT {
                 return Err(capacity(
@@ -915,13 +930,13 @@ impl Directory {
     }
     async fn read_page(
         &self,
-        node: Node,
+        node: &Node,
         lower: &[u8],
         upper: Option<&[u8]>,
         after: Option<&[u8]>,
         budget: &mut ReadBudget<'_>,
     ) -> Result<Vec<Node>> {
-        validate_node(&node, true)?;
+        validate_node(node, true)?;
         let bytes = self
             .read_object("pages", &node.digest, node.bytes as usize, budget)
             .await?;
@@ -992,7 +1007,7 @@ impl Directory {
         validate_node(&root.node, true)?;
         let mut node = root.node;
         while node.depth > 0 {
-            let children = self.read_page(node, b"", None, None, budget).await?;
+            let children = self.read_page(&node, b"", None, None, budget).await?;
             let Some(first) = children.first() else {
                 return Ok(None);
             };
@@ -1025,7 +1040,7 @@ impl Directory {
         }
         let mut node = root.node;
         while node.depth > 0 {
-            let children = self.read_page(node, key, None, None, budget).await?;
+            let children = self.read_page(&node, key, None, None, budget).await?;
             let Some(child) = children.first() else {
                 return Ok(None);
             };
@@ -1083,7 +1098,7 @@ impl Directory {
         let mut leaves: Vec<Leaf> = Vec::new();
         while let Some(node) = stack.pop() {
             if node.depth > 0 {
-                let children = self.read_page(node, lower, upper, after, budget).await?;
+                let children = self.read_page(&node, lower, upper, after, budget).await?;
                 stack.extend(children.into_iter().rev());
             } else {
                 if leaves.len() == limit {
@@ -1145,12 +1160,13 @@ impl Builder {
             bytes: leaf.bytes,
             digest: leaf.digest,
         };
-        self.push_node(node).await?;
+        self.push_node(&node).await?;
         self.last = Some(leaf.last);
         self.failed = false;
         Ok(())
     }
-    async fn push_node(&mut self, mut node: Node) -> Result<()> {
+    async fn push_node(&mut self, node: &Node) -> Result<()> {
+        let mut node = *node;
         loop {
             let level = node.depth as usize;
 
@@ -1213,7 +1229,7 @@ impl Builder {
                     node,
                 });
             }
-            self.push_node(node).await?;
+            self.push_node(&node).await?;
         }
     }
 }

@@ -19,12 +19,39 @@ use arco_api::server::{Server, ServerBuilder};
 const TEST_JWT_SECRET: &str = "test-jwt-secret";
 const TEST_JWT_ISSUER: &str = "https://issuer.test";
 const TEST_JWT_AUDIENCE: &str = "arco-api";
+/// Principal the debug-header helpers send by default.
+const TEST_ADMIN: &str = "test-admin";
+/// Principal carried by the signed test JWTs.
+const TEST_JWT_USER: &str = "test-user";
 
-fn test_router() -> axum::Router {
-    ServerBuilder::new().debug(true).build().test_router()
+/// Catalog DDL, lineage writes, and URL minting authorize against the scope's
+/// compiled grants, so fixtures register their principals as metastore
+/// administrators of the default test scope.
+#[allow(clippy::expect_used, reason = "the fixture scope is a valid constant")]
+async fn seed_admins(backend: std::sync::Arc<dyn arco_core::storage::StorageBackend>) {
+    let storage =
+        arco_core::ScopedStorage::new(backend, "test-tenant", "test-workspace").expect("scope");
+    for principal in [TEST_ADMIN, TEST_JWT_USER] {
+        arco_test_utils::seed_metastore_admin(&storage, principal).await;
+    }
 }
 
-fn test_router_control_v1() -> axum::Router {
+async fn seeded_backend() -> std::sync::Arc<dyn arco_core::storage::StorageBackend> {
+    let backend: std::sync::Arc<dyn arco_core::storage::StorageBackend> =
+        std::sync::Arc::new(arco_core::storage::MemoryBackend::new());
+    seed_admins(std::sync::Arc::clone(&backend)).await;
+    backend
+}
+
+async fn test_router() -> axum::Router {
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(seeded_backend().await)
+        .build()
+        .test_router()
+}
+
+async fn test_router_control_v1() -> axum::Router {
     let config = Config {
         debug: true,
         catalog_control_v1_root: Some(ControlV1CatalogRootConfig {
@@ -36,10 +63,10 @@ fn test_router_control_v1() -> axum::Router {
         )),
         ..Config::default()
     };
-    Server::new(config).test_router()
+    Server::with_storage_backend(config, seeded_backend().await).test_router()
 }
 
-fn test_router_prod() -> axum::Router {
+async fn test_router_prod() -> axum::Router {
     let config = Config {
         debug: false,
         posture: Posture::Private,
@@ -52,10 +79,10 @@ fn test_router_prod() -> axum::Router {
         ..Config::default()
     };
 
-    Server::new(config).test_router()
+    Server::with_storage_backend(config, seeded_backend().await).test_router()
 }
 
-fn test_router_public() -> axum::Router {
+async fn test_router_public() -> axum::Router {
     let config = Config {
         debug: false,
         posture: Posture::Public,
@@ -68,7 +95,7 @@ fn test_router_public() -> axum::Router {
         ..Config::default()
     };
 
-    Server::new(config).test_router()
+    Server::with_storage_backend(config, seeded_backend().await).test_router()
 }
 
 fn test_router_with_cors(allowed_origins: Vec<String>) -> axum::Router {
@@ -97,6 +124,7 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
         objects.is_empty(),
         "expected empty storage backend before requests"
     );
+    seed_admins(backend.clone()).await;
 
     let router = ServerBuilder::new()
         .debug(true)
@@ -129,7 +157,7 @@ async fn test_server_uses_provided_storage_backend() -> Result<()> {
 
 #[tokio::test]
 async fn test_public_posture_blocks_metrics() -> Result<()> {
-    let router = test_router_public();
+    let router = test_router_public().await;
 
     let request = Request::builder()
         .method(Method::GET)
@@ -167,6 +195,12 @@ mod helpers {
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
             .header(header::CONTENT_TYPE, "application/json");
+        if !headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("x-user-id"))
+        {
+            builder = builder.header("X-User-Id", TEST_ADMIN);
+        }
 
         for (key, value) in headers {
             builder = builder.header(*key, *value);
@@ -308,7 +342,7 @@ mod namespaces {
 
     #[tokio::test]
     async fn test_namespace_crud_lifecycle() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         // Create namespace
         let (status, ns): (_, NamespaceResponse) = helpers::post_json(
@@ -347,7 +381,7 @@ mod namespaces {
 
     #[tokio::test]
     async fn test_get_nonexistent_namespace_returns_404() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request(Method::GET, "/api/v1/namespaces/nonexistent", None)?;
         let response = router.oneshot(request).await.map_err(|err| match err {})?;
@@ -357,7 +391,7 @@ mod namespaces {
 
     #[tokio::test]
     async fn test_list_namespaces_is_bounded_and_cursor_paginated() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         for name in ["alpha", "bravo", "charlie"] {
             let (status, _): (_, NamespaceResponse) = helpers::post_json(
@@ -403,7 +437,7 @@ mod namespaces {
 
     #[tokio::test]
     async fn test_list_namespaces_rejects_invalid_pagination_inputs() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, NamespaceResponse) = helpers::post_json(
             router.clone(),
@@ -466,7 +500,7 @@ mod tables {
 
     #[tokio::test]
     async fn test_table_crud_lifecycle() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         // First create a namespace
         let (status, _): (_, serde_json::Value) = helpers::post_json(
@@ -557,7 +591,7 @@ mod tables {
 
     #[tokio::test]
     async fn test_register_table_in_nonexistent_namespace_returns_error() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request(
             Method::POST,
@@ -575,7 +609,7 @@ mod tables {
 
     #[tokio::test]
     async fn test_register_table_canonicalizes_explicit_format() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -604,7 +638,7 @@ mod tables {
 
     #[tokio::test]
     async fn test_register_table_rejects_unknown_format() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -632,7 +666,7 @@ mod tables {
 
     #[tokio::test]
     async fn test_list_tables_is_bounded_and_cursor_paginated() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -732,7 +766,7 @@ mod catalogs {
 
     #[tokio::test]
     async fn test_register_table_in_schema_defaults_to_delta() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -771,7 +805,7 @@ mod catalogs {
 
     #[tokio::test]
     async fn test_register_table_in_schema_rejects_unknown_format() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -824,11 +858,17 @@ mod catalogs {
         let backend_dyn: Arc<dyn arco_core::storage::StorageBackend> = backend.clone();
         let storage = ScopedStorage::new(backend_dyn, "test-tenant", "test-workspace")
             .context("scoped storage")?;
+        // Append after the fixture's grant events.
+        let base = MetastoreLedger::new(storage.clone())
+            .context("metastore ledger")?
+            .latest_watermark()
+            .await?
+            .map_or(0, |watermark| watermark.sequence);
         let events = vec![
             MetastoreEvent::new_scoped(
                 &scope,
                 "event_001",
-                1,
+                base + 1,
                 MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
                     credential_id: "cred_01".to_string(),
                     name: "lakehouse-prod".to_string(),
@@ -844,7 +884,7 @@ mod catalogs {
             MetastoreEvent::new_scoped(
                 &scope,
                 "event_002",
-                2,
+                base + 2,
                 MetastoreMutation::ExternalLocationUpserted(ExternalLocationRecord {
                     location_id: "loc_orders".to_string(),
                     name: "orders".to_string(),
@@ -859,7 +899,7 @@ mod catalogs {
             MetastoreEvent::new_scoped(
                 &scope,
                 "event_003",
-                3,
+                base + 3,
                 MetastoreMutation::WorkspaceBindingUpserted(WorkspaceBindingRecord {
                     binding_id: "binding_orders".to_string(),
                     workspace_id: "test-workspace".to_string(),
@@ -895,6 +935,8 @@ mod catalogs {
         use arco_core::storage::MemoryBackend;
 
         let backend = Arc::new(MemoryBackend::new());
+
+        seed_admins(backend.clone()).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -963,7 +1005,7 @@ mod catalogs {
     #[tokio::test]
     async fn test_register_table_in_schema_ungoverned_scope_preserves_location_behavior()
     -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -998,7 +1040,7 @@ mod catalogs {
 
     #[tokio::test]
     async fn test_register_delta_table_in_schema_rejects_invalid_location() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -1054,7 +1096,7 @@ mod catalogs {
 
     #[tokio::test]
     async fn test_list_catalogs_is_bounded_and_cursor_paginated() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         for name in ["analytics", "finance", "marketing"] {
             let (status, _): (_, serde_json::Value) = helpers::post_json(
@@ -1097,7 +1139,7 @@ mod catalogs {
 
     #[tokio::test]
     async fn test_list_catalog_children_are_bounded_and_cursor_paginated() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -1228,7 +1270,7 @@ mod delta {
 
     #[tokio::test]
     async fn test_delta_stage_rejects_missing_table() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request(
             Method::POST,
@@ -1252,6 +1294,7 @@ mod delta {
             })),
         )?;
         let response = test_router_control_v1()
+            .await
             .oneshot(request)
             .await
             .map_err(|err| match err {})?;
@@ -1266,7 +1309,7 @@ mod delta {
 
     #[tokio::test]
     async fn test_delta_stage_rejects_non_delta_table() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -1312,7 +1355,7 @@ mod delta {
 
     #[tokio::test]
     async fn test_delta_commit_rejects_missing_table() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
         let table_id = Uuid::now_v7();
         let idempotency_key = Uuid::now_v7().to_string();
 
@@ -1333,7 +1376,7 @@ mod delta {
 
     #[tokio::test]
     async fn test_delta_commit_rejects_non_delta_table() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let (status, _): (_, serde_json::Value) = helpers::post_json(
             router.clone(),
@@ -1385,6 +1428,7 @@ mod delta {
         const WRITER: &str = "delta-writer";
         let backend: Arc<dyn arco_core::storage::StorageBackend> =
             Arc::new(arco_core::storage::MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let storage =
             arco_core::ScopedStorage::new(Arc::clone(&backend), "test-tenant", "test-workspace")?;
         let router = ServerBuilder::new()
@@ -1504,7 +1548,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_edge_lifecycle() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         // Add lineage edges
         let (status, result): (_, AddEdgesResponse) = helpers::post_json(
@@ -1553,7 +1597,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_edge_with_default_type() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         // Add edge without specifying type (should default to "derives_from")
         let (status, _result): (_, AddEdgesResponse) = helpers::post_json(
@@ -1583,7 +1627,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_duplicate_posts_converge_on_one_edge() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
         let body = serde_json::json!({
             "edges": [
                 {
@@ -1612,7 +1656,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_within_request_duplicates_dedupe() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
         let edge = serde_json::json!({
             "source_id": "batch-src",
             "target_id": "batch-tgt",
@@ -1641,7 +1685,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_distinct_run_ids_produce_distinct_edges() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
         for run_id in ["run-a", "run-b"] {
             let (status, result): (_, AddEdgesResponse) = helpers::post_json(
                 router.clone(),
@@ -1670,7 +1714,7 @@ mod lineage {
 
     #[tokio::test]
     async fn test_lineage_rejects_invalid_edges() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let oversized_type = "x".repeat(65);
         let invalid_bodies = [
@@ -1773,7 +1817,7 @@ mod browser {
 
     #[tokio::test]
     async fn test_mint_urls_rejects_path_traversal() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request(
             Method::POST,
@@ -1790,7 +1834,7 @@ mod browser {
 
     #[tokio::test]
     async fn test_mint_urls_rejects_unknown_domain() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request(
             Method::POST,
@@ -1807,7 +1851,7 @@ mod browser {
 
     #[tokio::test]
     async fn test_mint_urls_ttl_bounded() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         // Ensure manifests exist for get_mintable_paths().
         let (status, _): (_, serde_json::Value) = helpers::post_json(
@@ -1869,7 +1913,7 @@ mod manifests {
 
     #[tokio::test]
     async fn test_manifest_deploy_get_list_idempotent() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = serde_json::json!({
             "manifestVersion": "1.0",
@@ -2060,6 +2104,7 @@ mod orchestration {
     #[tokio::test]
     async fn test_arco_flow_deploy_run_callbacks_and_logs() -> Result<()> {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -2256,6 +2301,7 @@ mod orchestration {
     #[tokio::test]
     async fn test_manual_sensor_evaluate_endpoint() -> Result<()> {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -2548,7 +2594,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_missing_tenant_header_returns_401() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = Request::builder()
             .method(Method::GET)
@@ -2564,7 +2610,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_missing_workspace_header_returns_401() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = Request::builder()
             .method(Method::GET)
@@ -2585,7 +2631,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             code: String,
         }
 
-        let router = test_router_prod();
+        let router = test_router_prod().await;
 
         // Note: tenant/workspace headers are ignored in production mode.
         let request = helpers::make_request(Method::GET, "/api/v1/namespaces", None)?;
@@ -2609,7 +2655,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             code: String,
         }
 
-        let router = test_router_prod();
+        let router = test_router_prod().await;
         let jwt = make_test_jwt_without_user("test-tenant", "test-workspace")?;
 
         let request = Request::builder()
@@ -2638,7 +2684,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             code: String,
         }
 
-        let router = test_router_prod();
+        let router = test_router_prod().await;
         let jwt = make_test_jwt_missing_issuer("test-tenant", "test-workspace")?;
 
         let request = Request::builder()
@@ -2667,7 +2713,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             code: String,
         }
 
-        let router = test_router_prod();
+        let router = test_router_prod().await;
         let jwt = make_test_jwt_missing_audience("test-tenant", "test-workspace")?;
 
         let request = Request::builder()
@@ -2691,7 +2737,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_production_mode_accepts_bearer_jwt() -> Result<()> {
-        let router = test_router_prod();
+        let router = test_router_prod().await;
 
         let jwt = make_test_jwt("test-tenant", "test-workspace")?;
 
@@ -2720,6 +2766,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
         let config = release_config(None);
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let first =
             Server::with_storage_backend(config.clone(), Arc::clone(&backend)).test_router();
         let second = Server::with_storage_backend(config, Arc::clone(&backend)).test_router();
@@ -2776,6 +2823,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         config.iceberg.enabled = true;
         config.iceberg.allow_namespace_crud = true;
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let router = Server::with_storage_backend(config, backend).test_router();
         let jwt = make_test_jwt("test-tenant", "test-workspace")?;
         let response = router
@@ -2808,6 +2856,8 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         use axum::routing::post;
 
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+
+        seed_admins(backend.clone()).await;
         let storage = ScopedStorage::new(Arc::clone(&backend), "test-tenant", "test-workspace")?;
         let compactor = Arc::new(Tier1Compactor::new(storage));
         let app = axum::Router::new().route(
@@ -2860,7 +2910,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             },
             ..Config::default()
         };
-        let router = Server::new(config).test_router();
+        let router = Server::with_storage_backend(config, seeded_backend().await).test_router();
 
         let jwt = make_test_jwt_rs256("test-tenant", "test-workspace")?;
 
@@ -2883,7 +2933,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_idempotency_key_accepted() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let body = serde_json::to_vec(&serde_json::json!({ "name": "idempotent_ns" }))
             .context("serialize body")?;
@@ -2893,6 +2943,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             .uri("/api/v1/namespaces")
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
+            .header("X-User-Id", TEST_ADMIN)
             .header("Idempotency-Key", "01924a7c-8d9f-7000-8000-000000000001")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
@@ -2905,7 +2956,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
 
     #[tokio::test]
     async fn test_cors_disabled_by_default() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = Request::builder()
             .method(Method::GET)
@@ -3046,6 +3097,7 @@ mod audit {
         let router = ServerBuilder::new()
             .debug(true)
             .audit_emitter(emitter)
+            .storage_backend(seeded_backend().await)
             .build()
             .test_router();
 
@@ -3054,6 +3106,7 @@ mod audit {
             .uri("/api/v1/namespaces")
             .header("X-Tenant-Id", "test-tenant")
             .header("X-Workspace-Id", "test-workspace")
+            .header("X-User-Id", TEST_ADMIN)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"name": "audit-test-ns", "description": "test"}"#,
@@ -3094,7 +3147,7 @@ mod audit {
 
         let router = ServerBuilder::new()
             .config(config)
-            .storage_backend(std::sync::Arc::new(arco_core::storage::MemoryBackend::new()))
+            .storage_backend(seeded_backend().await)
             .audit_emitter(emitter)
             .build()
             .test_router();
@@ -3145,8 +3198,9 @@ mod idempotency {
         name: String,
     }
 
-    fn router_with_shared_storage() -> (axum::Router, Arc<MemoryBackend>) {
+    async fn router_with_shared_storage() -> (axum::Router, Arc<MemoryBackend>) {
         let backend = Arc::new(MemoryBackend::new());
+        seed_admins(backend.clone()).await;
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -3157,7 +3211,7 @@ mod idempotency {
 
     #[tokio::test]
     async fn test_create_namespace_idempotent_replay() -> Result<()> {
-        let (router, _) = router_with_shared_storage();
+        let (router, _) = router_with_shared_storage().await;
         let idempotency_key = "01924a7c-8d9f-7000-8000-000000000001";
 
         let body = serde_json::json!({
@@ -3190,7 +3244,7 @@ mod idempotency {
 
     #[tokio::test]
     async fn test_create_namespace_conflict_on_different_payload() -> Result<()> {
-        let (router, _) = router_with_shared_storage();
+        let (router, _) = router_with_shared_storage().await;
         let idempotency_key = "01924a7c-8d9f-7000-8000-000000000002";
 
         let (status1, _): (_, NamespaceResponse) = helpers::post_json_with_headers(
@@ -3222,7 +3276,7 @@ mod idempotency {
 
     #[tokio::test]
     async fn test_register_table_idempotent_replay() -> Result<()> {
-        let (router, _) = router_with_shared_storage();
+        let (router, _) = router_with_shared_storage().await;
 
         let (_, _): (_, NamespaceResponse) = helpers::post_json(
             router.clone(),
@@ -3263,7 +3317,7 @@ mod idempotency {
 
     #[tokio::test]
     async fn test_invalid_idempotency_key_rejected() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request_with_headers(
             Method::POST,
@@ -3279,7 +3333,7 @@ mod idempotency {
 
     #[tokio::test]
     async fn test_uuidv4_idempotency_key_rejected() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
 
         let request = helpers::make_request_with_headers(
             Method::POST,
@@ -3299,7 +3353,7 @@ mod retired_query_routes {
 
     #[tokio::test]
     async fn sql_execution_routes_are_not_registered() -> Result<()> {
-        let router = test_router();
+        let router = test_router().await;
         for path in ["/api/v1/query", "/api/v1/query-data"] {
             let request = helpers::make_request(
                 Method::POST,

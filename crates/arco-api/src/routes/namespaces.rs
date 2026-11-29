@@ -20,12 +20,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
-use crate::routes::catalog_authority;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
+use crate::routes::{catalog_authority, catalog_authz};
 use crate::server::AppState;
 
 /// Request to create a namespace.
@@ -104,6 +105,16 @@ pub(crate) async fn create_namespace(
         namespace = %req.name,
         "Creating namespace"
     );
+
+    // A native namespace is a schema of the implicit `default` catalog.
+    // CREATE_SCHEMA is not modeled, so this requires MANAGE on `default`.
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(catalog_authz::NATIVE_CATALOG),
+        "create_namespace_denied",
+    )
+    .await?;
 
     let options = arco_catalog::write_options::WriteOptions::default()
         .with_actor(format!("api:{}", ctx.tenant))
@@ -281,6 +292,14 @@ pub(crate) async fn delete_namespace(
         namespace = %name,
         "Deleting namespace"
     );
+
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(catalog_authz::NATIVE_CATALOG, &name),
+        "delete_namespace_denied",
+    )
+    .await?;
 
     let options = arco_catalog::write_options::WriteOptions::default()
         .with_actor(format!("api:{}", ctx.tenant))

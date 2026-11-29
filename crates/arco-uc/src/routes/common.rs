@@ -11,7 +11,7 @@ use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityKind, CatalogError, StateScope, Tier1Compactor,
 };
-use arco_core::{AuthorityRoot, CatalogPaths, ControlPlaneScope, ScopedStorage};
+use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
 use serde::{Deserialize, Deserializer};
 
 use crate::context::UnityCatalogRequestContext;
@@ -272,38 +272,13 @@ pub(crate) async fn resolve_compiled_permissions(
     ctx: &UnityCatalogRequestContext,
 ) -> Option<Arc<CompiledPermissionSet>> {
     if let Some(source) = state.permission_source.as_ref() {
-        return match source
-            .compiled_permissions(ctx.tenant.as_str(), ctx.workspace.as_str())
-            .await
-        {
-            Ok(permissions) => {
-                let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
-                let admitted = permissions.tenant_identity_cut().map_or(!required, |cut| {
-                    required
-                        && cut.logical_sequence() > 0
-                        && matches!(cut.scope().root(), AuthorityRoot::TenantIdentity)
-                        && cut.scope().domain() == "principals"
-                        && cut.scope().tenant_id() == ctx.tenant
-                });
-                if admitted {
-                    Some(permissions)
-                } else {
-                    tracing::warn!(
-                        request_id = %ctx.request_id,
-                        "invalid tenant identity cut on a compiled permission view"
-                    );
-                    None
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    internal_error = %error,
-                    request_id = %ctx.request_id,
-                    "compiled permission view unavailable; denying closed"
-                );
-                None
-            }
-        };
+        return crate::permissions::resolve_admitted_permissions(
+            source.as_ref(),
+            ctx.tenant.as_str(),
+            ctx.workspace.as_str(),
+            ctx.request_id.as_str(),
+        )
+        .await;
     }
     let compiled = state.compiled_permissions.as_ref()?;
     let guard = compiled.read().ok()?;
@@ -397,6 +372,42 @@ pub(crate) async fn require_authz(
         });
     }
     Ok(())
+}
+
+/// Authorizes a catalog DDL or snapshot-disclosure operation against the
+/// request scope's compiled permission view.
+///
+/// Every requirement of `access` must be met (see
+/// [`crate::catalog_access`]); a missing principal, an unavailable or stale
+/// view, or any unmet requirement returns `403` before the caller touches
+/// catalog state.
+pub(crate) async fn require_catalog_access(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    access: &crate::catalog_access::CatalogAccess,
+    message_prefix: &str,
+) -> Result<(), UnityCatalogError> {
+    let permissions = resolve_compiled_permissions(state, ctx).await;
+    let denied = |reason: String| UnityCatalogError::Forbidden {
+        message: format!("{message_prefix}:{reason}"),
+    };
+    if let Some(reason) =
+        authz_context_denial_reason_for_watermark(permissions.as_deref(), ctx, None)
+    {
+        return Err(denied(reason));
+    }
+    let (Some(permissions), Some(principal_id)) = (permissions, ctx.user_id.as_deref()) else {
+        return Err(denied("permissions_unavailable".to_string()));
+    };
+    let scope = control_plane_scope(ctx)?;
+    access
+        .evaluate(
+            &permissions,
+            principal_id,
+            scope.metastore_id(),
+            &ctx.request_id,
+        )
+        .map_err(|denial| denied(denial.reason()))
 }
 
 pub(crate) async fn authoritative_catalog_reader(

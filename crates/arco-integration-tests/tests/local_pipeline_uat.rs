@@ -110,7 +110,7 @@ struct TestApp {
 
 #[tokio::test]
 async fn local_pipeline_uat_writes_delta_catalogs_and_completes_run() {
-    let app = TestApp::new();
+    let app = TestApp::new().await;
     let rows = sample_rows();
     let parquet = build_orders_parquet(&rows);
 
@@ -260,7 +260,7 @@ async fn local_pipeline_uat_writes_delta_catalogs_and_completes_run() {
 }
 
 impl TestApp {
-    fn new() -> Self {
+    async fn new() -> Self {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let router = ServerBuilder::new()
             .debug(true)
@@ -268,6 +268,9 @@ impl TestApp {
             .build()
             .test_router();
         let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scoped storage");
+        // Catalog DDL authorizes against compiled grants; the pipeline's
+        // writer administers the scope's metastore.
+        arco_test_utils::seed_metastore_admin(&storage, DELTA_WRITER).await;
         Self { router, storage }
     }
 }

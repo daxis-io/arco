@@ -11,7 +11,7 @@ use support::{helpers, test_router_with_backend};
 
 #[tokio::test]
 async fn catalog_inventory_reports_manifest_identity_and_safe_counts() -> Result<()> {
-    let (router, _backend) = test_router_with_backend();
+    let (router, _backend) = test_router_with_backend().await;
     seed_workspace(
         router.clone(),
         "test-workspace",
@@ -76,7 +76,7 @@ async fn catalog_inventory_reports_manifest_identity_and_safe_counts() -> Result
 
 #[tokio::test]
 async fn catalog_inventory_is_scoped_to_request_workspace() -> Result<()> {
-    let (router, _backend) = test_router_with_backend();
+    let (router, _backend) = test_router_with_backend().await;
     seed_workspace(
         router.clone(),
         "test-workspace",
@@ -131,7 +131,7 @@ async fn catalog_inventory_is_scoped_to_request_workspace() -> Result<()> {
 
 #[tokio::test]
 async fn catalog_inventory_reports_missing_snapshot_as_not_found() -> Result<()> {
-    let (router, _backend) = test_router_with_backend();
+    let (router, _backend) = test_router_with_backend().await;
 
     let request = helpers::make_request(Method::GET, "/api/v1/catalog/inventory", None)?;
     let response = router.oneshot(request).await.map_err(|err| match err {})?;

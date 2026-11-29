@@ -30,7 +30,7 @@ async fn replay_repairs_missing_root_tx_record_from_visible_idempotency_without_
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = root_request(
         "idem-root-repair-tx-01",
@@ -102,7 +102,7 @@ async fn replay_repairs_missing_visible_idempotency_from_root_tx_record_without_
     let inner: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let spy = Arc::new(SpyBackend::new(inner));
     let backend: Arc<dyn StorageBackend> = spy.clone();
-    let router = test_router_with_backend(backend.clone());
+    let router = test_router_with_backend(backend.clone()).await;
 
     let first = root_request(
         "idem-root-repair-idem-01",

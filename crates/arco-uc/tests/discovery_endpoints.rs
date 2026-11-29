@@ -106,6 +106,8 @@ async fn seeded_router() -> SeededRouter {
             "groups-rev-discovery",
             true,
             vec![
+                permission_row("analytics", "CATALOG", Privilege::UseCatalog),
+                permission_row("analytics.sales", "SCHEMA", Privilege::UseSchema),
                 permission_row(&table.id, "TABLE", Privilege::Manage),
                 permission_row(&table.id, "TABLE", Privilege::Select),
                 permission_row(&table.id, "TABLE", Privilege::Modify),
@@ -217,19 +219,16 @@ async fn test_get_table_by_full_name_returns_success() {
 async fn test_delete_catalog_native_table_returns_success() {
     let seeded = seeded_router().await;
     let app = seeded.app;
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/tables/analytics.sales.orders")
-                .header("X-Tenant-Id", "tenant1")
-                .header("X-Workspace-Id", "workspace1")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
+    // Dropping requires parent usage and MANAGE on the table.
+    let mut delete = Request::builder()
+        .method("DELETE")
+        .uri("/tables/analytics.sales.orders")
+        .header("X-Tenant-Id", "tenant1")
+        .header("X-Workspace-Id", "workspace1")
+        .body(Body::empty())
+        .expect("request");
+    delete.extensions_mut().insert(trusted_context());
+    let response = app.clone().oneshot(delete).await.expect("response");
 
     assert_eq!(response.status(), StatusCode::OK);
 

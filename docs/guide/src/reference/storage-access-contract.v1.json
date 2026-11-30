@@ -2142,6 +2142,56 @@
       ]
     },
     {
+      "id": "delta-owner-batch-staging",
+      "root": "workspace",
+      "prefix": "delta/staging/owner-batches/",
+      "key_template": "delta/staging/owner-batches/{table_id}/{batch_id}.json",
+      "description": "the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "event-streams"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-delta/src/coordinator/owner_append.rs",
+          "item": "fn owner_batch_staged_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/owner_append.rs",
+          "item": "fn commit_owner_appends",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn read_staged_payload",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
       "id": "delta-idempotency-markers",
       "root": "workspace",
       "prefix": "delta/idempotency/",
@@ -2175,7 +2225,7 @@
         },
         {
           "file": "crates/arco-delta/src/coordinator.rs",
-          "item": "fn write_idempotency_record",
+          "item": "fn put_idempotency_record",
           "shows": [
             "create"
           ]
@@ -2377,6 +2427,54 @@
           "item": "fn materialize_delta_table",
           "shows": [
             "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow-task-outputs",
+      "root": "workspace",
+      "prefix": "outputs/",
+      "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn task_output_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn store",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn stored_output_matches",
+          "shows": [
+            "read"
           ]
         }
       ]

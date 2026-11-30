@@ -666,6 +666,22 @@ impl CatalogReader {
         Ok(read_model.get_table_by_id(table_id))
     }
 
+    /// Gets a table and its columns from one catalog snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest or snapshot cannot be read.
+    pub async fn get_table_with_columns_by_id(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let read_model = self.catalog_read_model(&manifest).await?;
+        Ok(read_model
+            .get_table_by_id(table_id)
+            .map(|table| (table, read_model.get_columns(table_id))))
+    }
+
     /// Reads a table from a historical root token for test-only authorization probes.
     ///
     /// # Errors

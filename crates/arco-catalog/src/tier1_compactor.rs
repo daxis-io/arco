@@ -463,17 +463,23 @@ impl Tier1Compactor {
                 &snapshot_attempt_token(&manifest_id, &next_commit.commit_ulid, &attempt_nonce),
             );
             // ADR-045 section 14.3: owned rows are new-format state, published
-            // only after the scope's format-capability marker.
-            if state.has_owned_rows() {
-                crate::authz::formats::require_new_format_writes(&self.storage)
-                    .await
-                    .map_err(map_processing_error)?;
-            }
+            // only with a new-format permit (an active marker and a binary
+            // that writes format level 1).
+            let permit = if state.has_owned_rows() {
+                Some(
+                    crate::authz::formats::require_new_format_writes(&self.storage)
+                        .await
+                        .map_err(map_processing_error)?,
+                )
+            } else {
+                None
+            };
             let mut snapshot = tier1_snapshot::write_catalog_snapshot_in_dir(
                 &self.storage,
                 next_version,
                 snapshot_dir.as_ref(),
                 &state,
+                permit,
             )
             .await
             .map_err(map_processing_error)?;
@@ -2116,7 +2122,7 @@ mod tests {
             commits: Vec::new(),
         };
 
-        let snapshot = tier1_snapshot::write_catalog_snapshot(&storage, 1, &state)
+        let snapshot = tier1_snapshot::write_catalog_snapshot(&storage, 1, &state, None)
             .await
             .expect("snapshot");
 
@@ -2208,16 +2214,20 @@ mod tests {
         guard.release().await.expect("release");
     }
 
-    /// ADR-045 P2 review (blocker 2): a snapshot with owned rows is new-format
-    /// state. Without the scope's marker the compactor refuses to publish it;
-    /// with an active marker this binary meets, the owner column is written.
+    /// ADR-045 P2a review round 2 (blocker 1): owned rows are new-format
+    /// state, and this binary advertises writer level 0, so it never publishes
+    /// them, even under a marker whose minimums it meets (reader 1, writer 0).
+    /// An owned append through the writer is refused, an owned event that
+    /// reached the ledger anyway is not compacted, and the public snapshot
+    /// writer refuses owned rows without a new-format permit.
     #[tokio::test]
-    async fn owned_rows_are_published_only_after_the_format_marker() {
+    async fn a_reader_level_binary_never_publishes_owned_rows() {
         use crate::authz::formats::{
-            FORMAT_MARKER_PATH, FormatCapabilities, FormatCapabilityMarkerV1, MarkerAttestation,
-            publish_format_marker,
+            BINARY_FORMAT_CAPABILITIES, FormatCapabilities, FormatCapabilityMarkerV1,
+            MarkerAttestation, publish_format_marker,
         };
 
+        assert_eq!(BINARY_FORMAT_CAPABILITIES.writer, 0, "the reader commit");
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
         let writer = Tier1Writer::new(storage.clone());
@@ -2241,43 +2251,60 @@ mod tests {
             .await
             .expect("lock");
         let now = Utc::now().timestamp_millis();
-        let event = CatalogDdlEvent::NamespaceCreated {
-            namespace: NamespaceRecord {
-                id: "ns-owned".to_string(),
-                catalog_id: None,
-                name: "owned".to_string(),
-                description: None,
-                storage_root: None,
-                properties_json: None,
-                created_at: now,
-                updated_at: now,
-                owner_principal_id: Some("alice".to_string()),
-            },
+        let owned = NamespaceRecord {
+            id: "ns-owned".to_string(),
+            catalog_id: None,
+            name: "owned".to_string(),
+            description: None,
+            storage_root: None,
+            properties_json: None,
+            created_at: now,
+            updated_at: now,
+            owner_principal_id: Some("alice".to_string()),
         };
-        let event_id = writer
+        let event = CatalogDdlEvent::NamespaceCreated {
+            namespace: owned.clone(),
+        };
+        let refused = writer
             .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "test")
             .await
-            .expect("an owned event is appended while the marker is active");
-        let paths = vec![CatalogPaths::ledger_event(
-            CatalogDomain::Catalog,
-            &event_id.to_string(),
-        )];
+            .expect_err("an owned append needs this binary's writer level");
+        assert!(
+            matches!(refused, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{refused}"
+        );
 
-        // The marker disappears before compaction: the owned state must not
-        // be published.
+        // An owned event that reached the ledger anyway (written by another
+        // binary) is not compacted by this one.
+        let event_id = arco_core::EventId::generate().to_string();
+        let path = CatalogPaths::ledger_event(CatalogDomain::Catalog, &event_id);
+        let envelope = serde_json::json!({
+            "event_type": CatalogDdlEvent::EVENT_TYPE,
+            "event_version": CatalogDdlEvent::EVENT_VERSION,
+            "idempotency_key": event_id,
+            "occurred_at": Utc::now(),
+            "source": "another-binary",
+            "trace_id": null,
+            "sequence_position": null,
+            "payload": event,
+        });
         storage
-            .delete(FORMAT_MARKER_PATH)
+            .put_raw(
+                &path,
+                Bytes::from(serde_json::to_vec(&envelope).expect("encode")),
+                WritePrecondition::DoesNotExist,
+            )
             .await
-            .expect("delete marker");
+            .expect("write event");
         let compactor = Tier1Compactor::new(storage.clone());
         let refused = compactor
-            .sync_compact("catalog", paths.clone(), guard.fencing_token().sequence())
+            .sync_compact("catalog", vec![path], guard.fencing_token().sequence())
             .await
-            .expect_err("owned rows without a marker");
+            .expect_err("owned rows need a new-format permit");
         assert!(
             refused
                 .to_string()
-                .contains("new-format catalog state requires the scope's format-capability marker"),
+                .contains("this binary does not write ADR-045 format level 1"),
             "{refused}"
         );
         assert_eq!(
@@ -2290,27 +2317,15 @@ mod tests {
             0
         );
 
-        publish_format_marker(&storage, &marker)
-            .await
-            .expect("republish");
-        let result = compactor
-            .sync_compact("catalog", paths, guard.fencing_token().sequence())
-            .await
-            .expect("owned rows with the marker");
-        assert_eq!(result.snapshot_version, 1);
-        let manifest = writer.read_manifest().await.expect("manifest");
-        let namespaces = storage
-            .get_raw(
-                StateKey::snapshot_file_in_dir(
-                    &manifest.catalog.snapshot_path,
-                    "namespaces.parquet",
-                )
-                .as_ref(),
-            )
-            .await
-            .expect("namespaces");
-        let rows = crate::parquet_util::read_namespaces(&namespaces).expect("read");
-        assert_eq!(rows[0].owner_principal_id.as_deref(), Some("alice"));
+        // The public snapshot writer refuses owned rows without a permit.
+        let state = crate::state::CatalogState {
+            namespaces: vec![owned],
+            ..crate::state::CatalogState::default()
+        };
+        assert!(matches!(
+            tier1_snapshot::write_catalog_snapshot(&storage, 9, &state, None).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
         guard.release().await.expect("release");
     }
 

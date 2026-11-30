@@ -1446,6 +1446,65 @@
       ]
     },
     {
+      "id": "format-capability-marker",
+      "root": "workspace",
+      "prefix": "manifests/format-capability-marker.json",
+      "key_template": "manifests/format-capability-marker.json",
+      "description": "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": "only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "const FORMAT_MARKER_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "fn load_format_marker",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/catalog_authority.rs",
+          "item": "fn require_format_writes",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact_catalog",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
       "id": "catalog-root-manifest",
       "root": "workspace",
       "prefix": "manifests/root.manifest.json",
@@ -3164,7 +3223,7 @@
         },
         {
           "file": "crates/arco-uc/src/routes/common.rs",
-          "item": "fn catalog_authority",
+          "item": "fn catalog_authority_unchecked",
           "shows": [
             "caller"
           ]

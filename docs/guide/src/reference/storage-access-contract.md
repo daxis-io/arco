@@ -187,6 +187,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `control-plane-transactions` | `workspace` | `transactions/{idempotency/{domain}/{hash_prefix}/{key_hash}\|{domain}/{tx_id}\|root/{tx_id}.manifest\|handles/{handle_id}/...\|catalog/{intent_id}.intent}.json` | if-absent | if-match | transaction claims, records, root super-manifests, durable handles and legacy catalog intents are created once, then advanced by version match |
 | `workspace-restore-journal` | `workspace` | `transactions/restores/{restore_id}/journal.json` | - | - | control-store GC lists restore journals and refuses to collect while one protects the workspace |
 | `control-state-kernel` | `workspace` | `control/{v1/domains/{domain}/...\|directory/v1/domains/{domain}/...\|v1/projections/...}` | if-absent | if-match | the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning) |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | - | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | every legacy catalog write re-publishes the root manifest without a precondition |
 | `catalog-domain-pointers` | `workspace` | `manifests/{domain}.pointer.json` | if-absent | if-match | the legacy writer creates missing pointers and repairs the catalog pointer's history; each Tier-1 compaction publishes its pointer by version match |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | if-absent | if-match | the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match |
@@ -268,6 +269,7 @@ empty prefix covers the whole root.
 | `catalog-idempotency-markers` | `workspace` | `_catalog/idempotency/` | list | `control-store-operator-endpoints` |
 | `control-plane-transactions` | `workspace` | `transactions/` | read, create, overwrite | always |
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
 | `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | create | always |
@@ -330,6 +332,7 @@ empty prefix covers the whole root.
 | `catalog-ledger-events` | `workspace` | `ledger/` | read, list | always |
 | `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | read, create, overwrite | `catalog-repair` |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read | always |
 | `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, overwrite | always |
@@ -493,6 +496,7 @@ builders outside the files that own the unreached writer.
 | Family | Root | Prefix | Why no deployed component writes it |
 |---|---|---|---|
 | `workspace-restore-journal` | `workspace` | `transactions/restores/` | workspace restore has no caller in the deployed binaries |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | the workspace snapshot service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `workspace-export-records` | `workspace` | `retention/exports/` | the workspace export service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `tier2-sequence-counters` | `workspace` | `sequence/` | EventWriter, the only writer, is constructed only by tests |

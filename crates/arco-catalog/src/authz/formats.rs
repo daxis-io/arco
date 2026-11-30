@@ -29,7 +29,13 @@ use arco_core::{AuthorityScope, BoundScope, ScopedStorage};
 use crate::error::{CatalogError, Result};
 
 /// Scope-relative object path of the format-capability marker.
-pub const FORMAT_MARKER_PATH: &str = "authz/format-capability-marker.json";
+///
+/// It sits under `manifests/`, which every component that runs the activation
+/// check already reads (the storage access contract's
+/// `format-capability-marker` family), so the check adds no new read
+/// permission on deployments that grant reads by prefix. Only the offline
+/// cutover tooling writes it.
+pub const FORMAT_MARKER_PATH: &str = "manifests/format-capability-marker.json";
 
 /// The persisted version of [`FormatCapabilityMarkerV1`].
 pub const FORMAT_MARKER_VERSION: u32 = 1;
@@ -79,6 +85,10 @@ pub const fn minimums_above_this_writer() -> FormatCapabilities {
         BINARY_FORMAT_CAPABILITIES.writer + 1,
     )
 }
+
+/// The capabilities of a binary that reads level 1 and writes nothing new.
+pub const READER_ONLY_FORMAT_CAPABILITIES: FormatCapabilities =
+    FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, 0);
 
 /// The minimums a release 1 marker publishes: level 1 readers and writers.
 pub const RELEASE_1_MARKER_MINIMUMS: FormatCapabilities =
@@ -314,14 +324,29 @@ pub fn activation_check(
 
 /// Reads the scope's marker, if any.
 ///
+/// A marker that cannot be read is never treated as "no marker": a backend
+/// error on the marker key fails closed with
+/// [`CatalogError::FormatMarkerUnreadable`], which names the key.
+///
 /// # Errors
 ///
-/// Returns a storage error, or an unsupported-format error for an invalid or
+/// Returns [`CatalogError::FormatMarkerUnreadable`] when the backend refuses
+/// or fails the read, and an unsupported-format error for an invalid or
 /// oversized marker.
 pub async fn load_format_marker(
     storage: &ScopedStorage,
 ) -> Result<Option<FormatCapabilityMarkerV1>> {
-    let Some(meta) = storage.head_raw(FORMAT_MARKER_PATH).await? else {
+    let unreadable = |error: &arco_core::Error| {
+        tracing::warn!(path = FORMAT_MARKER_PATH, %error, "format-capability marker is unreadable");
+        CatalogError::FormatMarkerUnreadable {
+            path: FORMAT_MARKER_PATH.to_string(),
+        }
+    };
+    let Some(meta) = storage
+        .head_raw(FORMAT_MARKER_PATH)
+        .await
+        .map_err(|error| unreadable(&error))?
+    else {
         return Ok(None);
     };
     if meta.size == 0 || meta.size > MAX_MARKER_BYTES {
@@ -339,7 +364,7 @@ pub async fn load_format_marker(
             )
             .into());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(unreadable(&error)),
     };
     Ok(Some(FormatCapabilityMarkerV1::decode(&bytes)?))
 }
@@ -361,44 +386,78 @@ pub async fn load_format_gate(storage: &ScopedStorage, access: FormatAccess) -> 
     )?)
 }
 
-/// Requires an active marker for a write that emits new-format state.
+/// Proof that a write may emit new-format state (ADR-045 section 14.3):
+/// an owner, a binding, or any other field of format level 1.
 ///
-/// New-format state is an owner, a binding, or any other field of format
-/// level 1 (ADR-045 section 14.3). Before the marker such state must not
-/// exist, so a write that would carry it fails closed instead of publishing
-/// it.
-///
-/// # Errors
-///
-/// Returns the activation check's refusal, or an unsupported-format error
-/// when the scope has no marker.
-pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<()> {
-    match load_format_gate(storage, FormatAccess::Write).await? {
-        FormatGate::Active(_) => Ok(()),
-        FormatGate::PreMarker => Err(CatalogError::UnsupportedAuthorityFormat {
-            message: "new-format catalog state requires the scope's format-capability marker"
-                .into(),
-        }),
+/// It takes BOTH an active marker binding the write's exact scope AND this
+/// binary's own advertised writer level reaching format level 1
+/// ([`BINARY_FORMAT_CAPABILITIES`]). A marker alone is never enough: a
+/// marker whose minimums a reader-only binary meets does not let that binary
+/// write formats it does not advertise. Only [`new_format_permit`] and
+/// [`require_new_format_writes`] create one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewFormatPermit {
+    _private: (),
+}
+
+/// The permit for a write in a scope with `gate`, for a binary with
+/// `binary` capabilities.
+#[must_use]
+pub const fn new_format_permit_with(
+    gate: &FormatGate,
+    binary: FormatCapabilities,
+) -> Option<NewFormatPermit> {
+    if gate.is_active() && binary.writer >= ADR045_FORMAT_LEVEL_1 {
+        Some(NewFormatPermit { _private: () })
+    } else {
+        None
     }
 }
 
+/// The permit for a write by this binary in a scope with `gate`.
+#[must_use]
+pub const fn new_format_permit(gate: &FormatGate) -> Option<NewFormatPermit> {
+    new_format_permit_with(gate, BINARY_FORMAT_CAPABILITIES)
+}
+
+/// Requires a [`NewFormatPermit`] for a write that emits new-format state.
+///
+/// This binary's writer level is checked first, without any I/O: a binary
+/// that does not advertise format level 1 never writes it, whatever the
+/// marker says.
+///
+/// # Errors
+///
+/// Returns an unsupported-format error when this binary does not write
+/// format level 1 or the scope has no marker, and the activation check's
+/// refusal otherwise.
+pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<NewFormatPermit> {
+    if BINARY_FORMAT_CAPABILITIES.writer < ADR045_FORMAT_LEVEL_1 {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message: "this binary does not write ADR-045 format level 1".into(),
+        });
+    }
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    new_format_permit(&gate).ok_or_else(|| CatalogError::UnsupportedAuthorityFormat {
+        message: "new-format catalog state requires the scope's format-capability marker".into(),
+    })
+}
+
 /// The write-path check for one serialized payload: the activation check,
-/// plus [`require_new_format_writes`] when the payload carries an owner.
+/// plus a [`NewFormatPermit`] when the payload carries an owner.
 ///
 /// # Errors
 ///
 /// Returns the activation check's refusal, or an unsupported-format error
-/// for an owned payload without an active marker.
+/// for an owned payload without a permit.
 pub async fn admit_write_payload(
     storage: &ScopedStorage,
     payload: &serde_json::Value,
 ) -> Result<()> {
     let gate = load_format_gate(storage, FormatAccess::Write).await?;
-    if !gate.is_active() && json_carries_owner(payload) {
+    if json_carries_owner(payload) && new_format_permit(&gate).is_none() {
         return Err(CatalogError::UnsupportedAuthorityFormat {
-            message:
-                "an owned catalog record is written only after the scope's format-capability marker"
-                    .into(),
+            message: "an owned catalog record needs the scope's format-capability marker and a binary that writes format level 1".into(),
         });
     }
     Ok(())
@@ -632,6 +691,156 @@ mod tests {
                 .expect("other scope gate"),
             FormatGate::PreMarker
         );
+    }
+
+    /// P2a review round 2 (blocker 1): a new-format write needs BOTH an
+    /// active marker AND the binary's own writer level. A marker whose
+    /// minimums a reader-only binary meets does not let it write.
+    #[test]
+    fn a_permit_needs_an_active_marker_and_the_binarys_writer_level() {
+        let permissive = activation_check(
+            Some(FormatCapabilityMarkerV1 {
+                minimum: FormatCapabilities::new(1, 0),
+                ..FormatCapabilityMarkerV1::new(&workspace(), attestation()).expect("marker")
+            }),
+            &workspace(),
+            READER_ONLY_FORMAT_CAPABILITIES,
+            FormatAccess::Write,
+        )
+        .expect("a reader-only binary meets (1, 0)");
+        assert!(permissive.is_active());
+        assert!(new_format_permit_with(&permissive, READER_ONLY_FORMAT_CAPABILITIES).is_none());
+        assert!(
+            new_format_permit_with(&permissive, FormatCapabilities::new(1, 1)).is_some(),
+            "a level 1 writer gets a permit under the same marker"
+        );
+        assert!(
+            new_format_permit_with(&FormatGate::PreMarker, FormatCapabilities::new(1, 1)).is_none()
+        );
+    }
+
+    /// This binary is the reader commit: it advertises writer level 0, so
+    /// no marker gives it a permit, and the refusal needs no I/O.
+    #[tokio::test]
+    async fn this_reader_binary_never_gets_a_permit() {
+        assert_eq!(BINARY_FORMAT_CAPABILITIES, READER_ONLY_FORMAT_CAPABILITIES);
+        let backend = Arc::new(MemoryBackend::new());
+        let analytics = storage(backend, "analytics");
+        let mut marker =
+            FormatCapabilityMarkerV1::new(&workspace(), attestation()).expect("marker");
+        marker.minimum = FormatCapabilities::new(1, 0);
+        publish_format_marker(&analytics, &marker)
+            .await
+            .expect("publish");
+        let gate = load_format_gate(&analytics, FormatAccess::Write)
+            .await
+            .expect("this binary meets (1, 0)");
+        assert!(gate.is_active());
+        assert!(new_format_permit(&gate).is_none());
+        let error = require_new_format_writes(&analytics)
+            .await
+            .expect_err("no permit");
+        assert!(
+            error
+                .to_string()
+                .contains("does not write ADR-045 format level 1")
+        );
+    }
+
+    /// Refuses every operation on the marker key and serves everything else.
+    struct MarkerRefusingBackend {
+        inner: Arc<MemoryBackend>,
+    }
+
+    impl MarkerRefusingBackend {
+        fn refuse(path: &str) -> arco_core::Result<()> {
+            if path.ends_with(FORMAT_MARKER_PATH) {
+                Err(arco_core::Error::storage("access denied"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arco_core::storage::StorageBackend for MarkerRefusingBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            Self::refuse(path)?;
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            Self::refuse(path)?;
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            Self::refuse(path)?;
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            Self::refuse(path)?;
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            Self::refuse(path)?;
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// P2a review round 2 (blocker 4): a marker that cannot be read is never
+    /// treated as absent. The check fails closed with an error that names
+    /// the key, for reads and writes.
+    #[tokio::test]
+    async fn an_unreadable_marker_fails_closed_and_names_the_key() {
+        let restricted = ScopedStorage::new(
+            Arc::new(MarkerRefusingBackend {
+                inner: Arc::new(MemoryBackend::new()),
+            }),
+            "acme",
+            "analytics",
+        )
+        .expect("storage");
+        for access in [FormatAccess::Read, FormatAccess::Write] {
+            let error = load_format_gate(&restricted, access)
+                .await
+                .expect_err("unreadable marker");
+            assert!(
+                matches!(&error, CatalogError::FormatMarkerUnreadable { path }
+                    if path == FORMAT_MARKER_PATH),
+                "{error}"
+            );
+            assert!(error.to_string().contains(FORMAT_MARKER_PATH));
+        }
     }
 
     #[tokio::test]

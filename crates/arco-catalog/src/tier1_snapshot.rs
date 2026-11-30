@@ -8,6 +8,7 @@ use arco_core::storage::WriteResult;
 use arco_core::storage_keys::StateKey;
 use arco_core::storage_traits::{ReadStore, StatePutStore};
 
+use crate::authz::formats::NewFormatPermit;
 use crate::error::{CatalogError, Result};
 use crate::manifest::{SnapshotFile, SnapshotInfo};
 use crate::metastore::projections::ProjectionSet;
@@ -16,29 +17,44 @@ use crate::state::{CatalogState, LineageState, SearchState};
 
 /// Writes a catalog snapshot (namespaces/tables/columns) to storage.
 ///
+/// A snapshot with owned rows is new-format state (ADR-045 section 14.3):
+/// it is written only with a [`NewFormatPermit`].
+///
 /// # Errors
 ///
-/// Returns an error if Parquet serialization or storage writes fail.
+/// Returns an unsupported-format error for owned rows without a permit, and
+/// an error if Parquet serialization or storage writes fail.
 pub async fn write_catalog_snapshot<S: ReadStore + StatePutStore + ?Sized>(
     storage: &S,
     version: u64,
     state: &CatalogState,
+    permit: Option<NewFormatPermit>,
 ) -> Result<SnapshotInfo> {
     let snapshot_dir = StateKey::snapshot_dir(CatalogDomain::Catalog, version);
-    write_catalog_snapshot_in_dir(storage, version, snapshot_dir.as_ref(), state).await
+    write_catalog_snapshot_in_dir(storage, version, snapshot_dir.as_ref(), state, permit).await
 }
 
 /// Writes a catalog snapshot to a caller-selected snapshot directory.
 ///
+/// A snapshot with owned rows is new-format state (ADR-045 section 14.3):
+/// it is written only with a [`NewFormatPermit`].
+///
 /// # Errors
 ///
-/// Returns an error if Parquet serialization or storage writes fail.
+/// Returns an unsupported-format error for owned rows without a permit, and
+/// an error if Parquet serialization or storage writes fail.
 pub async fn write_catalog_snapshot_in_dir<S: ReadStore + StatePutStore + ?Sized>(
     storage: &S,
     version: u64,
     snapshot_dir: &str,
     state: &CatalogState,
+    permit: Option<NewFormatPermit>,
 ) -> Result<SnapshotInfo> {
+    if state.has_owned_rows() && permit.is_none() {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message: "a catalog snapshot with owned rows needs a new-format permit".into(),
+        });
+    }
     let catalogs_bytes = parquet_util::write_catalogs(&state.catalogs)?;
     let namespaces_bytes = parquet_util::write_namespaces(&state.namespaces)?;
     let tables_bytes = parquet_util::write_tables(&state.tables)?;

@@ -7611,8 +7611,8 @@ mod tests {
     }
 
     /// ADR-045 P2 review (blocker 2): an owned record never reaches a ledger
-    /// event without an active marker, including an update that would carry
-    /// an existing owner.
+    /// event without a new-format permit: an active marker and a binary that
+    /// writes format level 1.
     #[tokio::test]
     async fn owned_ledger_events_need_an_active_marker() {
         let writer = setup();
@@ -7651,52 +7651,23 @@ mod tests {
         ));
         assert_eq!(ledger_event_count(&writer).await, 0);
 
+        // P2a review round 2 (blocker 1): a marker whose minimums this
+        // binary meets (reader 1, writer 0) is not enough. This binary
+        // advertises writer level 0, so an owned event is still refused.
         crate::authz::formats::publish_format_marker(writer.storage(), &marker)
             .await
             .expect("publish");
-        let event_id = writer
+        let refused = writer
             .tier1
             .append_ledger_event(&guard, CatalogDomain::Catalog, &owned, "test")
             .await
-            .expect("owned event with the marker");
-        let request = writer.single_event_sync_compact_request(
-            CatalogDomain::Catalog,
-            &event_id,
-            guard.fencing_token().sequence(),
-            None,
-        );
-        writer
-            .sync_compactor()
-            .expect("compactor")
-            .sync_compact(request)
-            .await
-            .expect("compact");
+            .expect_err("owned event from a reader-level binary");
+        assert!(matches!(
+            refused,
+            CatalogError::UnsupportedAuthorityFormat { .. }
+        ));
+        assert_eq!(ledger_event_count(&writer).await, 0);
         guard.release().await.expect("release");
-
-        // Without the marker, an update of the owned catalog would carry its
-        // owner into the update event, so it is refused.
-        writer
-            .storage()
-            .delete(crate::authz::formats::FORMAT_MARKER_PATH)
-            .await
-            .expect("delete marker");
-        let events = ledger_event_count(&writer).await;
-        let error = writer
-            .update_catalog("owned", Some("described"), WriteOptions::default())
-            .await
-            .expect_err("owned update without a marker");
-        assert!(
-            matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
-            "{error}"
-        );
-        assert_eq!(ledger_event_count(&writer).await, events);
-        let catalog = CatalogReader::new(writer.storage().clone())
-            .get_catalog("owned")
-            .await
-            .expect("read")
-            .expect("catalog");
-        assert_eq!(catalog.description, None);
-        assert_eq!(catalog.owner_principal_id.as_deref(), Some("alice"));
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
+pub use super::dependency_release::{DEPENDENCY_RELEASE_LABEL, VERIFIED_OUTPUT_RELEASE};
 use super::events::{OrchestrationEvent, OrchestrationEventData};
 pub use super::retry_policy::{RETRY_POLICY_LABEL, RIVERS_RETRY_PROFILE};
 use crate::error::{Error, Result};
@@ -89,6 +90,36 @@ fn plan_path(plan_id: &str) -> Result<String> {
 }
 
 impl AcceptedRunPlan {
+    /// Binds the verified-output dependency-release rule before the plan is frozen.
+    ///
+    /// The rule is recorded as the server-owned [`DEPENDENCY_RELEASE_LABEL`] on
+    /// the frozen run event. Plans persisted without it keep releasing
+    /// dependencies on computation success.
+    ///
+    /// # Errors
+    /// Rejects plans that lack a run event or already carry a binding or checksum label.
+    pub fn with_verified_output_release(mut self) -> Result<Self> {
+        let Some(OrchestrationEvent {
+            data: OrchestrationEventData::RunTriggered { labels, .. },
+            ..
+        }) = self.events.first_mut()
+        else {
+            return Err(Error::configuration("accepted plan lacks run event"));
+        };
+        if labels.contains_key(DEPENDENCY_RELEASE_LABEL)
+            || labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL)
+        {
+            return Err(Error::configuration(
+                "incompatible dependency release binding",
+            ));
+        }
+        labels.insert(
+            DEPENDENCY_RELEASE_LABEL.into(),
+            VERIFIED_OUTPUT_RELEASE.into(),
+        );
+        Ok(self)
+    }
+
     /// Binds the pinned Rivers compatibility policy and final event order before acceptance.
     ///
     /// # Errors

@@ -1527,6 +1527,100 @@ async fn accepted_plan_v1_reader_preserves_legacy_run_labels() {
 }
 
 #[tokio::test]
+async fn accepted_plan_reader_preserves_historical_dependency_release_labels() {
+    let storage = storage();
+    let mut legacy = plan("legacy", 1);
+    run_labels(&mut legacy).insert(
+        crate::orchestration::dependency_release::DEPENDENCY_RELEASE_LABEL.into(),
+        "historical-user-label".into(),
+    );
+    let hash = legacy
+        .persist(&storage, "legacy", "plan-legacy")
+        .await
+        .unwrap();
+    let stored = load_accepted_run_plan(&storage, "legacy", "plan-legacy", &hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        arco_core::canonical_json::to_canonical_bytes(&stored).unwrap(),
+        arco_core::canonical_json::to_canonical_bytes(&legacy).unwrap()
+    );
+    assert!(stored.with_verified_output_release().is_err());
+}
+
+#[tokio::test]
+async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers() {
+    use crate::orchestration::dependency_release::{
+        DEPENDENCY_RELEASE_LABEL, VERIFIED_OUTPUT_RELEASE,
+    };
+    let mut bound = plan("run", 1).with_verified_output_release().unwrap();
+    assert_eq!(bound.version, 1);
+    assert_eq!(
+        run_labels(&mut bound)[DEPENDENCY_RELEASE_LABEL],
+        VERIFIED_OUTPUT_RELEASE
+    );
+    assert!(bound.clone().with_verified_output_release().is_err());
+    let pilot = bound.with_rivers_retry_policy().unwrap();
+    assert_eq!(pilot.version, 2);
+    // Admission asserts the frozen plan is byte-identical to the bound one.
+    let host = WorkerPull::new(storage(), config()).unwrap();
+    assert_rivers_admission(&host, &pilot).await;
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert_eq!(
+        fold.runs["run"].labels[DEPENDENCY_RELEASE_LABEL],
+        VERIFIED_OUTPUT_RELEASE
+    );
+    let mut supplied = plan("checksum", 1);
+    run_labels(&mut supplied).insert(ACCEPTED_PLAN_SHA256_LABEL.into(), "user".into());
+    assert!(supplied.with_verified_output_release().is_err());
+}
+
+#[tokio::test]
+async fn verified_output_release_lets_a_computation_only_upstream_release_in_the_pilot() {
+    let host = WorkerPull::new(storage(), config()).unwrap();
+    let mut accepted = plan("gated", 2);
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    tasks[1].depends_on = vec![tasks[0].key.clone()];
+    host.accept_plan(&accepted.with_verified_output_release().unwrap())
+        .await
+        .unwrap();
+
+    let upstream = grant(host.claim("left", "first").await.unwrap());
+    assert_eq!(upstream.envelope.task_key, "task-000");
+    assert!(matches!(
+        host.claim("right", "early").await.unwrap(),
+        ClaimReply::Busy | ClaimReply::Empty
+    ));
+    for (kind, body) in [
+        (
+            "started",
+            serde_json::to_value(started_request(&upstream, "left")).unwrap(),
+        ),
+        (
+            "completed",
+            serde_json::to_value(completed_request(&upstream, "left")).unwrap(),
+        ),
+    ] {
+        let (status, body) = callback(&host, &upstream, kind, &body).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+    }
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert!(
+        crate::orchestration::dependency_release::releases_on_verified_output(
+            &fold.runs["gated"].labels
+        )
+    );
+    assert_eq!(
+        fold.tasks[&("gated".into(), "task-001".into())].state,
+        TaskState::Ready
+    );
+    let downstream = grant(host.claim("right", "second").await.unwrap());
+    assert_eq!(downstream.envelope.task_key, "task-001");
+}
+
+#[tokio::test]
 async fn manual_wake_bounds_backlog_and_uncertain_authority_is_retryable() {
     let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
     let host = WorkerPull::new(backend.scope(), config()).unwrap();

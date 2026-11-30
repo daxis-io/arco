@@ -1,13 +1,18 @@
-//! Replay of a run accepted before the verified-output dependency release
-//! rule existed.
+//! Replay of accepted run histories under the dependency-release rules.
 //!
-//! The accepted plan and its history below have the old shape: the frozen run
-//! event carries no dependency-release binding. ADR-020 forbids changing the
-//! meaning of persisted events through an unversioned fold change, so this
-//! history must fold to exactly the projection the fold produced before the
-//! rule was added. `fixtures/dependency_release_legacy_fold_v1.json` is that
-//! projection, captured from the fold at base revision `f4e5ba26` (before the
-//! rule existed) and compared here row for row.
+//! The first case folds a run accepted before the verified-output dependency
+//! release rule existed. Its accepted plan and history have the old shape: the
+//! frozen run event carries no dependency-release binding. ADR-020 forbids
+//! changing the meaning of persisted events through an unversioned fold
+//! change, so this history must fold to exactly the projection the fold
+//! produced before the rule was added.
+//! `fixtures/dependency_release_legacy_fold_v1.json` is that projection,
+//! captured from the fold at base revision `f4e5ba26` (before the rule
+//! existed) and compared here row for row.
+//!
+//! The second case binds the rule to the same plan and drives it through the
+//! compactor, so the binding must survive the Parquet projection and a late
+//! verification must release dependents in a later compaction.
 
 // Test-target lint scope (#331): helpers signal failure by panicking.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -16,12 +21,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arco_core::{MemoryBackend, ScopedStorage};
+use arco_flow::orchestration::LedgerWriter;
+use arco_flow::orchestration::accepted_plan::DEPENDENCY_RELEASE_LABEL;
 use arco_flow::orchestration::accepted_plan::{AcceptedRunPlan, load_accepted_run_plan};
-use arco_flow::orchestration::compactor::FoldState;
+use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, TaskState};
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, OutputVisibilityUpdate,
     TaskDef, TaskOutcome, TriggerInfo,
 };
+use arco_flow::orchestration::flow_service::append_events_and_compact;
 use arco_worker_contract::{ErrorCategory, PublicationDescriptor, TaskError, TaskOutput};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
@@ -271,10 +279,7 @@ fn old_history() -> Vec<OrchestrationEvent> {
 
 /// The projection rows a fold produces, keyed and ordered deterministically.
 fn snapshot(state: &FoldState) -> Value {
-    fn rows<K: Ord, V: serde::Serialize>(rows: BTreeMap<K, &V>) -> Value
-    where
-        K: ToString,
-    {
+    fn rows<K: Ord + ToString, V: serde::Serialize>(rows: BTreeMap<K, &V>) -> Value {
         Value::Object(
             rows.into_iter()
                 .map(|(key, row)| (key.to_string(), serde_json::to_value(row).unwrap()))
@@ -338,4 +343,74 @@ async fn old_shape_history_folds_to_the_pre_rule_projection() {
     ))
     .unwrap();
     assert_eq!(snapshot(&state), expected);
+}
+
+#[tokio::test]
+async fn bound_history_releases_dependents_only_after_verification_across_compactions() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let plan = old_shape_plan().with_verified_output_release().unwrap();
+    let sha256 = plan.persist(&storage, RUN, PLAN).await.unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    let load = || async {
+        MicroCompactor::new(storage.clone())
+            .load_state()
+            .await
+            .unwrap()
+            .1
+    };
+    let task_state = |state: &FoldState, task_key: &str| {
+        state.tasks[&(RUN.to_string(), task_key.to_string())].state
+    };
+
+    let mut first = plan.publication_events(&sha256);
+    first.extend([
+        dispatched(10, UP, 1),
+        dispatched(11, SIDE, 1),
+        started(12, UP, 1),
+        started(13, SIDE, 1),
+        completed(14, SIDE, 1, TaskOutcome::Succeeded, None, false),
+        // Computation succeeded with no publication: the output is pending.
+        completed(15, UP, 1, TaskOutcome::Succeeded, None, true),
+    ]);
+    append_events_and_compact(&ledger, None, first)
+        .await
+        .unwrap();
+
+    let state = load().await;
+    assert!(
+        state.runs[RUN]
+            .labels
+            .contains_key(DEPENDENCY_RELEASE_LABEL)
+    );
+    assert_eq!(task_state(&state, UP), TaskState::Succeeded);
+    assert_eq!(task_state(&state, DOWN), TaskState::Blocked);
+    assert_eq!(
+        state.tasks[&(RUN.to_string(), DOWN.to_string())].deps_satisfied_count,
+        1,
+        "only the computation-only upstream is released"
+    );
+    let up_partition = &state.partition_status[&(UP.to_string(), PARTITION.to_string())];
+    assert_eq!(up_partition.last_materialization_run_id, None);
+
+    // The publication is verified later, in a separate compaction.
+    append_events_and_compact(
+        &ledger,
+        None,
+        vec![visibility(16, UP, 1, OutputVisibilityState::Visible, None)],
+    )
+    .await
+    .unwrap();
+
+    let state = load().await;
+    assert_eq!(task_state(&state, DOWN), TaskState::Ready);
+    assert_eq!(task_state(&state, TAIL), TaskState::Blocked);
+    let up_partition = &state.partition_status[&(UP.to_string(), PARTITION.to_string())];
+    assert_eq!(
+        up_partition.last_materialization_run_id.as_deref(),
+        Some(RUN)
+    );
+    assert_eq!(
+        up_partition.last_materialization_at,
+        Some(base_time() + Duration::hours(1))
+    );
 }

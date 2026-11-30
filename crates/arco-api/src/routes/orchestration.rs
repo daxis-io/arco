@@ -3018,6 +3018,7 @@ fn reject_reserved_lineage_labels(labels: &HashMap<String, String>) -> Result<()
         LABEL_PARENT_RUN_ID,
         LABEL_RERUN_KIND,
         arco_flow::orchestration::accepted_plan::ACCEPTED_PLAN_SHA256_LABEL,
+        arco_flow::orchestration::accepted_plan::DEPENDENCY_RELEASE_LABEL,
     ]
     .into_iter()
     .filter(|key| labels.contains_key(*key))
@@ -4681,7 +4682,9 @@ pub(crate) async fn trigger_run(
                 created_at: now,
             }),
         ),
-    };
+    }
+    .with_verified_output_release()
+    .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))?;
     let accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()
@@ -4989,7 +4992,9 @@ pub(crate) async fn rerun_run(
                 created_at: now,
             }),
         ),
-    };
+    }
+    .with_verified_output_release()
+    .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))?;
     let sha256 = accepted
         .persist(&storage, &run_id, &plan_id)
         .await

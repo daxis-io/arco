@@ -12,7 +12,7 @@
 //! - State transitions are monotonic (can't go backward)
 //! - Duplicate events are no-ops
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use arco_core::Redacted;
 use chrono::{DateTime, Utc};
@@ -23,6 +23,7 @@ use crate::metrics::{labels as metrics_labels, names as metrics_names};
 use crate::orchestration::callbacks::{
     TaskError as CallbackTaskError, TaskOutput as CallbackTaskOutput,
 };
+use crate::orchestration::dependency_release;
 use crate::orchestration::events::{
     BackfillState, ChunkState, OrchestrationEvent, OrchestrationEventData, OutputVisibilityState,
     PartitionSelector, RunRequest, SensorEvalStatus, SensorStatus, SourceRef, TaskDef, TaskOutcome,
@@ -1470,6 +1471,8 @@ impl FoldState {
                             update.publication.as_ref(),
                             &event.event_id,
                             event.timestamp,
+                            &event.tenant_id,
+                            &event.workspace_id,
                         )
                     })
                 } else {
@@ -1506,6 +1509,8 @@ impl FoldState {
                     publication.as_ref(),
                     &event.event_id,
                     event.timestamp,
+                    &event.tenant_id,
+                    &event.workspace_id,
                 );
                 applied = changed;
                 if changed {
@@ -2225,6 +2230,7 @@ impl FoldState {
                 .runs
                 .get(run_id)
                 .is_some_and(|run| run.cancel_requested);
+        let verified_output_release = self.releases_on_verified_output(run_id);
         if let Some(task) = self.tasks.get_mut(&key) {
             let rivers_deadline = if rivers_retry
                 && outcome == TaskOutcome::Failed
@@ -2345,19 +2351,28 @@ impl FoldState {
                 }
             }
 
+            // Under the verified-output rule, a required output holds its
+            // dependents and its materialization record until it is Visible.
+            let awaits_verified_output = verified_output_release
+                && task.requires_visible_output
+                && task.output_visibility_state != Some(OutputVisibilityState::Visible);
+
             // Satisfy downstream dependencies (for success)
             if outcome == TaskOutcome::Succeeded {
-                self.satisfy_downstream_edges(
-                    run_id,
-                    task_key,
-                    DepResolution::Success,
-                    attempt,
-                    event_id,
-                    timestamp,
-                );
+                if !awaits_verified_output {
+                    self.satisfy_downstream_edges(
+                        run_id,
+                        task_key,
+                        DepResolution::Success,
+                        attempt,
+                        event_id,
+                        timestamp,
+                    );
+                }
 
                 // Update partition status (P0-5: only on success)
                 if let (Some(asset_key), Some(partition_key)) = (asset_key, effective_partition_key)
+                    && !awaits_verified_output
                 {
                     let lineage_ref =
                         Self::build_execution_lineage_ref(run_id, task_key, attempt, &metadata);
@@ -2434,8 +2449,11 @@ impl FoldState {
         publication: Option<&arco_worker_contract::PublicationDescriptor>,
         event_id: &str,
         timestamp: DateTime<Utc>,
+        tenant_id: &str,
+        workspace_id: &str,
     ) -> bool {
         let key = (run_id.to_string(), task_key.to_string());
+        let verified_output_release = self.releases_on_verified_output(run_id);
 
         let Some(task) = self.tasks.get_mut(&key) else {
             return false;
@@ -2452,6 +2470,15 @@ impl FoldState {
         {
             return false;
         }
+
+        // Under the verified-output rule a failed verification has already
+        // skipped the dependents, so it is final for the attempt.
+        let gates_dependents = verified_output_release && task.requires_visible_output;
+        if gates_dependents && task.output_visibility_state == Some(OutputVisibilityState::Failed) {
+            return false;
+        }
+        let became_visible = visibility_state == OutputVisibilityState::Visible
+            && task.output_visibility_state != Some(OutputVisibilityState::Visible);
 
         if let (Some(existing), Some(incoming)) = (&task.publication, publication)
             && !existing.same_immutable_claim(incoming)
@@ -2485,7 +2512,123 @@ impl FoldState {
                 task.publish_error = publish_error.map(ToString::to_string);
             }
         }
+        if gates_dependents {
+            match visibility_state {
+                OutputVisibilityState::Visible if became_visible => {
+                    self.release_verified_output(
+                        run_id,
+                        task_key,
+                        event_id,
+                        timestamp,
+                        tenant_id,
+                        workspace_id,
+                    );
+                }
+                OutputVisibilityState::Failed => {
+                    self.propagate_unverified_output(run_id, task_key, event_id, timestamp);
+                }
+                OutputVisibilityState::Pending | OutputVisibilityState::Visible => {}
+            }
+        }
         true
+    }
+
+    /// Returns whether the run's accepted plan binds the verified-output
+    /// dependency-release rule. Runs without the binding fold as before.
+    fn releases_on_verified_output(&self, run_id: &str) -> bool {
+        self.runs
+            .get(run_id)
+            .is_some_and(|run| dependency_release::releases_on_verified_output(&run.labels))
+    }
+
+    /// Releases the dependents of an upstream whose required output has just
+    /// become Visible, and records the verified materialization.
+    fn release_verified_output(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+        tenant_id: &str,
+        workspace_id: &str,
+    ) {
+        let Some(task) = self
+            .tasks
+            .get(&(run_id.to_string(), task_key.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        self.satisfy_downstream_edges(
+            run_id,
+            task_key,
+            DepResolution::Success,
+            task.attempt,
+            event_id,
+            timestamp,
+        );
+        let (Some(asset_key), Some(partition_key)) =
+            (task.asset_key.as_deref(), task.partition_key.as_deref())
+        else {
+            return;
+        };
+        let code_version = self
+            .runs
+            .get(run_id)
+            .and_then(|run| run.code_version.clone());
+        self.update_partition_materialization(
+            tenant_id,
+            workspace_id,
+            asset_key,
+            partition_key,
+            run_id,
+            code_version.as_deref(),
+            task.delta_table.as_deref(),
+            task.delta_version,
+            task.delta_partition.as_deref(),
+            task.execution_lineage_ref.as_deref(),
+            &task.published_at.unwrap_or(timestamp),
+            event_id,
+        );
+    }
+
+    /// Treats a failed verification of a required output as an upstream
+    /// failure: dependents are skipped with [`UPSTREAM_OUTPUT_UNVERIFIED`] as
+    /// their reason.
+    ///
+    /// [`UPSTREAM_OUTPUT_UNVERIFIED`]: dependency_release::UPSTREAM_OUTPUT_UNVERIFIED
+    fn propagate_unverified_output(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+    ) {
+        self.propagate_failure(run_id, task_key, DepResolution::Failed, event_id, timestamp);
+        let reason = format!(
+            "{}: upstream task {task_key} output failed verification",
+            dependency_release::UPSTREAM_OUTPUT_UNVERIFIED
+        );
+        let mut pending = VecDeque::from([task_key.to_string()]);
+        let mut visited = HashSet::new();
+        while let Some(upstream) = pending.pop_front() {
+            for downstream in self.get_dependents(run_id, &upstream) {
+                if !visited.insert(downstream.clone()) {
+                    continue;
+                }
+                let Some(task) = self
+                    .tasks
+                    .get_mut(&(run_id.to_string(), downstream.clone()))
+                else {
+                    continue;
+                };
+                // Only tasks this propagation skipped carry its row version.
+                if task.state == TaskState::Skipped && task.row_version == event_id {
+                    task.error_message = Some(reason.clone());
+                    pending.push_back(downstream);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4031,6 +4174,9 @@ pub fn merge_backfill_chunk_rows(rows: Vec<BackfillChunkRow>) -> Option<Backfill
             std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => row,
         })
 }
+
+#[cfg(test)]
+mod dependency_release_tests;
 
 #[cfg(test)]
 // Advisory lint scope for test code (#331): the allowed pedantic/nursery

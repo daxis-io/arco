@@ -168,32 +168,80 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
 new work after legacy mirror and catalog commit-record removal.
 
-## Orchestration Manifest Chain Cycle
+## Orchestration Manifest Chain
 
 The orchestration check walks the manifest chain from the snapshot that the pointer selects,
-through each predecessor link, and protects everything it reaches. When a link leads back to a
-manifest the walk already read, the check and the repair fail with:
+through each predecessor link, and protects every manifest it reaches and the base and L0
+directories those manifests reference. Everything else under those prefixes is reported as an
+orphan.
+
+### Chains started by v0.1.0 through v0.1.4
+
+Those builds linked the snapshot they published while no pointer existed, normally the first one,
+to the retired legacy root manifest, `state/orchestration/manifest.json`, and overwrote that object
+with each head they published. Before #500 the walk followed the copied link back into the chain
+and failed with a cycle at that path on every pass. The walk now ends at the legacy root, whether
+or not the object still exists, and protects what the object references. Without a pointer the
+compactor bootstraps from the legacy root, so the check then protects what that object references.
+A legacy root that does not parse fails the check and the repair.
+
+After upgrading a workspace that failed this way:
+
+- Review the first dry-run report before you delete anything by hand. Once the check passes, it
+  reports the orphans that accumulated while it was failing.
+- Expect the flow repair backlog warnings, `ArcoControlPlaneRepairBacklogCountHigh` and
+  `ArcoControlPlaneRepairBacklogAgeHigh`, to keep firing while the repair loop runs, in `enforce`
+  mode too. The reconcile endpoint and the repair loop repair the report they have just created,
+  and the one-hour delete quarantine defers every deletion, so these orphans do not drain (#532).
+
+### Chain errors
+
+Two chain shapes make the check and the repair fail closed, so nothing is deleted while they
+remain. Repair automation counts each such run as `check_failed`, so
+`ArcoControlPlaneRepairAutomationFailures` fires. Both messages name the current manifest and the
+hops, each with the manifest id, revision and epoch that the manifest records. On chains longer
+than 16 hops they name the first eight hops, the last eight and, for a cycle, the revisited one,
+and count the rest. Do not delete or edit snapshots while investigating either error.
+
+**The legacy root ends the chain above older snapshots:**
+
+```
+orchestration manifest chain ends at the legacy root manifest state/orchestration/manifest.json while older manifest snapshots exist: current manifest <path>, <n> hops: hop 1 <path> (manifest_id <id>, revision <revision>, epoch <epoch>) -> ... -> state/orchestration/manifest.json; <k> older snapshots outside the chain, newest first: <path>, ...
+```
+
+The last hop links to the legacy root. The message names the eight newest older snapshots and
+counts the rest. Builds before v0.1.5 linked a snapshot to the legacy root only while no pointer
+existed, which normally means that no older snapshot existed either. The listed snapshots are
+older and the walk did not reach them: either the last hop's link was rewritten, or such a build
+published without a pointer while they existed, for example after the pointer was lost. They, and
+the directories only they reference, may be live history.
+
+- If object versioning or a backup shows that the last hop's link was rewritten, restore that
+  snapshot's original content.
+- If the older snapshots are history from before a lost pointer and you decide that nothing needs
+  them, move them out of `state/orchestration/manifests/` instead of deleting them. The directories
+  that only they reference are then reported as orphans.
+
+Then rerun the dry-run reconcile command above and confirm the check passes.
+
+**A link revisits a manifest the walk already read:**
 
 ```
 cycle detected in orchestration manifest chain at <path>: current manifest <path>, <n> hops: hop 1 <path> (manifest_id <id>, revision <revision>, epoch <epoch>) -> ... -> <path>, which is hop <i>
 ```
 
-Repair automation counts the run as `check_failed`, so `ArcoControlPlaneRepairAutomationFailures`
-fires, and nothing is deleted while the cycle remains. On chains longer than 16 hops the message
-names the first eight, the last eight and the revisited hop, and counts the rest.
+A cycle means a create-only snapshot was rewritten. An intact snapshot at
+`state/orchestration/manifests/<id>.json` records manifest id `<id>`, and writers link each
+snapshot to one with a smaller id, so the ids in the paths decrease along an intact chain. Find the
+rewritten snapshot from the ids in the paths, not only the `manifest_id` fields:
 
-- **Chains started by v0.1.0 through v0.1.4 no longer fail this way (#500).** Those builds linked
-  their first pointer-layout snapshot to the retired legacy root manifest,
-  `state/orchestration/manifest.json`, and overwrote that object with each head they published.
-  The walk now ends there, whether or not the object still exists, and no action is needed. Once
-  the check passes again it reports any orphans that accumulated while it was failing, so the
-  repair backlog metrics can rise after the upgrade.
-- **Any other cycle means a create-only snapshot was rewritten.** Writers link each snapshot to the
-  one the pointer selected when it was published, which has a smaller manifest id, so manifest ids
-  decrease along an intact chain. The hop whose link breaks that order, usually the looping hop
-  (the last one named), is the rewritten snapshot. Do not delete or edit snapshots while
-  investigating. Restore that snapshot's original content, for example from object versioning or a
-  backup, then rerun the dry-run reconcile command above and confirm the check passes.
+- A hop whose path names a different id than its `manifest_id` was overwritten with another
+  snapshot's content.
+- Otherwise, the first hop whose link names a path with an id that is not smaller than the id in
+  its own path holds the rewritten link. That is usually the looping hop, the last one named.
+
+Restore that snapshot's original content, for example from object versioning or a backup, then
+rerun the dry-run reconcile command above and confirm the check passes.
 
 ## Retention Mutation Epoch Recovery
 

@@ -158,7 +158,9 @@ enum PendingHandleAction {
     RetryAfter { seconds: u32 },
 }
 
-/// Inputs for taking over a stale in-progress idempotency marker.
+/// Inputs for settling an in-progress idempotency marker for this request:
+/// recording its attempt's commit if that landed, or taking the marker over
+/// once it is stale.
 struct StaleTakeoverContext<'a> {
     table_uuid: Uuid,
     namespace: &'a str,
@@ -199,6 +201,8 @@ struct TakeoverFenceContext<'a> {
     /// The pointer the takeover loaded, and the version it fences at.
     pointer: &'a IcebergTablePointer,
     pointer_version: &'a ObjectVersion,
+    /// The metadata file `pointer` names, which the takeover read.
+    base_metadata: &'a TableMetadata,
     /// The marker the takeover replaced: the superseded attempt.
     superseded_marker: &'a IdempotencyMarker,
     /// The takeover's own marker, and the version its marker CAS returned.
@@ -222,11 +226,27 @@ enum FenceOutcome {
 enum FenceConflict {
     /// The superseded attempt landed before the fence; the key now records it.
     Reconciled(CommitTableResponse),
-    /// This takeover still owns the key, and the pointer names neither the
-    /// superseded attempt's location nor a newer one that carries the key's
-    /// hash. It fences again from this pointer, at this version, before it
-    /// commits or caches a conflict.
+    /// This takeover still owns the key, the pointer's history does not
+    /// include the superseded attempt's location, and the pointer does not
+    /// name a newer location that carries the key's hash. It fences again
+    /// from this pointer, at this version, before it commits or caches a
+    /// conflict.
     Refence(Box<IcebergTablePointer>, ObjectVersion),
+}
+
+/// Where the table's history shows an attempt's landed commit.
+enum LandedCommit {
+    /// The pointer names the attempt's metadata location. Its committed
+    /// receipt takes the previous location and the snapshot from the pointer.
+    Current {
+        previous_metadata_location: Option<String>,
+        snapshot_id: Option<i64>,
+    },
+    /// The metadata log of the metadata file the pointer names lists the
+    /// attempt's location: newer commits cover it (#526). Its committed
+    /// receipt takes the previous location from the attempt's marker and the
+    /// snapshot from the attempt's metadata file.
+    Covered,
 }
 
 /// Error returned from commit operations that may carry cached failure state.
@@ -375,58 +395,27 @@ impl<S: StorageBackend> CommitService<S> {
                         return Err(CommitError::CachedFailure { status, payload });
                     }
                     IdempotencyStatus::InProgress => {
-                        let current_pointer = pointer_store
-                            .load(&table_uuid)
-                            .await?
-                            .ok_or_else(|| IcebergError::table_not_found(namespace, table))?
-                            .0;
-
-                        let effective =
-                            resolve_effective_metadata_location(&current_pointer, &tx_store)
-                                .await?;
-
-                        if effective.metadata_location == existing.metadata_location {
-                            let response = self
-                                .response_from_location(
-                                    &existing.metadata_location,
-                                    tenant,
-                                    workspace,
-                                )
-                                .await?;
-                            let finalized =
-                                existing.finalize_committed(response.metadata_location.clone());
-                            let _ = idempotency_store
-                                .finalize(&finalized, &marker_version)
-                                .await;
-                            let _ = self
-                                .write_committed_receipt(
-                                    &finalized,
-                                    &response.metadata_location,
-                                    current_pointer.previous_metadata_location.clone(),
-                                    current_pointer.current_snapshot_id,
-                                    source.clone(),
-                                )
-                                .await;
+                        let in_progress = StaleTakeoverContext {
+                            table_uuid,
+                            namespace,
+                            table,
+                            pointer: &pointer,
+                            pointer_version: &pointer_version,
+                            base_metadata: &base_metadata,
+                            existing_marker: &existing,
+                            existing_marker_version: &marker_version,
+                            idempotency_key_hash: &idempotency_key_hash,
+                            source: source.clone(),
+                            tenant,
+                            workspace,
+                        };
+                        if let Some(response) =
+                            self.reconcile_in_progress_marker(&in_progress).await?
+                        {
                             return Ok(response);
                         }
 
-                        match self
-                            .take_over_stale_marker(StaleTakeoverContext {
-                                table_uuid,
-                                namespace,
-                                table,
-                                pointer: &pointer,
-                                pointer_version: &pointer_version,
-                                base_metadata: &base_metadata,
-                                existing_marker: &existing,
-                                existing_marker_version: &marker_version,
-                                idempotency_key_hash: &idempotency_key_hash,
-                                source: source.clone(),
-                                tenant,
-                                workspace,
-                            })
-                            .await?
-                        {
+                        match self.take_over_stale_marker(in_progress).await? {
                             StaleTakeoverResult::Acquired {
                                 marker: takeover_marker,
                                 marker_version: takeover_marker_version,
@@ -815,6 +804,78 @@ impl<S: StorageBackend> CommitService<S> {
         }
     }
 
+    /// Records the commit of the attempt that holds an in-progress marker for
+    /// this request, when the table's history shows that it landed (#526).
+    ///
+    /// The attempt landed when the current pointer names its exact metadata
+    /// location, or when the metadata log of the metadata file the pointer
+    /// names lists that location because newer commits cover it. Only that
+    /// one metadata file is read, and only when it is not the base metadata
+    /// this attempt already loaded; earlier metadata files are not walked.
+    /// The key is then recorded as `Committed` to that location (see
+    /// [`Self::record_landed_commit`]).
+    ///
+    /// This runs before a takeover's marker CAS, while the marker still names
+    /// the location. An attempt that fails here leaves the marker, and with it
+    /// the provenance, in place for the next retry. Returns `None` when the
+    /// history does not include the location, and the caller goes on to take
+    /// a stale marker over.
+    async fn reconcile_in_progress_marker(
+        &self,
+        context: &StaleTakeoverContext<'_>,
+    ) -> Result<Option<CommitTableResponse>, CommitError> {
+        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
+        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
+        let (current_pointer, _) = pointer_store
+            .load(&context.table_uuid)
+            .await?
+            .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
+        let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
+        let existing = context.existing_marker;
+        let landed = if effective.metadata_location == existing.metadata_location {
+            LandedCommit::Current {
+                previous_metadata_location: current_pointer.previous_metadata_location,
+                snapshot_id: current_pointer.current_snapshot_id,
+            }
+        } else if self
+            .metadata_log_lists(
+                &effective.metadata_location,
+                context.pointer,
+                context.base_metadata,
+                &existing.metadata_location,
+                context.tenant,
+                context.workspace,
+            )
+            .await?
+        {
+            LandedCommit::Covered
+        } else {
+            return Ok(None);
+        };
+        let covered = matches!(landed, LandedCommit::Covered);
+        let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+        let response = self
+            .record_landed_commit(
+                &idempotency_store,
+                existing,
+                context.existing_marker_version,
+                landed,
+                context.source.clone(),
+                context.tenant,
+                context.workspace,
+            )
+            .await?;
+        if covered {
+            tracing::warn!(
+                table_uuid = %context.table_uuid,
+                metadata_location = %response.metadata_location,
+                current_metadata_location = %effective.metadata_location,
+                "Found an in-progress attempt's commit in the table's metadata log under newer commits; recorded it for the idempotency key"
+            );
+        }
+        Ok(Some(response))
+    }
+
     /// Takes over a stale in-progress marker for this attempt (#360).
     ///
     /// The marker CAS comes before the pointer fence. An attempt the fence
@@ -861,6 +922,7 @@ impl<S: StorageBackend> CommitService<S> {
                 table: context.table,
                 pointer: context.pointer,
                 pointer_version: context.pointer_version,
+                base_metadata: context.base_metadata,
                 superseded_marker: context.existing_marker,
                 takeover_marker: &marker,
                 takeover_marker_version: &marker_version,
@@ -952,9 +1014,11 @@ impl<S: StorageBackend> CommitService<S> {
 
     /// Settles a takeover whose pointer fence lost to another write (#360).
     ///
-    /// - The pointer names the superseded attempt's exact metadata location:
-    ///   that attempt landed before the fence, and the takeover records it
-    ///   (see [`Self::record_superseded_commit`]).
+    /// - The pointer's history includes the superseded attempt's exact
+    ///   metadata location: the pointer names it, or the metadata log of the
+    ///   metadata file the pointer names lists it because newer commits cover
+    ///   it (#526). That attempt landed before the fence, and the takeover
+    ///   records it (see [`Self::record_superseded_commit`]).
     /// - A newer metadata location carries this key's hash: an attempt under
     ///   this key may have landed. Only the superseded location is
     ///   marker-owned provenance, so this is no proof of a commit, but it
@@ -985,14 +1049,29 @@ impl<S: StorageBackend> CommitService<S> {
             .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
         let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
         let superseded = context.superseded_marker;
-        if effective.metadata_location == superseded.metadata_location {
+        let landed = if effective.metadata_location == superseded.metadata_location {
+            Some(LandedCommit::Current {
+                previous_metadata_location: current_pointer.previous_metadata_location.clone(),
+                snapshot_id: effective.snapshot_id,
+            })
+        } else if self
+            .metadata_log_lists(
+                &effective.metadata_location,
+                context.pointer,
+                context.base_metadata,
+                &superseded.metadata_location,
+                context.tenant,
+                context.workspace,
+            )
+            .await?
+        {
+            Some(LandedCommit::Covered)
+        } else {
+            None
+        };
+        if let Some(landed) = landed {
             return self
-                .record_superseded_commit(
-                    &idempotency_store,
-                    context,
-                    current_pointer.previous_metadata_location,
-                    effective.snapshot_id,
-                )
+                .record_superseded_commit(&idempotency_store, context, landed)
                 .await
                 .map(FenceConflict::Reconciled);
         }
@@ -1049,43 +1128,115 @@ impl<S: StorageBackend> CommitService<S> {
     /// Records the superseded attempt's landed commit for the key (#360).
     ///
     /// The location comes from the superseded marker this takeover replaced,
-    /// and the response is read from the metadata file it names, so the proof
-    /// is marker-owned provenance plus readable metadata.
+    /// held in memory since its marker CAS (see
+    /// [`Self::record_landed_commit`]).
     async fn record_superseded_commit(
         &self,
         store: &IdempotencyStoreImpl<S>,
         context: &TakeoverFenceContext<'_>,
-        previous_metadata_location: Option<String>,
-        snapshot_id: Option<i64>,
+        landed: LandedCommit,
     ) -> Result<CommitTableResponse, CommitError> {
-        let superseded = context.superseded_marker;
+        let covered = matches!(landed, LandedCommit::Covered);
         let response = self
-            .response_from_location(
-                &superseded.metadata_location,
+            .record_landed_commit(
+                store,
+                context.superseded_marker,
+                context.takeover_marker_version,
+                landed,
+                context.source.clone(),
                 context.tenant,
                 context.workspace,
             )
             .await?;
-        let finalized = superseded
-            .clone()
-            .finalize_committed(response.metadata_location.clone());
-        self.finalize_committed_marker(store, &finalized, context.takeover_marker_version)
-            .await?;
         tracing::warn!(
             table_uuid = %context.table_uuid,
             metadata_location = %response.metadata_location,
-            "Stale takeover found the superseded attempt's commit on the pointer; recorded it for the idempotency key"
+            covered,
+            "Stale takeover found the superseded attempt's commit in the table's history; recorded it for the idempotency key"
         );
+        Ok(response)
+    }
+
+    /// Records the landed commit of the attempt `marker` describes as
+    /// `Committed` for its idempotency key, and returns its committed
+    /// response (#360, #526).
+    ///
+    /// `marker` is the key's marker as this attempt's claim read it (for a
+    /// takeover, the marker its CAS then replaced), so its metadata location
+    /// is marker-owned provenance, never derived from the key hash; `landed`
+    /// says where the table's history shows that location. The response is
+    /// read from the metadata file there, so the proof is that provenance
+    /// plus readable metadata. A failed read records nothing.
+    /// `marker_version` is the version the caller holds for the key's marker.
+    /// If the marker has moved on, a `Committed` marker is kept and another
+    /// request's marker is left alone (see
+    /// [`Self::finalize_committed_marker`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn record_landed_commit(
+        &self,
+        store: &IdempotencyStoreImpl<S>,
+        marker: &IdempotencyMarker,
+        marker_version: &ObjectVersion,
+        landed: LandedCommit,
+        source: UpdateSource,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<CommitTableResponse, CommitError> {
+        let response = self
+            .response_from_location(&marker.metadata_location, tenant, workspace)
+            .await?;
+        let finalized = marker
+            .clone()
+            .finalize_committed(response.metadata_location.clone());
+        self.finalize_committed_marker(store, &finalized, marker_version)
+            .await?;
+        let (previous_metadata_location, snapshot_id) = match landed {
+            LandedCommit::Current {
+                previous_metadata_location,
+                snapshot_id,
+            } => (previous_metadata_location, snapshot_id),
+            // The attempt's pointer CAS replaced the pointer it loaded, whose
+            // location its marker records as the base.
+            LandedCommit::Covered => (
+                Some(marker.base_metadata_location.clone()),
+                response
+                    .metadata
+                    .get("current-snapshot-id")
+                    .and_then(serde_json::Value::as_i64),
+            ),
+        };
         let _ = self
             .write_committed_receipt(
                 &finalized,
                 &response.metadata_location,
                 previous_metadata_location,
                 snapshot_id,
-                context.source.clone(),
+                source,
             )
             .await;
         Ok(response)
+    }
+
+    /// Whether the metadata log of the metadata file at `location` lists
+    /// `candidate` exactly (#526).
+    ///
+    /// `base_metadata` is the metadata file `loaded_pointer` names, which the
+    /// caller already read. It is reused when `location` names the same file;
+    /// otherwise that one file is read. Earlier metadata files are not walked.
+    async fn metadata_log_lists(
+        &self,
+        location: &str,
+        loaded_pointer: &IcebergTablePointer,
+        base_metadata: &TableMetadata,
+        candidate: &str,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<bool, CommitError> {
+        if location == loaded_pointer.current_metadata_location {
+            return Ok(metadata_log_lists_file(base_metadata, candidate));
+        }
+        let metadata = self.load_metadata(location, tenant, workspace).await?;
+        Ok(metadata_log_lists_file(&metadata, candidate))
     }
 
     /// Whether the key's marker is still `takeover_marker`'s in-progress
@@ -1189,6 +1340,20 @@ fn keeps_table_state(loaded: &IcebergTablePointer, current: &IcebergTablePointer
         updated_at: loaded.updated_at,
         ..current.clone()
     } == *loaded
+}
+
+/// Whether the metadata log of `metadata` lists `location` exactly (#526).
+///
+/// Every commit appends the location of the pointer it replaced to the log it
+/// copies from its base metadata, so the log of a published metadata file
+/// lists every earlier location that a pointer published. Only an exact match
+/// counts: a file name that merely carries an idempotency key's hash proves
+/// nothing (see [`names_attempt_for_key`]).
+fn metadata_log_lists_file(metadata: &TableMetadata, location: &str) -> bool {
+    metadata
+        .metadata_log
+        .iter()
+        .any(|entry| entry.metadata_file == location)
 }
 
 /// Whether `location` names a metadata file that an attempt under the
@@ -1699,6 +1864,42 @@ mod tests {
                 "{unrelated} must not match"
             );
         }
+    }
+
+    #[test]
+    fn test_metadata_log_lists_file_matches_only_exact_entries() {
+        let key_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000001");
+        let claimed = build_metadata_location("gs://bucket/table", 7, &key_hash).expect("location");
+        let mut metadata = test_metadata();
+        metadata.metadata_log = vec![
+            MetadataLogEntry {
+                metadata_file: "gs://bucket/table/metadata/00000.metadata.json".to_string(),
+                timestamp_ms: 1,
+            },
+            MetadataLogEntry {
+                metadata_file: claimed.clone(),
+                timestamp_ms: 2,
+            },
+        ];
+        assert!(metadata_log_lists_file(&metadata, &claimed));
+        let taken_over =
+            build_takeover_metadata_location("gs://bucket/table", 7, &key_hash, &ulid::Ulid::new())
+                .expect("location");
+        for unlisted in [
+            // Another attempt under the same key: same key hash, other file.
+            taken_over,
+            build_metadata_location("gs://bucket/table", 8, &key_hash).expect("location"),
+            format!("{claimed}/"),
+            claimed.to_uppercase(),
+            "gs://bucket/table/metadata/00001.metadata.json".to_string(),
+        ] {
+            assert!(
+                !metadata_log_lists_file(&metadata, &unlisted),
+                "{unlisted} must not match"
+            );
+        }
+        metadata.metadata_log.clear();
+        assert!(!metadata_log_lists_file(&metadata, &claimed));
     }
 
     #[test]

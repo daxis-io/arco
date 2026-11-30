@@ -3162,6 +3162,45 @@ async fn test_retry_leaves_another_requests_marker_alone_when_recording_a_covere
     end_attempt("original attempt", original).await;
 }
 
+/// #526: while the retry records the original commit, which the pointer still
+/// names, K's marker is removed, as idempotency GC removes a marker after its
+/// grace period. The commit is proven live, so the retry must create K's
+/// marker again as `Committed` and return the commit, rather than answer 503
+/// and leave K free for the client's next retry to apply the request again.
+#[tokio::test]
+async fn test_retry_creates_a_removed_marker_again_when_recording_a_landed_commit() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsRecordHeld).await;
+    let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
+    let original =
+        fixture.spawn_request(ORIGINAL_CLIENT, &fixture.idempotency_key, request.clone());
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let claimed = fixture.marker().await;
+    let retry = fixture.spawn_request("retry-writer", &fixture.idempotency_key, request.clone());
+    within(
+        "retry should reach its record of the original commit",
+        fixture.backend.latches.record_entered.wait(),
+    )
+    .await;
+    fixture.remove_marker().await;
+
+    fixture.backend.latches.record_released.open();
+    let response = join("retry", retry)
+        .await
+        .expect("the retry should record the original commit in a new marker");
+    assert_eq!(
+        response.metadata_location,
+        fixture.original_metadata_location
+    );
+    fixture
+        .assert_records_original(&request, &claimed, None)
+        .await;
+    end_attempt("original attempt", original).await;
+}
+
 #[tokio::test]
 async fn test_transactions_commit_single_table_returns_204() {
     let fixture = SingleTableHttpFixture::new().await;

@@ -140,9 +140,10 @@ fn validate_requirement(
 
 const IN_PROGRESS_TIMEOUT: Duration = Duration::minutes(10);
 const MAX_TAKEOVER_ATTEMPTS: usize = 3;
-/// Bound on the marker compare-and-swap retries that record a live commit as
-/// `Committed`. Each retry follows a concurrent write of the same marker: a
-/// stale takeover's marker CAS, then that takeover's own finalize. This is a
+/// Bound on the marker writes that record a live commit as `Committed`. Each
+/// retry follows a concurrent change of the same marker: a stale takeover's
+/// marker CAS, then that takeover's own finalize, or the marker's removal by
+/// idempotency GC, after which the next write creates it again. This is a
 /// separate concern from [`MAX_TAKEOVER_ATTEMPTS`], which bounds whole commit
 /// attempts.
 const MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS: usize = 4;
@@ -1168,9 +1169,9 @@ impl<S: StorageBackend> CommitService<S> {
     /// read from the metadata file there, so the proof is that provenance
     /// plus readable metadata. A failed read records nothing.
     /// `marker_version` is the version the caller holds for the key's marker.
-    /// If the marker has moved on, a `Committed` marker is kept and another
-    /// request's marker is left alone (see
-    /// [`Self::finalize_committed_marker`]).
+    /// If the marker has moved on, a `Committed` marker is kept, another
+    /// request's marker is left alone and a removed marker is created again
+    /// (see [`Self::finalize_committed_marker`]).
     #[allow(clippy::too_many_arguments)]
     async fn record_landed_commit(
         &self,
@@ -1260,30 +1261,52 @@ impl<S: StorageBackend> CommitService<S> {
     /// Records `marker` as `Committed`, starting from `marker_version`.
     ///
     /// Call this only once the commit `marker` names is proven live: after
-    /// this attempt's own pointer CAS succeeded (step 11), or after a stale
-    /// takeover found the superseded attempt's location on the pointer. The
-    /// marker may have moved on since `marker_version` was read: a stale
-    /// takeover replaces it with its own in-progress attempt and may then
-    /// cache a failure. Neither verdict can stand for a request whose commit
-    /// landed, so a conflict reloads the marker and retries at its current
-    /// version (#360). A marker that is already `Committed` is kept, and one
-    /// that records a different request is left alone.
+    /// this attempt's own pointer CAS succeeded (step 11), or from a
+    /// reconcile that found the location in the table's history, before a
+    /// takeover's marker CAS or after its lost fence. The history shows it
+    /// when the pointer names the location, or when the metadata log of the
+    /// metadata file the pointer names lists it (#526). The marker may have
+    /// moved on since `marker_version` was read: a stale takeover replaces it
+    /// with its own in-progress attempt and may then cache a failure. Neither
+    /// verdict can stand for a request whose commit landed, so a conflict
+    /// reloads the marker and retries at its current version (#360). A marker
+    /// that is already `Committed` is kept, and one that records a different
+    /// request is left alone. A marker that is gone, as after idempotency GC
+    /// removed it, is created again, create-only, so that replays keep
+    /// returning the commit instead of applying the request again (#526).
     async fn finalize_committed_marker(
         &self,
         store: &IdempotencyStoreImpl<S>,
         marker: &IdempotencyMarker,
         marker_version: &ObjectVersion,
     ) -> Result<(), CommitError> {
-        let mut expected = marker_version.clone();
+        // `None` once the marker is gone: the next write creates it.
+        let mut expected = Some(marker_version.clone());
         for _ in 0..MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS {
-            if let FinalizeResult::Success { .. } = store.finalize(marker, &expected).await? {
-                return Ok(());
-            }
-            let Some((current, current_version)) = store
-                .load(&marker.table_uuid, &marker.idempotency_key_hash)
-                .await?
-            else {
-                break;
+            let current = match expected.take() {
+                Some(version) => match store.finalize(marker, &version).await? {
+                    FinalizeResult::Success { .. } => return Ok(()),
+                    FinalizeResult::Conflict { .. } => {
+                        store
+                            .load(&marker.table_uuid, &marker.idempotency_key_hash)
+                            .await?
+                    }
+                },
+                None => match store.claim(marker).await? {
+                    ClaimResult::Success { .. } => return Ok(()),
+                    ClaimResult::Exists {
+                        marker: existing,
+                        version,
+                    } => Some((*existing, version)),
+                },
+            };
+            let Some((current, current_version)) = current else {
+                tracing::warn!(
+                    table_uuid = %marker.table_uuid,
+                    metadata_location = %marker.metadata_location,
+                    "Idempotency marker of a landed commit is gone; creating it again"
+                );
+                continue;
             };
             if current.status == IdempotencyStatus::Committed {
                 return Ok(());
@@ -1291,7 +1314,7 @@ impl<S: StorageBackend> CommitService<S> {
             if current.request_hash != marker.request_hash {
                 break;
             }
-            expected = current_version;
+            expected = Some(current_version);
         }
         Err(CommitError::RetryAfter {
             seconds: self.retry_after_seconds(),

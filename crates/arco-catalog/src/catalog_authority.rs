@@ -13,6 +13,7 @@ use tracing::warn;
 use ulid::Ulid;
 use uuid::Uuid;
 
+use arco_core::storage::StorageBackend as _;
 use arco_core::{AuthorityRoot, ScopedStorage, TableFormat, WritePrecondition, WriteResult};
 
 use crate::error::{CatalogError, Result};
@@ -708,6 +709,17 @@ struct CatalogAuditRecordV1 {
     occurred_at_ms: i64,
     authority_manifest_id: String,
     logical_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_audit: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedDecisionAudit {
+    id: String,
+    timestamp: DateTime<Utc>,
+    kind: arco_core::audit::DecisionAuditKind,
+    fields: arco_core::audit::DecisionAuditFields,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -743,6 +755,7 @@ struct FrozenMutation {
     occurred_at_ms: i64,
     receipt_key: Vec<u8>,
     request_id: Option<String>,
+    decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
     command: FrozenCommand,
 }
 
@@ -1038,9 +1051,11 @@ enum FrozenCommand {
 #[derive(Clone)]
 pub struct ControlCatalogAuthority {
     store: ControlMvpStateStore,
+    authority_scope: arco_core::AuthorityScope,
     continuation_key: ScanContinuationKey,
     projection_notifier: Arc<dyn CatalogProjectionNotifier>,
     projection_notifier_v2: Option<Arc<dyn CatalogProjectionNotifierV2>>,
+    class_b_enabled: bool,
 }
 
 /// Object prefix of the `system.catalog.audit` projection, relative to an
@@ -1385,7 +1400,9 @@ fn decode_catalog_audit_row(
             ),
         }
     })?;
-    if record.version != RECORD_VERSION {
+    if (record.version != RECORD_VERSION || record.decision_audit.is_some())
+        && (record.version != 2 || record.decision_audit.is_none())
+    {
         return Err(CatalogError::Validation {
             message: format!(
                 "catalog audit record version {} is unsupported",
@@ -1719,6 +1736,56 @@ impl CatalogProjectionMaterializer {
         // A payload that is not this intent's audit record is a validation
         // error, quarantined without leaving snapshot files behind.
         let audit_row = catalog_audit_row(intent)?;
+        let audit: CatalogAuditRecordV1 =
+            serde_json::from_slice(intent.payload()).map_err(|error| CatalogError::Validation {
+                message: format!("invalid catalog audit payload: {error}"),
+            })?;
+        if let Some(decision) = &audit.decision_audit {
+            let decision: PersistedDecisionAudit = serde_json::from_value(decision.clone())
+                .map_err(|error| CatalogError::Validation {
+                    message: format!("invalid decision audit: {error}"),
+                })?;
+            if decision.kind != arco_core::audit::DecisionAuditKind::Allow
+                || decision.fields.principal != audit.actor
+                || !decision_operation_matches(&audit.operation_family, &decision.fields.operation)
+                || decision
+                    .fields
+                    .scope
+                    .authority_scope()
+                    .map_err(CatalogError::from)?
+                    != *self.storage.scope()
+                || decision.id.parse::<Ulid>().is_err()
+            {
+                return Err(CatalogError::Validation {
+                    message: "atomic decision audit does not match catalog mutation".into(),
+                });
+            }
+            let token = self
+                .source
+                .resolve_projection_source(record, intent)
+                .await?;
+            let path = format!("decision-audit/v1/records/{}.json", decision.id);
+            let bytes = encode_json(&[decision], "decision audit batch")?;
+            match self
+                .storage
+                .put(&path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await?
+            {
+                WriteResult::Success { .. } => {}
+                WriteResult::PreconditionFailed { .. }
+                    if self.storage.get(&path).await? == bytes => {}
+                WriteResult::PreconditionFailed { .. } => {
+                    metrics::counter!("arco_decision_audit_collisions_total").increment(1);
+                    metrics::gauge!("arco_decision_audit_degraded").set(1.0);
+                    return Err(CatalogError::Validation {
+                        message: "audit record ID collision".into(),
+                    });
+                }
+            }
+            return self
+                .publish_projection(std::future::ready(Ok(token)), &audit_row)
+                .await;
+        }
         self.publish_projection(
             self.source.resolve_projection_source(record, intent),
             &audit_row,
@@ -2089,11 +2156,14 @@ impl ControlCatalogAuthority {
                 message: "control catalog authority requires the catalog state domain".to_string(),
             });
         }
+        let authority_scope = storage.scope().clone();
         Ok(Self {
             store: ControlMvpStateStore::new(storage, scope)?,
+            authority_scope,
             continuation_key,
             projection_notifier,
             projection_notifier_v2: None,
+            class_b_enabled: false,
         })
     }
 
@@ -2117,11 +2187,14 @@ impl ControlCatalogAuthority {
             });
         }
         let projection_notifier = Arc::new(CatalogProjectionDrainNotifier::new(storage.clone()));
+        let authority_scope = storage.scope().clone();
         Ok(Self {
             store: ControlMvpStateStore::new_synthetic_bounded(storage, scope)?,
+            authority_scope,
             continuation_key: ScanContinuationKey::generate()?,
             projection_notifier,
             projection_notifier_v2: Some(projection_notifier_v2),
+            class_b_enabled: false,
         })
     }
 
@@ -2133,6 +2206,16 @@ impl ControlCatalogAuthority {
         projection_notifier: Arc<dyn CatalogProjectionNotifier>,
     ) -> Self {
         self.projection_notifier = projection_notifier;
+        self
+    }
+
+    /// Enables atomic decision auditing for release-2 control mutations.
+    ///
+    /// Deploy readers that support version-2 decision payloads before enabling
+    /// any writer; older readers cannot process those payloads safely.
+    #[must_use]
+    pub fn enable_class_b_for_release2(mut self) -> Self {
+        self.class_b_enabled = true;
         self
     }
 
@@ -3556,6 +3639,7 @@ fn freeze_mutation(
         occurred_at_ms: Utc::now().timestamp_millis(),
         receipt_key,
         request_id: opts.request_id,
+        decision_audit: opts.decision_audit,
         command: command.clone(),
     })
 }
@@ -3786,7 +3870,11 @@ async fn stage_commit_records(
     )
     .await?;
     let audit = CatalogAuditRecordV1 {
-        version: RECORD_VERSION,
+        version: if frozen.decision_audit.is_some() {
+            2
+        } else {
+            RECORD_VERSION
+        },
         operation_id: frozen.operation_id.clone(),
         operation_family: frozen.family.to_string(),
         request_digest: frozen.digest.clone(),
@@ -3794,6 +3882,14 @@ async fn stage_commit_records(
         occurred_at_ms: frozen.occurred_at_ms,
         authority_manifest_id: predicted.authority_manifest_id().to_string(),
         logical_sequence: predicted.logical_sequence(),
+        decision_audit: frozen
+            .decision_audit
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| CatalogError::Serialization {
+                message: error.to_string(),
+            })?,
     };
     txn.stage_projection_intent(
         frozen.operation_id.clone(),
@@ -4739,6 +4835,15 @@ fn serialization_error(error: &serde_json::Error) -> CatalogError {
     }
 }
 
+fn decision_operation_matches(family: &str, operation: &str) -> bool {
+    match family {
+        "patch_catalog" | "delete_catalog" => operation == "manage_catalog",
+        "patch_schema" | "delete_schema" => operation == "manage_schema",
+        "register_table" => matches!(operation, "create_table" | "register_table"),
+        _ => operation == family,
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     #[cfg(feature = "test-utils")]
     crate::state_store::control_mvp::record_sha256_work(bytes.len());
@@ -5045,6 +5150,30 @@ impl ControlCatalogAuthority {
     }
 
     async fn execute(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+        match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
+            (true, Some(record))
+                if record.kind() == &arco_core::audit::DecisionAuditKind::Allow
+                    && record.fields().principal == frozen.actor
+                    && record
+                        .fields()
+                        .scope
+                        .authority_scope()
+                        .is_ok_and(|scope| scope == self.authority_scope)
+                    && decision_operation_matches(frozen.family, &record.fields().operation) => {}
+            (false, None) => {}
+            _ => {
+                return Err(CatalogError::InvariantViolation {
+                    message: "decision audit is disabled, missing, or does not match the mutation"
+                        .into(),
+                });
+            }
+        }
+        if frozen.decision_audit.is_some() && self.projection_notifier_v2.is_some() {
+            return Err(CatalogError::UnsupportedAuthorityFormat {
+                message: "atomic decision audit is not supported on synthetic bounded authority"
+                    .into(),
+            });
+        }
         if self.projection_notifier_v2.is_some() {
             return self.execute_v2(frozen).await;
         }
@@ -5277,6 +5406,7 @@ pub fn bounded_capacity_v2_record_pair(ordinal: u64) -> Result<BoundedCapacityV2
         occurred_at_ms: 0,
         receipt_key: receipt_key("delete_catalog", &digest),
         request_id: None,
+        decision_audit: None,
         command: FrozenCommand::DeleteCatalog {
             name: "capacity".into(),
             force: false,
@@ -5332,6 +5462,7 @@ mod bounded_record_tests {
             occurred_at_ms: 42,
             receipt_key: b"receipt".to_vec(),
             request_id: None,
+            decision_audit: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -5415,6 +5546,7 @@ mod receipt_expiry_tests {
             occurred_at_ms: OCCURRED_AT_MS,
             receipt_key: receipt_key("delete_catalog", receipt_identity),
             request_id: None,
+            decision_audit: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -5557,6 +5689,7 @@ mod audit_projection_tests {
             occurred_at_ms: OCCURRED_AT_MS,
             authority_manifest_id: MANIFEST_ID.to_string(),
             logical_sequence: 7,
+            decision_audit: None,
         }
     }
 
@@ -5715,6 +5848,7 @@ mod audit_projection_tests {
             occurred_at_ms: OCCURRED_AT_MS,
             receipt_key: receipt_key("delete_catalog", &"22".repeat(32)),
             request_id: None,
+            decision_audit: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,

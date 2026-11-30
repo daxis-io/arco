@@ -161,3 +161,26 @@ class TestAssetDecorator:
             @asset(namespace="raw")
             def bad_asset() -> None:  # Missing ctx parameter
                 pass
+
+
+def test_computation_only_manifest_serialization() -> None:
+    from arco_flow.asset import asset
+    from arco_flow.context import AssetContext
+    from arco_flow.manifest.model import AssetEntry
+
+    get_registry().clear()
+
+    @asset(namespace="raw", publishes_output=False)
+    def computation(ctx: AssetContext) -> None:
+        pass
+
+    @asset(namespace="raw")
+    def default_asset(ctx: AssetContext) -> None:
+        pass
+
+    registry = get_registry()
+    opted_out = registry.get(AssetKey("raw", "computation"))
+    default = registry.get(AssetKey("raw", "default_asset"))
+    assert opted_out is not None and default is not None
+    assert AssetEntry.from_definition(opted_out.definition).to_dict()["publishes_output"] is False
+    assert "publishes_output" not in AssetEntry.from_definition(default.definition).to_dict()

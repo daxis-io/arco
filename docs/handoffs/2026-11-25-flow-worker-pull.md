@@ -2,6 +2,17 @@
 
 The pull profile starts from Arco main `3dec5193208433bbd206e2cffacd0b7934be1007` and serves one fresh tenant/workspace. Flow owns admission, cancellation, dispatch identity, attempts, retry timing, and execution authorization. A permit limits current authorizations. Lease expiry cannot stop a process that is already running.
 
+## Manifest migration
+
+Worker-pull pilot operators must redeploy manifests with `publishesOutput: false`
+on every asset without a native Delta `io`. Otherwise deployment and `POST /runs`
+reject the asset with `worker-pull pilot assets without a native Delta output must
+declare publishesOutput: false`. Re-posting an old pilot manifest with the same
+idempotency key returns 400 because validation precedes the idempotency lookup;
+redeploy the corrected manifest with a new idempotency key. Previously accepted runs keep their frozen
+plans and are unaffected. A native Delta destination must retain the default output
+requirement; opted-out upstream assets may run before it.
+
 ## Host and worker contract
 
 - Configure `WorkerPull` with one workspace-rooted store, a stable claim key, a callback base URL, an operator credential, distinct worker session credentials, and one to eight permits. The selected manifest binds the claim key, URL, and permit count. Use the profile as the exclusive writer for that workspace.

@@ -406,6 +406,8 @@ impl<'a> TenantCatalogProbe<'a> {
 
     /// Replace an absent prepared grant with a durable no-op in its exact native
     /// event slot, then witness that no-op. A late grant append cannot take the slot.
+    /// A slot that the ledger already fenced with its own no-op, after the
+    /// grant's append failed or was abandoned, is witnessed as aborted.
     ///
     /// # Errors
     /// Rejects a landed grant, advanced ledger, changed witness, or missing intent.
@@ -431,13 +433,27 @@ impl<'a> TenantCatalogProbe<'a> {
             .iter()
             .filter(|event| event.sequence > prior_sequence)
             .collect::<Vec<_>>();
-        if !tail.is_empty() && tail != [&abort] {
-            return Err(CatalogError::Validation {
-                message: "native ledger advanced beyond prepared grant".into(),
-            });
+        match tail.as_slice() {
+            [stored] if self.is_ledger_abort_of(stored, &pending.event) => {}
+            [] => self.ledger.append_event(&abort).await?,
+            [stored] if **stored == abort => self.ledger.append_event(&abort).await?,
+            _ => {
+                return Err(CatalogError::Validation {
+                    message: "native ledger advanced beyond prepared grant".into(),
+                });
+            }
         }
-        self.ledger.append_event(&abort).await?;
         self.reconcile_prepared_grant_event(true).await
+    }
+
+    /// Whether `stored` is the ledger's own no-op in `prepared`'s exact slot.
+    /// The ledger writes one when an append fails or is abandoned before its
+    /// event lands, so the prepared grant can never take that slot.
+    fn is_ledger_abort_of(&self, stored: &MetastoreEvent, prepared: &MetastoreEvent) -> bool {
+        matches!(stored.mutation, MetastoreMutation::AppendAborted)
+            && stored.event_id == prepared.event_id
+            && stored.sequence == prepared.sequence
+            && self.event_has_native_scope(stored)
     }
 
     async fn reconcile_prepared_grant_event(
@@ -506,7 +522,14 @@ impl<'a> TenantCatalogProbe<'a> {
             .iter()
             .filter(|stored| stored.sequence > prior_sequence)
             .collect::<Vec<_>>();
-        if tail != [event]
+        let tail_matches = match tail.as_slice() {
+            [stored] if aborted => {
+                **stored == expected_abort || self.is_ledger_abort_of(stored, &pending.event)
+            }
+            [stored] => **stored == pending.event,
+            _ => false,
+        };
+        if !tail_matches
             || events
                 .iter()
                 .any(|stored| !self.event_has_native_scope(stored))

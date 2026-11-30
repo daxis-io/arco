@@ -26,6 +26,7 @@ arco-core = { path = "../arco-core", default-features = false }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
+futures = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1,6 +1,9 @@
 //! Arco Flow orchestration micro-compactor service.
+//!
+//! Drains on `SIGTERM`/`SIGINT` (the repair automation loop finishes its
+//! current pass first), serves `/ready`, and can expose `/metrics` on the
+//! internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -20,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use arco_core::lifecycle::{Lifecycle, Shutdown};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::orchestration_compaction::{
     OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
@@ -36,6 +40,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
@@ -80,25 +85,34 @@ struct RepairAutomationConfig {
     mode: RepairAutomationMode,
     interval: Duration,
     scope: OrchestrationRepairScope,
+    warn_implicit_disabled: bool,
 }
 
 impl Default for RepairAutomationConfig {
     fn default() -> Self {
         Self {
-            // Destructive automation is opt-in: the default reports findings
-            // without deleting anything. Set
-            // ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce to enable
-            // enforcement deliberately (#357).
-            mode: RepairAutomationMode::DryRun,
+            // Zero idle requires explicit opt-in to the resident repair loop.
+            mode: RepairAutomationMode::Disabled,
             interval: Duration::from_secs(300),
             scope: OrchestrationRepairScope::Full,
+            warn_implicit_disabled: false,
         }
     }
 }
 
 impl RepairAutomationConfig {
+    const fn should_spawn_loop(&self) -> bool {
+        !matches!(self.mode, RepairAutomationMode::Disabled)
+    }
+
     fn from_env() -> Result<Self> {
-        Self::from_env_reader(|key| std::env::var(key).ok())
+        let config = Self::from_env_reader(|key| std::env::var(key).ok())?;
+        if config.warn_implicit_disabled {
+            tracing::warn!(
+                "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS or ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE is set but ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE is unset; the repair loop is disabled"
+            );
+        }
+        Ok(config)
     }
 
     fn from_env_reader<F>(mut read_env: F) -> Result<Self>
@@ -106,11 +120,15 @@ impl RepairAutomationConfig {
         F: FnMut(&str) -> Option<String>,
     {
         let mut config = Self::default();
+        let mode = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV);
+        let interval = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV);
+        let scope = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV);
+        config.warn_implicit_disabled = mode.is_none() && (interval.is_some() || scope.is_some());
 
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV) {
+        if let Some(raw) = mode {
             config.mode = RepairAutomationMode::parse(&raw)?;
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV) {
+        if let Some(raw) = interval {
             let secs = raw.parse::<u64>().map_err(|_| {
                 Error::configuration(format!(
                     "invalid {ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV}: expected u64 seconds"
@@ -118,7 +136,7 @@ impl RepairAutomationConfig {
             })?;
             config.interval = Duration::from_secs(secs.max(1));
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV) {
+        if let Some(raw) = scope {
             config.scope = match raw.trim().to_ascii_lowercase().as_str() {
                 "current_head_only" => OrchestrationRepairScope::CurrentHeadOnly,
                 "full" => OrchestrationRepairScope::Full,
@@ -624,7 +642,7 @@ async fn run_repair_automation_once(state: &AppState) {
     record_orch_repair_automation_run(mode, scope, status);
 }
 
-async fn run_repair_automation_loop(state: AppState) {
+async fn run_repair_automation_loop(state: AppState, shutdown: Shutdown) {
     if state.repair_automation.mode == RepairAutomationMode::Disabled {
         return;
     }
@@ -640,7 +658,16 @@ async fn run_repair_automation_loop(state: AppState) {
     interval_timer.tick().await;
 
     loop {
-        interval_timer.tick().await;
+        // Shutdown first: a tick that is ready at the same time must not
+        // start another pass.
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => {
+                tracing::info!("orchestration repair automation stopped for shutdown");
+                return;
+            }
+            _ = interval_timer.tick() => {}
+        }
         run_repair_automation_once(&state).await;
     }
 }
@@ -790,7 +817,14 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start(&lifecycle) }).await)
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
@@ -798,7 +832,7 @@ async fn main() -> Result<()> {
     let tenant_secret = load_tenant_secret()?;
     let internal_auth = build_internal_auth()?;
     let repair_automation = RepairAutomationConfig::from_env()?;
-    init_metrics();
+    let metrics_handle = init_metrics();
     arco_flow::metrics::register_metrics();
 
     let backend = from_bucket(&bucket)?;
@@ -819,18 +853,20 @@ async fn main() -> Result<()> {
     };
 
     let app = build_router(state.clone(), internal_auth);
-    if repair_automation.mode != RepairAutomationMode::Disabled {
-        tokio::spawn(run_repair_automation_loop(state.clone()));
+    if repair_automation.should_spawn_loop() {
+        // Tracked by the lifecycle: the drain joins it after its current pass.
+        drop(lifecycle.spawn_background(run_repair_automation_loop(
+            state,
+            lifecycle.shutdown().clone(),
+        )));
     }
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    Ok(FlowService {
+        name: "arco-flow-compactor",
+        port,
+        app,
+        metrics: Some(metrics_handle),
+    })
 }
 
 #[cfg(test)]
@@ -1105,17 +1141,18 @@ mod tests {
     }
 
     #[test]
-    fn repair_automation_config_defaults_to_non_destructive_dry_run() {
+    fn repair_automation_config_defaults_to_no_loop() {
         let config =
             RepairAutomationConfig::from_env_reader(|_| None).expect("default repair config");
 
         assert_eq!(
             config.mode,
-            RepairAutomationMode::DryRun,
-            "destructive repair enforcement must be explicit opt-in (#357)"
+            RepairAutomationMode::Disabled,
+            "the default must not spawn the repair loop"
         );
         assert_eq!(config.interval, std::time::Duration::from_secs(300));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+        assert!(!config.should_spawn_loop());
     }
 
     #[test]
@@ -1129,8 +1166,59 @@ mod tests {
         .expect("parse repair automation config");
 
         assert_eq!(config.mode, RepairAutomationMode::Enforce);
+        assert!(config.should_spawn_loop());
         assert_eq!(config.interval, std::time::Duration::from_secs(42));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_dry_run_spawns_loop() {
+        let config = RepairAutomationConfig::from_env_reader(|key| {
+            (key == "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE").then(|| "dry_run".to_string())
+        })
+        .expect("parse repair automation config");
+        assert_eq!(config.mode, RepairAutomationMode::DryRun);
+        assert!(config.should_spawn_loop());
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_disabled_does_not_spawn_or_warn() {
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("disabled".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV => Some("full".to_string()),
+            _ => None,
+        })
+        .expect("parse repair automation config");
+        assert!(!config.should_spawn_loop());
+        assert!(!config.warn_implicit_disabled);
+    }
+
+    #[test]
+    fn repair_automation_config_warns_only_for_implicit_disabled_with_loop_settings() {
+        for key in [
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV,
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV,
+        ] {
+            let value = if key == ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV {
+                "full"
+            } else {
+                "300"
+            };
+            let config = RepairAutomationConfig::from_env_reader(|name| {
+                (name == key).then(|| value.to_string())
+            })
+            .expect("parse repair automation config");
+            assert!(config.warn_implicit_disabled);
+        }
+        let config = RepairAutomationConfig::from_env_reader(|_| None).expect("default config");
+        assert!(!config.warn_implicit_disabled);
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("dry_run".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV => Some("300".to_string()),
+            _ => None,
+        })
+        .expect("parse opted-in config");
+        assert!(!config.warn_implicit_disabled);
     }
 
     #[test]

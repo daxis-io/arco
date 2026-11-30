@@ -63,6 +63,7 @@ class AssetEntry:
     resources: dict[str, Any] = field(default_factory=dict)
     io: dict[str, Any] = field(default_factory=dict)
     transform_fingerprint: str = ""
+    publishes_output: bool = True
 
     @classmethod
     def from_definition(cls, definition: AssetDefinition) -> AssetEntry:
@@ -154,6 +155,7 @@ class AssetEntry:
                 "partition_by": list(definition.io.partition_by),
             },
             transform_fingerprint=definition.transform_fingerprint,
+            publishes_output=definition.publishes_output,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -172,6 +174,7 @@ class AssetEntry:
             "resources": self.resources,
             "io": self.io,
             "transform_fingerprint": self.transform_fingerprint,
+            **({"publishes_output": False} if not self.publishes_output else {}),
         }
 
 

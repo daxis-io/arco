@@ -24,6 +24,12 @@
 //! as orphans) before activation, so a kill between activation and settlement
 //! is replayed by exact identity on the next run instead of leaving the
 //! retention epoch in flight forever.
+//!
+//! On `SIGTERM`/`SIGINT` the current run keeps going for up to
+//! `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30) and then exits with its normal
+//! status. A run still going at that deadline is abandoned: the process exits
+//! 1 so the scheduler records an incomplete run, and the next run resumes the
+//! persisted maintenance job by its exact identity, as it does after a kill.
 
 use std::time::Instant;
 
@@ -40,6 +46,7 @@ use arco_catalog::{
     DurableMaintenanceWorker, MaintenanceJobId, MaintenanceKind, MaintenanceProgress,
     MaintenanceStatus, StateScope,
 };
+use arco_core::lifecycle::{Drain, Lifecycle, run_until_drained};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::{ScopedStorage, WritePrecondition};
 use base64::Engine as _;
@@ -1677,6 +1684,20 @@ fn log_format_from_env() -> LogFormat {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = Lifecycle::from_env()?;
+    lifecycle
+        .install_signal_handlers()
+        .context("install shutdown signal handlers")?;
+    // Binary boundary: arm the process exit. At the deadline the run is
+    // abandoned with status 1, by this `main` or by the watchdog thread,
+    // whichever claims the exit first.
+    let exit = lifecycle
+        .arm_process_exit()
+        .context("arm the shutdown watchdog")?;
+    exit.finish(run_job(&lifecycle).await)
+}
+
+async fn run_job(lifecycle: &Lifecycle) -> Result<()> {
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let tenant = required_env("ARCO_CATALOG_CONTROL_V1_TENANT_ID")?;
     let workspace = required_env("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID")?;
@@ -1695,7 +1716,15 @@ async fn main() -> Result<()> {
         audit_sweep_max_objects = limits.audit_sweep_max_objects,
         "control-store worker starting"
     );
-    let summary = run_once(storage, &tenant, &workspace, binding, limits).await?;
+    let drain_window = lifecycle.config().shutdown_timeout;
+    let run = Box::pin(run_once(storage, &tenant, &workspace, binding, limits));
+    let summary = match run_until_drained(lifecycle.shutdown(), drain_window, run).await {
+        Drain::Completed(summary) => summary?,
+        Drain::TimedOut => bail!(
+            "shutdown signal: run abandoned after the {}s drain window; the next run resumes from persisted job identity",
+            drain_window.as_secs()
+        ),
+    };
     if let Some(error) = summary.exit_error() {
         return Err(error);
     }

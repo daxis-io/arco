@@ -582,9 +582,12 @@ groups:
       # so a wedged workspace that is read rarely refuses rarely: the
       # 90-minute range keeps the page firing while refusals recur less than
       # about 90 minutes apart, such as an hourly job, and the page resolves
-      # about 90 minutes after the last one. increase() cannot see the refusal
-      # that creates a replica's series, so the page fires on that replica's
-      # next refusal.
+      # about 90 minutes after the last one. increase() cannot see the
+      # increment that creates a series, so the API creates every
+      # latest_watermark series at zero when it starts
+      # (arco_catalog::metrics::register_metrics), and a replica's first
+      # refusal pages. Only a refusal before Prometheus first scrapes a
+      # replica is missed; the page then fires on that replica's next refusal.
       - alert: ArcoMetastoreLedgerHeadBlocked
         expr: |
           sum by (reason) (

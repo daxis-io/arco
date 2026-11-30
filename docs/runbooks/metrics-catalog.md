@@ -500,6 +500,11 @@ parsed, or a latest watermark that names a missing event. Only the Unity
 Catalog routes count those, in `arco_authz_permission_view_unavailable_total`;
 the native Delta and managed-root routes count them nowhere.
 
+`arco_catalog::metrics::register_metrics`, which the API calls when it
+starts, creates all seven `operation="latest_watermark"` series at 0. The
+compactor calls it too, so its series stay at 0. Append series appear at
+their first refusal.
+
 | `reason` | Meaning | Alert |
 |----------|---------|-------|
 | `in_flight` | An append's event is absent and its slot has been idle for less than its abandonment bound: 60 s for the slot the pending watermark names, 300 s for a lower reserved slot. Normal at a low rate, whenever a read overlaps an append. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
@@ -527,10 +532,12 @@ sum by (reason) (
 ) > 0
 ```
 
-The exporter creates a labeled series at its first increment, so `increase()`
-cannot see the refusal that creates an API replica's series; the page fires on
-that replica's next refusal. The drill samples every minute, and its gap
-figures follow Prometheus 3 range selectors, which exclude their left edge.
+`increase()` cannot see the increment that creates a series, so the zero
+series created at startup are what let a replica's first refusal page. Only a
+refusal before Prometheus first scrapes a replica is missed; the page then
+fires on that replica's next refusal. The drill samples every minute, and its
+gap figures follow Prometheus 3 range selectors, which exclude their left
+edge.
 
 `operation="append"` counts a governance write that the head refused; the
 request fails. No alert uses these reasons.

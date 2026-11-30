@@ -95,9 +95,11 @@ logged only at debug level.
   clear on their own. Head reads are request-driven, so a wedged workspace
   that is read rarely refuses rarely: the page stays firing while refusals
   recur less than about 90 minutes apart, such as an hourly job, and resolves
-  about 90 minutes after the last one. The refusal that creates an API
-  replica's counter series is invisible to `increase()`, so the page fires on
-  that replica's next refusal. Follow
+  about 90 minutes after the last one. The API creates every
+  `latest_watermark` series at zero when it starts, so a replica's first
+  refusal pages. Only a refusal before Prometheus first scrapes a replica is
+  invisible to `increase()`; the page then fires on that replica's next
+  refusal. Follow
   [Blocked states that need escalation](#blocked-states-that-need-escalation).
 - `ArcoMetastoreLedgerHeadSettlementStalled` (warning): reads refused with
   `in_flight`, `settle_race` or `storage_error` for 15 minutes, three times

@@ -894,4 +894,43 @@ mod tests {
             assert_eq!(settle_failure_reason(&error), reason, "{error:?}");
         }
     }
+
+    /// Registration creates a zero series for every reason a read can be
+    /// refused with, so the ledger alert rules see a replica's first refusal.
+    #[test]
+    fn every_read_refusal_reason_is_created_at_registration() {
+        let created = metrics::METASTORE_LEDGER_READ_REJECTION_REASONS;
+        let blocked = [
+            MetastoreLedgerBlockReason::InFlight,
+            MetastoreLedgerBlockReason::AgeUnknown,
+            MetastoreLedgerBlockReason::SlotMismatch,
+            MetastoreLedgerBlockReason::SettleSpanExceeded,
+        ];
+        for reason in blocked {
+            // Exhaustive, so a new block reason does not compile until it is
+            // listed above.
+            match reason {
+                MetastoreLedgerBlockReason::InFlight
+                | MetastoreLedgerBlockReason::AgeUnknown
+                | MetastoreLedgerBlockReason::SlotMismatch
+                | MetastoreLedgerBlockReason::SettleSpanExceeded => {}
+            }
+            assert!(created.contains(&reason.as_str()), "{reason:?}");
+        }
+        let failures = [
+            CatalogError::Storage {
+                message: String::new(),
+            },
+            CatalogError::CasFailed {
+                message: String::new(),
+            },
+            CatalogError::InvariantViolation {
+                message: String::new(),
+            },
+        ];
+        for error in &failures {
+            assert!(created.contains(&settle_failure_reason(error)), "{error:?}");
+        }
+        assert_eq!(created.len(), blocked.len() + failures.len());
+    }
 }

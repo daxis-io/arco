@@ -141,9 +141,17 @@ jobs:
         if: matrix.engine == 'pyiceberg' || matrix.engine == 'trino'
         run: docker compose run --rm pyiceberg
 
-      - name: Run the Spark smoke
+      # A second run drops the existing table and recreates it, the path a
+      # quickstart user takes when running the command again.
+      - name: Run the PyIceberg smoke again
+        if: matrix.engine == 'pyiceberg'
+        run: docker compose run --rm pyiceberg
+
+      - name: Run the Spark smoke twice
         if: matrix.engine == 'spark'
-        run: docker compose run --rm spark
+        run: |
+          docker compose run --rm spark
+          docker compose run --rm spark
 
       - name: Run the Trino smoke
         if: matrix.engine == 'trino'

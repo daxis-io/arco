@@ -57,10 +57,12 @@ change with the repository `Dockerfile`, bearer-JWT authentication with
   - append rows, then scan them back;
   - add a column (`set-current-schema` with `-1`);
   - append again and read the evolved rows;
-  - drop the table.
+  - on a second run, drop the existing table (`purgeRequested=False`) and
+    repeat the steps above.
 - **Spark 3.5.9 with Iceberg 1.12.0**
   ([`smoke.py`](../examples/quickstart/spark/smoke.py), `S3FileIO`):
-  - `CREATE NAMESPACE IF NOT EXISTS`, then `DROP TABLE IF EXISTS`;
+  - `CREATE NAMESPACE IF NOT EXISTS`, then `DROP TABLE IF EXISTS`, run twice
+    so the second run drops the table the first one created;
   - `CREATE TABLE ... LOCATION` with an explicit `s3://` location;
   - `INSERT` and `SELECT`;
   - `ALTER TABLE ... ADD COLUMN`, then `INSERT` and `SELECT` again.

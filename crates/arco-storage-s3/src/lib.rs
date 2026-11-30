@@ -266,8 +266,8 @@ impl StorageBackend for S3StorageBackend {
 mod tests {
     use std::fmt::Write as _;
     use std::io;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
@@ -362,6 +362,47 @@ mod tests {
                     )
                     .await;
             }
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// S3's answer to an `If-Match` PUT that races another conditional write.
+    const CONDITIONAL_REQUEST_CONFLICT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ConditionalRequestConflict</Code><Message>A conflicting conditional operation is currently in progress against this resource. Please try again.</Message><Key>head.json</Key></Error>";
+
+    /// Answers every PUT with S3's 409 `ConditionalRequestConflict` and every
+    /// HEAD with `head`, recording each request's method and `If-Match` value.
+    async fn serve_conditional_conflict(
+        listener: TcpListener,
+        head: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    ) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(request) = read_request(&mut socket).await else {
+                continue;
+            };
+            let method = request.split(' ').next().unwrap_or_default().to_string();
+            let if_match = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("if-match"))
+                .map(|(_, value)| value.trim().to_string());
+            requests.lock().unwrap().push(if_match.map_or_else(
+                || method.clone(),
+                |etag| format!("{method} If-Match {etag}"),
+            ));
+            let response = match method.as_str() {
+                "PUT" => format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CONDITIONAL_REQUEST_CONFLICT}",
+                    CONDITIONAL_REQUEST_CONFLICT.len()
+                ),
+                "HEAD" => head.clone(),
+                _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
             let _ = socket.shutdown().await;
         }
     }
@@ -567,6 +608,99 @@ mod tests {
             "PUT version {version:?}, duplicate {duplicate:?}"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflicting_if_match_put_is_a_typed_loser_with_the_head_version() {
+        struct Case {
+            etag_version_tokens: bool,
+            token: &'static str,
+            if_match: &'static str,
+            head_headers: &'static str,
+            current_version: &'static str,
+        }
+        let cases = [
+            // Another writer won the race: the loser learns its version.
+            Case {
+                etag_version_tokens: false,
+                token: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+                if_match: "\"s3-v1\"",
+                head_headers: "ETag: \"s3-v2\"\r\nx-amz-version-id: s3-v2-id\r\n",
+                current_version: r#"{"e_tag":"\"s3-v2\"","version":"s3-v2-id"}"#,
+            },
+            // S3 refused every racer: the head is unchanged, so the loser
+            // reads back the version it holds and can retry.
+            Case {
+                etag_version_tokens: false,
+                token: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+                if_match: "\"s3-v1\"",
+                head_headers: "ETag: \"s3-v1\"\r\nx-amz-version-id: s3-v1-id\r\n",
+                current_version: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+            },
+            // R2 tokens carry only the ETag, the one read back included.
+            Case {
+                etag_version_tokens: true,
+                token: r#"{"e_tag":"\"r2-v1\"","version":null}"#,
+                if_match: "\"r2-v1\"",
+                head_headers: "ETag: \"r2-v2\"\r\nx-amz-version-id: r2-internal-id\r\n",
+                current_version: r#"{"e_tag":"\"r2-v2\"","version":null}"#,
+            },
+        ];
+        for case in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n{}Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n",
+                case.head_headers
+            );
+            let server = tokio::spawn(serve_conditional_conflict(listener, head, requests.clone()));
+            let builder = || {
+                configured_s3_builder("conflict-probe")
+                    .with_endpoint(&endpoint)
+                    .with_allow_http(true)
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_region("us-east-1")
+            };
+            let (normal, conditional) =
+                build_s3_clients(builder(), builder(), "conflict-probe").unwrap();
+            let backend = S3StorageBackend::from_clients(
+                "conflict-probe",
+                normal,
+                conditional,
+                case.etag_version_tokens,
+            );
+            let write = timeout(
+                Duration::from_secs(5),
+                backend.put(
+                    "head.json",
+                    Bytes::from_static(b"candidate"),
+                    WritePrecondition::MatchesVersion(case.token.to_string()),
+                ),
+            )
+            .await
+            .expect("conditional PUT probe timed out");
+            server.abort();
+            let sent = requests.lock().unwrap().clone();
+            assert!(
+                matches!(
+                    &write,
+                    Ok(WriteResult::PreconditionFailed { current_version })
+                        if current_version == case.current_version
+                ),
+                "a 409 on If-Match {} must be a typed loser with the HEAD version: {write:?} after {sent:?}",
+                case.if_match
+            );
+            assert_eq!(
+                sent,
+                [
+                    format!("PUT If-Match {}", case.if_match),
+                    "HEAD".to_string()
+                ],
+                "the conflicting PUT is sent once, then the version is read back"
+            );
+        }
     }
 
     #[tokio::test]

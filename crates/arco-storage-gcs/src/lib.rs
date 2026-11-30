@@ -46,6 +46,12 @@ impl GcsStorageBackend {
     /// endpoint: a `gcs_base_url` in the service-account key whose host is
     /// outside `googleapis.com`, such as a storage emulator.
     ///
+    /// Compare-and-swap writes match the object generation in the version
+    /// token. A token whose generation is missing or is not a positive 64-bit
+    /// integer cannot match any object: it is answered as a failed
+    /// precondition with the current version read back, and the write is not
+    /// sent.
+    ///
     /// # Errors
     ///
     /// Returns an error for an empty bucket, an invalid opt-in value, a
@@ -89,7 +95,8 @@ impl GcsStorageBackend {
                 store,
                 conditional_write_store,
                 Some(signer),
-            ),
+            )
+            .with_generation_preconditions(),
         })
     }
 }
@@ -598,6 +605,7 @@ impl StorageBackend for GcsStorageBackend {
 mod tests {
     use std::ffi::OsString;
     use std::io::Write as _;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
@@ -606,6 +614,7 @@ mod tests {
     use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
     use super::{
@@ -1315,5 +1324,192 @@ mod tests {
     #[tokio::test]
     async fn emulator_base_url_trailing_slash_keeps_request_paths() {
         assert_emulator_requests(&loopback_requests("/").await);
+    }
+
+    /// The generation of the object served by [`serve_generation_match`],
+    /// a microsecond timestamp like the generations GCS issues.
+    const GENERATION: i64 = 1_700_000_000_000_042;
+
+    /// Serves one object at `generation` (`None` when it does not exist) on
+    /// the XML API and records each request as its method plus any
+    /// `x-goog-if-generation-match` value. A conditional PUT with a value
+    /// that is not a 64-bit integer gets 400, as GCS is expected to answer.
+    /// Otherwise `0` succeeds only when the object does not exist, and any
+    /// other value must equal the generation, else 412.
+    async fn serve_generation_match(
+        listener: TcpListener,
+        generation: Option<i64>,
+        requests: Arc<Mutex<Vec<String>>>,
+    ) {
+        let status = |status: &str| {
+            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        };
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let request = read_request(&mut socket).await;
+            let method = request.split(' ').next().unwrap_or_default().to_string();
+            let condition = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("x-goog-if-generation-match"))
+                .map(|(_, value)| value.trim().to_string());
+            requests.lock().unwrap().push(
+                condition
+                    .as_ref()
+                    .map_or_else(|| method.clone(), |value| format!("{method} {value}")),
+            );
+            let response = match (method.as_str(), generation) {
+                ("PUT", _) => match condition.as_deref().map(str::parse::<i64>) {
+                    Some(Err(_)) => status("400 Bad Request"),
+                    Some(Ok(expected))
+                        if (expected == 0 && generation.is_none())
+                            || Some(expected) == generation =>
+                    {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"next\"\r\nx-goog-generation: {}\r\nConnection: close\r\n\r\n",
+                            generation.unwrap_or_default() + 1
+                        )
+                    }
+                    _ => status("412 Precondition Failed"),
+                },
+                ("HEAD", Some(generation)) => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nETag: \"current\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nx-goog-generation: {generation}\r\nConnection: close\r\n\r\n"
+                ),
+                _ => status("404 Not Found"),
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// Starts [`serve_generation_match`] and returns an emulator-keyed
+    /// adapter pointed at it, the request log, and the server task.
+    async fn generation_match_backend(
+        generation: Option<i64>,
+    ) -> (GcsStorageBackend, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_generation_match(
+            listener,
+            generation,
+            requests.clone(),
+        ));
+        let backend = backend(
+            "gs://emulated",
+            opted_in(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(&base_url),
+            )]),
+        )
+        .unwrap();
+        (backend, requests, server)
+    }
+
+    /// Sends one compare-and-swap write and returns its result with the
+    /// requests it caused.
+    async fn compare_and_swap(
+        backend: &GcsStorageBackend,
+        requests: &Mutex<Vec<String>>,
+        token: &str,
+    ) -> (arco_core::Result<WriteResult>, Vec<String>) {
+        let write = timeout(
+            Duration::from_secs(5),
+            backend.put(
+                "authority/head.json",
+                Bytes::from_static(b"v2"),
+                WritePrecondition::MatchesVersion(token.to_string()),
+            ),
+        )
+        .await
+        .expect("compare-and-swap probe timed out");
+        (write, std::mem::take(&mut *requests.lock().unwrap()))
+    }
+
+    fn generation_token(generation: i64) -> String {
+        format!(r#"{{"e_tag":"\"current\"","version":"{generation}"}}"#)
+    }
+
+    #[tokio::test]
+    async fn generation_tokens_that_cannot_match_are_losers_without_a_write() {
+        let (backend, requests, server) = generation_match_backend(Some(GENERATION)).await;
+        let current = generation_token(GENERATION);
+        let mut failures = Vec::new();
+        for token in [
+            "not-a-backend-version-token",
+            r#"{"e_tag":"\"current\"","version":null}"#,
+            "",
+            "0",
+            "-1700000000000042",
+            "+1700000000000042",
+            "01700000000000042",
+            "9223372036854775808",
+        ] {
+            let (write, sent) = compare_and_swap(&backend, &requests, token).await;
+            let typed_loser = matches!(
+                &write,
+                Ok(WriteResult::PreconditionFailed { current_version })
+                    if *current_version == current
+            );
+            if !typed_loser || sent != ["HEAD"] {
+                failures.push(format!("{token:?}: {write:?} after {sent:?}"));
+            }
+        }
+        server.abort();
+        assert!(
+            failures.is_empty(),
+            "a token without a generation GCS could have issued must be a typed loser \
+             that reads the version back and sends no write:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_zero_does_not_create_a_missing_object() {
+        let (backend, requests, server) = generation_match_backend(None).await;
+        let (write, sent) = compare_and_swap(&backend, &requests, "0").await;
+        server.abort();
+        assert!(
+            matches!(
+                &write,
+                Ok(WriteResult::PreconditionFailed { current_version })
+                    if current_version.is_empty()
+            ),
+            "x-goog-if-generation-match: 0 is create-if-absent, not a compare-and-swap: \
+             {write:?} after {sent:?}"
+        );
+        assert_eq!(sent, ["HEAD"]);
+    }
+
+    #[tokio::test]
+    async fn issued_generation_tokens_reach_the_wire() {
+        let (backend, requests, server) = generation_match_backend(Some(GENERATION)).await;
+        let (write, sent) =
+            compare_and_swap(&backend, &requests, &generation_token(GENERATION)).await;
+        assert!(
+            matches!(
+                &write,
+                Ok(WriteResult::Success { version })
+                    if version.contains(&format!("\"{}\"", GENERATION + 1))
+            ),
+            "{write:?} after {sent:?}"
+        );
+        assert_eq!(sent, [format!("PUT {GENERATION}")]);
+
+        // A legacy raw-generation token that is stale loses on the provider.
+        let (write, sent) =
+            compare_and_swap(&backend, &requests, &(GENERATION - 1).to_string()).await;
+        server.abort();
+        assert!(
+            matches!(
+                &write,
+                Ok(WriteResult::PreconditionFailed { current_version })
+                    if *current_version == generation_token(GENERATION)
+            ),
+            "{write:?} after {sent:?}"
+        );
+        assert_eq!(
+            sent,
+            [format!("PUT {}", GENERATION - 1), "HEAD".to_string()]
+        );
     }
 }

@@ -172,14 +172,14 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | Family | Root | Key template | Create | Overwrite | Notes |
 |---|---|---|---|---|---|
 | `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events |
-| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; the sweeper lists the ledger to prove an idle workspace is fresh, and treats a failed listing as a stale ledger |
+| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes append to it |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends reserve a sequence marker and delete it on rollback; without a latest-watermark marker the permission compile lists the markers to find the watermark |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/{watermark\|pending}.json` | if-absent | if-match | the permission compile reads the latest and pending watermarks; Unity Catalog appends advance them by version match |
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
-| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and the API cancel route hold this lock around compaction; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket |
+| `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
 | `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
@@ -383,7 +383,7 @@ empty prefix covers the whole root.
 
 | Family | Root | Prefix | Operations | Enabled when |
 |---|---|---|---|---|
-| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create, list | always |
+| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `orchestration-deploy-manifests` | `workspace` | `manifests/` | read | always |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/` | read | always |
@@ -444,17 +444,18 @@ Listing is needed only by these components, on these families.
 | `compactor` | `catalog-tier2-state` | `workspace` | `state/executions/` | always |
 | `anti-entropy` | `catalog-ledger-events` | `workspace` | `ledger/` | always |
 | `flow-compactor` | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | always |
-| `flow-sweeper` | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | always |
 
 <!-- generated:storage-access-contract:listing:end -->
 
 - The API lists `manifests/` when it lists deploy manifests and when it falls
   back from a missing latest-manifest index; the listing returns every key
   under `manifests/`, not only deploy manifests.
-- The flow sweeper lists the orchestration ledger to prove that an idle
-  workspace has no unfolded events. A failed listing does not fail the sweep:
-  the sweeper treats the ledger as stale and falls back to its compaction-lag
-  guard, which stops it from reaping stuck tasks in an idle workspace.
+- The flow sweeper lists nothing. It tells an idle workspace from a lagging
+  one by reading the bucket-root `orchestration-compaction-lock` record by
+  exact key, so it needs read access to that object and no list permission.
+  If the read fails, including a provider that answers 403 for a missing key,
+  the sweep does not fail: the sweeper keeps its compaction-lag guard, which
+  stops it from re-driving stuck tasks in an idle workspace.
 - The compactor lists by default: its automatic anti-entropy pass runs when it
   is idle (`ARCO_ANTI_ENTROPY_MAX_OBJECTS_PER_RUN=0` turns it off), and its
   repair automation runs in `dry_run` mode unless

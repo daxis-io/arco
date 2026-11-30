@@ -188,6 +188,15 @@ Errors:
 1. View the lock contents (`.../locks/catalog.lock.json`)
 2. If it is safe to clean up (no active operations), delete that lock object
 
+This applies only to the catalog domain locks this check reads. Never delete
+the orchestration compaction lock record, `locks/orchestration.compaction.lock.json`
+at the root of the bucket, however long ago it expired: releasing that lock
+leaves an expired record on purpose, and its `sequenceNumber` is the fencing
+sequence that orchestration writers, the flow compactor and the sweeper's
+freshness check depend on. The `arco_flow_sweeper` storage access notes in the
+[split-services topology runbook](split-services-topology.md) describe how to
+clear a stuck holder and how to recover a deleted or corrupted record.
+
 #### 5. Recently Expired Lock (Warning)
 
 ```

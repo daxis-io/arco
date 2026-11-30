@@ -159,6 +159,22 @@ impl ApiError {
         )
     }
 
+    /// 409 `DELTA_IDEMPOTENCY_KEY_UNSETTLED`: an identical retry of a keyed
+    /// Delta commit was refused again while the key's reservation is pending
+    /// (ADR-045 section 7.2). A refusal does not prove that nothing commits
+    /// under the key, so the key stays bound to this request: the client
+    /// retries the identical request, or sends a corrected request (for
+    /// example a fresh `read_version`) with a new Idempotency-Key. A
+    /// different payload under this key stays an idempotency conflict.
+    #[must_use]
+    pub fn delta_idempotency_key_unsettled() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "DELTA_IDEMPOTENCY_KEY_UNSETTLED",
+            "delta_idempotency_key_unsettled: retry the identical request, or send a corrected request with a new Idempotency-Key",
+        )
+    }
+
     /// Builds an API error from an HTTP status and message.
     pub fn from_status_and_message(status: u16, message: impl Into<String>) -> Self {
         let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

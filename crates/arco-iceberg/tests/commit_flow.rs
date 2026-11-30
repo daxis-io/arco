@@ -3286,7 +3286,9 @@ mod multi_table_transactions {
     /// record create to another principal's request applies the same digest
     /// and binding checks as a found record, so it never receives the other
     /// principal's committed metadata locations or progress. The winner's
-    /// own principal still receives its result.
+    /// own principal still receives its result. Review round 3 (non-blocking):
+    /// the same holds while the winner is still preparing: another principal
+    /// gets the conflict, not the in-progress status.
     #[tokio::test]
     async fn the_loser_of_a_transaction_create_race_rechecks_the_winners_binding() {
         let binding = |principal: &str| {
@@ -3298,7 +3300,12 @@ mod multi_table_transactions {
             )
             .expect("binding")
         };
-        for (requester, expect_conflict) in [("bob", true), ("alice", false)] {
+        for (preparing, requester, expect_conflict) in [
+            (false, "bob", true),
+            (false, "alice", false),
+            (true, "bob", true),
+            (true, "alice", false),
+        ] {
             let race = Arc::new(TransactionCreateRaceBackend {
                 inner: Arc::new(TracingMemoryBackend::new()),
                 winner: Mutex::new(None),
@@ -3316,8 +3323,8 @@ mod multi_table_transactions {
             );
             let tx_id = Uuid::now_v7().to_string();
 
-            // Alice's committed record wins the create.
-            let mut winner = arco_iceberg::transactions::TransactionRecord::new_preparing(
+            // Alice's record, committed or still preparing, wins the create.
+            let preparing_winner = arco_iceberg::transactions::TransactionRecord::new_preparing(
                 tx_id.clone(),
                 "same_hash".into(),
             )
@@ -3330,8 +3337,12 @@ mod multi_table_transactions {
                     "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json".into(),
                 new_snapshot_id: Some(1),
                 new_last_sequence_number: 1,
-            })
-            .commit();
+            });
+            let mut winner = if preparing {
+                preparing_winner
+            } else {
+                preparing_winner.commit()
+            };
             winner.binding = Some(binding("alice"));
             *race.winner.lock().expect("winner") =
                 Some(Bytes::from(serde_json::to_vec(&winner).expect("encode")));
@@ -3363,6 +3374,13 @@ mod multi_table_transactions {
                             ..
                         }) if message == "Idempotency key reused with different request"
                     ),
+                    "preparing={preparing}: {error:?}"
+                );
+            } else if preparing {
+                // The winner's own principal learns it is still in progress.
+                let error = result.expect_err("in progress");
+                assert!(
+                    matches!(error, MultiTableCommitError::RetryAfter { .. }),
                     "{error:?}"
                 );
             } else {

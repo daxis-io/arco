@@ -621,6 +621,193 @@ async fn revoke_and_probe(
     json!({"revoked": revoked, "denials": denials})
 }
 
+/// ADR-045 P2b review round 3 (blocker 2): when a managed placement is
+/// removed while its catalog table remains, placement resolution fails, and
+/// the replay index answers alone, after the caller's binding is admitted:
+/// a completed key replays status only (no log path), a pending key's
+/// outcome is unavailable, and a key without an entry keeps the placement
+/// error.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_removed_managed_placement_answers_from_the_replay_index() {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+    use arco_catalog::authz::ownership::workspace_request_caller;
+    use arco_catalog::delta_replay_index::{
+        DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayEntryState, DeltaReplayIndexEntryV1,
+        delta_replay_index_path, load_delta_replay_index,
+    };
+    use arco_catalog::idempotency::canonical_request_hash;
+    use arco_core::{AuthorityScope, ReplayBinding};
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let analytic: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let uri = "s3://analytic-bucket/approved/managed";
+    let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
+    let open_root = || ManagedDeltaStorage::open(uri, |_| Ok(Arc::clone(&analytic))).unwrap();
+    publish_format_marker(
+        &catalog,
+        &FormatCapabilityMarkerV1::new(
+            catalog.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    let placement = writer
+        .allocate_managed_delta(
+            &open_root(),
+            &ManagedDeltaAllocation {
+                operation_id: Uuid::now_v7(),
+                owner: READER.to_string(),
+                provisioning_fingerprint: "removed-placement".to_string(),
+            },
+            WriteOptions::default().with_actor(READER).with_caller(
+                workspace_request_caller(TENANT, WORKSPACE, Some(READER), "req").unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    let table_id = placement.table_id.to_string();
+    publish(
+        &catalog,
+        [
+            object(&table_id, "TABLE", &format!("{CATALOG}.{SCHEMA}.{TABLE}")),
+            grant(&table_id, "TABLE", "MODIFY", LifecycleState::Active),
+        ],
+    )
+    .await;
+    let router = ServerBuilder::new()
+        .config(production_rs256_config("s3://catalog-bucket"))
+        .storage_backend(Arc::clone(&backend))
+        .managed_delta_storage(open_root())
+        .build()
+        .test_router();
+    let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let commits = format!("/api/v1/delta/tables/{table_id}/commits");
+    let stage = |payload: &'static str| {
+        let router = router.clone();
+        let path = format!("{commits}/stage");
+        let token = token.clone();
+        async move {
+            let (status, staged) =
+                post_json(&router, &path, &token, json!({"payload": payload})).await;
+            assert_eq!(status, StatusCode::OK, "{staged}");
+            staged
+        }
+    };
+    let body = |read_version: i64, staged: &Value| {
+        json!({
+            "read_version": read_version,
+            "staged_path": staged["staged_path"],
+            "staged_version": staged["staged_version"],
+        })
+    };
+
+    // A real commit through the route completes its key.
+    let committed_body = body(-1, &stage("{\"commitInfo\":{\"timestamp\":42}}\n").await);
+    let committed_key = Uuid::now_v7().to_string();
+    let (status, committed) =
+        keyed_commit(&router, &commits, &token, &committed_key, &committed_body).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert!(committed.get("delta_log_path").is_some(), "{committed}");
+    assert_eq!(
+        load_delta_replay_index(&catalog, &table_id, &committed_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .state(),
+        DeltaReplayEntryState::Completed {
+            committed_version: 0
+        }
+    );
+
+    // A second key left pending, as a crash after its reservation would.
+    let pending_body = body(0, &stage("{\"commitInfo\":{\"timestamp\":43}}\n").await);
+    let pending_key = Uuid::now_v7().to_string();
+    let binding = ReplayBinding::new(
+        &AuthorityScope::workspace(TENANT, WORKSPACE).unwrap(),
+        READER,
+        DELTA_COMMIT_OPERATION_FAMILY,
+        canonical_request_hash(&pending_body).unwrap(),
+    )
+    .unwrap();
+    let pending = DeltaReplayIndexEntryV1::reserve(binding, &table_id, &pending_key, 1).unwrap();
+    catalog
+        .put_raw(
+            &delta_replay_index_path(&table_id, &pending_key),
+            Bytes::from(serde_json::to_vec(&pending).unwrap()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+
+    // The managed placement is removed; the catalog table remains.
+    catalog
+        .delete(&format!("delta/placements/{table_id}.json"))
+        .await
+        .unwrap();
+    assert!(
+        CatalogReader::new(catalog.clone())
+            .get_table_in_schema(CATALOG, SCHEMA, TABLE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let (status, replayed) =
+        keyed_commit(&router, &commits, &token, &committed_key, &committed_body).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, json!({"version": 0, "status": "committed"}));
+    let (status, unavailable) =
+        keyed_commit(&router, &commits, &token, &pending_key, &pending_body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{unavailable}");
+    assert_eq!(unavailable["code"], "DELTA_COMMIT_OUTCOME_UNAVAILABLE");
+    let (status, error) = keyed_commit(
+        &router,
+        &commits,
+        &token,
+        &Uuid::now_v7().to_string(),
+        &pending_body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(
+        error["message"], "managed_delta_placement_mismatch",
+        "{error}"
+    );
+}
+
+async fn keyed_commit(
+    router: &Router,
+    path: &str,
+    token: &str,
+    key: &str,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let request = Request::post(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("Idempotency-Key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 fn router(backend: &Arc<dyn StorageBackend>, bucket: &str, root: Option<&str>) -> Router {
     let mut config = production_rs256_config(bucket);
     config.storage.managed_delta_root = root.map(str::to_string);

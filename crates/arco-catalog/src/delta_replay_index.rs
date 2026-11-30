@@ -336,9 +336,12 @@ pub struct VersionedDeltaReplayEntry {
 /// The outcome of [`reserve_delta_replay_index`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeltaReplayReservation {
-    /// The key is bound to the request: newly reserved, or reserved earlier by
-    /// the same binding (pending or completed).
+    /// This call bound the key: it wrote the pending entry.
     Reserved(Box<VersionedDeltaReplayEntry>),
+    /// The same binding already held the key (an identical retry, or a
+    /// concurrent attempt): the entry as it is, pending or completed, or an
+    /// aborted entry re-reserved back to pending.
+    Joined(Box<VersionedDeltaReplayEntry>),
     /// The key is bound to another request.
     Mismatch(ReplayBindingMismatch),
 }
@@ -438,12 +441,13 @@ async fn reload(
 /// with one key, exactly one reserves it. When an entry already exists, its
 /// binding decides. Any other binding (another principal, or another payload
 /// under the same key) is a mismatch. The same binding is
-/// [`DeltaReplayReservation::Reserved`]:
+/// [`DeltaReplayReservation::Joined`]:
 ///
 /// - a pending or completed entry as it is, for the caller to re-drive or
 ///   replay;
-/// - an aborted entry re-reserved, back to pending under a version-conditional
-///   write, so the identical retry re-drives the commit.
+/// - an aborted entry (written only under a fenced terminal failure; see the
+///   module's entry lifecycle) re-reserved, back to pending under a
+///   version-conditional write, so the identical retry re-drives the commit.
 ///
 /// # Errors
 ///
@@ -485,7 +489,7 @@ pub async fn reserve_delta_replay_index(
             existing.entry.state(),
             DeltaReplayEntryState::Aborted { .. }
         ) {
-            return Ok(DeltaReplayReservation::Reserved(Box::new(existing)));
+            return Ok(DeltaReplayReservation::Joined(Box::new(existing)));
         }
         let mut again = existing.entry.clone();
         again.aborted_at_ms = None;
@@ -499,7 +503,7 @@ pub async fn reserve_delta_replay_index(
         )
         .await?
         {
-            return Ok(DeltaReplayReservation::Reserved(Box::new(
+            return Ok(DeltaReplayReservation::Joined(Box::new(
                 VersionedDeltaReplayEntry {
                     entry: again,
                     object_version: version,
@@ -513,9 +517,9 @@ pub async fn reserve_delta_replay_index(
 /// Completes a reserved entry with the committed version.
 ///
 /// The write is conditional on the object version the caller holds. When
-/// the entry changed meanwhile (an identical retry re-reserved it, or a
-/// failed sibling attempt aborted it), the completion re-reads it and wins: a
-/// commit is proof. Completing an entry already completed with the same
+/// the entry changed meanwhile (an identical retry re-reserved it), the
+/// completion re-reads it and wins: a commit is proof, so it also supersedes
+/// an aborted state. Completing an entry already completed with the same
 /// version is idempotent.
 ///
 /// # Errors
@@ -558,56 +562,6 @@ pub async fn complete_delta_replay_index(
         current = reload(storage, &reserved.entry.table_id, idempotency_key).await?;
     }
     Err(changed_too_often())
-}
-
-/// The outcome of [`abort_delta_replay_index`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeltaReplayAbort {
-    /// The reservation is aborted.
-    Aborted,
-    /// The entry changed since the caller reserved it (another attempt
-    /// completed or re-reserved it), so it was left as it is.
-    Superseded,
-}
-
-/// Aborts a pending reservation after a definitive pre-commit failure, with
-/// the stable `code`.
-///
-/// Callers abort only on proof that nothing committed (see the module's
-/// entry lifecycle); an ambiguous failure leaves the entry pending. The write
-/// is conditional on the object version the caller holds, so an abort never
-/// overwrites a completion or another attempt's re-reservation.
-///
-/// # Errors
-///
-/// Returns an invariant violation for an entry that is not pending, and a
-/// storage error when the write fails, in which case the entry stays pending.
-pub async fn abort_delta_replay_index(
-    storage: &ScopedStorage,
-    reserved: &VersionedDeltaReplayEntry,
-    idempotency_key: &str,
-    code: &str,
-    aborted_at_ms: i64,
-) -> Result<DeltaReplayAbort> {
-    if reserved.entry.state() != DeltaReplayEntryState::Pending {
-        return Err(CatalogError::InvariantViolation {
-            message: "only a pending Delta replay index entry is aborted".into(),
-        });
-    }
-    let aborted = reserved.entry.aborted(code, aborted_at_ms)?;
-    Ok(
-        match put_entry(
-            storage,
-            &aborted,
-            idempotency_key,
-            WritePrecondition::MatchesVersion(reserved.object_version.clone()),
-        )
-        .await?
-        {
-            WriteResult::Success { .. } => DeltaReplayAbort::Aborted,
-            WriteResult::PreconditionFailed { .. } => DeltaReplayAbort::Superseded,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -745,12 +699,12 @@ mod tests {
                 .expect("reserve"),
             DeltaReplayReservation::Mismatch(ReplayBindingMismatch::Principal)
         );
-        let DeltaReplayReservation::Reserved(again) =
+        let DeltaReplayReservation::Joined(again) =
             reserve_delta_replay_index(&storage, &pending("alice"), KEY)
                 .await
                 .expect("reserve")
         else {
-            panic!("the same binding re-reserves");
+            panic!("the same binding joins its own reservation");
         };
         assert_eq!(again.entry, reserved.entry);
 
@@ -763,12 +717,12 @@ mod tests {
                 .is_err(),
             "a completed version never changes"
         );
-        let DeltaReplayReservation::Reserved(completed) =
+        let DeltaReplayReservation::Joined(completed) =
             reserve_delta_replay_index(&storage, &pending("alice"), KEY)
                 .await
                 .expect("reserve")
         else {
-            panic!("the same binding re-reserves a completed entry");
+            panic!("the same binding joins a completed entry");
         };
         assert_eq!(completed.entry.committed_version, Some(3));
         complete_delta_replay_index(&storage, &completed, KEY, 3, 11)
@@ -787,7 +741,8 @@ mod tests {
             .await
             .expect("reserve")
         {
-            DeltaReplayReservation::Reserved(reserved) => *reserved,
+            DeltaReplayReservation::Reserved(reserved)
+            | DeltaReplayReservation::Joined(reserved) => *reserved,
             DeltaReplayReservation::Mismatch(mismatch) => panic!("mismatch: {mismatch:?}"),
         }
     }
@@ -800,23 +755,35 @@ mod tests {
             .state()
     }
 
-    /// A definitive failure aborts the reservation; the same binding re-opens
-    /// it for an identical retry, and any other binding (another principal or
-    /// another payload) is still a conflict.
+    /// Persists `entry` over the reservation `held`, as a fenced terminal
+    /// failure would; no writer in this release aborts an entry.
+    async fn write_fenced_abort(storage: &ScopedStorage, held: &VersionedDeltaReplayEntry) {
+        let aborted = held.entry.aborted("delta_commit_fenced", 2).expect("abort");
+        assert!(matches!(
+            put_entry(
+                storage,
+                &aborted,
+                KEY,
+                WritePrecondition::MatchesVersion(held.object_version.clone()),
+            )
+            .await
+            .expect("write"),
+            WriteResult::Success { .. }
+        ));
+    }
+
+    /// An aborted entry (fenced-only) re-opens only for its own binding:
+    /// another principal, or another payload under the same key, is still a
+    /// conflict, and the identical retry joins it back to pending.
     #[tokio::test]
     async fn an_aborted_key_reopens_only_for_its_own_binding() {
         let storage = storage();
         let first = reserved(&storage, "alice").await;
-        assert_eq!(
-            abort_delta_replay_index(&storage, &first, KEY, "delta_commit_conflict", 2)
-                .await
-                .expect("abort"),
-            DeltaReplayAbort::Aborted
-        );
+        write_fenced_abort(&storage, &first).await;
         assert_eq!(
             state(&storage).await,
             DeltaReplayEntryState::Aborted {
-                code: "delta_commit_conflict".into()
+                code: "delta_commit_fenced".into()
             }
         );
         let other_payload = DeltaReplayIndexEntryV1::reserve(
@@ -835,22 +802,26 @@ mod tests {
                 DeltaReplayReservation::Mismatch(_)
             ));
         }
-        let again = reserved(&storage, "alice").await;
+        let DeltaReplayReservation::Joined(again) =
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+                .await
+                .expect("reserve")
+        else {
+            panic!("the identical retry joins the aborted entry");
+        };
         assert_eq!(again.entry.state(), DeltaReplayEntryState::Pending);
         assert_eq!(state(&storage).await, DeltaReplayEntryState::Pending);
     }
 
     /// A commit is proof: a completion wins over an entry that changed since
-    /// its reservation (here, a sibling attempt aborted it), and an abort
-    /// never overwrites a completion or another attempt's re-reservation.
+    /// its reservation (another attempt joined it, or it was aborted), and a
+    /// completed version never changes.
     #[tokio::test]
-    async fn completions_win_and_aborts_never_overwrite() {
+    async fn completions_win_over_a_changed_entry() {
         let storage = storage();
         let first = reserved(&storage, "alice").await;
-        let sibling = reserved(&storage, "alice").await;
-        abort_delta_replay_index(&storage, &sibling, KEY, "delta_commit_conflict", 2)
-            .await
-            .expect("abort");
+        let joined = reserved(&storage, "alice").await;
+        write_fenced_abort(&storage, &joined).await;
         complete_delta_replay_index(&storage, &first, KEY, 5, 3)
             .await
             .expect("completion wins");
@@ -860,46 +831,11 @@ mod tests {
                 committed_version: 5
             }
         );
-        assert_eq!(
-            abort_delta_replay_index(&storage, &first, KEY, "delta_commit_conflict", 4)
-                .await
-                .expect("abort"),
-            DeltaReplayAbort::Superseded
-        );
-        assert_eq!(
-            state(&storage).await,
-            DeltaReplayEntryState::Completed {
-                committed_version: 5
-            }
-        );
-        // A re-reservation by an identical retry is not aborted either.
-        let storage = self::storage();
-        let first = reserved(&storage, "alice").await;
-        abort_delta_replay_index(&storage, &first, KEY, "delta_commit_conflict", 2)
-            .await
-            .expect("abort");
-        let retry = reserved(&storage, "alice").await;
-        assert_eq!(
-            abort_delta_replay_index(&storage, &first, KEY, "delta_commit_conflict", 3)
-                .await
-                .expect("abort"),
-            DeltaReplayAbort::Superseded
-        );
-        assert_eq!(state(&storage).await, DeltaReplayEntryState::Pending);
         assert!(
-            abort_delta_replay_index(
-                &storage,
-                &VersionedDeltaReplayEntry {
-                    entry: retry.entry.completed(1, 1).expect("complete"),
-                    object_version: retry.object_version.clone(),
-                },
-                KEY,
-                "x",
-                1
-            )
-            .await
-            .is_err(),
-            "only a pending entry is aborted"
+            complete_delta_replay_index(&storage, &joined, KEY, 6, 4)
+                .await
+                .is_err(),
+            "a completed version never changes"
         );
     }
 

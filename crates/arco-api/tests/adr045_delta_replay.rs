@@ -8,7 +8,11 @@
 //! - an interrupted commit, whether it crashed before or after the
 //!   coordinator committed, keeps the key bound to its principal, and only
 //!   that principal's retry completes it;
-//! - before the marker nothing is bound and replays are unchanged.
+//! - before the marker nothing is bound and replays are unchanged;
+//! - a refused attempt never settles a key: the entry stays pending, a
+//!   refused identical retry is `DELTA_IDEMPOTENCY_KEY_UNSETTLED`, and a key
+//!   another attempt committed is never reported aborted;
+//! - index failures are logged only through the diagnostic redactor.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -66,7 +70,19 @@ struct Faults {
     hang_completion: AtomicBool,
     /// Fail the next Delta log write once: an ambiguous coordinator failure.
     fail_log_once: AtomicBool,
+    /// Hold the first Delta log write until [`Faults::log_release`], and
+    /// answer the next one as if another writer had already written that
+    /// version: one attempt is mid-commit while another sees no log yet.
+    hold_log: AtomicBool,
+    log_held: AtomicBool,
+    log_reached: tokio::sync::Notify,
+    log_release: tokio::sync::Notify,
 }
+
+/// An injected storage failure whose text carries a provider URL with
+/// credentials, as a real provider error can: logs must never show it.
+const CREDENTIAL_SENTINEL: &str =
+    "https://AKIAEXAMPLE:SENTINEL-SECRET@bucket.example.com/key?X-Amz-Signature=SENTINEL-SIGNATURE";
 
 struct FaultBackend {
     inner: Arc<MemoryBackend>,
@@ -99,10 +115,14 @@ impl StorageBackend for FaultBackend {
             && matches!(precondition, WritePrecondition::DoesNotExist)
             && self.faults.fail_reservation.load(Ordering::SeqCst)
         {
-            return Err(arco_core::Error::storage("injected reservation failure"));
+            return Err(arco_core::Error::storage(format!(
+                "injected reservation failure at {CREDENTIAL_SENTINEL}"
+            )));
         }
         if completion && self.faults.fail_completion.load(Ordering::SeqCst) {
-            return Err(arco_core::Error::storage("injected completion failure"));
+            return Err(arco_core::Error::storage(format!(
+                "injected completion failure at {CREDENTIAL_SENTINEL}"
+            )));
         }
         if completion && self.faults.hang_completion.load(Ordering::SeqCst) {
             return std::future::pending().await;
@@ -112,6 +132,18 @@ impl StorageBackend for FaultBackend {
             && self.faults.fail_log_once.swap(false, Ordering::SeqCst)
         {
             return Err(arco_core::Error::storage("injected Delta log failure"));
+        }
+        if path.contains("_delta_log/")
+            && matches!(precondition, WritePrecondition::DoesNotExist)
+            && self.faults.hold_log.load(Ordering::SeqCst)
+        {
+            if self.faults.log_held.swap(true, Ordering::SeqCst) {
+                return Ok(WriteResult::PreconditionFailed {
+                    current_version: "held".to_string(),
+                });
+            }
+            self.faults.log_reached.notify_one();
+            self.faults.log_release.notified().await;
         }
         self.inner.put(path, data, precondition).await
     }
@@ -640,12 +672,15 @@ async fn a_completed_commit_replays_status_only_after_its_table_is_gone() {
     fixture.assert_anonymous_refused_after_drop(&key).await;
 }
 
-/// Review round 2, blocker 3: a definitive pre-commit failure (a stale read
-/// version) aborts the reservation. The identical retry re-opens it and
-/// fails the same way, another principal or another payload under the key
-/// is still a conflict, and a corrected retry under a new key commits.
+/// Review round 3, blocker 1: a refused commit (a stale read version) leaves
+/// the reservation pending, since a refusal seen by one attempt proves
+/// nothing about the key. The identical retry is refused again with the
+/// stable `DELTA_IDEMPOTENCY_KEY_UNSETTLED`; another principal, or another
+/// payload under the key, is still a conflict; the corrected request commits
+/// under a new key. Once the table is gone, the key's outcome is unavailable,
+/// never a 404.
 #[tokio::test]
-async fn a_definitive_pre_commit_failure_aborts_the_reservation() {
+async fn a_refused_commit_stays_pending_and_its_refused_retry_is_unsettled() {
     let fixture = fixture(true).await;
     let first = Uuid::now_v7().to_string();
     let (status, body) = fixture.commit(Some("alice"), &first).await;
@@ -657,17 +692,17 @@ async fn a_definitive_pre_commit_failure_aborts_the_reservation() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(
         fixture.state(&key).await,
-        Some(DeltaReplayEntryState::Aborted {
-            code: "delta_commit_conflict".into()
-        })
+        Some(DeltaReplayEntryState::Pending)
     );
-    // The identical retry re-drives and fails the same way.
+    // The identical retry re-drives, is refused again, and is told to use a
+    // new key for a corrected request.
     let (status, body) = fixture.commit_body(Some("alice"), &key, &stale).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert!(matches!(
+    assert_eq!(body["code"], "DELTA_IDEMPOTENCY_KEY_UNSETTLED", "{body}");
+    assert_eq!(
         fixture.state(&key).await,
-        Some(DeltaReplayEntryState::Aborted { .. })
-    ));
+        Some(DeltaReplayEntryState::Pending)
+    );
     // Another principal, and another payload under the same key, conflict.
     let (status, body) = fixture.commit_body(Some("bob"), &key, &stale).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -682,11 +717,163 @@ async fn a_definitive_pre_commit_failure_aborts_the_reservation() {
         body["message"],
         "Idempotency-Key already used with different request body"
     );
-    // The corrected retry under a new key commits.
+    // The corrected request under a new key commits.
     let fresh = Uuid::now_v7().to_string();
     let (status, body) = fixture.commit_body(Some("alice"), &fresh, &corrected).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["version"], 1);
+
+    fixture.drop_table().await;
+    let (status, body) = fixture.commit_body(Some("alice"), &key, &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "DELTA_COMMIT_OUTCOME_UNAVAILABLE", "{body}");
+}
+
+/// Review round 3, blocker 1: two attempts share one key. Attempt A is
+/// writing the Delta log when attempt B, an identical request, is refused by
+/// the coordinator (it finds the version taken but no log yet) and settles
+/// its failure; B never aborts the key. A then commits and is interrupted
+/// before the index completion. After the table is removed, the key's
+/// outcome is unavailable: never a 404, never an abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_attempt_never_settles_a_key_another_attempt_commits() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    fixture.faults.hold_log.store(true, Ordering::SeqCst);
+
+    let attempt_a = {
+        let router = fixture.router.clone();
+        let path = fixture.commit_path.clone();
+        let body = fixture.commit_body.clone();
+        let key = key.clone();
+        tokio::spawn(async move { call(&router, &path, Some("alice"), Some(&key), body).await })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.faults.log_reached.notified(),
+    )
+    .await
+    .expect("attempt A reaches its Delta log write");
+
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "attempt B is refused: {body}");
+    assert_eq!(body["code"], "DELTA_IDEMPOTENCY_KEY_UNSETTLED", "{body}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending),
+        "a refused attempt leaves the key pending"
+    );
+
+    // A commits, and is interrupted before the index completion.
+    fixture.faults.hang_completion.store(true, Ordering::SeqCst);
+    fixture.faults.log_release.notify_one();
+    let interrupted = tokio::time::timeout(Duration::from_secs(3), attempt_a).await;
+    assert!(interrupted.is_err(), "attempt A is interrupted");
+    fixture
+        .faults
+        .hang_completion
+        .store(false, Ordering::SeqCst);
+    fixture.faults.hold_log.store(false, Ordering::SeqCst);
+    assert!(fixture.committed_any_log().await, "attempt A committed");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
+
+    fixture.drop_table().await;
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "DELTA_COMMIT_OUTCOME_UNAVAILABLE", "{body}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
+}
+
+/// Review round 3, blocker 3: a replay index failure is logged only through
+/// the diagnostic redactor. A storage error carrying a provider URL with
+/// credentials reaches neither the response nor the captured log.
+#[tokio::test]
+async fn index_failures_never_log_provider_credentials() {
+    // A process-wide subscriber: a thread-scoped one can miss events whose
+    // callsite interest other tests in this binary cached first. Only this
+    // test installs one, and other tests' events are harmless here: every
+    // injected failure carries the same sentinel.
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+
+    let fixture = fixture(true).await;
+    fixture
+        .faults
+        .fail_reservation
+        .store(true, Ordering::SeqCst);
+    let (status, reserve_body) = fixture
+        .commit(Some("alice"), &Uuid::now_v7().to_string())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reserve_body}");
+    fixture
+        .faults
+        .fail_reservation
+        .store(false, Ordering::SeqCst);
+    fixture.faults.fail_completion.store(true, Ordering::SeqCst);
+    let (status, complete_body) = fixture
+        .commit(Some("alice"), &Uuid::now_v7().to_string())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{complete_body}");
+
+    let logs = capture.text();
+    assert!(
+        logs.matches("Delta replay index unavailable").count() >= 2,
+        "both failures are logged: {logs}"
+    );
+    for secret in ["SENTINEL-SECRET", "SENTINEL-SIGNATURE", "AKIAEXAMPLE:"] {
+        assert!(
+            !logs.contains(secret),
+            "{secret} leaked into the log: {logs}"
+        );
+        for body in [&reserve_body, &complete_body] {
+            assert!(!body.to_string().contains(secret), "{body}");
+        }
+    }
+}
+
+/// Captures formatted log output for [`index_failures_never_log_provider_credentials`].
+#[derive(Clone, Default)]
+struct LogCapture {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().expect("log capture")).into_owned()
+    }
+}
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.bytes
+            .lock()
+            .map_err(|_| std::io::Error::other("log capture poisoned"))?
+            .extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogCapture {
+    type Writer = Self;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
 }
 
 /// Review round 2, blocker 3: a malformed request is refused before any

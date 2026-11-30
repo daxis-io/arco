@@ -209,12 +209,24 @@ pub(crate) async fn record_ownerless_create(
     if let Err(error) =
         submit_ownerless_create(&sink.0, request_id, scope, operation, securable).await
     {
+        // A storage error's text can carry a provider URL or credential, so
+        // only its stable kind is logged.
         tracing::warn!(
             target: "arco_catalog::authz::shadow",
-            error = %error,
+            error_kind = sink_failure_kind(&error),
             operation,
             "best-effort would_deny record was not accepted"
         );
+    }
+}
+
+/// The stable kind of a decision sink failure, for logs.
+const fn sink_failure_kind(error: &arco_core::Error) -> &'static str {
+    match error {
+        arco_core::Error::Storage { .. } => "storage",
+        arco_core::Error::AuditUnavailable => "audit_unavailable",
+        arco_core::Error::AuditRecordCollision => "audit_record_collision",
+        _ => "other",
     }
 }
 

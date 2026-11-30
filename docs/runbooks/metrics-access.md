@@ -138,15 +138,15 @@ Setting `ARCO_METRICS_ADDR` to an `IP:PORT` literal starts a second listener on 
 
 | Route | Behavior |
 |---|---|
-| `GET /metrics` | Prometheus text, in every posture. `arco-api` keeps its `ARCO_METRICS_SECRET` gate (401 without the secret). `arco-compactor` keeps its gate (403 without the secret). |
+| `GET /metrics` | Prometheus text, in every posture. When `ARCO_METRICS_SECRET` is set, every service requires it (`X-Metrics-Secret: <secret>` or `Authorization: Bearer <secret>`). `arco-api` and the Flow binaries answer 401 without the secret; `arco-compactor` keeps its existing 403. |
 | `GET /health` | Liveness, always 200. |
 | `GET /ready` | The service's readiness check, or `503 shutting down` once a shutdown signal has arrived. |
 
-The listener is off by default. Startup fails if the address is invalid or cannot be bound.
+The listener is off by default. Startup fails if the address is invalid or cannot be bound. Port 0 binds an ephemeral port, logged as `ops_addr` in the startup line.
 
 Network requirement: bind it to an internal interface only. Use loopback for a sidecar collector, or a pod or private network address that no ingress, load balancer or public port mapping exposes. Do not publish this port the way the API port is published. Treat it like the compactor's `/metrics`, a scrape-amplifiable surface. Setting `ARCO_METRICS_SECRET` adds a code-level gate as defense in depth.
 
-The listener closes last during shutdown. While the service drains, `/ready` returns 503 and `/metrics` stays scrapeable, so the drain itself is observable.
+The listener closes last during shutdown. While the service drains, `/ready` returns 503 and `/metrics` stays scrapeable, so the drain itself is observable. It shares the service's single drain deadline (`ARCO_SHUTDOWN_TIMEOUT_SECONDS` after the signal): scrapes still open at the deadline are closed with the rest.
 
 Example (public API, collector in the same private network):
 

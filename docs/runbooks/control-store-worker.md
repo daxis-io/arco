@@ -149,6 +149,22 @@ accepts the same values as `CONTROL_STORE_WORKER_IMAGE`,
 `CONTROL_STORE_MAINTENANCE_BINDING_SECRET` and refuses a partial set. The
 scheduler trigger is additionally gated on `background_automation_enabled`.
 
+## Shutdown
+
+On `SIGTERM` or `SIGINT` the run keeps going until
+`ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30, 1 to 3600) after the signal. A
+run that finishes in that window exits with its normal status. A run still
+going at the deadline is abandoned and exits non-zero, so the execution is
+recorded as incomplete. A second signal exits at once with status 1.
+
+Abandoning a run is safe because it leaves the same state as a kill. Before
+it activates a maintenance job, the worker persists the job's identity under
+`locks/`. The next run therefore resumes that exact job first (`resume_at`),
+or replays its activation when it is not directly resumable
+(`recover_activation_at`); see *Recovery* above. The drain, trim and GC
+phases redeliver rather than lose work. An abandoned run never leaves the
+retention epoch in flight with no persisted job to replay it.
+
 ## The binding secret must never change for a live root
 
 `ARCO_CONTROL_STORE_MAINTENANCE_BINDING` is the `DurableAuthorityBinding` for

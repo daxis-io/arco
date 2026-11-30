@@ -22,7 +22,7 @@ use arco_flow::error::{Error, Result};
 use arco_flow::orchestration::dispatcher_service::{
     DispatcherServiceConfig, DispatcherServiceState, router,
 };
-use arco_flow::service::{FlowService, lifecycle_from_env, serve};
+use arco_flow::service::{FlowService, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 fn required_env(key: &str) -> Result<String> {
@@ -139,7 +139,12 @@ async fn build_cloud_tasks(config: CloudTasksConfig) -> Result<CloudTasksDispatc
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = lifecycle_from_env()?;
+    serve_after_startup(&lifecycle, start()).await
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+async fn start() -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
@@ -231,17 +236,12 @@ async fn main() -> Result<()> {
 
     let app = router(state);
 
-    serve(
-        &lifecycle,
-        FlowService {
-            name: "arco-flow-dispatcher",
-            port,
-            app,
-            metrics: None,
-            background: Vec::new(),
-        },
-    )
-    .await
+    Ok(FlowService {
+        name: "arco-flow-dispatcher",
+        port,
+        app,
+        metrics: None,
+    })
 }
 
 #[cfg(test)]

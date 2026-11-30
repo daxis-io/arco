@@ -49,7 +49,6 @@ pub mod notification_consumer;
 pub mod sync_compact;
 
 use std::collections::HashMap;
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -71,7 +70,10 @@ use tokio::sync::Mutex;
 
 use arco_catalog::reconciler::IssueType;
 use arco_catalog::{Compactor, Reconciler, ReconciliationReport, RepairResult, RepairScope};
-use arco_core::lifecycle::{HealthcheckArgs, Lifecycle, ProbeTarget, Shutdown, run_healthcheck};
+use arco_core::lifecycle::{
+    HealthcheckArgs, Lifecycle, ProbeTarget, Protocol, Shutdown, USAGE_ERROR_EXIT_CODE,
+    run_healthcheck, serve_connections,
+};
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::scoped_storage::ScopedStorage;
 use arco_core::{CatalogDomain, InternalOidcConfig, InternalOidcError, InternalOidcVerifier};
@@ -316,9 +318,9 @@ enum Commands {
         #[arg(long)]
         ready: bool,
 
-        /// Local port to probe (the service port).
-        #[arg(long, env = "ARCO_COMPACTOR_PORT", default_value = "8081")]
-        port: u16,
+        /// Local port to probe. Defaults to `ARCO_COMPACTOR_PORT`, then 8081.
+        #[arg(long, conflicts_with = "addr")]
+        port: Option<u16>,
 
         /// Probe this `HOST:PORT` instead of `127.0.0.1:<port>`.
         #[arg(long)]
@@ -534,6 +536,8 @@ struct ServiceState {
     auto_anti_entropy: AutoAntiEntropyConfig,
     repair_automation: RepairAutomationConfig,
     repair_backlog: Arc<Mutex<RepairBacklogTracker>>,
+    /// Owns the background loops and on-demand cycles.
+    lifecycle: Lifecycle,
 }
 
 #[derive(Clone)]
@@ -1032,6 +1036,15 @@ async fn reconcile_handler(
 /// - `202 Accepted` if a new compaction cycle was started
 /// - `409 Conflict` if a compaction cycle is already in progress
 async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
+    if state.lifecycle.shutdown().is_triggered() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "shutting_down",
+                "message": "Compactor is shutting down"
+            })),
+        );
+    }
     if state
         .compactor
         .compaction_in_progress
@@ -1047,10 +1060,11 @@ async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
         );
     }
 
+    // Owned by the lifecycle: the drain joins the accepted cycle directly.
     let state_clone = Arc::clone(&state);
-    tokio::spawn(async move {
+    drop(state.lifecycle.spawn_owned(async move {
         run_compaction_cycle_guarded(&state_clone).await;
-    });
+    }));
 
     (
         StatusCode::ACCEPTED,
@@ -1067,7 +1081,9 @@ async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
 /// Runs the compaction loop in service mode.
 ///
 /// Once `shutdown` fires the loop starts no new cycle; a cycle already running
-/// completes first, because the shutdown is only observed between cycles.
+/// completes first, because the shutdown is only observed between cycles. The
+/// loop is a lifecycle-owned task, so the drain deadline cancels a cycle that
+/// is still running then.
 async fn run_compaction_loop(state: Arc<ServiceState>, interval: Duration, shutdown: Shutdown) {
     let mut interval_timer = tokio::time::interval(interval);
 
@@ -1098,32 +1114,17 @@ async fn next_tick_or_shutdown(
     shutdown: &Shutdown,
     loop_name: &'static str,
 ) -> bool {
+    // Shutdown first: a tick that is ready at the same time must not start
+    // another cycle.
     let ticked = tokio::select! {
-        _ = interval.tick() => true,
+        biased;
         () = shutdown.wait() => false,
+        _ = interval.tick() => true,
     };
     if !ticked {
         tracing::info!(loop_name, "background loop stopped for shutdown");
     }
     ticked
-}
-
-/// Waits until no compaction cycle is running, including cycles that
-/// `POST /compact` spawned outside the loop.
-async fn wait_for_compaction_idle(state: &ServiceState) {
-    loop {
-        {
-            let _guard = state.compactor.compaction_lock.lock().await;
-            if !state
-                .compactor
-                .compaction_in_progress
-                .load(Ordering::Acquire)
-            {
-                return;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn run_compaction_cycle_guarded(state: &Arc<ServiceState>) {
@@ -1517,8 +1518,23 @@ async fn main() -> Result<ExitCode> {
         timeout_secs,
     } = args.command
     {
+        let addr = match (addr, port) {
+            (Some(addr), _) => addr.clone(),
+            (None, Some(port)) => format!("127.0.0.1:{port}"),
+            (None, None) => match healthcheck_default_port() {
+                Ok(port) => format!("127.0.0.1:{port}"),
+                Err(error) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "arco-compactor healthcheck: {error}"
+                    );
+                    return Ok(ExitCode::from(USAGE_ERROR_EXIT_CODE));
+                }
+            },
+        };
         let probe = HealthcheckArgs {
-            addr: addr.clone().unwrap_or_else(|| format!("127.0.0.1:{port}")),
+            addr,
             target: if ready {
                 ProbeTarget::Ready
             } else {
@@ -1605,11 +1621,15 @@ async fn main() -> Result<ExitCode> {
                 auto_anti_entropy,
                 repair_automation: repair_automation.clone(),
                 repair_backlog: Arc::new(Mutex::new(RepairBacklogTracker::default())),
+                lifecycle: lifecycle.clone(),
             });
 
             // Update compaction lag gauge periodically using last successful compaction as proxy.
+            // Owned by the lifecycle and stopped by the shutdown, so it neither outlives nor
+            // holds up the drain.
             let lag_state = Arc::clone(&compactor_state);
-            tokio::spawn(async move {
+            let lag_shutdown = shutdown.clone();
+            drop(lifecycle.spawn_owned(async move {
                 let start = Utc::now();
                 loop {
                     let now = Utc::now();
@@ -1625,63 +1645,54 @@ async fn main() -> Result<ExitCode> {
                         metrics::set_compaction_lag(domain, lag_seconds);
                     }
 
-                    tokio::time::sleep(Duration::from_secs(COMPACTION_LAG_UPDATE_SECS)).await;
+                    tokio::select! {
+                        biased;
+                        () = lag_shutdown.wait() => break,
+                        () = tokio::time::sleep(Duration::from_secs(COMPACTION_LAG_UPDATE_SECS)) => {}
+                    }
                 }
-            });
+            }));
 
             let router = build_router(Arc::clone(&state), metrics_secret.clone(), internal_auth);
 
-            // Spawn compaction loop
-            let state_clone = Arc::clone(&state);
+            // Background loops are lifecycle-owned: the drain joins them and
+            // the deadline cancels a cycle still running then.
             let interval = Duration::from_secs(interval_secs);
-            let loop_shutdown = shutdown.clone();
-            let compaction_loop = tokio::spawn(async move {
-                run_compaction_loop(state_clone, interval, loop_shutdown).await;
-            });
-
-            let repair_loop =
-                (repair_automation.mode != RepairAutomationMode::Disabled).then(|| {
-                    let state_clone = Arc::clone(&state);
-                    let loop_shutdown = shutdown.clone();
-                    tokio::spawn(async move {
-                        run_repair_automation_loop(state_clone, loop_shutdown).await;
-                    })
-                });
+            drop(lifecycle.spawn_owned(run_compaction_loop(
+                Arc::clone(&state),
+                interval,
+                shutdown.clone(),
+            )));
+            if repair_automation.mode != RepairAutomationMode::Disabled {
+                drop(lifecycle.spawn_owned(run_repair_automation_loop(
+                    Arc::clone(&state),
+                    shutdown.clone(),
+                )));
+            }
 
             // Start HTTP server
             let addr = SocketAddr::from(([0, 0, 0, 0], port));
-            tracing::info!(address = %addr, "Starting health server");
-
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            let ops = lifecycle.bind_ops_listener().await?.map(|ops_listener| {
+            tracing::info!(address = %listener.local_addr()?, "Starting health server");
+            if let Some(ops_listener) = lifecycle.bind_ops_listener().await? {
                 let ops_router =
                     build_ops_router(Arc::clone(&state), metrics_secret, shutdown.clone());
-                tokio::spawn(
-                    axum::serve(ops_listener, ops_router)
-                        .with_graceful_shutdown(lifecycle.ops_shutdown().wait())
-                        .into_future(),
-                )
-            });
+                drop(lifecycle.spawn_owned(serve_connections(
+                    &lifecycle,
+                    ops_listener,
+                    ops_router,
+                    lifecycle.ops_shutdown().clone(),
+                    Protocol::Http,
+                )));
+            }
 
-            let drain_state = Arc::clone(&state);
-            let work = async move {
-                let served = axum::serve(listener, router)
-                    .with_graceful_shutdown(shutdown.wait())
-                    .await;
-                // A listener failure must also stop the loops.
-                shutdown.trigger();
-                if let Err(error) = compaction_loop.await {
-                    tracing::warn!(error = %error, "compaction loop task failed");
-                }
-                if let Some(repair_loop) = repair_loop
-                    && let Err(error) = repair_loop.await
-                {
-                    tracing::warn!(error = %error, "repair automation task failed");
-                }
-                wait_for_compaction_idle(&drain_state).await;
-                served.map_err(anyhow::Error::from)
-            };
-            lifecycle.run("arco-compactor", work, ops).await?;
+            let serve = serve_connections(&lifecycle, listener, router, shutdown, Protocol::Http);
+            lifecycle
+                .run("arco-compactor", async move {
+                    serve.await;
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await?;
         }
 
         Commands::Healthcheck { .. } => {}
@@ -1762,6 +1773,17 @@ async fn main() -> Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `healthcheck` port when neither `--port` nor `--addr` is given.
+fn healthcheck_default_port() -> Result<u16> {
+    match std::env::var("ARCO_COMPACTOR_PORT") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| anyhow!("ARCO_COMPACTOR_PORT must be a port number, got {raw:?}")),
+        _ => Ok(8081),
+    }
 }
 
 fn normalize_metrics_secret(secret: Option<String>) -> Option<String> {
@@ -1904,6 +1926,7 @@ mod tests {
     use super::*;
     use arco_catalog::{CatalogDomainManifest, RootManifest};
     use arco_core::error::Error as CoreError;
+    use arco_core::lifecycle::LifecycleConfig;
     use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
     use arco_core::{CatalogPaths, WritePrecondition};
     use async_trait::async_trait;
@@ -2007,6 +2030,7 @@ mod tests {
             auto_anti_entropy,
             repair_automation: RepairAutomationConfig::default(),
             repair_backlog: Arc::new(Mutex::new(RepairBacklogTracker::default())),
+            lifecycle: Lifecycle::new(LifecycleConfig::default()),
         })
     }
 
@@ -2683,7 +2707,6 @@ mod tests {
             .await
             .expect("loop must return after shutdown instead of waiting for the next tick")
             .expect("loop task");
-        wait_for_compaction_idle(&state).await;
         assert!(
             !state
                 .compactor
@@ -2692,29 +2715,83 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn compaction_idle_wait_covers_on_demand_cycles() {
-        let state = test_state();
-        let guard = state.compactor.compaction_lock.lock().await;
-        state
-            .compactor
-            .compaction_in_progress
-            .store(true, Ordering::Release);
-        let waiter = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move { wait_for_compaction_idle(&state).await }
+    fn test_state_with_lifecycle(lifecycle: &Lifecycle) -> Arc<ServiceState> {
+        let mut state = Arc::try_unwrap(test_state())
+            .unwrap_or_else(|_| panic!("fresh test state is uniquely owned"));
+        state.lifecycle = lifecycle.clone();
+        Arc::new(state)
+    }
+
+    fn compact_request() -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/compact")
+            .body(Body::empty())
+            .expect("request build failed")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_joins_an_accepted_on_demand_cycle() {
+        let lifecycle = Lifecycle::new(LifecycleConfig {
+            shutdown_timeout: Duration::from_secs(10),
+            metrics_addr: None,
+        });
+        let state = test_state_with_lifecycle(&lifecycle);
+        let router = build_router(
+            Arc::clone(&state),
+            None,
+            test_report_only_internal_auth_state(),
+        );
+        // A periodic cycle holds the lock, so the accepted cycle cannot start yet.
+        let periodic = state.compactor.compaction_lock.lock().await;
+        let (status, _) = status_and_body(router, compact_request()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        lifecycle.shutdown().trigger();
+        let drain = tokio::spawn({
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.run("test", async { Ok::<(), String>(()) }).await }
         });
         tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(!waiter.is_finished(), "a running cycle must hold the drain");
-        state
-            .compactor
-            .compaction_in_progress
-            .store(false, Ordering::Release);
-        drop(guard);
-        tokio::time::timeout(Duration::from_secs(5), waiter)
+        assert!(
+            !drain.is_finished(),
+            "the accepted cycle must hold the drain"
+        );
+
+        drop(periodic);
+        tokio::time::timeout(Duration::from_secs(10), drain)
             .await
-            .expect("drain must finish once the cycle ends")
-            .expect("waiter task");
+            .expect("drain ends once the accepted cycle ran")
+            .expect("drain task")
+            .expect("clean drain");
+        let cycles = state
+            .compactor
+            .successful_compactions
+            .load(Ordering::Relaxed)
+            + state.compactor.failed_compactions.load(Ordering::Relaxed);
+        assert_eq!(cycles, 1, "the accepted cycle ran before exit");
+    }
+
+    #[tokio::test]
+    async fn compact_is_refused_once_shutdown_begins() {
+        let lifecycle = Lifecycle::new(LifecycleConfig::default());
+        let state = test_state_with_lifecycle(&lifecycle);
+        let router = build_router(state, None, test_report_only_internal_auth_state());
+        lifecycle.shutdown().trigger();
+        let (status, body) = status_and_body(router, compact_request()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("shutting_down"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn compaction_loop_prefers_shutdown_over_a_ready_tick() {
+        let shutdown = Shutdown::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(1));
+        interval.tick().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Both the tick and the shutdown are ready: shutdown must win.
+        shutdown.trigger();
+        assert!(!next_tick_or_shutdown(&mut interval, &shutdown, "test").await);
     }
 
     #[test]
@@ -2737,7 +2814,7 @@ mod tests {
                 timeout_secs,
             } => {
                 assert!(ready);
-                assert_eq!(port, 9100);
+                assert_eq!(port, Some(9100));
                 assert_eq!(addr, None);
                 assert_eq!(timeout_secs, 5);
             }
@@ -2746,5 +2823,15 @@ mod tests {
         assert!(
             Args::try_parse_from(["arco-compactor", "healthcheck", "--timeout-secs", "0"]).is_err()
         );
+        let conflict = Args::try_parse_from([
+            "arco-compactor",
+            "healthcheck",
+            "--port",
+            "1",
+            "--addr",
+            "127.0.0.1:2",
+        ])
+        .expect_err("--port and --addr are mutually exclusive");
+        assert_eq!(conflict.exit_code(), 2);
     }
 }

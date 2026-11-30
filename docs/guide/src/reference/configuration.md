@@ -40,29 +40,63 @@ an invalid value stops the process before any listener binds.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ARCO_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Drain window after `SIGTERM` or `SIGINT`, in whole seconds from 1 to 3600. |
-| `ARCO_METRICS_ADDR` | unset (off) | `IP:PORT` of the internal operations listener, for example `127.0.0.1:9464` or `[::1]:9464`. Port 0 and host names are rejected. |
+| `ARCO_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Drain deadline after `SIGTERM` or `SIGINT`, in whole seconds from 1 to 3600. |
+| `ARCO_METRICS_ADDR` | unset (off) | `IP:PORT` of the internal operations listener, for example `127.0.0.1:9464` or `[::1]:9464`. Host names are rejected. Port 0 binds an ephemeral port, which is logged as `ops_addr`. |
 
 Shutdown sequence on `SIGTERM` or `SIGINT`:
 
-1. The service listeners stop accepting connections; new connections are
-   refused. This covers the API's HTTP and gRPC listeners.
-2. Background loops start no new cycle; the compactor's running compaction
-   cycle and repair pass finish first.
-3. In-flight requests and the running cycle get up to
-   `ARCO_SHUTDOWN_TIMEOUT_SECONDS` to finish. Work still running after that
-   is abandoned. Commit and publication paths use compare-and-swap and
-   idempotent replay, so an abandoned request is safe to retry.
-4. The process exits 0. A second signal exits immediately with status 1.
+1. One drain deadline starts when the signal arrives:
+   `ARCO_SHUTDOWN_TIMEOUT_SECONDS` later. A signal during startup, for
+   example while cloud credentials are being discovered, abandons the startup
+   and the process exits 0 without serving.
+2. The service listeners stop accepting connections, so new connections are
+   refused. This covers the API's HTTP and gRPC listeners. Idle keep-alive
+   connections close at once. Busy connections close after their in-flight
+   requests finish, including in-flight gRPC calls.
+3. Background loops start no new cycle, even when a tick is due at the same
+   moment. A compaction cycle or repair pass that is already running, or a
+   `POST /compact` cycle that was accepted, finishes first. New
+   `POST /compact` and worker `/dispatch` requests get 503.
+4. At the deadline, the connections, requests and background cycles still
+   running are cancelled, and their clients see the connection close. Commit
+   and publication paths use compare-and-swap and idempotent replay, so a
+   cancelled request is safe to retry.
+5. The process exits 0. A second signal exits immediately with status 1.
 
-Set the drain window below your platform's grace period, which is the time
+Set the drain deadline below your platform's grace period, which is the time
 between `SIGTERM` and a forced kill. Otherwise the platform kills the process
 before the drain finishes.
 
-The `arco_control_store_worker` job honours the drain window too: a run that
-finishes within it exits with its normal status. A run still going when the
-window closes exits non-zero, and the next run resumes from the persisted job
-identity. The job serves no listener and ignores `ARCO_METRICS_ADDR`.
+### Worker dispatches
+
+`arco_flow_worker` splits a `/dispatch` into two phases:
+
+- **Before the first durable write** (scope validation and the `started`
+  callback), the dispatch may be abandoned. Once shutdown begins, new
+  dispatches are refused with 503, so the dispatcher redelivers them. The
+  drain deadline cancels a dispatch that has not reached its first write.
+- **From the first data-file write through the completion callback**, the
+  dispatch is a critical section. The drain deadline never cancels it, and its
+  connection stays open, so the dispatcher still gets the response. Each API
+  request inside it has a 60-second timeout, and the process exits as soon as
+  the critical section ends.
+
+A hard kill (`SIGKILL`, or the platform's grace period expiring) can still
+interrupt a critical section. This hazard predates graceful shutdown. A
+redelivered dispatch then fails at its `DoesNotExist` data write, and its
+Delta commit would use a fresh idempotency key. Making redelivery resume the
+interrupted dispatch is separate, tracked work.
+
+### Control-store worker
+
+`arco_control_store_worker` honours the same deadline. A run that finishes
+before the deadline exits with its normal status. A run still going at the
+deadline exits non-zero, so the scheduler records an incomplete run. This is
+safe because the worker persists a maintenance job's identity under `locks/`
+before it activates the job. The next run therefore resumes that exact job
+first, or recovers it when it cannot resume directly, as it does after a kill
+(`docs/runbooks/control-store-worker.md`). The job serves no listener and
+ignores `ARCO_METRICS_ADDR`.
 
 ### Internal operations listener
 
@@ -71,13 +105,16 @@ address:
 
 - `GET /metrics`: Prometheus text. `arco-api` serves it in every posture,
   including `Posture::Public`, where the API listener keeps returning 404.
-  `arco-api` and `arco-compactor` apply their existing `ARCO_METRICS_SECRET`
-  gate here as well.
+  Every service applies the `ARCO_METRICS_SECRET` gate when it is set, and
+  accepts `X-Metrics-Secret: <secret>` or `Authorization: Bearer <secret>`.
+  `arco-api` and the Flow binaries answer 401 without the secret, and
+  `arco-compactor` keeps its existing 403.
 - `GET /health`: liveness, always 200.
 - `GET /ready`: the service's readiness check. It returns
   `503 {"ready":false,"message":"shutting down"}` once a shutdown signal has
-  arrived. The listener stays up until the main drain ends, so probes and
-  scrapes keep working while the service drains.
+  arrived. This listener keeps accepting until the main drain ends, so probes
+  and scrapes keep working while the service drains. It shares the same drain
+  deadline.
 
 Bind it to an internal interface only: loopback, a pod or private network
 address, or a port your ingress and load balancer do not expose. `/metrics` is
@@ -85,8 +122,10 @@ a high-cardinality, scrape-amplifiable surface. See
 `docs/runbooks/metrics-access.md`.
 
 The Flow service binaries also serve `GET /ready` on their main listener. It
-returns 200 while serving and 503 once a shutdown signal has arrived. It does
-not probe storage.
+returns 200 while serving and does not probe storage. During a drain the main
+listener is closed, so readiness probes against it fail to connect. Point
+readiness probes at the operations listener if they should see an explicit
+`503 shutting down` for the whole drain.
 
 ### Container healthcheck
 
@@ -98,12 +137,18 @@ arco-api healthcheck [--ready] [--addr HOST:PORT | --port PORT] [--timeout-secs 
 arco-compactor healthcheck [--ready] [--addr HOST:PORT | --port PORT] [--timeout-secs N]
 ```
 
-It probes `GET /health`, or `GET /ready` with `--ready`, on `127.0.0.1` at
-the service port: `ARCO_HTTP_PORT` (default 8080) for the API and
-`ARCO_COMPACTOR_PORT` (default 8081) for the compactor. The default timeout
-is 3 seconds and may be 1 to 60. It exits 0 on a 2xx response. It exits 1 on
-any other status, when the endpoint is unreachable, when the probe times out,
-or when an argument is invalid. It reads no other configuration.
+It probes `GET /health`, or `GET /ready` with `--ready`. With neither
+`--addr` nor `--port`, it targets `127.0.0.1` at the service port:
+`ARCO_HTTP_PORT` (default 8080) for the API and `ARCO_COMPACTOR_PORT`
+(default 8081) for the compactor. `--addr` and `--port` are mutually
+exclusive. The default timeout is 3 seconds and may be 1 to 60. It reads no
+other configuration.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The endpoint answered 2xx. |
+| 1 | Any other status, an unreachable endpoint, or a probe timeout. |
+| 2 | Invalid arguments, the same code `clap` uses. |
 
 ## CLI
 

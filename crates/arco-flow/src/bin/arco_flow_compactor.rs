@@ -23,7 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use arco_core::lifecycle::Shutdown;
+use arco_core::lifecycle::{Lifecycle, Shutdown};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::orchestration_compaction::{
     OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
@@ -40,7 +40,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
-use arco_flow::service::{FlowService, lifecycle_from_env, serve};
+use arco_flow::service::{FlowService, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
@@ -645,12 +645,15 @@ async fn run_repair_automation_loop(state: AppState, shutdown: Shutdown) {
     interval_timer.tick().await;
 
     loop {
+        // Shutdown first: a tick that is ready at the same time must not
+        // start another pass.
         tokio::select! {
-            _ = interval_timer.tick() => {}
+            biased;
             () = shutdown.wait() => {
                 tracing::info!("orchestration repair automation stopped for shutdown");
                 return;
             }
+            _ = interval_timer.tick() => {}
         }
         run_repair_automation_once(&state).await;
     }
@@ -806,7 +809,12 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = lifecycle_from_env()?;
+    serve_after_startup(&lifecycle, async { start(&lifecycle) }).await
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
@@ -835,25 +843,20 @@ async fn main() -> Result<()> {
     };
 
     let app = build_router(state.clone(), internal_auth);
-    let mut background = Vec::new();
     if repair_automation.mode != RepairAutomationMode::Disabled {
-        background.push(tokio::spawn(run_repair_automation_loop(
-            state.clone(),
+        // Owned by the lifecycle: the drain joins it, the deadline cancels it.
+        drop(lifecycle.spawn_owned(run_repair_automation_loop(
+            state,
             lifecycle.shutdown().clone(),
         )));
     }
 
-    serve(
-        &lifecycle,
-        FlowService {
-            name: "arco-flow-compactor",
-            port,
-            app,
-            metrics: Some(metrics_handle),
-            background,
-        },
-    )
-    .await
+    Ok(FlowService {
+        name: "arco-flow-compactor",
+        port,
+        app,
+        metrics: Some(metrics_handle),
+    })
 }
 
 #[cfg(test)]

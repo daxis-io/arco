@@ -1,113 +1,36 @@
 //! Graceful shutdown, `healthcheck` and the internal operations listener.
 //!
 //! In-process tests drive [`Server::bind`] with an explicit [`Lifecycle`];
-//! the process tests run the real `arco-api` binary and send it signals.
+//! the process tests run the real `arco-api` binary on ephemeral ports and
+//! send it signals. `graceful_shutdown_signal.rs` covers an in-flight request
+//! drained by a real signal in-process.
 
 // Test-target lint scope (#331): tests and their helpers signal failure by
 // panicking.
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "support/lifecycle.rs"]
+mod lifecycle_support;
+
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-use std::ops::Range;
+use std::process::{Child, Command, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arco_api::config::{Config, Posture};
-use arco_api::server::{BoundServer, Server, ServerBuilder};
+use arco_api::server::Server;
 use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
-use arco_core::storage::{
-    ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_proto::arco::controlplane::v1::GetCatalogTransactionRequest;
+use arco_proto::arco::controlplane::v1::control_plane_transaction_service_client::ControlPlaneTransactionServiceClient;
+use tonic::Code;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Endpoint;
+
+use lifecycle_support::{
+    GatedBackend, client, dev_server, lifecycle, local, spawn_run, wait_until_refused,
 };
-use async_trait::async_trait;
-use bytes::Bytes;
-use tokio::sync::Notify;
-
-const READY_CHECK_KEY: &str = "__arco/ready-check";
-
-/// Memory storage whose readiness `HEAD` blocks until released, so a
-/// `GET /ready` stays in flight for as long as a test needs.
-#[derive(Debug, Default)]
-struct GatedReadyBackend {
-    inner: MemoryBackend,
-    gate_enabled: AtomicBool,
-    entered: Notify,
-    release: Notify,
-}
-
-impl GatedReadyBackend {
-    fn gated() -> Arc<Self> {
-        let backend = Self::default();
-        backend.gate_enabled.store(true, Ordering::SeqCst);
-        Arc::new(backend)
-    }
-}
-
-#[async_trait]
-impl StorageBackend for GatedReadyBackend {
-    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
-        self.inner.get(path).await
-    }
-
-    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
-        self.inner.get_range(path, range).await
-    }
-
-    async fn put(
-        &self,
-        path: &str,
-        data: Bytes,
-        precondition: WritePrecondition,
-    ) -> arco_core::Result<WriteResult> {
-        self.inner.put(path, data, precondition).await
-    }
-
-    async fn delete(&self, path: &str) -> arco_core::Result<()> {
-        self.inner.delete(path).await
-    }
-
-    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        self.inner.list(prefix).await
-    }
-
-    async fn list_page(
-        &self,
-        prefix: &str,
-        start_after: Option<&str>,
-        limit: usize,
-    ) -> arco_core::Result<ListPage> {
-        self.inner.list_page(prefix, start_after, limit).await
-    }
-
-    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        if path == READY_CHECK_KEY && self.gate_enabled.load(Ordering::SeqCst) {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        self.inner.head(path).await
-    }
-
-    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
-        self.inner.signed_url(path, expiry).await
-    }
-}
-
-fn lifecycle(shutdown_timeout: Duration, ops: bool) -> Lifecycle {
-    Lifecycle::new(LifecycleConfig {
-        shutdown_timeout,
-        metrics_addr: ops.then(|| SocketAddr::from(([127, 0, 0, 1], 0))),
-    })
-}
-
-fn dev_server(storage: Arc<dyn StorageBackend>) -> Server {
-    ServerBuilder::new()
-        .debug(true)
-        .http_port(0)
-        .grpc_port(0)
-        .storage_backend(storage)
-        .build()
-}
 
 fn public_config() -> Config {
     let mut config = Config {
@@ -127,43 +50,15 @@ fn public_config() -> Config {
     config
 }
 
-fn local(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], addr.port()))
-}
-
-async fn wait_until_refused(addr: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(addr).await.is_err() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{addr} still accepts connections after shutdown"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .expect("http client")
-}
-
-fn spawn_run(bound: BoundServer) -> tokio::task::JoinHandle<arco_core::Result<()>> {
-    tokio::spawn(bound.run())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_flight_request_completes_after_shutdown_while_new_connections_are_refused() {
-    let storage = GatedReadyBackend::gated();
+    let storage = GatedBackend::gating_ready_check();
     let shared: Arc<dyn StorageBackend> = storage.clone();
-    let server = dev_server(shared);
     let lifecycle = lifecycle(Duration::from_secs(10), true);
-    let bound = server.bind(lifecycle.clone()).await.expect("bind");
+    let bound = dev_server(shared)
+        .bind(lifecycle.clone())
+        .await
+        .expect("bind");
     let http = local(bound.http_addr());
     let grpc = local(bound.grpc_addr().expect("grpc listener"));
     let ops = local(bound.ops_addr().expect("ops listener"));
@@ -202,7 +97,7 @@ async fn in_flight_request_completes_after_shutdown_while_new_connections_are_re
         "server must wait for the in-flight request"
     );
 
-    storage.release.notify_one();
+    storage.release();
     let response = in_flight
         .await
         .expect("in-flight task")
@@ -219,16 +114,18 @@ async fn in_flight_request_completes_after_shutdown_while_new_connections_are_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drain_timeout_bounds_a_stuck_request() {
-    let storage = GatedReadyBackend::gated();
+async fn drain_deadline_disconnects_a_stuck_request() {
+    let storage = GatedBackend::gating_ready_check();
     let shared: Arc<dyn StorageBackend> = storage.clone();
-    let server = dev_server(shared);
     let lifecycle = lifecycle(Duration::from_millis(300), false);
-    let bound = server.bind(lifecycle.clone()).await.expect("bind");
+    let bound = dev_server(shared)
+        .bind(lifecycle.clone())
+        .await
+        .expect("bind");
     let http = local(bound.http_addr());
     let run = spawn_run(bound);
 
-    let _stuck = tokio::spawn({
+    let stuck = tokio::spawn({
         let client = client();
         async move { client.get(format!("http://{http}/ready")).send().await }
     });
@@ -240,9 +137,9 @@ async fn drain_timeout_bounds_a_stuck_request() {
     lifecycle.shutdown().trigger();
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
-        .expect("drain timeout must bound shutdown")
+        .expect("drain deadline must bound shutdown")
         .expect("run task")
-        .expect("timed-out drain still exits cleanly");
+        .expect("a deadline drain still exits cleanly");
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(300),
@@ -252,6 +149,80 @@ async fn drain_timeout_bounds_a_stuck_request() {
         elapsed < Duration::from_secs(3),
         "drain window not enforced: {elapsed:?}"
     );
+
+    // `run` returned only after the connection task was cancelled, so the
+    // blocked client is disconnected without a response instead of hanging
+    // until its own 10 s timeout.
+    let outcome = tokio::time::timeout(Duration::from_secs(2), stuck)
+        .await
+        .expect("the stuck client is disconnected at the deadline")
+        .expect("client task");
+    let error = outcome.expect_err("no response may arrive after the deadline");
+    assert!(!error.is_timeout(), "disconnected, not timed out: {error}");
+    storage.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_grpc_call_completes_after_shutdown_while_new_connections_are_refused() {
+    let storage = GatedBackend::open();
+    let shared: Arc<dyn StorageBackend> = storage.clone();
+    let lifecycle = lifecycle(Duration::from_secs(10), false);
+    let bound = dev_server(shared)
+        .bind(lifecycle.clone())
+        .await
+        .expect("bind");
+    let grpc = local(bound.grpc_addr().expect("grpc listener"));
+    let run = spawn_run(bound);
+
+    let channel = Endpoint::from_shared(format!("http://{grpc}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect gRPC");
+    let mut grpc_client = ControlPlaneTransactionServiceClient::new(channel);
+    storage.gate_all_reads();
+    let call = tokio::spawn(async move {
+        let mut request = tonic::Request::new(GetCatalogTransactionRequest {
+            tx_id: "lifecycle-grpc-drain".to_string(),
+        });
+        for (key, value) in [
+            ("x-tenant-id", "tenant-lifecycle"),
+            ("x-workspace-id", "workspace-lifecycle"),
+            ("x-request-id", "req-lifecycle-grpc-drain"),
+        ] {
+            request
+                .metadata_mut()
+                .insert(key, MetadataValue::from_static(value));
+        }
+        grpc_client.get_catalog_transaction(request).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), storage.entered.notified())
+        .await
+        .expect("the gRPC call reached storage");
+
+    lifecycle.shutdown().trigger();
+    wait_until_refused(grpc).await;
+    assert!(
+        !run.is_finished(),
+        "server must wait for the in-flight call"
+    );
+
+    storage.release();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the in-flight call finishes")
+        .expect("call task");
+    // The handler's own answer proves the call ran to its end on the
+    // draining connection: the transaction does not exist, so NOT_FOUND.
+    // A dropped connection would surface as UNAVAILABLE, UNKNOWN or CANCELLED.
+    let status = outcome.expect_err("the transaction does not exist");
+    assert_eq!(status.code(), Code::NotFound, "{status:?}");
+
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("server exits after the drain")
+        .expect("run task")
+        .expect("drained server returns Ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -332,19 +303,11 @@ async fn metrics_listener_bind_failure_fails_startup() {
 }
 
 // ----------------------------------------------------------------------------
-// Process tests: the real binary, real signals.
+// Process tests: the real binary, real signals, ephemeral ports.
 // ----------------------------------------------------------------------------
 
-fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .expect("reserve port")
-        .local_addr()
-        .expect("port")
-        .port()
-}
-
-fn arco_api() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_arco-api"));
+fn arco_api() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arco-api"));
     command.env_clear();
     command
 }
@@ -360,14 +323,138 @@ fn healthcheck(args: &[&str]) -> i32 {
         .expect("healthcheck exit code")
 }
 
-fn http_get(addr: SocketAddr, path: &str) -> String {
-    let mut stream = StdTcpStream::connect(addr).expect("connect");
+/// Removes ANSI escape sequences from pretty-printed logs.
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// The port of the first socket address logged after `key`.
+fn logged_port(logs: &str, key: &str) -> Option<u16> {
+    let after = logs.get(logs.find(key)? + key.len()..)?;
+    let start = after.find(|c: char| c.is_ascii_digit())?;
+    let addr: String = after
+        .get(start..)?
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ':')
+        .collect();
+    addr.parse::<SocketAddr>().ok().map(|addr| addr.port())
+}
+
+/// A spawned `arco-api` bound to ephemeral ports. It is killed and reaped
+/// on every exit path, including a failed assertion.
+struct ApiProcess {
+    child: Child,
+    logs: tempfile::NamedTempFile,
+}
+
+impl ApiProcess {
+    fn spawn() -> Self {
+        let logs = tempfile::NamedTempFile::new().expect("log file");
+        let log_handle = || {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(logs.path())
+                .expect("log handle")
+        };
+        let child = arco_api()
+            .env("ARCO_ENVIRONMENT", "dev")
+            .env("ARCO_API_PUBLIC", "false")
+            .env("ARCO_DEBUG", "true")
+            .env("ARCO_HTTP_PORT", "0")
+            .env("ARCO_GRPC_PORT", "0")
+            .env("ARCO_METRICS_ADDR", "127.0.0.1:0")
+            .env("ARCO_SHUTDOWN_TIMEOUT_SECONDS", "5")
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(log_handle())
+            .stderr(log_handle())
+            .spawn()
+            .expect("spawn arco-api");
+        Self { child, logs }
+    }
+
+    fn logs(&self) -> String {
+        strip_ansi(&std::fs::read_to_string(self.logs.path()).unwrap_or_default())
+    }
+
+    /// Waits until the bound ports are logged: (http, grpc, ops).
+    fn ports(&mut self) -> (u16, u16, u16) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let logs = self.logs();
+            if let (Some(http), Some(grpc), Some(ops)) = (
+                logged_port(&logs, "http_addr"),
+                logged_port(&logs, "grpc_addr"),
+                logged_port(&logs, "ops_addr"),
+            ) {
+                return (http, grpc, ops);
+            }
+            if let Some(status) = self.child.try_wait().expect("poll child") {
+                panic!("arco-api exited early with {status}: {logs}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "arco-api never logged its ports: {logs}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn signal(&self, signal: &str) {
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("send signal");
+        assert!(sent.success());
+    }
+
+    fn wait_exit(&mut self, within: Duration) -> ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll child") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "arco-api did not exit: {}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ApiProcess {
+    fn drop(&mut self) {
+        // A no-op once the child was reaped; otherwise no test leaves a
+        // server running.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn http_get(port: u16, path: &str) -> String {
+    let mut stream = StdTcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     )
     .expect("write request");
     let mut response = String::new();
@@ -377,80 +464,43 @@ fn http_get(addr: SocketAddr, path: &str) -> String {
 
 #[cfg(unix)]
 fn assert_signal_drains_and_exits_zero(signal: &str) {
-    let http_port = free_port();
-    let grpc_port = free_port();
-    let ops_port = free_port();
-    let logs = tempfile::NamedTempFile::new().expect("log file");
-    let log_handle = || {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(logs.path())
-            .expect("log handle")
-    };
-    let mut child = arco_api()
-        .env("ARCO_ENVIRONMENT", "dev")
-        .env("ARCO_API_PUBLIC", "false")
-        .env("ARCO_DEBUG", "true")
-        .env("ARCO_HTTP_PORT", http_port.to_string())
-        .env("ARCO_GRPC_PORT", grpc_port.to_string())
-        .env("ARCO_METRICS_ADDR", format!("127.0.0.1:{ops_port}"))
-        .env("ARCO_SHUTDOWN_TIMEOUT_SECONDS", "5")
-        .env("RUST_LOG", "info")
-        .stdout(log_handle())
-        .stderr(log_handle())
-        .spawn()
-        .expect("spawn arco-api");
-    let logs_text = || std::fs::read_to_string(logs.path()).unwrap_or_default();
+    let mut api = ApiProcess::spawn();
+    let (http, grpc, ops) = api.ports();
+    let http_port = http.to_string();
+    let ops_addr = format!("127.0.0.1:{ops}");
 
-    let port = http_port.to_string();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while healthcheck(&["--port", &port, "--timeout-secs", "1"]) != 0 {
-        if let Some(status) = child.try_wait().expect("poll child") {
-            panic!("arco-api exited early with {status}: {}", logs_text());
-        }
+    while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
         assert!(
             Instant::now() < deadline,
             "arco-api never became healthy: {}",
-            logs_text()
+            api.logs()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(healthcheck(&["--ready", "--port", &port]), 0);
-    let ops = format!("127.0.0.1:{ops_port}");
-    assert_eq!(healthcheck(&["--ready", "--addr", &ops]), 0);
-    let metrics = http_get(SocketAddr::from(([127, 0, 0, 1], ops_port)), "/metrics");
+    assert_eq!(healthcheck(&["--ready", "--port", &http_port]), 0);
+    assert_eq!(healthcheck(&["--ready", "--addr", &ops_addr]), 0);
+    let metrics = http_get(ops, "/metrics");
     assert!(metrics.starts_with("HTTP/1.1 200"), "{metrics}");
+    assert!(StdTcpStream::connect(("127.0.0.1", grpc)).is_ok());
 
-    let killed = std::process::Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(child.id().to_string())
-        .status()
-        .expect("send signal");
-    assert!(killed.success());
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("poll child") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("arco-api did not exit after SIG{signal}: {}", logs_text());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    api.signal(signal);
+    let status = api.wait_exit(Duration::from_secs(15));
     assert_eq!(
         status.code(),
         Some(0),
         "SIG{signal} must drain and exit 0: {}",
-        logs_text()
+        api.logs()
     );
     assert!(
-        logs_text().contains("shutdown signal received"),
+        api.logs().contains("shutdown signal received"),
         "{}",
-        logs_text()
+        api.logs()
     );
-    assert_eq!(healthcheck(&["--port", &port, "--timeout-secs", "1"]), 1);
+    assert_eq!(
+        healthcheck(&["--port", &http_port, "--timeout-secs", "1"]),
+        1
+    );
 }
 
 #[cfg(unix)]
@@ -466,7 +516,7 @@ fn sigint_drains_and_exits_zero() {
 }
 
 #[test]
-fn healthcheck_exit_codes_cover_healthy_unhealthy_and_unreachable() {
+fn healthcheck_exit_codes_cover_healthy_unhealthy_unreachable_and_usage() {
     fn status_server(status_line: &'static str) -> String {
         let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
@@ -483,7 +533,10 @@ fn healthcheck_exit_codes_cover_healthy_unhealthy_and_unreachable() {
 
     let healthy = status_server("HTTP/1.1 200 OK");
     let unhealthy = status_server("HTTP/1.1 503 Service Unavailable");
-    let unreachable = format!("127.0.0.1:{}", free_port());
+    let unreachable = {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").to_string()
+    };
 
     assert_eq!(healthcheck(&["--addr", &healthy]), 0);
     assert_eq!(healthcheck(&["--ready", "--addr", &healthy]), 0);
@@ -492,5 +545,23 @@ fn healthcheck_exit_codes_cover_healthy_unhealthy_and_unreachable() {
         healthcheck(&["--addr", &unreachable, "--timeout-secs", "2"]),
         1
     );
-    assert_eq!(healthcheck(&["--bogus"]), 1);
+    // Invalid arguments exit 2, like clap.
+    assert_eq!(healthcheck(&["--bogus"]), 2);
+    assert_eq!(healthcheck(&["--addr", &healthy, "--port", "1"]), 2);
+}
+
+#[test]
+fn logged_port_reads_pretty_and_json_fields() {
+    assert_eq!(
+        logged_port(
+            "INFO Starting, http_addr: 0.0.0.0:51234, grpc_addr: 0.0.0.0:51235",
+            "grpc_addr"
+        ),
+        Some(51235)
+    );
+    assert_eq!(
+        logged_port(r#"{"fields":{"ops_addr":"127.0.0.1:40001"}}"#, "ops_addr"),
+        Some(40001)
+    );
+    assert_eq!(strip_ansi("\u{1b}[1mhttp_addr\u{1b}[0m: 1"), "http_addr: 1");
 }

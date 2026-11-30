@@ -4,7 +4,8 @@
 //!
 //! `arco-api healthcheck [--ready] [--addr HOST:PORT | --port PORT]
 //! [--timeout-secs SECONDS]` probes the local `/health` (or `/ready`) endpoint
-//! and exits 0 when it answers 2xx, 1 otherwise. It reads only
+//! and exits 0 when it answers 2xx, 1 otherwise, and 2 for invalid
+//! arguments. `--addr` and `--port` are mutually exclusive. It reads only
 //! `ARCO_HTTP_PORT` (default 8080), so it works in images without `curl`.
 
 #![forbid(unsafe_code)]
@@ -17,7 +18,7 @@ use anyhow::{Context as _, Result};
 
 use arco_api::config::Config;
 use arco_api::server::Server;
-use arco_core::lifecycle::{HealthcheckArgs, Lifecycle, run_healthcheck};
+use arco_core::lifecycle::{HealthcheckArgs, Lifecycle, USAGE_ERROR_EXIT_CODE, run_healthcheck};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_storage::from_bucket;
@@ -50,7 +51,7 @@ async fn healthcheck(args: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr().lock(), "arco-api healthcheck: {error:#}");
-            ExitCode::FAILURE
+            ExitCode::from(USAGE_ERROR_EXIT_CODE)
         }
     }
 }
@@ -92,6 +93,13 @@ async fn main() -> Result<ExitCode> {
     };
 
     let server = Server::with_storage_backend(config, storage);
-    server.bind(lifecycle).await?.run().await?;
+    // A signal during startup (for example while credentials are discovered)
+    // exits cleanly before anything is served.
+    if let Some(bound) = lifecycle
+        .unless_shutdown(server.bind(lifecycle.clone()))
+        .await
+    {
+        bound?.run().await?;
+    }
     Ok(ExitCode::SUCCESS)
 }

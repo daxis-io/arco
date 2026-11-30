@@ -66,6 +66,16 @@ impl CatalogCaller {
     ///
     /// `identity` is the issuer and claim the principal was verified with.
     /// Without it the new evaluator cannot check a binding and denies.
+    ///
+    /// **Trust boundary.** The principal, the identity binding and the
+    /// [`ControlPlaneScope`] MUST come from verified server context: the
+    /// authenticated request and the server's configuration. They must never
+    /// come from caller-controlled input, such as a request body, a header the
+    /// server did not authenticate, or a path the caller chose. The adapter that
+    /// authenticates the request owns that provenance; this type only carries
+    /// what it was given. Principal admission, placement admission and the
+    /// other admission checks compare against this scope and identity, but they
+    /// cannot prove where the scope and identity came from.
     #[must_use]
     pub fn new(
         principal_id: impl Into<String>,

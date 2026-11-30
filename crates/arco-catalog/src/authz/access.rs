@@ -1,0 +1,824 @@
+//! Operation requirements (ADR-045 section 3.6).
+//!
+//! Each [`CatalogOperation`] maps to [`Requirements`]: privileges that must
+//! *all* hold on named levels of the operation's subject chain, and the
+//! admissions the operation needs:
+//!
+//! - **server-managed placement**: the caller supplies no location, and the
+//!   server derives the placement from the schema's or catalog's approved
+//!   managed root ([`managed_placement`]);
+//! - **placement admission**: a client-supplied location must resolve to an
+//!   approved governed placement ([`admit_placement`]);
+//! - **source admission**: registration's metadata location, and every
+//!   location the metadata declares, must lie under the admitted placement
+//!   ([`admit_source`]);
+//! - an active, bound new owner for a transfer.
+//!
+//! `MANAGE` never confers creation, data or storage (D2, D14). A metastore
+//! `MANAGE` holder satisfies management requirements throughout the
+//! metastore, because `MANAGE` applies to descendants, but must grant itself a
+//! creation privilege to create inside another principal's catalog.
+//!
+//! This module replaces the requirement constructors of PR #509
+//! (`crates/arco-uc/src/catalog_access.rs`), rewritten for typed chains and the
+//! V2 rule.
+
+use crate::storage_governance::path_normalization::GovernedPath;
+
+use super::decision::ChainRule;
+use super::privileges::Privilege;
+use super::securable::{SecurableChain, SecurableRef, SecurableType};
+use super::visibility::Verb;
+
+/// Alter, rename or drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManageVerb {
+    /// Alter.
+    Alter,
+    /// Rename.
+    Rename,
+    /// Drop.
+    Drop,
+}
+
+/// How a new table's location is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TablePlacement {
+    /// The caller supplies no location; the server derives and binds it.
+    ServerManaged,
+    /// The caller supplies a location.
+    ClientLocation,
+}
+
+/// A field changed by a table update. One update that changes several fields
+/// must meet the requirement of every field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UpdateField {
+    /// The comment.
+    Comment,
+    /// Columns.
+    Columns,
+    /// Properties that carry no location.
+    Properties,
+    /// Location-bearing properties.
+    StorageProperties,
+    /// The location.
+    Location,
+    /// The name, which may move the table to another schema.
+    Name,
+    /// The owner.
+    Owner,
+}
+
+/// Credential access requested from a mint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialAccess {
+    /// Read credentials.
+    Read,
+    /// Read-write credentials.
+    Write,
+}
+
+/// Catalog operations (ADR-045 section 3.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogOperation {
+    /// Create a catalog. The subject is the metastore.
+    CreateCatalog {
+        /// Whether the request names a custom storage root.
+        custom_storage_root: bool,
+    },
+    /// Alter, rename or drop a catalog. The subject is the catalog.
+    ManageCatalog(ManageVerb),
+    /// Create a schema. The subject is the parent catalog.
+    CreateSchema {
+        /// Whether the request names a custom storage root.
+        custom_storage_root: bool,
+    },
+    /// Alter, rename or drop a schema. The subject is the schema.
+    ManageSchema(ManageVerb),
+    /// Create a table. The subject is the parent schema.
+    CreateTable {
+        /// How the location is chosen.
+        placement: TablePlacement,
+    },
+    /// Register existing files. The subject is the parent schema, or the
+    /// replaced table with `overwrite`.
+    RegisterTable {
+        /// Whether an existing table is replaced.
+        overwrite: bool,
+    },
+    /// Update a table, possibly changing several fields at once. The subject
+    /// is the table.
+    UpdateTable {
+        /// The changed fields.
+        fields: Vec<UpdateField>,
+    },
+    /// Drop a table. The subject is the table.
+    DropTable,
+    /// Rename a table. The subject is the table, and the destination is the
+    /// destination schema.
+    RenameTable,
+    /// Transfer ownership of the subject.
+    TransferOwnership,
+    /// Commit table data or metadata. The subject is the table.
+    CommitTable,
+    /// Load full metadata, or any response with storage fields. The subject is
+    /// the table.
+    LoadTable,
+    /// Get descriptive metadata of the subject.
+    GetDescriptive,
+    /// List the subject's children.
+    List,
+    /// Read the subject's permissions.
+    ReadPermissions,
+    /// Patch the subject's permissions.
+    PatchPermissions,
+    /// Vend or re-mint table credentials (ADR-045 section 11). The subject is
+    /// the table. Visibility only classifies the response; the gates and the
+    /// data privilege are checked as requirements of their own, because
+    /// `BROWSE` makes a table visible without usage.
+    MintCredentials {
+        /// Requested access.
+        access: CredentialAccess,
+    },
+    /// Read whole-workspace snapshot artifacts. The subject is the metastore.
+    WorkspaceSnapshotArtifacts,
+    /// Storage governance. The subject is the metastore.
+    StorageGovernance,
+}
+
+impl CatalogOperation {
+    /// The server-managed creation of a child of `kind`, if `kind` can be
+    /// created.
+    #[must_use]
+    pub const fn create_child(kind: SecurableType) -> Option<Self> {
+        match kind {
+            SecurableType::Catalog => Some(Self::CreateCatalog {
+                custom_storage_root: false,
+            }),
+            SecurableType::Schema => Some(Self::CreateSchema {
+                custom_storage_root: false,
+            }),
+            SecurableType::Table => Some(Self::CreateTable {
+                placement: TablePlacement::ServerManaged,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The operation's disclosure verb.
+    #[must_use]
+    pub fn verb(&self) -> Verb {
+        match self {
+            Self::CreateCatalog { .. } | Self::CreateSchema { .. } | Self::CreateTable { .. } => {
+                Verb::Create
+            }
+            Self::RegisterTable { .. } => Verb::Register,
+            Self::ManageCatalog(verb) | Self::ManageSchema(verb) => match verb {
+                ManageVerb::Alter => Verb::Alter,
+                ManageVerb::Rename => Verb::Rename,
+                ManageVerb::Drop => Verb::Drop,
+            },
+            Self::UpdateTable { .. } | Self::StorageGovernance => Verb::Alter,
+            Self::DropTable => Verb::Drop,
+            Self::RenameTable => Verb::Rename,
+            Self::TransferOwnership => Verb::Transfer,
+            Self::CommitTable => Verb::Commit,
+            Self::PatchPermissions => Verb::GrantChange,
+            Self::MintCredentials {
+                access: CredentialAccess::Write,
+            } => Verb::ReadWriteCredentials,
+            Self::MintCredentials {
+                access: CredentialAccess::Read,
+            } => Verb::UcReadCredentials,
+            Self::LoadTable => Verb::IcebergLoad,
+            Self::GetDescriptive | Self::ReadPermissions => Verb::Get,
+            Self::List => Verb::List,
+            Self::WorkspaceSnapshotArtifacts => Verb::BrowserUrlMint,
+        }
+    }
+
+    /// A short stable operation name for evidence and audit.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::CreateCatalog { .. } => "create_catalog",
+            Self::ManageCatalog(_) => "manage_catalog",
+            Self::CreateSchema { .. } => "create_schema",
+            Self::ManageSchema(_) => "manage_schema",
+            Self::CreateTable { .. } => "create_table",
+            Self::RegisterTable { .. } => "register_table",
+            Self::UpdateTable { .. } => "update_table",
+            Self::DropTable => "drop_table",
+            Self::RenameTable => "rename_table",
+            Self::TransferOwnership => "transfer_ownership",
+            Self::CommitTable => "commit_table",
+            Self::LoadTable => "load_table",
+            Self::GetDescriptive => "get_descriptive",
+            Self::List => "list",
+            Self::ReadPermissions => "read_permissions",
+            Self::PatchPermissions => "patch_permissions",
+            Self::MintCredentials { .. } => "mint_credentials",
+            Self::WorkspaceSnapshotArtifacts => "workspace_snapshot_artifacts",
+            Self::StorageGovernance => "storage_governance",
+        }
+    }
+
+    /// The operation's requirements.
+    // One arm per row of the ADR-045 section 3.6 table keeps the table
+    // reviewable in one place.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn requirements(&self) -> Requirements {
+        use Privilege as P;
+        use SecurableType as T;
+        let usage_to_schema = [
+            at(T::Catalog, &[P::UseCatalog]),
+            at(T::Schema, &[P::UseSchema]),
+        ];
+        let mut requirements = Requirements::subject(match self {
+            Self::CreateCatalog { .. }
+            | Self::WorkspaceSnapshotArtifacts
+            | Self::StorageGovernance => Some(T::Metastore),
+            Self::ManageCatalog(_) | Self::CreateSchema { .. } => Some(T::Catalog),
+            Self::ManageSchema(_)
+            | Self::CreateTable { .. }
+            | Self::RegisterTable { overwrite: false } => Some(T::Schema),
+            Self::RegisterTable { overwrite: true }
+            | Self::UpdateTable { .. }
+            | Self::DropTable
+            | Self::RenameTable
+            | Self::CommitTable
+            | Self::LoadTable
+            | Self::MintCredentials { .. } => Some(T::Table),
+            Self::TransferOwnership
+            | Self::GetDescriptive
+            | Self::List
+            | Self::ReadPermissions
+            | Self::PatchPermissions => None,
+        });
+        match self {
+            Self::CreateCatalog {
+                custom_storage_root,
+            } => {
+                requirements.require(at(T::Metastore, &[P::CreateCatalog]));
+                if *custom_storage_root {
+                    requirements.require(at(T::Metastore, &[P::Manage]));
+                }
+            }
+            Self::ManageCatalog(_) => requirements.require(at(T::Catalog, &[P::Manage])),
+            Self::CreateSchema {
+                custom_storage_root,
+            } => {
+                requirements.require(at(T::Catalog, &[P::UseCatalog]));
+                requirements.require(at(T::Catalog, &[P::CreateSchema]));
+                if *custom_storage_root {
+                    requirements.require(at(T::Metastore, &[P::Manage]));
+                }
+            }
+            Self::ManageSchema(_) => {
+                requirements.require(at(T::Catalog, &[P::UseCatalog]));
+                requirements.require(at(T::Schema, &[P::Manage]));
+            }
+            Self::CreateTable { placement } => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Schema, &[P::CreateTable]));
+                match placement {
+                    TablePlacement::ServerManaged => requirements.server_managed_placement = true,
+                    TablePlacement::ClientLocation => {
+                        requirements.require(at(T::Metastore, &[P::Manage]));
+                        requirements.admit(AdmissionCheck::Placement);
+                    }
+                }
+            }
+            Self::RegisterTable { overwrite } => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Schema, &[P::CreateTable]));
+                requirements.require(at(T::Metastore, &[P::Manage]));
+                requirements.admit(AdmissionCheck::Placement);
+                requirements.admit(AdmissionCheck::Source);
+                if *overwrite {
+                    requirements.require(at(T::Table, &[P::Manage]));
+                }
+            }
+            Self::UpdateTable { fields } => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Table, &[P::Manage]));
+                for field in fields {
+                    match field {
+                        UpdateField::Comment | UpdateField::Columns | UpdateField::Properties => {}
+                        UpdateField::StorageProperties | UpdateField::Location => {
+                            requirements.admit(AdmissionCheck::Placement);
+                        }
+                        UpdateField::Name => {
+                            requirements.require(Requirement {
+                                anchor: Anchor::Destination(T::Schema),
+                                any_of: &[P::CreateTable],
+                            });
+                            requirements.needs_destination = true;
+                        }
+                        UpdateField::Owner => requirements.admit(AdmissionCheck::ActiveNewOwner),
+                    }
+                }
+            }
+            Self::DropTable => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Table, &[P::Manage]));
+            }
+            Self::RenameTable => {
+                return Self::UpdateTable {
+                    fields: vec![UpdateField::Name],
+                }
+                .requirements();
+            }
+            Self::TransferOwnership => {
+                requirements.require(Requirement {
+                    anchor: Anchor::Target,
+                    any_of: &[P::Manage],
+                });
+                requirements.admit(AdmissionCheck::ActiveNewOwner);
+            }
+            Self::CommitTable => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Table, &[P::Modify]));
+            }
+            Self::LoadTable => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(T::Table, &[P::Select, P::Modify]));
+            }
+            Self::GetDescriptive | Self::List => {}
+            Self::ReadPermissions | Self::PatchPermissions => requirements.require(Requirement {
+                anchor: Anchor::Target,
+                any_of: &[P::Manage],
+            }),
+            Self::MintCredentials { access } => {
+                requirements.extend(usage_to_schema);
+                requirements.require(at(
+                    T::Table,
+                    match access {
+                        CredentialAccess::Read => &[P::Select],
+                        CredentialAccess::Write => &[P::Modify],
+                    },
+                ));
+                requirements.admit(AdmissionCheck::Placement);
+                requirements.admit(AdmissionCheck::ProfileAllowlist);
+            }
+            // `SELECT` granted on the metastore: every table below it.
+            Self::WorkspaceSnapshotArtifacts => requirements.require(at(T::Table, &[P::Select])),
+            Self::StorageGovernance => requirements.require(at(T::Metastore, &[P::Manage])),
+        }
+        requirements
+    }
+}
+
+const fn at(level: SecurableType, any_of: &'static [Privilege]) -> Requirement {
+    Requirement {
+        anchor: Anchor::Subject(level),
+        any_of,
+    }
+}
+
+/// Where a requirement is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    /// The subject chain's element of this type. A type below the subject's
+    /// target means every table (or schema) below it, so `SELECT` at
+    /// `Subject(Table)` on a metastore subject is metastore `SELECT`.
+    Subject(SecurableType),
+    /// The subject's target, whatever its type.
+    Target,
+    /// The destination chain's element of this type.
+    Destination(SecurableType),
+}
+
+/// One requirement: at least one of `any_of` must be held at `anchor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Requirement {
+    /// Where the privilege must be held.
+    pub anchor: Anchor,
+    /// Acceptable privileges.
+    pub any_of: &'static [Privilege],
+}
+
+/// Admissions beyond privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdmissionCheck {
+    /// A location must resolve to an approved governed placement.
+    Placement,
+    /// Registration's source locations must lie under the admitted placement.
+    Source,
+    /// The new owner must be an active, eligible, bound principal.
+    ActiveNewOwner,
+    /// The governed-read profile allowlist must admit the request.
+    ProfileAllowlist,
+}
+
+/// An unmet requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmetRequirement {
+    /// The requirement.
+    pub requirement: Requirement,
+    /// The securable it was checked on, if the anchor resolved to one.
+    pub securable: Option<SecurableRef>,
+}
+
+impl UnmetRequirement {
+    /// The internal reason code, such as `requires_USE_CATALOG_on_CATALOG`.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        let privileges = self
+            .requirement
+            .any_of
+            .iter()
+            .map(|privilege| privilege.as_str())
+            .collect::<Vec<_>>()
+            .join("_or_");
+        let level = match self.requirement.anchor {
+            Anchor::Subject(level) | Anchor::Destination(level) => level.as_str(),
+            Anchor::Target => self
+                .securable
+                .as_ref()
+                .map_or("TARGET", |securable| securable.securable_type().as_str()),
+        };
+        format!("requires_{privileges}_on_{level}")
+    }
+}
+
+/// The requirements of one operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requirements {
+    subject: Option<SecurableType>,
+    privileges: Vec<Requirement>,
+    admissions: Vec<AdmissionCheck>,
+    needs_destination: bool,
+    server_managed_placement: bool,
+}
+
+impl Requirements {
+    const fn subject(subject: Option<SecurableType>) -> Self {
+        Self {
+            subject,
+            privileges: Vec::new(),
+            admissions: Vec::new(),
+            needs_destination: false,
+            server_managed_placement: false,
+        }
+    }
+
+    fn require(&mut self, requirement: Requirement) {
+        if !self.privileges.contains(&requirement) {
+            self.privileges.push(requirement);
+        }
+    }
+
+    fn extend(&mut self, requirements: impl IntoIterator<Item = Requirement>) {
+        for requirement in requirements {
+            self.require(requirement);
+        }
+    }
+
+    fn admit(&mut self, admission: AdmissionCheck) {
+        if !self.admissions.contains(&admission) {
+            self.admissions.push(admission);
+        }
+    }
+
+    /// The privilege requirements, every one of which must hold.
+    #[must_use]
+    pub fn requirements(&self) -> &[Requirement] {
+        &self.privileges
+    }
+
+    /// The admissions the operation needs.
+    #[must_use]
+    pub fn admissions(&self) -> &[AdmissionCheck] {
+        &self.admissions
+    }
+
+    /// The subject's required type, or `None` when any type is accepted.
+    #[must_use]
+    pub const fn subject_type(&self) -> Option<SecurableType> {
+        self.subject
+    }
+
+    /// Whether the operation needs a destination chain (a rename).
+    #[must_use]
+    pub const fn needs_destination(&self) -> bool {
+        self.needs_destination
+    }
+
+    /// Whether the server derives the placement, so the caller must supply no
+    /// location.
+    #[must_use]
+    pub const fn server_managed_placement(&self) -> bool {
+        self.server_managed_placement
+    }
+
+    /// Whether `subject` has the type the operation acts on.
+    #[must_use]
+    pub fn subject_matches(&self, subject: &SecurableChain) -> bool {
+        self.subject
+            .is_none_or(|subject_type| subject.target_type() == subject_type)
+    }
+
+    /// The first requirement the caller does not meet, if any.
+    #[must_use]
+    pub fn unmet(
+        &self,
+        rule: &ChainRule<'_>,
+        subject: &SecurableChain,
+        destination: Option<&SecurableChain>,
+    ) -> Option<UnmetRequirement> {
+        self.privileges.iter().find_map(|requirement| {
+            let (chain, level) = match requirement.anchor {
+                Anchor::Subject(level) => (Some(subject), Some(level)),
+                Anchor::Target => (Some(subject), None),
+                Anchor::Destination(level) => (destination, Some(level)),
+            };
+            let held = chain.is_some_and(|chain| {
+                requirement.any_of.iter().any(|&privilege| {
+                    level
+                        .map_or_else(
+                            || rule.holds(chain, privilege),
+                            |level| rule.holds_at(chain, level, privilege),
+                        )
+                        .is_some()
+                })
+            });
+            (!held).then(|| UnmetRequirement {
+                requirement: *requirement,
+                securable: chain.and_then(|chain| {
+                    level.map_or_else(
+                        || Some(chain.target_ref().clone()),
+                        |level| {
+                            chain
+                                .element(level)
+                                .map(|element| element.securable().clone())
+                        },
+                    )
+                }),
+            })
+        })
+    }
+}
+
+/// Why an admission failed. The reasons are internal (audit only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AdmissionFailure {
+    /// No placement evidence was supplied.
+    #[error("placement_missing")]
+    PlacementMissing,
+    /// The location or placement is not a governed path.
+    #[error("placement_not_governed")]
+    PlacementNotGoverned,
+    /// The location is outside the approved placement.
+    #[error("location_outside_placement")]
+    LocationOutsidePlacement,
+    /// No approved managed root exists for server-managed placement.
+    #[error("managed_root_unavailable")]
+    ManagedRootUnavailable,
+    /// No source evidence was supplied.
+    #[error("source_missing")]
+    SourceMissing,
+    /// The source metadata location is outside the admitted placement.
+    #[error("source_outside_placement")]
+    SourceOutsidePlacement,
+    /// A location the metadata declares is outside the admitted placement.
+    #[error("declared_location_outside_placement")]
+    DeclaredLocationOutsidePlacement,
+    /// No new owner was named.
+    #[error("new_owner_missing")]
+    NewOwnerMissing,
+    /// The new owner failed principal admission.
+    #[error("new_owner_not_admitted")]
+    NewOwnerNotAdmitted,
+    /// The governed-read profile allowlist does not admit the request.
+    #[error("profile_not_admitted")]
+    ProfileNotAdmitted,
+}
+
+impl AdmissionFailure {
+    /// The stable internal reason code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PlacementMissing => "placement_missing",
+            Self::PlacementNotGoverned => "placement_not_governed",
+            Self::LocationOutsidePlacement => "location_outside_placement",
+            Self::ManagedRootUnavailable => "managed_root_unavailable",
+            Self::SourceMissing => "source_missing",
+            Self::SourceOutsidePlacement => "source_outside_placement",
+            Self::DeclaredLocationOutsidePlacement => "declared_location_outside_placement",
+            Self::NewOwnerMissing => "new_owner_missing",
+            Self::NewOwnerNotAdmitted => "new_owner_not_admitted",
+            Self::ProfileNotAdmitted => "profile_not_admitted",
+        }
+    }
+}
+
+/// A location and the approved governed placement it resolved to.
+///
+/// The resolution and governed-location validation happen in the
+/// storage-governance layer; admission checks that the location lies under the
+/// placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacementEvidence {
+    /// The requested or bound location.
+    pub location: String,
+    /// The approved governed placement root.
+    pub approved_placement: String,
+}
+
+/// Source locations of a registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEvidence {
+    /// The metadata location, checked before it is opened.
+    pub metadata_location: String,
+    /// Every location the metadata declares. Registration does not open
+    /// manifests or data files.
+    pub declared_locations: Vec<String>,
+}
+
+fn governed(raw: &str) -> Result<GovernedPath, AdmissionFailure> {
+    GovernedPath::parse(raw).map_err(|_| AdmissionFailure::PlacementNotGoverned)
+}
+
+/// Placement admission: the location lies under its approved governed
+/// placement.
+///
+/// # Errors
+///
+/// Returns the admission failure.
+pub fn admit_placement(evidence: &PlacementEvidence) -> Result<(), AdmissionFailure> {
+    let placement = governed(&evidence.approved_placement)?;
+    let location = governed(&evidence.location)?;
+    if placement.contains(&location) {
+        Ok(())
+    } else {
+        Err(AdmissionFailure::LocationOutsidePlacement)
+    }
+}
+
+/// Source admission: the metadata location and every declared location lie
+/// under the admitted placement.
+///
+/// # Errors
+///
+/// Returns the admission failure.
+pub fn admit_source(
+    source: &SourceEvidence,
+    placement: &PlacementEvidence,
+) -> Result<(), AdmissionFailure> {
+    admit_placement(placement)?;
+    let root = governed(&placement.approved_placement)?;
+    let under = |raw: &str| GovernedPath::parse(raw).is_ok_and(|path| root.contains(&path));
+    if !under(&source.metadata_location) {
+        return Err(AdmissionFailure::SourceOutsidePlacement);
+    }
+    if !source
+        .declared_locations
+        .iter()
+        .all(|location| under(location))
+    {
+        return Err(AdmissionFailure::DeclaredLocationOutsidePlacement);
+    }
+    Ok(())
+}
+
+/// Server-managed placement: the schema's approved managed root, or else the
+/// catalog's, with the table's own directory below it. The caller supplies no
+/// location.
+///
+/// # Errors
+///
+/// Returns [`AdmissionFailure::ManagedRootUnavailable`] without a root, and a
+/// placement failure when the derived location is not governed.
+pub fn managed_placement(
+    schema_managed_root: Option<&str>,
+    catalog_managed_root: Option<&str>,
+    table_id: &str,
+) -> Result<PlacementEvidence, AdmissionFailure> {
+    let root = schema_managed_root
+        .or(catalog_managed_root)
+        .ok_or(AdmissionFailure::ManagedRootUnavailable)?;
+    let canonical_root = governed(root)?.canonical_uri();
+    let evidence = PlacementEvidence {
+        location: format!("{canonical_root}{table_id}/"),
+        approved_placement: canonical_root,
+    };
+    admit_placement(&evidence)?;
+    // The table directory must be exactly one segment below the root.
+    let root_path = governed(&evidence.approved_placement)?;
+    let location = governed(&evidence.location)?;
+    if table_id.is_empty() || table_id.contains('/') || location == root_path {
+        return Err(AdmissionFailure::LocationOutsidePlacement);
+    }
+    Ok(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_admission_requires_containment() {
+        let inside = PlacementEvidence {
+            location: "s3://bucket/root/table/".into(),
+            approved_placement: "s3://bucket/root/".into(),
+        };
+        assert_eq!(admit_placement(&inside), Ok(()));
+        let sibling = PlacementEvidence {
+            location: "s3://bucket/root2/table/".into(),
+            approved_placement: "s3://bucket/root".into(),
+        };
+        assert_eq!(
+            admit_placement(&sibling),
+            Err(AdmissionFailure::LocationOutsidePlacement)
+        );
+        let traversal = PlacementEvidence {
+            location: "s3://bucket/root/../other/".into(),
+            approved_placement: "s3://bucket/root/".into(),
+        };
+        assert_eq!(
+            admit_placement(&traversal),
+            Err(AdmissionFailure::PlacementNotGoverned)
+        );
+    }
+
+    #[test]
+    fn source_admission_checks_metadata_and_declared_locations() {
+        let placement = PlacementEvidence {
+            location: "s3://bucket/root/t/".into(),
+            approved_placement: "s3://bucket/root/".into(),
+        };
+        let ok = SourceEvidence {
+            metadata_location: "s3://bucket/root/t/metadata/v1.json".into(),
+            declared_locations: vec!["s3://bucket/root/t/data/".into()],
+        };
+        assert_eq!(admit_source(&ok, &placement), Ok(()));
+        let outside_metadata = SourceEvidence {
+            metadata_location: "s3://other/t/metadata/v1.json".into(),
+            ..ok.clone()
+        };
+        assert_eq!(
+            admit_source(&outside_metadata, &placement),
+            Err(AdmissionFailure::SourceOutsidePlacement)
+        );
+        let outside_declared = SourceEvidence {
+            declared_locations: vec!["s3://bucket/elsewhere/".into()],
+            ..ok
+        };
+        assert_eq!(
+            admit_source(&outside_declared, &placement),
+            Err(AdmissionFailure::DeclaredLocationOutsidePlacement)
+        );
+    }
+
+    #[test]
+    fn managed_placement_prefers_the_schema_root() {
+        let evidence = managed_placement(Some("s3://b/schema"), Some("s3://b/catalog"), "t1")
+            .expect("placement");
+        assert_eq!(evidence.approved_placement, "s3://b/schema/");
+        assert_eq!(evidence.location, "s3://b/schema/t1/");
+        let catalog = managed_placement(None, Some("s3://b/catalog/"), "t1").expect("placement");
+        assert_eq!(catalog.location, "s3://b/catalog/t1/");
+        assert_eq!(
+            managed_placement(None, None, "t1"),
+            Err(AdmissionFailure::ManagedRootUnavailable)
+        );
+        assert!(managed_placement(Some("s3://b/schema"), None, "a/b").is_err());
+        assert!(managed_placement(Some("s3://b/schema"), None, "..").is_err());
+    }
+
+    #[test]
+    fn combined_updates_meet_every_field_requirement() {
+        let requirements = CatalogOperation::UpdateTable {
+            fields: vec![
+                UpdateField::Comment,
+                UpdateField::Location,
+                UpdateField::Name,
+            ],
+        }
+        .requirements();
+        assert!(requirements.needs_destination());
+        assert!(
+            requirements
+                .admissions()
+                .contains(&AdmissionCheck::Placement)
+        );
+        assert!(requirements.requirements().contains(&Requirement {
+            anchor: Anchor::Destination(SecurableType::Schema),
+            any_of: &[Privilege::CreateTable],
+        }));
+        assert!(requirements.requirements().contains(&Requirement {
+            anchor: Anchor::Subject(SecurableType::Table),
+            any_of: &[Privilege::Manage],
+        }));
+        let comment_only = CatalogOperation::UpdateTable {
+            fields: vec![UpdateField::Comment],
+        }
+        .requirements();
+        assert!(comment_only.admissions().is_empty());
+        assert!(!comment_only.needs_destination());
+    }
+}

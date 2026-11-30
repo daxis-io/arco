@@ -2002,7 +2002,7 @@
       "root": "workspace",
       "prefix": "delta/coordinator/",
       "key_template": "delta/coordinator/{table_id}.json",
-      "description": "staging binds the coordinator state create-only; reserve and finalize advance it by version match",
+      "description": "staging binds the coordinator state create-only; reserve, finalize and the operator root migration advance it by version match",
       "conditions": {
         "create": [
           "if-absent"
@@ -2166,7 +2166,7 @@
       "root": "table",
       "prefix": "_delta_log/",
       "key_template": "_delta_log/{version:020}.json",
-      "description": "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+      "description": "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log",
       "conditions": {
         "create": [
           "if-absent"
@@ -2221,6 +2221,35 @@
           "shows": [
             "read",
             "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn next_log_slot_occupied",
+          "shows": [
+            "read",
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn log_versions",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn require_empty_history",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn relocate_log",
+          "shows": [
+            "create"
           ]
         },
         {
@@ -3711,7 +3740,7 @@
         },
         {
           "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn reject_event_stream_target",
+          "item": "fn owner_api",
           "shows": [
             "caller"
           ]
@@ -3788,7 +3817,7 @@
         },
         {
           "file": "crates/arco-api/src/routes/delta.rs",
-          "item": "fn reject_event_stream_target",
+          "item": "fn owner_api",
           "shows": [
             "caller"
           ]
@@ -4172,7 +4201,7 @@
       "root": "managed-delta",
       "prefix": "tables/",
       "key_template": "tables/{table_id}/_delta_log/{version:020}.json",
-      "description": "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage",
+      "description": "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage, and the operator root migration lists them page by page",
       "conditions": {
         "create": [
           "if-absent"
@@ -4212,6 +4241,20 @@
         {
           "file": "crates/arco-delta/src/coordinator.rs",
           "item": "fn validate_state_root",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn log_versions",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn require_empty_history",
           "shows": [
             "list"
           ]

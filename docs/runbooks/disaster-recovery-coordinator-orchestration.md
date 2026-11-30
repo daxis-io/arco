@@ -12,6 +12,7 @@ export ARCO_TENANT_ID="<tenant>"
 export ARCO_WORKSPACE_ID="<workspace>"
 export ARCO_STORAGE_BUCKET="<bucket>"
 export ARCO_API_URL="https://<arco-api>"
+export ARCO_API_TOKEN="<bearer-token-of-a-principal-with-table-MODIFY>"
 export ARCO_ORCH_COMPACTOR_URL="https://<arco-flow-compactor>"
 export ARCO_INTERNAL_TOKEN="<internal-oidc-or-service-token>"
 export WORKSPACE_ROOT="tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}"
@@ -27,32 +28,47 @@ upload them with your storage provider's object tools.
 TABLE_ID="<uuid-v7-table-id>"
 COORDINATOR_KEY="${WORKSPACE_ROOT}/delta/coordinator/${TABLE_ID}.json"
 ```
-Read `${COORDINATOR_KEY}` and pretty-print it with `jq`.
+Read `${COORDINATOR_KEY}`, save it as `/tmp/coordinator.json`, and pretty-print it with `jq`.
 
 Expected:
 - `inflight` is present when recovering a stuck commit.
 - `latest_version` may lag committed delta log version if crash occurred before finalize.
 
 ### 1.2 Replay the original commit request (same idempotency key + request body)
+Prerequisites:
+- `ARCO_API_TOKEN` authenticates a principal in the table's tenant and workspace that holds `MODIFY`
+  on the table.
+- The API's storage identity can write the `delta/` key families (coordinator state, staged payloads
+  and idempotency markers) and create logs under the table's `_delta_log/`, which is under `tables/`
+  for a table at its default root. `docs/guide/src/reference/storage-access-contract.md` lists them.
+
+Send the original request unchanged. Its `Idempotency-Key` header is the reservation's `commit_id`,
+and the request hash covers `read_version`, `staged_path` and the staged bytes, so any other
+`read_version` is refused as a different request body. Without the original request, rebuild it from
+the reservation read in 1.1:
 ```bash
-IDEMPOTENCY_KEY="<original-uuid-v7-key>"
-cat > /tmp/delta-commit-request.json <<JSON
-{
-  "read_version": -1,
-  "staged_path": "<original-staged-path>",
-  "staged_version": "<original-staged-version>",
-  "idempotency_key": "${IDEMPOTENCY_KEY}"
-}
-JSON
+IDEMPOTENCY_KEY=$(jq -r '.inflight.commit_id' /tmp/coordinator.json)
+jq '.inflight | {
+  read_version: (.read_version // (.version - 1)),
+  staged_path,
+  staged_version
+}' /tmp/coordinator.json > /tmp/delta-commit-request.json
 
 curl -sS -X POST \
   "${ARCO_API_URL}/api/v1/delta/tables/${TABLE_ID}/commits" \
+  -H "Authorization: Bearer ${ARCO_API_TOKEN}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
   --data @/tmp/delta-commit-request.json | jq
 ```
 Expected:
 - HTTP `200`
 - Response includes stable `version` and `delta_log_path` (retries return identical values).
+
+If the replay returns 409 `delta_coordinator_root_migration_required`, the coordinator state predates
+root binding and the request path cannot recover it. Follow
+`docs/runbooks/delta-coordinator-root-migration.md`, which finalizes the reservation when it binds
+the root, then replay the request again.
 
 ### 1.3 Verify idempotency marker + finalized coordinator state
 ```bash

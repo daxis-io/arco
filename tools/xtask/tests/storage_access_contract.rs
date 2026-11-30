@@ -98,6 +98,7 @@ const CONTROL_STORE_WORKER: &str = "crates/arco-api/src/bin/arco_control_store_w
 const CORE_PUBLISH: &str = "crates/arco-core/src/publish.rs";
 const CORE_TRANSACTIONS: &str = "crates/arco-core/src/control_plane_transactions.rs";
 const DELTA_COORDINATOR: &str = "crates/arco-delta/src/coordinator.rs";
+const DELTA_ROOT_MIGRATION: &str = "crates/arco-delta/src/coordinator/root_migration.rs";
 const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directory.rs";
 const FLOW_AUTOMATION_RECONCILER: &str =
     "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs";
@@ -2106,7 +2107,7 @@ fn delta_families() -> Vec<Family> {
                     "let path = self.paths.coordinator_state();",
                 ),
             ],
-            note: "staging binds the coordinator state create-only; reserve and finalize advance it by version match",
+            note: "staging binds the coordinator state create-only; reserve, finalize and the operator root migration advance it by version match",
         },
         Family {
             id: "delta-staging",
@@ -2237,13 +2238,49 @@ fn delta_families() -> Vec<Family> {
                     ".list_page_meta(&legacy.delta_log_prefix(), None, 1)",
                 ),
                 does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    "self.log_storage.head_raw(&next).await?.is_some()",
+                ),
+                does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    "self.log_storage.head_raw(&checkpoint).await?.is_some()",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    ".list_page_meta(&self.paths.delta_log_prefix(), None, 1)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("log_versions"),
+                    ".list_page_meta(&prefix, cursor.as_deref(), LOG_PAGE)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_empty_history"),
+                    ".list_page_meta(&paths.delta_log_prefix(), None, 1)",
+                ),
+                does(
+                    Create,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("relocate_log"),
+                    ".put_raw(&path, bytes.clone(), WritePrecondition::DoesNotExist)",
+                ),
+                does(
                     List,
                     UC_DELTA_COMMITS,
                     Item::Fn("preview_finalized_version"),
                     ".list_page_meta(&target.paths.delta_log_prefix(), None, 1)",
                 ),
             ],
-            note: "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+            note: "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log",
         },
         Family {
             id: "table-data-files",
@@ -3251,7 +3288,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     API_DELTA_ROUTES,
-                    Item::Fn("reject_event_stream_target"),
+                    Item::Fn("owner_api"),
                     "is_event_stream_table(storage, table_id).await?",
                 ),
             ],
@@ -3302,7 +3339,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     API_DELTA_ROUTES,
-                    Item::Fn("reject_event_stream_target"),
+                    Item::Fn("owner_api"),
                     "arco_uc::is_usage_table(storage, table_id).await?",
                 ),
             ],
@@ -3584,8 +3621,20 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("validate_state_root"),
                     ".list_page_meta(&legacy.delta_log_prefix(), None, 1)",
                 ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("log_versions"),
+                    ".list_page_meta(&prefix, cursor.as_deref(), LOG_PAGE)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_empty_history"),
+                    ".list_page_meta(&paths.delta_log_prefix(), None, 1)",
+                ),
             ],
-            note: "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage",
+            note: "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage, and the operator root migration lists them page by page",
         },
     ]
 }

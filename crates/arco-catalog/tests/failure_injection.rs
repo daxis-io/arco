@@ -685,6 +685,7 @@ async fn sync_compact_does_not_create_legacy_manifest_mirror_or_report_repair_pe
         storage_root: None,
         created_at: 1_710_000_000_000,
         updated_at: 1_710_000_000_000,
+        owner_principal_id: None,
     };
     let event = CatalogDdlEvent::NamespaceCreated { namespace };
     let event_id = tier1_writer

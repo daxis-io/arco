@@ -139,6 +139,15 @@ pub struct TransactionRecord {
     /// Abort reason (only set for Aborted status).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+
+    /// Caller binding (ADR-045 section 7.1).
+    ///
+    /// Written only after the scope's format-capability marker. A record
+    /// without a binding was written before the marker and replays as before.
+    /// A bound record answers a replay only for the same scope, principal,
+    /// operation family and request hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<arco_core::ReplayBinding>,
 }
 
 impl TransactionRecord {
@@ -154,7 +163,27 @@ impl TransactionRecord {
             committed_at: None,
             aborted_at: None,
             abort_reason: None,
+            binding: None,
         }
+    }
+
+    /// Replay admission for this record (ADR-045 section 7.1).
+    ///
+    /// An unbound record admits every replay, as before the marker. A bound
+    /// record admits only `request`, the binding the replaying request would
+    /// write; `None` (no principal) never matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the binding mismatch. Callers report it exactly like a reused
+    /// key with a different request.
+    pub fn admit_replay(
+        &self,
+        request: Option<&arco_core::ReplayBinding>,
+    ) -> Result<(), arco_core::ReplayBindingMismatch> {
+        self.binding
+            .as_ref()
+            .map_or(Ok(()), |binding| binding.admits(request))
     }
 
     /// Adds a table entry to the transaction.
@@ -407,6 +436,49 @@ mod tests {
     fn make_tx_id() -> String {
         // Generate a valid UUIDv7-like string for testing
         "01941234-5678-7def-8abc-123456789abc".to_string()
+    }
+
+    /// A transaction record exactly as written before ADR-045 P2.
+    const PRE_P2_RECORD: &str = r#"{"tx_id":"01941234-5678-7def-8abc-123456789abc","request_hash":"hash123","status":"COMMITTED","tables":[],"started_at":"2026-11-01T00:00:00Z","committed_at":"2026-11-01T00:00:01Z"}"#;
+
+    fn alice_binding() -> arco_core::ReplayBinding {
+        arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            "alice",
+            "iceberg_multi_table_commit",
+            "hash123",
+        )
+        .expect("binding")
+    }
+
+    #[test]
+    fn pre_p2_transaction_records_decode_unbound_and_replay_as_before() {
+        let record: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
+        assert_eq!(record.binding, None);
+        assert_eq!(record.admit_replay(None), Ok(()));
+        let json = serde_json::to_value(&record).expect("encode");
+        assert!(
+            json.get("binding").is_none(),
+            "unbound records keep the old shape"
+        );
+    }
+
+    #[test]
+    fn bound_transaction_records_replay_only_for_their_binding() {
+        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
+        value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
+        let record: TransactionRecord = serde_json::from_value(value).expect("decode");
+        assert_eq!(record.admit_replay(Some(&alice_binding())), Ok(()));
+        assert_eq!(
+            record.admit_replay(None),
+            Err(arco_core::ReplayBindingMismatch::Principal)
+        );
+        let mut bob = alice_binding();
+        bob.principal_id = "bob".into();
+        assert_eq!(
+            record.admit_replay(Some(&bob)),
+            Err(arco_core::ReplayBindingMismatch::Principal)
+        );
     }
 
     #[test]

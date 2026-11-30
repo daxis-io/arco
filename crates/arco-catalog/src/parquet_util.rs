@@ -57,6 +57,10 @@ pub struct NamespaceRecord {
     pub properties_json: Option<String>,
     /// Optional UC storage root.
     pub storage_root: Option<String>,
+    /// The owning principal (ADR-045 section 4.1). Written only after the
+    /// scope's format-capability marker; `None` for unowned objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_principal_id: Option<String>,
 }
 
 /// Record stored in `catalogs.parquet`.
@@ -76,6 +80,10 @@ pub struct CatalogRecord {
     pub properties_json: Option<String>,
     /// Optional UC storage root.
     pub storage_root: Option<String>,
+    /// The owning principal (ADR-045 section 4.1). Written only after the
+    /// scope's format-capability marker; `None` for unowned objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_principal_id: Option<String>,
 }
 
 /// Record stored in `tables.parquet`.
@@ -101,6 +109,10 @@ pub struct TableRecord {
     pub table_type: Option<String>,
     /// Optional JSON-encoded UC properties map.
     pub properties_json: Option<String>,
+    /// The owning principal (ADR-045 section 4.1). Written only after the
+    /// scope's format-capability marker; `None` for unowned objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_principal_id: Option<String>,
 }
 
 /// Record stored in `columns.parquet`.
@@ -768,22 +780,56 @@ fn audit_schema() -> Arc<Schema> {
 // Public Schema Accessors (for tests and external consumers)
 // ============================================================================
 
-/// Returns the namespace schema for golden file comparison.
+/// Nullable owner column of `catalogs.parquet`, `namespaces.parquet` and
+/// `tables.parquet` (ADR-045 section 4.1, additive per ADR-006).
+///
+/// A snapshot carries the column only when at least one of its rows is owned,
+/// which can only happen after the scope's format-capability marker. Before
+/// the marker every snapshot keeps exactly the old columns. Readers accept
+/// both shapes; older readers select columns by name and ignore it.
+pub const OWNER_PRINCIPAL_COLUMN: &str = "owner_principal_id";
+
+fn with_owner_column(schema: &Arc<Schema>) -> Arc<Schema> {
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields.push(Field::new(OWNER_PRINCIPAL_COLUMN, DataType::Utf8, true));
+    Arc::new(Schema::new(fields))
+}
+
+/// The schema and owner column of one snapshot: the old schema when no row is
+/// owned, otherwise the old schema plus the nullable owner column.
+fn owned_schema_and_column<'a>(
+    base: Arc<Schema>,
+    owners: impl Iterator<Item = Option<&'a str>>,
+) -> (Arc<Schema>, Option<arrow::array::ArrayRef>) {
+    let owners: Vec<Option<&str>> = owners.collect();
+    if owners.iter().all(Option::is_none) {
+        return (base, None);
+    }
+    (
+        with_owner_column(&base),
+        Some(Arc::new(StringArray::from(owners))),
+    )
+}
+
+/// Returns the namespace schema for golden file comparison: every column a
+/// snapshot may carry, including the nullable owner column.
 #[must_use]
 pub fn namespace_schema() -> Schema {
-    (*namespaces_schema()).clone()
+    (*with_owner_column(&namespaces_schema())).clone()
 }
 
-/// Returns the catalog schema for golden file comparison.
+/// Returns the catalog schema for golden file comparison: every column a
+/// snapshot may carry, including the nullable owner column.
 #[must_use]
 pub fn catalog_schema() -> Schema {
-    (*catalogs_schema()).clone()
+    (*with_owner_column(&catalogs_schema())).clone()
 }
 
-/// Returns the table schema for golden file comparison.
+/// Returns the table schema for golden file comparison: every column a
+/// snapshot may carry, including the nullable owner column.
 #[must_use]
 pub fn table_schema() -> Schema {
-    (*tables_schema()).clone()
+    (*with_owner_column(&tables_schema())).clone()
 }
 
 /// Returns the column schema for golden file comparison.
@@ -863,7 +909,10 @@ fn write_single_batch(schema: Arc<Schema>, batch: &RecordBatch) -> Result<Bytes>
 /// Returns an error if the record batch cannot be built or the Parquet write
 /// fails.
 pub fn write_namespaces(rows: &[NamespaceRecord]) -> Result<Bytes> {
-    let schema = namespaces_schema();
+    let (schema, owners) = owned_schema_and_column(
+        namespaces_schema(),
+        rows.iter().map(|r| r.owner_principal_id.as_deref()),
+    );
 
     let ids = StringArray::from(rows.iter().map(|r| Some(r.id.as_str())).collect::<Vec<_>>());
     let catalog_ids = StringArray::from(
@@ -894,22 +943,21 @@ pub fn write_namespaces(rows: &[NamespaceRecord]) -> Result<Bytes> {
             .collect::<Vec<_>>(),
     );
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(ids),
-            Arc::new(catalog_ids),
-            Arc::new(names),
-            Arc::new(descriptions),
-            Arc::new(created_at),
-            Arc::new(updated_at),
-            Arc::new(properties_json),
-            Arc::new(storage_roots),
-        ],
-    )
-    .map_err(|e| CatalogError::Parquet {
-        message: format!("record batch build failed: {e}"),
-    })?;
+    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(ids),
+        Arc::new(catalog_ids),
+        Arc::new(names),
+        Arc::new(descriptions),
+        Arc::new(created_at),
+        Arc::new(updated_at),
+        Arc::new(properties_json),
+        Arc::new(storage_roots),
+    ];
+    columns.extend(owners);
+    let batch =
+        RecordBatch::try_new(schema.clone(), columns).map_err(|e| CatalogError::Parquet {
+            message: format!("record batch build failed: {e}"),
+        })?;
 
     write_single_batch(schema, &batch)
 }
@@ -921,7 +969,10 @@ pub fn write_namespaces(rows: &[NamespaceRecord]) -> Result<Bytes> {
 /// Returns an error if the record batch cannot be built or the Parquet write
 /// fails.
 pub fn write_catalogs(rows: &[CatalogRecord]) -> Result<Bytes> {
-    let schema = catalogs_schema();
+    let (schema, owners) = owned_schema_and_column(
+        catalogs_schema(),
+        rows.iter().map(|r| r.owner_principal_id.as_deref()),
+    );
 
     let ids = StringArray::from(rows.iter().map(|r| Some(r.id.as_str())).collect::<Vec<_>>());
     let names = StringArray::from(
@@ -947,21 +998,20 @@ pub fn write_catalogs(rows: &[CatalogRecord]) -> Result<Bytes> {
             .collect::<Vec<_>>(),
     );
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(ids),
-            Arc::new(names),
-            Arc::new(descriptions),
-            Arc::new(created_at),
-            Arc::new(updated_at),
-            Arc::new(properties_json),
-            Arc::new(storage_roots),
-        ],
-    )
-    .map_err(|e| CatalogError::Parquet {
-        message: format!("record batch build failed: {e}"),
-    })?;
+    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(ids),
+        Arc::new(names),
+        Arc::new(descriptions),
+        Arc::new(created_at),
+        Arc::new(updated_at),
+        Arc::new(properties_json),
+        Arc::new(storage_roots),
+    ];
+    columns.extend(owners);
+    let batch =
+        RecordBatch::try_new(schema.clone(), columns).map_err(|e| CatalogError::Parquet {
+            message: format!("record batch build failed: {e}"),
+        })?;
 
     write_single_batch(schema, &batch)
 }
@@ -973,7 +1023,10 @@ pub fn write_catalogs(rows: &[CatalogRecord]) -> Result<Bytes> {
 /// Returns an error if the record batch cannot be built or the Parquet write
 /// fails.
 pub fn write_tables(rows: &[TableRecord]) -> Result<Bytes> {
-    let schema = tables_schema();
+    let (schema, owners) = owned_schema_and_column(
+        tables_schema(),
+        rows.iter().map(|r| r.owner_principal_id.as_deref()),
+    );
 
     let ids = StringArray::from(rows.iter().map(|r| Some(r.id.as_str())).collect::<Vec<_>>());
     let namespace_ids = StringArray::from(
@@ -1010,24 +1063,23 @@ pub fn write_tables(rows: &[TableRecord]) -> Result<Bytes> {
             .collect::<Vec<_>>(),
     );
 
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(ids),
-            Arc::new(namespace_ids),
-            Arc::new(names),
-            Arc::new(descriptions),
-            Arc::new(locations),
-            Arc::new(formats),
-            Arc::new(created_at),
-            Arc::new(updated_at),
-            Arc::new(table_types),
-            Arc::new(properties_json),
-        ],
-    )
-    .map_err(|e| CatalogError::Parquet {
-        message: format!("record batch build failed: {e}"),
-    })?;
+    let mut columns: Vec<arrow::array::ArrayRef> = vec![
+        Arc::new(ids),
+        Arc::new(namespace_ids),
+        Arc::new(names),
+        Arc::new(descriptions),
+        Arc::new(locations),
+        Arc::new(formats),
+        Arc::new(created_at),
+        Arc::new(updated_at),
+        Arc::new(table_types),
+        Arc::new(properties_json),
+    ];
+    columns.extend(owners);
+    let batch =
+        RecordBatch::try_new(schema.clone(), columns).map_err(|e| CatalogError::Parquet {
+            message: format!("record batch build failed: {e}"),
+        })?;
 
     write_single_batch(schema, &batch)
 }
@@ -1659,6 +1711,8 @@ pub fn read_namespaces(bytes: &Bytes) -> Result<Vec<NamespaceRecord>> {
         let properties_json = col_string_optional(&batch, "properties_json")?;
         let storage_root = col_string_optional(&batch, "storage_root")?;
 
+        let owners = col_string_optional(&batch, OWNER_PRINCIPAL_COLUMN)?;
+
         for row in 0..batch.num_rows() {
             out.push(NamespaceRecord {
                 id: id.value(row).to_string(),
@@ -1693,6 +1747,13 @@ pub fn read_namespaces(bytes: &Bytes) -> Result<Vec<NamespaceRecord>> {
                         Some(col.value(row).to_string())
                     }
                 }),
+                owner_principal_id: owners.and_then(|col| {
+                    if col.is_null(row) {
+                        None
+                    } else {
+                        Some(col.value(row).to_string())
+                    }
+                }),
             });
         }
     }
@@ -1716,6 +1777,8 @@ pub fn read_catalogs(bytes: &Bytes) -> Result<Vec<CatalogRecord>> {
         let properties_json = col_string_optional(&batch, "properties_json")?;
         let storage_root = col_string_optional(&batch, "storage_root")?;
 
+        let owners = col_string_optional(&batch, OWNER_PRINCIPAL_COLUMN)?;
+
         for row in 0..batch.num_rows() {
             out.push(CatalogRecord {
                 id: id.value(row).to_string(),
@@ -1737,6 +1800,13 @@ pub fn read_catalogs(bytes: &Bytes) -> Result<Vec<CatalogRecord>> {
                     }
                 }),
                 storage_root: storage_root.and_then(|col| {
+                    if col.is_null(row) {
+                        None
+                    } else {
+                        Some(col.value(row).to_string())
+                    }
+                }),
+                owner_principal_id: owners.and_then(|col| {
                     if col.is_null(row) {
                         None
                     } else {
@@ -1768,6 +1838,8 @@ pub fn read_tables(bytes: &Bytes) -> Result<Vec<TableRecord>> {
         let updated_at = col_i64(&batch, "updated_at")?;
         let table_type = col_string_optional(&batch, "table_type")?;
         let properties_json = col_string_optional(&batch, "properties_json")?;
+
+        let owners = col_string_optional(&batch, OWNER_PRINCIPAL_COLUMN)?;
 
         for row in 0..batch.num_rows() {
             out.push(TableRecord {
@@ -1805,6 +1877,13 @@ pub fn read_tables(bytes: &Bytes) -> Result<Vec<TableRecord>> {
                     }
                 }),
                 properties_json: properties_json.and_then(|col| {
+                    if col.is_null(row) {
+                        None
+                    } else {
+                        Some(col.value(row).to_string())
+                    }
+                }),
+                owner_principal_id: owners.and_then(|col| {
                     if col.is_null(row) {
                         None
                     } else {
@@ -2101,6 +2180,124 @@ mod tests {
         assert_eq!(rows[0].description, None);
         assert_eq!(rows[0].properties_json, None);
         assert_eq!(rows[0].storage_root, None);
+    }
+
+    fn parquet_field_names(bytes: &Bytes) -> Vec<String> {
+        ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .expect("parquet")
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    }
+
+    fn catalog_row(id: &str, owner: Option<&str>) -> CatalogRecord {
+        CatalogRecord {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            created_at: 1,
+            updated_at: 2,
+            properties_json: None,
+            storage_root: None,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    fn namespace_row(id: &str, owner: Option<&str>) -> NamespaceRecord {
+        NamespaceRecord {
+            id: id.into(),
+            catalog_id: Some("cat".into()),
+            name: id.into(),
+            description: None,
+            created_at: 1,
+            updated_at: 2,
+            properties_json: None,
+            storage_root: None,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    fn table_row(id: &str, owner: Option<&str>) -> TableRecord {
+        TableRecord {
+            id: id.into(),
+            namespace_id: "ns".into(),
+            name: id.into(),
+            description: None,
+            location: None,
+            format: Some("delta".into()),
+            created_at: 1,
+            updated_at: 2,
+            table_type: None,
+            properties_json: None,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    /// Before the marker no row is owned, so every snapshot keeps exactly the
+    /// pre-ADR-045 columns (ADR-045 section 14.3).
+    #[test]
+    fn unowned_snapshots_keep_exactly_the_old_columns() {
+        let catalogs = write_catalogs(&[catalog_row("a", None)]).expect("write");
+        let namespaces = write_namespaces(&[namespace_row("a", None)]).expect("write");
+        let tables = write_tables(&[table_row("a", None)]).expect("write");
+        for (bytes, old) in [
+            (&catalogs, catalogs_schema()),
+            (&namespaces, namespaces_schema()),
+            (&tables, tables_schema()),
+        ] {
+            let names = parquet_field_names(bytes);
+            assert!(!names.iter().any(|name| name == OWNER_PRINCIPAL_COLUMN));
+            assert_eq!(
+                names,
+                old.fields()
+                    .iter()
+                    .map(|field| field.name().clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            read_catalogs(&catalogs).expect("read")[0].owner_principal_id,
+            None
+        );
+    }
+
+    /// After the marker an owned row adds the nullable owner column. Owners
+    /// round-trip, and unowned rows in the same snapshot stay null.
+    #[test]
+    fn owned_snapshots_add_the_nullable_owner_column_and_round_trip_owners() {
+        let catalogs = vec![catalog_row("a", Some("alice")), catalog_row("b", None)];
+        let bytes = write_catalogs(&catalogs).expect("write");
+        assert_eq!(
+            parquet_field_names(&bytes).last().map(String::as_str),
+            Some(OWNER_PRINCIPAL_COLUMN)
+        );
+        assert_eq!(read_catalogs(&bytes).expect("read"), catalogs);
+
+        let namespaces = vec![namespace_row("a", None), namespace_row("b", Some("bob"))];
+        assert_eq!(
+            read_namespaces(&write_namespaces(&namespaces).expect("write")).expect("read"),
+            namespaces
+        );
+        let tables = vec![table_row("a", Some("carol"))];
+        assert_eq!(
+            read_tables(&write_tables(&tables).expect("write")).expect("read"),
+            tables
+        );
+    }
+
+    /// The golden schema is every column a snapshot may carry: the old
+    /// columns plus the nullable owner column.
+    #[test]
+    fn golden_schemas_include_the_nullable_owner_column() {
+        for schema in [catalog_schema(), namespace_schema(), table_schema()] {
+            let field = schema
+                .field_with_name(OWNER_PRINCIPAL_COLUMN)
+                .expect("owner column");
+            assert!(field.is_nullable());
+            assert_eq!(field.data_type(), &DataType::Utf8);
+        }
     }
 
     #[test]

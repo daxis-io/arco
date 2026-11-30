@@ -169,6 +169,17 @@ pub struct CatalogIdempotencyMarker {
     /// Entity name created or reserved by this operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_name: Option<String>,
+
+    /// Caller binding (ADR-045 section 7.1).
+    ///
+    /// Written only after the scope's format-capability marker. A marker
+    /// without a binding was written before the marker and replays as before.
+    /// A bound marker answers a retry only for the same scope, principal,
+    /// operation and request hash; every other retry is
+    /// [`IdempotencyCheck::Conflict`], which discloses nothing about the
+    /// original request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Box<arco_core::ReplayBinding>>,
 }
 
 impl CatalogIdempotencyMarker {
@@ -216,6 +227,7 @@ impl CatalogIdempotencyMarker {
             error_message: None,
             entity_id: None,
             entity_name: None,
+            binding: None,
         }
     }
 
@@ -716,7 +728,12 @@ pub async fn check_idempotency<S: StorageBackend>(
             marker: existing,
             version: existing_version,
         } => {
-            if existing.request_hash != request_hash {
+            if existing.request_hash != request_hash
+                || existing
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.admits(None).is_err())
+            {
                 record_idempotency_check(op_str, "conflict");
                 return Ok(IdempotencyCheck::Conflict);
             }
@@ -1090,6 +1107,80 @@ mod tests {
         };
         assert_eq!(entity_id, "ns_001");
         assert_eq!(entity_name, "my-namespace");
+    }
+
+    /// A marker exactly as the legacy writer wrote it before ADR-045 P2.
+    const PRE_P2_MARKER: &str = r#"{"status":"COMMITTED","idempotency_key":"01924a7c-8d9f-7000-8000-000000000001","idempotency_key_hash":"h","operation":"create_catalog","request_hash":"rh","started_at":"2026-11-01T00:00:00Z","committed_at":"2026-11-01T00:00:01Z","entity_id":"cat-1","entity_name":"sales"}"#;
+
+    #[test]
+    fn pre_p2_marker_fixtures_decode_unbound_and_re_encode_unchanged() {
+        let marker: CatalogIdempotencyMarker = serde_json::from_str(PRE_P2_MARKER).expect("decode");
+        assert_eq!(marker.binding, None);
+        let reencoded: serde_json::Value = serde_json::to_value(&marker).expect("encode");
+        assert!(reencoded.get("binding").is_none());
+        assert_eq!(
+            reencoded,
+            serde_json::from_str::<serde_json::Value>(PRE_P2_MARKER).expect("fixture")
+        );
+    }
+
+    #[test]
+    fn bound_marker_fixtures_decode_with_their_binding() {
+        let binding = arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            "alice",
+            "create_catalog",
+            "rh",
+        )
+        .expect("binding");
+        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_MARKER).expect("fixture");
+        value["binding"] = serde_json::to_value(&binding).expect("binding");
+        let marker: CatalogIdempotencyMarker = serde_json::from_value(value).expect("decode");
+        assert_eq!(marker.binding, Some(Box::new(binding)));
+    }
+
+    /// ADR-045 section 7.1: a bound marker never answers a retry that cannot
+    /// show the same principal, and the answer is the plain conflict.
+    #[tokio::test]
+    async fn bound_markers_answer_unbound_retries_with_a_conflict() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = IdempotencyStoreImpl::new(storage);
+        let key = "01924a7c-8d9f-7000-8000-000000000001";
+        let mut marker = CatalogIdempotencyMarker::new_in_progress(
+            key.to_string(),
+            CatalogOperation::CreateCatalog,
+            "rh".to_string(),
+        );
+        marker.binding = Some(Box::new(
+            arco_core::ReplayBinding::new(
+                &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+                "alice",
+                "create_catalog",
+                "rh",
+            )
+            .expect("binding"),
+        ));
+        let ClaimResult::Success { version } = store.claim(&marker).await.expect("claim") else {
+            panic!("expected success");
+        };
+        store
+            .finalize(
+                &marker.finalize_committed("cat-1".into(), "sales".into()),
+                &version,
+            )
+            .await
+            .expect("finalize");
+
+        let result = check_idempotency(
+            &store,
+            Some(key),
+            CatalogOperation::CreateCatalog,
+            "rh",
+            DEFAULT_STALE_TIMEOUT,
+        )
+        .await
+        .expect("check");
+        assert!(matches!(result, IdempotencyCheck::Conflict), "{result:?}");
     }
 
     #[tokio::test]

@@ -754,6 +754,7 @@ impl StorageBackend for ReplaceIdempotencyBeforeFinalizeBackend {
                             created_at: Utc::now(),
                             visible_at: None,
                             tx_record: None,
+                            binding: None,
                         };
                         self.inner
                             .put(

@@ -159,6 +159,10 @@ pub struct Schema {
     pub created_at: i64,
     /// Last update timestamp (milliseconds since epoch).
     pub updated_at: i64,
+    /// The owning principal (ADR-045 section 4.1). `None` for an unowned
+    /// object: every object created before the scope's format-capability
+    /// marker, and a create without an admitted principal.
+    pub owner_principal_id: Option<String>,
 }
 
 /// Backward-compatible alias for the legacy namespace terminology.
@@ -184,6 +188,10 @@ pub struct Catalog {
     pub created_at: i64,
     /// Last update timestamp (milliseconds since epoch).
     pub updated_at: i64,
+    /// The owning principal (ADR-045 section 4.1). `None` for an unowned
+    /// object: every object created before the scope's format-capability
+    /// marker, and a create without an admitted principal.
+    pub owner_principal_id: Option<String>,
 }
 
 impl TryFrom<CatalogRecord> for Catalog {
@@ -198,6 +206,7 @@ impl TryFrom<CatalogRecord> for Catalog {
             storage_root: r.storage_root,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            owner_principal_id: r.owner_principal_id,
         })
     }
 }
@@ -214,6 +223,7 @@ impl TryFrom<&Catalog> for CatalogRecord {
             updated_at: catalog.updated_at,
             properties_json: encode_uc_properties(catalog.properties.as_ref())?,
             storage_root: catalog.storage_root.clone(),
+            owner_principal_id: catalog.owner_principal_id.clone(),
         })
     }
 }
@@ -231,6 +241,7 @@ impl TryFrom<NamespaceRecord> for Schema {
             storage_root: r.storage_root,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            owner_principal_id: r.owner_principal_id,
         })
     }
 }
@@ -248,6 +259,7 @@ impl TryFrom<&Schema> for NamespaceRecord {
             updated_at: ns.updated_at,
             properties_json: encode_uc_properties(ns.properties.as_ref())?,
             storage_root: ns.storage_root.clone(),
+            owner_principal_id: ns.owner_principal_id.clone(),
         })
     }
 }
@@ -275,6 +287,10 @@ pub struct Table {
     pub created_at: i64,
     /// Last update timestamp (milliseconds since epoch).
     pub updated_at: i64,
+    /// The owning principal (ADR-045 section 4.1). `None` for an unowned
+    /// object: every object created before the scope's format-capability
+    /// marker, and a create without an admitted principal.
+    pub owner_principal_id: Option<String>,
 }
 
 impl TryFrom<TableRecord> for Table {
@@ -292,6 +308,7 @@ impl TryFrom<TableRecord> for Table {
             properties: decode_uc_properties(r.properties_json)?,
             created_at: r.created_at,
             updated_at: r.updated_at,
+            owner_principal_id: r.owner_principal_id,
         })
     }
 }
@@ -311,6 +328,7 @@ impl TryFrom<&Table> for TableRecord {
             updated_at: t.updated_at,
             table_type: t.table_type.clone(),
             properties_json: encode_uc_properties(t.properties.as_ref())?,
+            owner_principal_id: t.owner_principal_id.clone(),
         })
     }
 }
@@ -3212,6 +3230,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
 
         let event = CatalogDdlEventV2::CatalogCreated {
@@ -3376,6 +3395,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             };
 
             let compactor = self.sync_compactor()?;
@@ -3507,6 +3527,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
 
         let compactor = self.sync_compactor()?;
@@ -3689,6 +3710,7 @@ impl CatalogWriter {
                 .unwrap_or_else(|| existing_catalog.storage_root.clone()),
             created_at: existing_catalog.created_at,
             updated_at: now,
+            owner_principal_id: existing_catalog.owner_principal_id.clone(),
         };
 
         if catalog.name == existing_catalog.name
@@ -4075,6 +4097,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             };
 
             let event = CatalogDdlEvent::NamespaceCreated {
@@ -4220,6 +4243,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4331,6 +4355,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
 
         let event = CatalogDdlEvent::NamespaceCreated {
@@ -4440,6 +4465,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4625,6 +4651,7 @@ impl CatalogWriter {
                 .unwrap_or_else(|| existing_schema.storage_root.clone()),
             created_at: existing_schema.created_at,
             updated_at: now,
+            owner_principal_id: existing_schema.owner_principal_id.clone(),
         };
 
         if namespace.name == existing_schema.name
@@ -4921,6 +4948,7 @@ impl CatalogWriter {
             updated_at: now,
             properties: decode_uc_properties(existing.properties_json.clone())?,
             storage_root: existing.storage_root.clone(),
+            owner_principal_id: existing.owner_principal_id.clone(),
         };
 
         let event = CatalogDdlEvent::NamespaceUpdated {
@@ -5169,6 +5197,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5328,6 +5357,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5674,6 +5704,7 @@ impl CatalogWriter {
                 properties: req.properties.clone(),
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             };
 
             let columns: Vec<ColumnRecord> = req
@@ -5908,6 +5939,7 @@ impl CatalogWriter {
             properties: req.properties.clone(),
             created_at: now,
             updated_at: now,
+            owner_principal_id: None,
         };
         let columns: Vec<ColumnRecord> = req
             .columns
@@ -7161,6 +7193,7 @@ impl CatalogWriter {
                 properties: existing_table.properties,
                 created_at: existing_table.created_at,
                 updated_at: now,
+                owner_principal_id: existing_table.owner_principal_id,
             })
         })
     }
@@ -7656,6 +7689,7 @@ mod tests {
             updated_at: 1_000,
             properties_json: None,
             storage_root: None,
+            owner_principal_id: None,
         });
         base.namespaces.push(NamespaceRecord {
             id: "namespace-existing".to_string(),
@@ -7666,6 +7700,7 @@ mod tests {
             updated_at: 1_000,
             properties_json: None,
             storage_root: None,
+            owner_principal_id: None,
         });
         let existing_table = TableRecord {
             id: "table-existing".to_string(),
@@ -7678,6 +7713,7 @@ mod tests {
             updated_at: 1_000,
             table_type: None,
             properties_json: None,
+            owner_principal_id: None,
         };
         base.tables.push(existing_table.clone());
 
@@ -7694,6 +7730,7 @@ mod tests {
                 updated_at: 2_000,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         })
         .expect("create catalog event");
@@ -7716,6 +7753,7 @@ mod tests {
             updated_at: 1_500,
             properties_json: None,
             storage_root: None,
+            owner_principal_id: None,
         });
         create_catalog
             .validate_event_realization(
@@ -7743,6 +7781,7 @@ mod tests {
                 updated_at: 2_000,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         })
         .expect("create schema event");
@@ -7797,6 +7836,7 @@ mod tests {
                 updated_at: 2_000,
                 table_type: None,
                 properties_json: None,
+                owner_principal_id: None,
             },
             columns: vec![ColumnRecord {
                 id: Uuid::now_v7().to_string(),
@@ -8277,6 +8317,90 @@ mod tests {
         assert!(!ns.id.is_empty());
     }
 
+    /// ADR-045 P2: owners survive every conversion between the domain types
+    /// and the snapshot rows, so a legacy rewrite never drops an owner.
+    #[test]
+    fn owners_round_trip_through_snapshot_records() {
+        let catalog = Catalog {
+            id: "catalog-01".into(),
+            name: "sales".into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 1,
+            updated_at: 2,
+            owner_principal_id: Some("alice".into()),
+        };
+        let record = CatalogRecord::try_from(&catalog).expect("encode");
+        assert_eq!(record.owner_principal_id.as_deref(), Some("alice"));
+        assert_eq!(
+            Catalog::try_from(record)
+                .expect("decode")
+                .owner_principal_id
+                .as_deref(),
+            Some("alice")
+        );
+
+        let schema = Schema {
+            id: "schema-01".into(),
+            catalog_id: Some("catalog-01".into()),
+            name: "raw".into(),
+            description: None,
+            properties: None,
+            storage_root: None,
+            created_at: 1,
+            updated_at: 2,
+            owner_principal_id: Some("bob".into()),
+        };
+        let record = NamespaceRecord::try_from(&schema).expect("encode");
+        assert_eq!(
+            Schema::try_from(record)
+                .expect("decode")
+                .owner_principal_id
+                .as_deref(),
+            Some("bob")
+        );
+
+        let table = Table {
+            id: "table-01".into(),
+            namespace_id: "schema-01".into(),
+            name: "events".into(),
+            description: None,
+            location: None,
+            format: Some("delta".into()),
+            table_type: None,
+            properties: None,
+            created_at: 1,
+            updated_at: 2,
+            owner_principal_id: Some("carol".into()),
+        };
+        let record = TableRecord::try_from(&table).expect("encode");
+        // An owned row serializes its owner into the ledger event record; an
+        // unowned row serializes exactly as before.
+        assert_eq!(
+            serde_json::to_value(&record).expect("json")["owner_principal_id"],
+            "carol"
+        );
+        assert_eq!(
+            Table::try_from(record)
+                .expect("decode")
+                .owner_principal_id
+                .as_deref(),
+            Some("carol")
+        );
+        let unowned = TableRecord::try_from(&Table {
+            owner_principal_id: None,
+            ..table
+        })
+        .expect("encode");
+        assert!(
+            serde_json::to_value(&unowned)
+                .expect("json")
+                .get("owner_principal_id")
+                .is_none()
+        );
+    }
+
     #[test]
     fn schema_roundtrips_through_namespace_storage_record() {
         let schema = Schema {
@@ -8291,6 +8415,7 @@ mod tests {
             storage_root: Some("s3://bucket/schemas/sales".to_string()),
             created_at: 1,
             updated_at: 2,
+            owner_principal_id: None,
         };
 
         let record = NamespaceRecord::try_from(&schema).expect("encode schema record");
@@ -8325,6 +8450,7 @@ mod tests {
             storage_root: None,
             created_at: 3,
             updated_at: 4,
+            owner_principal_id: None,
         };
 
         let record = NamespaceRecord::try_from(&schema).expect("encode schema record");

@@ -54,6 +54,7 @@ pub mod partition;
 pub mod publish;
 /// Shared repair backlog tracking helpers for automated repair loops.
 pub mod repair_backlog;
+pub mod replay_binding;
 pub mod root_storage;
 pub mod scoped_storage;
 pub mod storage;
@@ -142,6 +143,7 @@ pub use orchestration_compaction::{
     OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
 };
 pub use partition::{PartitionId, PartitionKey, PartitionKeyParseError, ScalarValue};
+pub use replay_binding::{BoundRoot, BoundScope, ReplayBinding, ReplayBindingMismatch};
 pub use root_storage::RootStorage;
 pub use scoped_storage::{ScopedListPage, ScopedStorage};
 pub use storage::{

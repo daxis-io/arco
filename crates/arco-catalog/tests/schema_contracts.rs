@@ -575,6 +575,7 @@ fn contract_namespaces_roundtrip_preserves_schema() {
             storage_root: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            owner_principal_id: None,
         },
         NamespaceRecord {
             id: "ns_002".into(),
@@ -585,6 +586,7 @@ fn contract_namespaces_roundtrip_preserves_schema() {
             storage_root: None,
             created_at: 1_700_000_001_000,
             updated_at: 1_700_000_001_000,
+            owner_principal_id: None,
         },
     ];
 
@@ -616,6 +618,7 @@ fn contract_catalogs_roundtrip_preserves_schema() {
             storage_root: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            owner_principal_id: None,
         },
         CatalogRecord {
             id: "cat_002".into(),
@@ -625,6 +628,7 @@ fn contract_catalogs_roundtrip_preserves_schema() {
             storage_root: None,
             created_at: 1_700_000_001_000,
             updated_at: 1_700_000_001_000,
+            owner_principal_id: None,
         },
     ];
 
@@ -656,6 +660,7 @@ fn contract_tables_roundtrip_preserves_schema() {
         properties_json: None,
         created_at: 1_700_000_000_000,
         updated_at: 1_700_000_000_000,
+        owner_principal_id: None,
     }];
 
     let result = write_tables(&records).expect("write should succeed");
@@ -742,6 +747,7 @@ fn contract_namespaces_parquet_write_is_deterministic() {
             storage_root: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            owner_principal_id: None,
         },
         NamespaceRecord {
             id: "ns_002".into(),
@@ -752,6 +758,7 @@ fn contract_namespaces_parquet_write_is_deterministic() {
             storage_root: None,
             created_at: 1_700_000_001_000,
             updated_at: 1_700_000_001_000,
+            owner_principal_id: None,
         },
     ];
 
@@ -774,6 +781,7 @@ fn contract_catalogs_parquet_write_is_deterministic() {
             storage_root: None,
             created_at: 1_700_000_000_000,
             updated_at: 1_700_000_000_000,
+            owner_principal_id: None,
         },
         CatalogRecord {
             id: "cat_002".into(),
@@ -783,6 +791,7 @@ fn contract_catalogs_parquet_write_is_deterministic() {
             storage_root: None,
             created_at: 1_700_000_001_000,
             updated_at: 1_700_000_001_000,
+            owner_principal_id: None,
         },
     ];
 
@@ -807,6 +816,7 @@ fn contract_tables_parquet_write_is_deterministic() {
         properties_json: None,
         created_at: 1_700_000_000_000,
         updated_at: 1_700_000_000_000,
+        owner_principal_id: None,
     }];
 
     let bytes_one = write_tables(&records).expect("write one");

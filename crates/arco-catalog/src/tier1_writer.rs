@@ -2517,6 +2517,7 @@ mod tests {
                     updated_at: now,
                     properties_json: None,
                     storage_root: None,
+                    owner_principal_id: None,
                 },
             })
             .expect("catalog event payload");
@@ -2765,6 +2766,7 @@ mod tests {
                 updated_at: now,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let later_event = CatalogEvent {
@@ -3494,6 +3496,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3551,6 +3554,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let second = crate::tier1_events::CatalogDdlEvent::NamespaceCreated {
@@ -3563,6 +3567,7 @@ mod tests {
                 updated_at: 2,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3606,6 +3611,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 

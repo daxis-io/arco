@@ -2082,6 +2082,7 @@ mod tests {
                 storage_root: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }],
             tables: vec![TableRecord {
                 id: "tbl-1".to_string(),
@@ -2094,6 +2095,7 @@ mod tests {
                 properties_json: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }],
             columns: vec![ColumnRecord {
                 id: "col-1".to_string(),
@@ -2220,6 +2222,7 @@ mod tests {
                 properties_json: None,
                 created_at: Utc::now().timestamp_millis(),
                 updated_at: Utc::now().timestamp_millis(),
+                owner_principal_id: None,
             },
         };
         let event_id = writer
@@ -2286,6 +2289,7 @@ mod tests {
                 properties_json: None,
                 created_at: Utc::now().timestamp_millis(),
                 updated_at: Utc::now().timestamp_millis(),
+                owner_principal_id: None,
             },
         };
         let first_id = writer
@@ -2302,6 +2306,7 @@ mod tests {
                 properties_json: None,
                 created_at: Utc::now().timestamp_millis(),
                 updated_at: Utc::now().timestamp_millis(),
+                owner_principal_id: None,
             },
         };
         let second_id = writer

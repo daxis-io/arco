@@ -6,12 +6,13 @@ use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityKind, CatalogError, StateScope, Tier1Compactor,
 };
-use arco_core::{AuthorityRoot, CatalogPaths, ControlPlaneScope, ScopedStorage};
+use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
 use serde::{Deserialize, Deserializer};
 
 use crate::context::UnityCatalogRequestContext;
@@ -199,23 +200,10 @@ pub(crate) fn scoped_storage(
 pub(crate) async fn governance_mutation_view(
     ledger: &MetastoreLedger,
 ) -> Result<(MetastoreState, u64), UnityCatalogError> {
-    let watermark = ledger.latest_watermark().await.map_err(map_catalog_error)?;
-    let metastore = ledger.replay().await.map_err(map_catalog_error)?;
-    if metastore.ledger_watermark.as_deref()
-        != watermark.as_ref().map(|head| head.event_id.as_str())
-    {
-        return Err(UnityCatalogError::Conflict {
-            message: "storage_governance_changed_retry".to_string(),
-        });
-    }
-    // Mutations validated against the same cut contend on one sequence reservation.
-    let sequence = watermark
-        .map_or(0, |head| head.sequence)
-        .checked_add(1)
-        .ok_or_else(|| UnityCatalogError::Conflict {
-            message: "storage_governance_sequence_exhausted".to_string(),
-        })?;
-    Ok((metastore, sequence))
+    ledger
+        .governance_mutation_view()
+        .await
+        .map_err(map_catalog_error)
 }
 
 /// Publishes the metastore projection at the current ledger watermark.
@@ -232,22 +220,9 @@ pub(crate) async fn publish_storage_governance_projection(
     ctx: &UnityCatalogRequestContext,
 ) -> Result<(), UnityCatalogError> {
     let storage = scoped_storage(state, ctx)?;
-    arco_catalog::metastore::publish::publish_current_metastore_projection(
-        &storage,
-        &arco_catalog::metastore::projections::ProjectionRegistry::default(),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| {
-        tracing::warn!(internal_error = %error, "storage governance projection publication failed");
-        UnityCatalogError::ServiceUnavailable {
-            message: "storage_governance_projection_publication_failed: committed metastore \
-                      events remain durable; credential vending stays deny-closed until the \
-                      projection is republished by a retried governance request or an admin \
-                      POST /storage-governance/projection/republish"
-                .to_string(),
-        }
-    })
+    publish_governance(&storage)
+        .await
+        .map_err(map_catalog_error)
 }
 
 pub(crate) fn control_plane_scope(
@@ -278,14 +253,7 @@ pub(crate) async fn resolve_compiled_permissions(
         {
             Ok(permissions) => {
                 let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
-                let admitted = permissions.tenant_identity_cut().map_or(!required, |cut| {
-                    required
-                        && cut.logical_sequence() > 0
-                        && matches!(cut.scope().root(), AuthorityRoot::TenantIdentity)
-                        && cut.scope().domain() == "principals"
-                        && cut.scope().tenant_id() == ctx.tenant
-                });
-                if admitted {
+                if permissions.admits_tenant_identity_cut(&ctx.tenant, required) {
                     Some(permissions)
                 } else {
                     tracing::warn!(

@@ -572,6 +572,17 @@ pub(crate) async fn deploy_manifest(
 
     ensure_workspace(&ctx, &workspace_id)?;
     validate_manifest(&request)?;
+    if let Some(pilot) = state.worker_pull_pilot() {
+        if !request.schedules.is_empty() {
+            return Err(ApiError::conflict(
+                "manifest schedules are unsupported in the worker-pull pilot",
+            ));
+        }
+        for asset in &request.assets {
+            crate::worker_pull_pilot::ExecutionLimits::parse(&asset.execution)?;
+            crate::worker_pull_pilot::native_output(&asset.io, pilot.native_delta_table_id)?;
+        }
+    }
 
     let fingerprint = compute_fingerprint(&request)?;
     let idempotency_key = ctx.idempotency_key.clone();

@@ -46,6 +46,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::delta::commit_staged,
         crate::routes::delta::ensure_managed_delta,
         crate::routes::delta::probe_managed_delta_storage,
+        crate::routes::storage_governance::revoke_managed_root,
         crate::routes::orchestration::trigger_run,
         crate::routes::orchestration::list_runs,
         crate::routes::orchestration::get_run,

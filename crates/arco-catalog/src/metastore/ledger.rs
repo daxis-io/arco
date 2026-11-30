@@ -235,6 +235,30 @@ impl MetastoreLedger {
         replay_events(events.iter())
     }
 
+    /// Returns the replayed state and the next sequence for a governance mutation.
+    ///
+    /// # Errors
+    /// Returns an error if the replay and watermark disagree or the sequence is exhausted.
+    pub async fn governance_mutation_view(&self) -> Result<(MetastoreState, u64)> {
+        let watermark = self.latest_watermark().await?;
+        let metastore = self.replay().await?;
+        if metastore.ledger_watermark.as_deref()
+            != watermark.as_ref().map(|head| head.event_id.as_str())
+        {
+            return Err(CatalogError::CasFailed {
+                message: "storage_governance_changed_retry".into(),
+            });
+        }
+        // Mutations validated at the same cut contend on the same sequence reservation.
+        let sequence = watermark
+            .map_or(0, |head| head.sequence)
+            .checked_add(1)
+            .ok_or_else(|| CatalogError::CasFailed {
+                message: "storage_governance_sequence_exhausted".into(),
+            })?;
+        Ok((metastore, sequence))
+    }
+
     /// Returns the latest persisted metastore event that published projections
     /// must include, or `None` when the ledger is empty.
     ///

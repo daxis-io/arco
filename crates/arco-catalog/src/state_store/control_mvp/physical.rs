@@ -9,10 +9,162 @@ use super::{
     validate_raw_checksum, validate_segment_index_identity, validate_segment_index_key_metadata,
     validate_version_header,
 };
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
-#[cfg(any(test, feature = "test-utils"))]
 use bytes::Bytes;
+
+/// Concurrent HEADs in one deferred version check.
+const DEFERRED_CHECK_CONCURRENCY: usize = 16;
+
+tokio::task_local! {
+    static DEFERRED_VERSIONS: DeferredVersions;
+    static CHECKED_VERSIONS: Arc<CheckedVersions>;
+}
+
+/// Exact endpoint versions an open authority-8 commit has bound but not yet checked.
+///
+/// Inside [`defer_version_checks`], [`ControlMvpStateStore::resolve_physical_block`]
+/// binds its two endpoints here instead of issuing HEADs. The commit then checks
+/// each distinct object once, after all of its reads and before writing any
+/// candidate artifact, with [`ControlMvpStateStore::check_deferred_versions`].
+/// That rejects every commit that per-resolve checks would reject: a version is
+/// never reassigned, so an object present at its bound version at the final
+/// check was present at that version after every earlier read. Once checked,
+/// the set is closed and any later resolve checks its own versions again.
+/// Without an open scope every resolve checks immediately, so a missing scope
+/// costs HEADs, never a check.
+#[derive(Debug)]
+pub(super) struct DeferredVersions {
+    bound: Mutex<Option<BTreeMap<String, (u64, String)>>>,
+}
+
+impl DeferredVersions {
+    fn open() -> Self {
+        Self {
+            bound: Mutex::new(Some(BTreeMap::new())),
+        }
+    }
+
+    /// Binds `objects`, or returns `false` once the set is closed.
+    fn bind(&self, objects: &[(String, u64, &str)]) -> Result<bool> {
+        let mut guard = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(bound) = guard.as_mut() else {
+            return Ok(false);
+        };
+        let bound = objects.iter().try_for_each(|(path, size, version)| {
+            match bound.get(path) {
+                Some((bound_size, bound_version))
+                    if bound_size == size && bound_version == version => {}
+                Some(_) => {
+                    return Err(invariant_violation(
+                        "one commit binds two versions of a physical object",
+                    ));
+                }
+                None => {
+                    bound.insert(path.clone(), (*size, (*version).to_owned()));
+                }
+            }
+            Ok(())
+        });
+        drop(guard);
+        bound.map(|()| true)
+    }
+
+    fn close(&self) -> BTreeMap<String, (u64, String)> {
+        self.bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default()
+    }
+
+    fn is_open(&self) -> bool {
+        self.bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+/// Exact endpoint versions one transaction's reads have already HEAD-checked.
+///
+/// Inside [`memoize_version_checks`], a resolve HEADs only the endpoints this
+/// transaction has not yet checked at the same size and version. This relaxes the
+/// per-resolve guarantee for transaction reads: a later read of an object the
+/// transaction already checked is not re-proven after its own read. The bytes it
+/// returns are still digest-authenticated against the transaction's pinned base.
+/// The memo never relaxes a commit: the commit's deferred check re-HEADs every
+/// object the commit reads, including each precondition re-read. It lives on the
+/// transaction, never on a [`super::bounded::Base`], which can outlive a request.
+#[derive(Debug, Default)]
+pub(super) struct CheckedVersions {
+    checked: Mutex<BTreeMap<String, (u64, String)>>,
+}
+
+impl CheckedVersions {
+    /// Returns the endpoints not yet checked, failing on a second version of a path.
+    fn unchecked<'a>(
+        &self,
+        objects: &[(String, u64, &'a str)],
+    ) -> Result<Vec<(String, u64, &'a str)>> {
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut unchecked = Vec::with_capacity(objects.len());
+        for (path, size, version) in objects {
+            match checked.get(path) {
+                Some((checked_size, checked_version))
+                    if checked_size == size && checked_version == version => {}
+                Some(_) => {
+                    return Err(invariant_violation(
+                        "one transaction binds two versions of a physical object",
+                    ));
+                }
+                None => unchecked.push((path.clone(), *size, *version)),
+            }
+        }
+        drop(checked);
+        Ok(unchecked)
+    }
+
+    fn record(&self, objects: &[(String, u64, &str)]) {
+        let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        for (path, size, version) in objects {
+            checked.insert(path.clone(), (*size, (*version).to_owned()));
+        }
+    }
+}
+
+/// Runs one transaction read with its version checks memoized; see [`CheckedVersions`].
+///
+/// The read is boxed so the scope adds a pointer, not the read's state, to its caller.
+pub(super) fn memoize_version_checks<F: Future>(
+    checked: &Arc<CheckedVersions>,
+    read: F,
+) -> impl Future<Output = F::Output> + use<F> {
+    CHECKED_VERSIONS.scope(Arc::clone(checked), Box::pin(read))
+}
+
+/// Runs one authority-8 commit with its exact-version checks deferred; see [`DeferredVersions`].
+pub(super) async fn defer_version_checks<F: Future>(commit: F) -> F::Output {
+    DEFERRED_VERSIONS
+        .scope(DeferredVersions::open(), commit)
+        .await
+}
+
+/// Fails while the open commit still holds unchecked endpoint versions.
+pub(super) fn ensure_versions_checked() -> Result<()> {
+    if DEFERRED_VERSIONS
+        .try_with(DeferredVersions::is_open)
+        .unwrap_or(false)
+    {
+        return Err(invariant_violation(
+            "authority-8 candidate precedes its deferred version check",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,10 +187,8 @@ pub(super) struct Descriptor {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(super) type GcIndexCache = std::collections::BTreeMap<
-    String,
-    (ControlMvpSegmentRef, String, String, ControlMvpSegmentIndex),
->;
+pub(super) type GcIndexCache =
+    BTreeMap<String, (ControlMvpSegmentRef, String, String, ControlMvpSegmentIndex)>;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub(super) const GC_PROBE_WIDTH: usize = directory::GcWalk::PENDING_LIMIT;
@@ -51,17 +201,7 @@ impl ControlMvpStateStore {
         role: Role,
         leaf: &directory::Leaf,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
-        let path = format!(
-            "{}/physical/descriptors/{}.json",
-            self.paths.base_prefix(),
-            hex::encode(leaf.digest)
-        );
-        let bytes = self.get_json(&path, MAX_CONTROL_JSON_BYTES).await?;
-        validate_raw_checksum(
-            &bytes,
-            Some(&hex::encode(leaf.digest)),
-            "physical descriptor",
-        )?;
+        let bytes = self.read_descriptor(leaf).await?;
         let descriptor: Descriptor = decode_json(&bytes, "physical descriptor")?;
         if descriptor.encoding_version != 1
             || descriptor.scope != self.scope
@@ -98,6 +238,7 @@ impl ControlMvpStateStore {
         // check cannot reject anything the post-read check accepts. The post-read
         // check is what still rejects a warm cache entry whose object changed, so
         // the cache is keyed by the descriptor's bound versions without probing.
+        // Inside a commit the check moves to the commit's single deferred check.
         let (_, index) = self
             .load_segment_index_at_version(&descriptor.segment, &descriptor.index_version)
             .await?;
@@ -119,7 +260,18 @@ impl ControlMvpStateStore {
                 &descriptor.segment_version,
             )
             .await?;
-        self.validate_physical_versions(&objects).await?;
+        let deferred = DEFERRED_VERSIONS
+            .try_with(|deferred| deferred.bind(&objects))
+            .unwrap_or(Ok(false))?;
+        if !deferred {
+            if let Ok(checked) = CHECKED_VERSIONS.try_with(Arc::clone) {
+                let unchecked = checked.unchecked(&objects)?;
+                self.validate_physical_versions(&unchecked).await?;
+                checked.record(&unchecked);
+            } else {
+                self.validate_physical_versions(&objects).await?;
+            }
+        }
         read_cache::validate_rows(&descriptor.segment, &rows)?;
         if role != Role::Kv {
             for row in &rows {
@@ -140,6 +292,32 @@ impl ControlMvpStateStore {
             ));
         }
         Ok(rows)
+    }
+
+    /// Reads and authenticates one leaf's descriptor. Descriptors are named by
+    /// their digest, so a request reuses the bytes it already authenticated;
+    /// recovery reads keep their evidence accounting and always read storage.
+    async fn read_descriptor(&self, leaf: &directory::Leaf) -> Result<Bytes> {
+        let path = format!(
+            "{}/physical/descriptors/{}.json",
+            self.paths.base_prefix(),
+            hex::encode(leaf.digest)
+        );
+        let memoize = self.bounded_recovery_bytes.is_none();
+        let memoized = memoize.then(|| super::object_memo::get(&path)).flatten();
+        let bytes = match memoized {
+            Some(bytes) => bytes,
+            None => self.get_json(&path, MAX_CONTROL_JSON_BYTES).await?,
+        };
+        validate_raw_checksum(
+            &bytes,
+            Some(&hex::encode(leaf.digest)),
+            "physical descriptor",
+        )?;
+        if memoize {
+            super::object_memo::retain(&path, &bytes);
+        }
+        Ok(bytes)
     }
 
     fn decode_physical_descriptor(
@@ -598,17 +776,38 @@ impl ControlMvpStateStore {
 
     async fn validate_physical_versions(&self, objects: &[(String, u64, &str)]) -> Result<()> {
         for (path, size, version) in objects {
-            let meta = self
-                .storage
-                .head(path)
-                .await?
-                .ok_or_else(|| invariant_violation("selected physical object is missing"))?;
-            if meta.version.is_empty() || meta.version != *version || meta.size != *size {
-                return Err(invariant_violation(
-                    "selected physical object version or size changed",
-                ));
-            }
+            self.validate_physical_version(path, *size, version).await?;
         }
+        Ok(())
+    }
+
+    async fn validate_physical_version(&self, path: &str, size: u64, version: &str) -> Result<()> {
+        let meta = self
+            .storage
+            .head(path)
+            .await?
+            .ok_or_else(|| invariant_violation("selected physical object is missing"))?;
+        if meta.version.is_empty() || meta.version != version || meta.size != size {
+            return Err(invariant_violation(
+                "selected physical object version or size changed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks each endpoint the open commit bound, once, then closes the set.
+    pub(super) async fn check_deferred_versions(&self) -> Result<()> {
+        let bound = DEFERRED_VERSIONS
+            .try_with(DeferredVersions::close)
+            .unwrap_or_default();
+        let checks = bound
+            .iter()
+            .map(|(path, (size, version))| self.validate_physical_version(path, *size, version))
+            .collect::<Vec<_>>();
+        futures::stream::iter(checks)
+            .buffer_unordered(DEFERRED_CHECK_CONCURRENCY)
+            .try_collect::<Vec<()>>()
+            .await?;
         Ok(())
     }
 }
@@ -917,5 +1116,60 @@ mod tests {
                 assert!(store.read_cache().unwrap().statistics().fallbacks > 0);
             }
         }
+    }
+
+    #[test]
+    fn deferred_versions_reject_two_versions_of_one_object() {
+        let deferred = DeferredVersions::open();
+        let path = "segments/l1/a.arrow".to_string();
+        assert!(deferred.bind(&[(path.clone(), 8, "v1")]).unwrap());
+        assert!(deferred.bind(&[(path.clone(), 8, "v1")]).unwrap());
+        assert!(deferred.bind(&[(path.clone(), 8, "v2")]).is_err());
+        assert!(deferred.bind(&[(path.clone(), 9, "v1")]).is_err());
+        assert_eq!(deferred.close().len(), 1);
+        // A closed set binds nothing, so later resolves check their own versions.
+        assert!(!deferred.bind(&[(path, 8, "v2")]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn deferred_resolves_are_checked_once_before_publication_is_allowed() {
+        let (store, descriptor, leaf) = fixture().await;
+        assert!(ensure_versions_checked().is_ok());
+        defer_version_checks(async {
+            assert!(ensure_versions_checked().is_err());
+            store.resolve_physical_block(Role::Kv, &leaf).await.unwrap();
+            store.resolve_physical_block(Role::Kv, &leaf).await.unwrap();
+            let bound = DEFERRED_VERSIONS.with(|deferred| {
+                deferred
+                    .bound
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("open deferred set")
+            });
+            assert_eq!(
+                bound,
+                BTreeMap::from([
+                    (
+                        store.paths.segment_index(&descriptor.segment.segment_id),
+                        (
+                            descriptor.segment.index_size_bytes,
+                            descriptor.index_version.clone()
+                        ),
+                    ),
+                    (
+                        store.paths.state_object(&descriptor.segment.segment_id),
+                        (
+                            descriptor.segment.segment_size_bytes,
+                            descriptor.segment_version.clone()
+                        ),
+                    ),
+                ])
+            );
+            assert!(ensure_versions_checked().is_err());
+            store.check_deferred_versions().await.unwrap();
+            assert!(ensure_versions_checked().is_ok());
+        })
+        .await;
     }
 }

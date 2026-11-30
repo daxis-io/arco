@@ -1207,3 +1207,8 @@ fn validate_uuidv7(key: &str) -> Result<()> {
 }
 
 mod root_migration;
+
+pub use root_migration::{
+    DigestResolution, InflightMigration, InflightResolution, MAX_ROOT_MIGRATION_VERSIONS,
+    RootMigrationError, RootMigrationOptions, RootMigrationOutcome, RootMigrationReport,
+};

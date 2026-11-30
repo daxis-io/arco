@@ -1,24 +1,42 @@
-//! Coordinator state written before root binding, and the bind guard that keeps
-//! a coordinator without history off a log it never reserved.
+//! Coordinator state written before root binding: the bind guard that keeps a
+//! coordinator without history off a log it never reserved, and the operator
+//! migration that verifies such state and binds its root.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use arco_core::storage::{MemoryBackend, WritePrecondition};
-use arco_core::{DeltaPaths, ScopedStorage};
-use arco_delta::{DeltaCommitCoordinator, DeltaCoordinatorState, DeltaError};
+use arco_core::storage::{
+    ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
+use arco_core::{DeltaPaths, Error as CoreError, Result as CoreResult, ScopedStorage};
+use arco_delta::coordinator::{
+    DigestResolution, InflightMigration, InflightResolution, MAX_ROOT_MIGRATION_VERSIONS,
+    RootMigrationError, RootMigrationOptions, RootMigrationOutcome, RootMigrationReport,
+};
+use arco_delta::{
+    CommitDeltaRequest, DeltaCommitCoordinator, DeltaCoordinatorState, DeltaError, InflightCommit,
+    StagedCommit,
+};
+use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use ulid::Ulid;
 use uuid::Uuid;
 
+const TENANT: &str = "tenant1";
+const WORKSPACE: &str = "workspace1";
 const ROOT: &str = "warehouse/sales/orders";
 const MIGRATION_REQUIRED: &str = "delta_coordinator_root_migration_required";
+const ROOT_MISMATCH: &str = "delta_coordinator_root_mismatch";
 
 fn fixture() -> (ScopedStorage, DeltaPaths, DeltaPaths) {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant1", "workspace1")
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
         .expect("scoped storage");
     let table_id = Uuid::now_v7();
     let registered = DeltaPaths::new(table_id, ROOT).expect("registered root");
@@ -29,11 +47,15 @@ fn log(seed: i64) -> Bytes {
     Bytes::from(format!("{{\"commitInfo\":{{\"seed\":{seed}}}}}\n"))
 }
 
-async fn put(storage: &ScopedStorage, path: &str, bytes: Bytes) {
-    storage
+async fn put(storage: &ScopedStorage, path: &str, bytes: Bytes) -> String {
+    match storage
         .put_raw(path, bytes, WritePrecondition::DoesNotExist)
         .await
-        .expect("seed object");
+        .expect("seed object")
+    {
+        WriteResult::Success { version } => version,
+        WriteResult::PreconditionFailed { .. } => panic!("{path} already exists"),
+    }
 }
 
 async fn put_log(storage: &ScopedStorage, paths: &DeltaPaths, version: i64, bytes: Bytes) {
@@ -43,6 +65,20 @@ async fn put_log(storage: &ScopedStorage, paths: &DeltaPaths, version: i64, byte
         bytes,
     )
     .await;
+}
+
+async fn get_log(storage: &ScopedStorage, paths: &DeltaPaths, version: i64) -> Bytes {
+    storage
+        .get_raw(&paths.delta_log_json(version).expect("log path"))
+        .await
+        .expect("read log")
+}
+
+async fn delete_log(storage: &ScopedStorage, paths: &DeltaPaths, version: i64) {
+    storage
+        .delete(&paths.delta_log_json(version).expect("log path"))
+        .await
+        .expect("delete log");
 }
 
 /// Writes coordinator state the way 0.3.0 serialized it: no root binding and no
@@ -55,6 +91,63 @@ async fn seed_v030_state(
     let bytes = Bytes::from(serde_json::to_vec(state).expect("serialize 0.3.0 state"));
     put(storage, &paths.coordinator_state(), bytes.clone()).await;
     bytes
+}
+
+/// Stages a payload the way the 0.3.0 coordinator did.
+async fn stage(storage: &ScopedStorage, paths: &DeltaPaths, payload: Bytes) -> StagedCommit {
+    let staged_path = paths.staging_payload(&Ulid::new().to_string());
+    let staged_version = put(storage, &staged_path, payload).await;
+    StagedCommit {
+        staged_path,
+        staged_version,
+    }
+}
+
+/// A reservation whose time to live ran out long ago.
+fn expired(
+    commit_id: &str,
+    version: i64,
+    staged: &StagedCommit,
+    now: DateTime<Utc>,
+) -> InflightCommit {
+    let now_ms = now.timestamp_millis();
+    InflightCommit {
+        commit_id: commit_id.to_string(),
+        read_version: Some(version - 1),
+        version,
+        staged_path: staged.staged_path.clone(),
+        staged_version: staged.staged_version.clone(),
+        started_at_ms: now_ms - 600_000,
+        expires_at_ms: now_ms - 300_000,
+    }
+}
+
+async fn state_json(storage: &ScopedStorage, paths: &DeltaPaths) -> Value {
+    serde_json::from_slice(
+        &storage
+            .get_raw(&paths.coordinator_state())
+            .await
+            .expect("coordinator state"),
+    )
+    .expect("decode coordinator state")
+}
+
+/// Removes the fields 0.3.0 does not know, keeping or dropping the digests.
+async fn strip_root(storage: &ScopedStorage, paths: &DeltaPaths, keep_digests: bool) {
+    let mut state = state_json(storage, paths).await;
+    let fields = state.as_object_mut().expect("state object");
+    fields.remove("table_root");
+    if !keep_digests {
+        fields.remove("canonical_log_sha256");
+    }
+    storage
+        .put_raw(
+            &paths.coordinator_state(),
+            Bytes::from(state.to_string()),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("rewrite coordinator state");
 }
 
 /// Every object in the scope, with its version token.
@@ -73,6 +166,71 @@ fn assert_conflict<T: Debug>(result: &Result<T, DeltaError>, expected: &str) {
         matches!(result, Err(DeltaError::Conflict { message }) if message == expected),
         "expected conflict {expected}, got {result:?}"
     );
+}
+
+fn dry_run() -> RootMigrationOptions {
+    RootMigrationOptions::default()
+}
+
+fn apply() -> RootMigrationOptions {
+    RootMigrationOptions {
+        apply: true,
+        ..RootMigrationOptions::default()
+    }
+}
+
+async fn migrate(
+    coordinator: &DeltaCommitCoordinator,
+    options: RootMigrationOptions,
+) -> Result<RootMigrationReport, RootMigrationError> {
+    coordinator.migrate_unbound_root(options, Utc::now()).await
+}
+
+/// Asserts that a migration was refused with `code` and wrote nothing.
+async fn assert_refused(
+    storage: &ScopedStorage,
+    coordinator: &DeltaCommitCoordinator,
+    options: RootMigrationOptions,
+    code: &str,
+) {
+    let before = objects(storage).await;
+    let result = migrate(coordinator, options).await;
+    assert!(
+        matches!(
+            &result,
+            Err(RootMigrationError { error: DeltaError::Conflict { message }, wrote: false })
+                if message == code
+        ),
+        "expected refusal {code} without writes, got {result:?}"
+    );
+    assert_eq!(
+        objects(storage).await,
+        before,
+        "a refused migration writes nothing"
+    );
+}
+
+async fn commit_next(
+    coordinator: &DeltaCommitCoordinator,
+    read_version: i64,
+    payload: Bytes,
+) -> arco_delta::CommitDeltaResponse {
+    let staged = coordinator
+        .stage_commit_payload(payload)
+        .await
+        .expect("stage after migration");
+    coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version,
+                staged_path: staged.staged_path,
+                staged_version: staged.staged_version,
+                idempotency_key: Uuid::now_v7().to_string(),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("commit after migration")
 }
 
 #[tokio::test]
@@ -145,4 +303,878 @@ async fn unbound_history_is_not_bound_over_a_foreign_next_log() {
             state
         );
     }
+}
+
+#[tokio::test]
+async fn v030_history_beyond_the_unbound_limit_binds_after_full_verification() {
+    let (storage, registered, _) = fixture();
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: 79,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=79 {
+        put_log(&storage, &registered, version, log(version)).await;
+    }
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    assert_conflict(
+        &coordinator.stage_commit_payload(log(80)).await,
+        MIGRATION_REQUIRED,
+    );
+
+    let before = objects(&storage).await;
+    let planned = migrate(&coordinator, dry_run()).await.expect("dry run");
+    assert_eq!(
+        planned,
+        RootMigrationReport {
+            table_root: ROOT.to_string(),
+            outcome: RootMigrationOutcome::Ready,
+            latest_version: 79,
+            finalized_version: 79,
+            verified_versions: 80,
+            relocated_versions: 0,
+            inflight: None,
+            digests: DigestResolution::Absent,
+        }
+    );
+    assert_eq!(objects(&storage).await, before, "a dry run writes nothing");
+
+    let bound = migrate(&coordinator, apply()).await.expect("apply");
+    assert_eq!(bound.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(bound.finalized_version, 79);
+    let state = state_json(&storage, &registered).await;
+    assert_eq!(state["table_root"], ROOT);
+    assert_eq!(state["latest_version"], 79);
+
+    let committed = commit_next(&coordinator, 79, log(80)).await;
+    assert_eq!(committed.version, 80);
+    assert_eq!(
+        committed.delta_log_path,
+        registered.delta_log_json(80).expect("log path")
+    );
+}
+
+#[tokio::test]
+async fn v030_orphaned_inflight_is_finalized_under_the_registered_root() {
+    let now = Utc::now();
+    for premade in [false, true] {
+        let (storage, registered, _) = fixture();
+        for version in 0..=2 {
+            put_log(&storage, &registered, version, log(version)).await;
+        }
+        let staged = stage(&storage, &registered, log(3)).await;
+        let key = Uuid::now_v7().to_string();
+        seed_v030_state(
+            &storage,
+            &registered,
+            &DeltaCoordinatorState {
+                latest_version: 2,
+                inflight: Some(expired(&key, 3, &staged, now)),
+            },
+        )
+        .await;
+        let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+        let original = CommitDeltaRequest {
+            read_version: 2,
+            staged_path: staged.staged_path.clone(),
+            staged_version: staged.staged_version.clone(),
+            idempotency_key: key.clone(),
+        };
+        // Another commit cannot recover the rootless reservation first.
+        assert_conflict(
+            &coordinator
+                .commit(
+                    CommitDeltaRequest {
+                        idempotency_key: Uuid::now_v7().to_string(),
+                        ..original.clone()
+                    },
+                    now,
+                )
+                .await,
+            MIGRATION_REQUIRED,
+        );
+
+        // A different log at the reserved version is refused before any write.
+        put_log(&storage, &registered, 3, log(30)).await;
+        assert_refused(
+            &storage,
+            &coordinator,
+            apply(),
+            "delta_root_migration_log_conflict",
+        )
+        .await;
+        delete_log(&storage, &registered, 3).await;
+
+        let premade_version = if premade {
+            put_log(&storage, &registered, 3, log(3)).await;
+            storage
+                .head_raw(&registered.delta_log_json(3).expect("log path"))
+                .await
+                .expect("head log")
+                .map(|meta| meta.version)
+        } else {
+            None
+        };
+        let planned = migrate(&coordinator, dry_run()).await.expect("dry run");
+        assert_eq!(planned.outcome, RootMigrationOutcome::Ready);
+        assert_eq!(planned.finalized_version, 3);
+
+        let report = migrate(&coordinator, apply()).await.expect("apply");
+        assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+        assert_eq!((report.latest_version, report.finalized_version), (2, 3));
+        assert_eq!(report.verified_versions, 3);
+        assert_eq!(
+            report.inflight,
+            Some(InflightMigration {
+                commit_id: key.clone(),
+                version: 3,
+                resolution: InflightResolution::Finalize,
+            })
+        );
+        assert_eq!(get_log(&storage, &registered, 3).await, log(3));
+        if premade {
+            assert_eq!(
+                storage
+                    .head_raw(&registered.delta_log_json(3).expect("log path"))
+                    .await
+                    .expect("head log")
+                    .map(|meta| meta.version),
+                premade_version,
+                "an identical log at the reserved version is not rewritten"
+            );
+        }
+        let state = state_json(&storage, &registered).await;
+        assert_eq!(state["table_root"], ROOT);
+        assert_eq!(state["latest_version"], 3);
+        assert!(state["inflight"].is_null());
+
+        let replayed = coordinator
+            .replay_committed(&original)
+            .await
+            .expect("replay the reservation's request")
+            .expect("receipt");
+        assert_eq!(replayed.version, 3);
+        assert_eq!(commit_next(&coordinator, 3, log(4)).await.version, 4);
+    }
+}
+
+#[tokio::test]
+async fn live_inflight_and_broken_histories_are_refused_without_writes() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
+        .expect("scoped storage");
+    let now = Utc::now();
+    let table = || {
+        let table_id = Uuid::now_v7();
+        DeltaPaths::new(table_id, format!("warehouse/sales/{table_id}")).expect("registered root")
+    };
+
+    // A reservation that a 0.3.0 replica may still finalize.
+    let live = table();
+    put_log(&storage, &live, 0, log(0)).await;
+    let staged = stage(&storage, &live, log(1)).await;
+    let mut reservation = expired(&Uuid::now_v7().to_string(), 1, &staged, now);
+    reservation.expires_at_ms = now.timestamp_millis() + 60_000;
+    seed_v030_state(
+        &storage,
+        &live,
+        &DeltaCoordinatorState {
+            latest_version: 0,
+            inflight: Some(reservation),
+        },
+    )
+    .await;
+
+    // A committed version missing from the history.
+    let gap = table();
+    seed_v030_state(
+        &storage,
+        &gap,
+        &DeltaCoordinatorState {
+            latest_version: 2,
+            inflight: None,
+        },
+    )
+    .await;
+    put_log(&storage, &gap, 0, log(0)).await;
+    put_log(&storage, &gap, 2, log(2)).await;
+
+    // A log beyond the committed head.
+    let beyond = table();
+    seed_v030_state(
+        &storage,
+        &beyond,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in [0, 1, 3] {
+        put_log(&storage, &beyond, version, log(version)).await;
+    }
+
+    // More history than one call verifies.
+    let long = table();
+    seed_v030_state(
+        &storage,
+        &long,
+        &DeltaCoordinatorState {
+            latest_version: MAX_ROOT_MIGRATION_VERSIONS,
+            inflight: None,
+        },
+    )
+    .await;
+
+    // A reservation that does not follow the committed head.
+    let skipped = table();
+    put_log(&storage, &skipped, 0, log(0)).await;
+    let staged = stage(&storage, &skipped, log(5)).await;
+    seed_v030_state(
+        &storage,
+        &skipped,
+        &DeltaCoordinatorState {
+            latest_version: 0,
+            inflight: Some(expired(&Uuid::now_v7().to_string(), 5, &staged, now)),
+        },
+    )
+    .await;
+
+    // Recorded digests for versions that never committed.
+    let digests = DeltaPaths::legacy(Uuid::now_v7());
+    put_log(&storage, &digests, 0, log(0)).await;
+    put(
+        &storage,
+        &digests.coordinator_state(),
+        Bytes::from(
+            json!({
+                "latest_version": 0,
+                "inflight": null,
+                "canonical_log_sha256": ["00", "11", "22"],
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+
+    for (paths, code) in [
+        (&live, "delta_root_migration_inflight_live"),
+        (&gap, "delta_root_migration_history_incomplete"),
+        (&beyond, "delta_root_migration_log_conflict"),
+        (&long, "delta_root_migration_history_too_long"),
+        (&skipped, "delta_root_migration_state_invalid"),
+        (&digests, "delta_root_migration_state_invalid"),
+    ] {
+        let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone());
+        for options in [dry_run(), apply()] {
+            assert_refused(&storage, &coordinator, options, code).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_root_history_requires_explicit_relocation() {
+    // 0.3.0 Unity Catalog preview commits wrote under tables/{table_id}.
+    let (storage, registered, legacy) = fixture();
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    put_log(&storage, &legacy, 0, log(0)).await;
+    put_log(&storage, &registered, 1, log(1)).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    assert_refused(
+        &storage,
+        &coordinator,
+        apply(),
+        "delta_root_migration_legacy_logs_present",
+    )
+    .await;
+
+    let relocate = RootMigrationOptions {
+        relocate_legacy_logs: true,
+        ..RootMigrationOptions::default()
+    };
+    let before = objects(&storage).await;
+    let planned = migrate(&coordinator, relocate).await.expect("dry run");
+    assert_eq!(planned.outcome, RootMigrationOutcome::Ready);
+    assert_eq!(planned.relocated_versions, 1);
+    assert_eq!(objects(&storage).await, before);
+
+    let report = migrate(
+        &coordinator,
+        RootMigrationOptions {
+            apply: true,
+            ..relocate
+        },
+    )
+    .await
+    .expect("relocate and bind");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        (report.verified_versions, report.relocated_versions),
+        (2, 1)
+    );
+    assert_eq!(get_log(&storage, &registered, 0).await, log(0));
+    assert_eq!(
+        get_log(&storage, &legacy, 0).await,
+        log(0),
+        "relocation leaves the default-root copy in place"
+    );
+    let committed = commit_next(&coordinator, 1, log(2)).await;
+    assert_eq!(committed.version, 2);
+    assert_eq!(
+        committed.delta_log_path,
+        registered.delta_log_json(2).expect("log path")
+    );
+}
+
+#[tokio::test]
+async fn uc_client_backfilled_split_root_is_refused_until_the_preview_copies_move() {
+    // 0.3.0 Unity Catalog preview commits wrote Arco's payloads under
+    // tables/{table_id}, while the engine backfilled its own bytes for the same
+    // versions at the registered location. Neither copy can be preferred
+    // automatically, so the migration refuses: a known limit.
+    let (storage, registered, legacy) = fixture();
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=1 {
+        put_log(&storage, &legacy, version, log(version)).await;
+        put_log(&storage, &registered, version, log(100 + version)).await;
+    }
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    assert_refused(
+        &storage,
+        &coordinator,
+        apply(),
+        "delta_root_migration_legacy_logs_present",
+    )
+    .await;
+    assert_refused(
+        &storage,
+        &coordinator,
+        RootMigrationOptions {
+            relocate_legacy_logs: true,
+            ..apply()
+        },
+        "delta_root_migration_log_conflict",
+    )
+    .await;
+
+    // The manual remedy in the runbook: once the registered location holds the
+    // whole history, move the preview copies out of tables/{table_id} and
+    // migrate the registered history alone.
+    for version in 0..=1 {
+        delete_log(&storage, &legacy, version).await;
+    }
+    let report = migrate(&coordinator, apply()).await.expect("apply");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        (report.verified_versions, report.relocated_versions),
+        (2, 0)
+    );
+    assert_eq!(get_log(&storage, &registered, 1).await, log(101));
+}
+
+#[tokio::test]
+async fn pre_binding_digests_are_verified_kept_or_cleared() {
+    // Canonical history committed with digests, then stripped of its root
+    // binding the way builds before root binding stored it.
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
+        .expect("scoped storage");
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    for version in 0..=2 {
+        coordinator
+            .commit_owner_append(&Uuid::now_v7().to_string(), log(version), Utc::now())
+            .await
+            .expect("owner append");
+    }
+    let digests = coordinator
+        .pinned_log_digests(2)
+        .await
+        .expect("recorded digests");
+    strip_root(&storage, &canonical, true).await;
+
+    let path = canonical.delta_log_json(1).expect("log path");
+    storage
+        .put_raw(&path, log(11), WritePrecondition::None)
+        .await
+        .expect("tamper with log 1");
+    assert_refused(
+        &storage,
+        &coordinator,
+        apply(),
+        "delta_root_migration_digest_mismatch",
+    )
+    .await;
+    storage
+        .put_raw(&path, log(1), WritePrecondition::None)
+        .await
+        .expect("restore log 1");
+
+    let report = migrate(&coordinator, apply()).await.expect("apply");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(report.digests, DigestResolution::Verified);
+    assert_eq!(
+        coordinator
+            .pinned_log_digests(2)
+            .await
+            .expect("digests survive"),
+        digests
+    );
+
+    // The same history at the default root, now registered elsewhere: the
+    // digests verify against the relocated logs and are cleared, because
+    // pinned reads serve only the default root.
+    let (storage, registered, legacy) = fixture();
+    let previous = DeltaCommitCoordinator::with_paths(storage.clone(), legacy.clone());
+    for version in 0..=1 {
+        previous
+            .commit_owner_append(&Uuid::now_v7().to_string(), log(version), Utc::now())
+            .await
+            .expect("owner append at the default root");
+    }
+    strip_root(&storage, &legacy, true).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    let report = migrate(
+        &coordinator,
+        RootMigrationOptions {
+            relocate_legacy_logs: true,
+            ..apply()
+        },
+    )
+    .await
+    .expect("relocate and bind");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(report.digests, DigestResolution::Cleared);
+    assert_eq!(report.relocated_versions, 2);
+    let state = state_json(&storage, &registered).await;
+    assert_eq!(state["table_root"], ROOT);
+    assert!(state.get("canonical_log_sha256").is_none());
+}
+
+#[tokio::test]
+async fn unrecoverable_inflight_is_abandoned_only_on_request() {
+    let (storage, registered, _) = fixture();
+    let now = Utc::now();
+    for version in 0..=1 {
+        put_log(&storage, &registered, version, log(version)).await;
+    }
+    let staged = stage(&storage, &registered, log(2)).await;
+    storage
+        .delete(&staged.staged_path)
+        .await
+        .expect("lose the staged payload");
+    let key = Uuid::now_v7().to_string();
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: Some(expired(&key, 2, &staged, now)),
+        },
+    )
+    .await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    let abandon = RootMigrationOptions {
+        abandon_unrecoverable_inflight: true,
+        ..apply()
+    };
+    assert_refused(
+        &storage,
+        &coordinator,
+        apply(),
+        "delta_root_migration_inflight_unrecoverable",
+    )
+    .await;
+
+    // A receipt or a log for the reservation means it may have been
+    // acknowledged, so it is never abandoned.
+    let receipt = registered.idempotency_marker(&key);
+    put(
+        &storage,
+        &receipt,
+        Bytes::from(
+            json!({
+                "idempotency_key": key,
+                "idempotency_key_hash": "00",
+                "request_hash": "00",
+                "version": 2,
+                "delta_log_path": registered.delta_log_json(2).expect("log path"),
+                "committed_at_ms": 0,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_refused(
+        &storage,
+        &coordinator,
+        abandon,
+        "delta_root_migration_inflight_unrecoverable",
+    )
+    .await;
+    storage.delete(&receipt).await.expect("delete receipt");
+    put_log(&storage, &registered, 2, log(2)).await;
+    assert_refused(
+        &storage,
+        &coordinator,
+        abandon,
+        "delta_root_migration_inflight_unrecoverable",
+    )
+    .await;
+    delete_log(&storage, &registered, 2).await;
+
+    let planned = migrate(
+        &coordinator,
+        RootMigrationOptions {
+            apply: false,
+            ..abandon
+        },
+    )
+    .await
+    .expect("dry run");
+    assert_eq!(planned.outcome, RootMigrationOutcome::Ready);
+    assert_eq!(
+        planned.inflight.map(|inflight| inflight.resolution),
+        Some(InflightResolution::Abandon)
+    );
+
+    let report = migrate(&coordinator, abandon)
+        .await
+        .expect("abandon and bind");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!((report.latest_version, report.finalized_version), (1, 1));
+    let state = state_json(&storage, &registered).await;
+    assert!(state["inflight"].is_null());
+    assert_eq!(state["latest_version"], 1);
+    assert_eq!(commit_next(&coordinator, 1, log(20)).await.version, 2);
+}
+
+#[tokio::test]
+async fn bound_and_empty_states_report_without_writes() {
+    let (storage, registered, legacy) = fixture();
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    let before = objects(&storage).await;
+    let report = migrate(&coordinator, apply()).await.expect("empty table");
+    assert_eq!(report.outcome, RootMigrationOutcome::NotRequired);
+    assert_eq!(objects(&storage).await, before);
+
+    // Logs without coordinator history, under the registered location or under
+    // the default root of a table registered elsewhere.
+    let reused = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/reused").expect("registered");
+    put_log(&storage, &reused, 0, log(0)).await;
+    let split = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/split").expect("registered");
+    put_log(&storage, &DeltaPaths::legacy(split.table_id()), 0, log(0)).await;
+    for registered in [reused, split] {
+        let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered);
+        assert_refused(
+            &storage,
+            &coordinator,
+            apply(),
+            "delta_root_migration_log_only_history",
+        )
+        .await;
+    }
+
+    coordinator
+        .stage_commit_payload(log(0))
+        .await
+        .expect("first stage binds the root");
+    let before = objects(&storage).await;
+    let report = migrate(&coordinator, apply()).await.expect("bound table");
+    assert_eq!(report.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(report.digests, DigestResolution::NotChecked);
+    assert_eq!(objects(&storage).await, before);
+
+    let elsewhere = DeltaCommitCoordinator::with_paths(storage.clone(), legacy);
+    assert_refused(&storage, &elsewhere, apply(), ROOT_MISMATCH).await;
+
+    // A live reservation on a bound table belongs to a running commit.
+    let live = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/live").expect("registered root");
+    let staged = stage(&storage, &live, log(0)).await;
+    let mut reservation = expired(&Uuid::now_v7().to_string(), 0, &staged, Utc::now());
+    reservation.expires_at_ms = Utc::now().timestamp_millis() + 60_000;
+    let mut state = serde_json::to_value(DeltaCoordinatorState {
+        latest_version: -1,
+        inflight: Some(reservation.clone()),
+    })
+    .expect("state");
+    state["table_root"] = json!(live.table_root());
+    put(
+        &storage,
+        &live.coordinator_state(),
+        Bytes::from(state.to_string()),
+    )
+    .await;
+    let before = objects(&storage).await;
+    let report = migrate(
+        &DeltaCommitCoordinator::with_paths(storage.clone(), live),
+        apply(),
+    )
+    .await
+    .expect("bound table with a live reservation");
+    assert_eq!(report.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(
+        report.inflight,
+        Some(InflightMigration {
+            commit_id: reservation.commit_id,
+            version: 0,
+            resolution: InflightResolution::Live,
+        })
+    );
+    assert_eq!(objects(&storage).await, before);
+}
+
+#[tokio::test]
+async fn activity_history_beyond_the_unbound_limit_resumes_owner_appends() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
+        .expect("scoped storage");
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    let owner = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    let keys: Vec<String> = (0..70).map(|_| Uuid::now_v7().to_string()).collect();
+    for (version, key) in (0_i64..).zip(&keys) {
+        let receipt = owner
+            .commit_owner_append(key, log(version), Utc::now())
+            .await
+            .expect("owner append");
+        assert_eq!(receipt.version, version);
+    }
+    strip_root(&storage, &canonical, false).await;
+    assert_conflict(&owner.finalized_version().await, MIGRATION_REQUIRED);
+
+    let report = migrate(&owner, apply()).await.expect("apply");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(report.verified_versions, 70);
+    assert_eq!(report.digests, DigestResolution::Absent);
+    assert_eq!(owner.finalized_version().await.expect("head"), 69);
+    assert_eq!(
+        owner
+            .commit_owner_append(&Uuid::now_v7().to_string(), log(70), Utc::now())
+            .await
+            .expect("next owner append")
+            .version,
+        70
+    );
+    let replayed = keys.get(5).expect("event 5");
+    assert_eq!(
+        owner
+            .commit_owner_append(replayed, log(5), Utc::now())
+            .await
+            .expect("replay event 5")
+            .version,
+        5
+    );
+}
+
+#[tokio::test]
+async fn placed_history_is_verified_in_its_analytical_store() {
+    // A placed table keeps coordinator state in catalog storage and its log in
+    // a separately scoped analytical store under the default root.
+    let (catalog, _, _) = fixture();
+    let analytical = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
+        .expect("analytical scope")
+        .with_storage_prefix("approved")
+        .expect("approved prefix");
+    let paths = DeltaPaths::legacy(Uuid::now_v7());
+    seed_v030_state(
+        &catalog,
+        &paths,
+        &DeltaCoordinatorState {
+            latest_version: 1_000,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=1_000 {
+        put_log(&analytical, &paths, version, log(version)).await;
+    }
+    let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), paths.clone())
+        .with_log_storage(analytical.clone());
+
+    // A gap is visible only through the analytical listing.
+    delete_log(&analytical, &paths, 999).await;
+    assert_refused(
+        &catalog,
+        &coordinator,
+        apply(),
+        "delta_root_migration_history_incomplete",
+    )
+    .await;
+    put_log(&analytical, &paths, 999, log(999)).await;
+
+    let report = migrate(&coordinator, apply()).await.expect("apply");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(report.verified_versions, 1_001);
+    let committed = commit_next(&coordinator, 1_000, log(1_001)).await;
+    assert_eq!(committed.version, 1_001);
+    assert_eq!(
+        get_log(&analytical, &paths, 1_001).await,
+        log(1_001),
+        "the next log lands in the analytical store"
+    );
+    assert!(
+        catalog
+            .head_raw(&paths.delta_log_json(1_001).expect("log path"))
+            .await
+            .expect("catalog head")
+            .is_none()
+    );
+}
+
+/// Memory storage that fails the next write to one exact key.
+#[derive(Debug, Default)]
+struct FailNextPut {
+    inner: MemoryBackend,
+    path: Mutex<Option<String>>,
+}
+
+impl FailNextPut {
+    fn fail_next_put(&self, path: String) {
+        *self.path.lock().expect("lock") = Some(path);
+    }
+}
+
+#[async_trait]
+impl StorageBackend for FailNextPut {
+    async fn get(&self, path: &str) -> CoreResult<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> CoreResult<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        let fail = {
+            let mut armed = self.path.lock().expect("lock");
+            if armed.as_deref() == Some(path) {
+                *armed = None;
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            return Err(CoreError::storage(format!(
+                "injected write failure: {path}"
+            )));
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> CoreResult<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
+    async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> CoreResult<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+#[tokio::test]
+async fn bound_reservation_left_by_a_failed_finalization_converges_on_rerun() {
+    let backend = Arc::new(FailNextPut::default());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+    let registered = DeltaPaths::new(Uuid::now_v7(), ROOT).expect("registered root");
+    let now = Utc::now();
+    for version in 0..=1 {
+        put_log(&storage, &registered, version, log(version)).await;
+    }
+    let staged = stage(&storage, &registered, log(2)).await;
+    let key = Uuid::now_v7().to_string();
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: Some(expired(&key, 2, &staged, now)),
+        },
+    )
+    .await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+
+    // The root binds, then writing the recovered commit's receipt fails.
+    backend.fail_next_put(format!(
+        "tenant={TENANT}/workspace={WORKSPACE}/{}",
+        registered.idempotency_marker(&key)
+    ));
+    let failure = migrate(&coordinator, apply())
+        .await
+        .expect_err("receipt write fails");
+    assert!(failure.wrote, "the failed apply had bound the root");
+    let state = state_json(&storage, &registered).await;
+    assert_eq!(state["table_root"], ROOT);
+    assert_eq!(state["inflight"]["commit_id"], key.as_str());
+
+    let pending = InflightMigration {
+        commit_id: key.clone(),
+        version: 2,
+        resolution: InflightResolution::Finalize,
+    };
+    let before = objects(&storage).await;
+    let planned = migrate(&coordinator, dry_run()).await.expect("dry run");
+    assert_eq!(planned.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(planned.inflight, Some(pending.clone()));
+    assert_eq!((planned.latest_version, planned.finalized_version), (1, 2));
+    assert_eq!(objects(&storage).await, before);
+
+    let recovered = migrate(&coordinator, apply()).await.expect("re-run");
+    assert_eq!(recovered.outcome, RootMigrationOutcome::Recovered);
+    assert_eq!(recovered.inflight, Some(pending));
+    assert_eq!(recovered.finalized_version, 2);
+    let state = state_json(&storage, &registered).await;
+    assert_eq!(state["latest_version"], 2);
+    assert!(state["inflight"].is_null());
+    assert!(
+        storage
+            .head_raw(&registered.idempotency_marker(&key))
+            .await
+            .expect("head receipt")
+            .is_some()
+    );
+
+    let settled = migrate(&coordinator, apply()).await.expect("settled");
+    assert_eq!(settled.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(settled.inflight, None);
 }

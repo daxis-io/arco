@@ -564,8 +564,12 @@ jobs:
           done
           echo "BUILD_DIGESTS=${build_digests[*]}" >> "${GITHUB_ENV}"
 
-      # The tag is resolved once, and the index is checked, signed and
-      # recorded by that digest only. An existing version tag is not moved.
+      # publish-index builds the index bytes itself and prints the sha256 of
+      # exactly those bytes, after pushing them by that digest, reading them
+      # back, pushing the tag and checking the tag names them. That digest,
+      # never the tag, is what is signed, attested and recorded. An existing
+      # version tag is reused only when its bytes are identical; it is not
+      # moved.
       # To recover from a partial publish, re-run only the failed jobs of this
       # run: the build digests are unchanged, so the existing tag is reused. A
       # full re-run rebuilds the images, and their new BuildKit provenance
@@ -573,6 +577,9 @@ jobs:
       # registry does not lock tags, so the release notes and the digests
       # asset carry the digest to deploy.
       - name: Publish the multi-arch index under the release tag
+        env:
+          REGISTRY_USERNAME: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ github.token }}
         run: |
           read -r -a build_digests <<<"${BUILD_DIGESTS}"
           index_digest="$(bash scripts/release_image.sh publish-index "${IMAGE_NAME}" "${RELEASE_TAG}" "${build_digests[@]}")"

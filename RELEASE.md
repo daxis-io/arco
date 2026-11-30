@@ -79,7 +79,7 @@ Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow`
 
 ### Recovering a partial container image publish
 
-If `release-sbom.yml` fails after its image builds, re-run only the failed jobs of that same run. Re-running them reuses the pushed build digests, so the publish job finds the version tag already naming those manifests (or creates it) and carries on.
+If `release-sbom.yml` fails after its image builds, re-run only the failed jobs of that same run. Re-running them reuses the pushed build digests, so the publish job computes the same index bytes. It then finds the version tag already naming exactly that index, or creates it, and carries on.
 
 Do not start a full re-run, a new dispatch or a new tag push for a version whose image tag already exists. A rebuild records new BuildKit provenance, so it produces a different index. The publish job then refuses to move the existing tag and fails closed. To ship a changed image, cut a new version.
 

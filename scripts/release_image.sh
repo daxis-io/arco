@@ -17,22 +17,39 @@
 #       its BuildKit provenance must both be COMMIT.
 #
 #   release_image.sh publish-index REPO TAG SOURCE_DIGEST...
-#       Point REPO:TAG at one index listing every manifest of the sources, and
-#       print that index's digest. The tag is resolved to a digest once, and
-#       everything after that, including the printed digest, works from that
-#       digest, never from the tag again. So the printed digest is always one
-#       this command checked, even if another writer moves the tag meanwhile.
-#       An existing TAG is not moved. If it already names an index listing
-#       exactly those manifests (a rerun of the same publish), that index's
-#       digest is printed; otherwise the command fails.
+#       Publish one index that lists every manifest of the source indexes (the
+#       per-platform build outputs) under REPO:TAG, and print its digest: the
+#       value the release signs.
 #
-# Needs docker buildx and jq. REPO has no tag or digest, for example
-# ghcr.io/daxis-io/arco.
+#       The index bytes are built here, deterministically (sorted keys, the
+#       sources' descriptors in argument order, copied verbatim), and the
+#       digest is the sha256 of exactly those bytes. Nothing is ever taken
+#       from the tag. The index is pushed by that digest and fetched back by
+#       digest, byte for byte. Only then is it pushed under TAG, and TAG is
+#       read once more: if it does not name that digest, another writer
+#       interfered and the command fails.
 #
-# Test hook: RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE=DIGEST makes
-# publish-index re-point the tag at DIGEST right after each time it resolves
-# the tag, as a concurrent writer could. It is honoured only for a localhost
-# registry and fails the command anywhere else.
+#       An existing TAG is not moved. It is read once; if its bytes hash to
+#       the same digest (a re-run of the same publish), that digest is
+#       printed. Otherwise the command fails, even if the other index lists
+#       the same child manifests: byte identity covers every descriptor's
+#       digest, media type, size, platform and annotations, and the index's
+#       own media type.
+#
+#       The registry is reached over its HTTP API with curl. Credentials for a
+#       registry that needs them come from REGISTRY_USERNAME and
+#       REGISTRY_PASSWORD.
+#
+# Needs docker buildx (platform-digest, verify-revision), curl, jq and
+# sha256sum. REPO has no tag or digest, for example ghcr.io/daxis-io/arco.
+#
+# Test hooks, honoured only for a localhost registry (anywhere else the
+# command fails before any registry call). Each re-points the tag at DIGEST,
+# byte for byte, as a concurrent writer could:
+#   RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE=DIGEST  right after each read of
+#       the tag;
+#   RELEASE_IMAGE_TEST_RETAG_AFTER_PUSH=DIGEST     right after publish-index
+#       pushes the tag and before it checks it.
 
 set -euo pipefail
 
@@ -61,54 +78,123 @@ raw_manifest() {
   docker buildx imagetools inspect --raw "$1"
 }
 
-# Resolve REF (REPO:TAG) to a digest, exactly once. Print the digest, or
-# nothing when the tag does not exist; fail on any other error.
-resolve_tag() {
-  local ref="$1" out errors status=0 digest
-  errors="$(mktemp)"
-  out="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${ref}" 2>"${errors}")" || status=$?
-  if ((status != 0)); then
-    out="$(cat "${errors}")"
-    rm -f "${errors}"
-    shopt -s nocasematch
-    if [[ "${out}" =~ (not[[:space:]]found|manifest[[:space:]_]unknown) ]]; then
-      shopt -u nocasematch
-      return 0
-    fi
-    shopt -u nocasematch
-    die "cannot tell whether ${ref} exists: ${out}"
-  fi
-  rm -f "${errors}"
-  digest="$(jq -er '.digest' <<<"${out}")" || die "cannot read the digest of ${ref}: ${out}"
-  require_digest "${digest}"
-  retag_after_resolve_for_test "${ref}"
-  printf '%s\n' "${digest}"
+readonly INDEX_MEDIA_TYPE="application/vnd.oci.image.index.v1+json"
+readonly MANIFEST_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+WORK_DIR=""
+cleanup() {
+  [[ -z "${WORK_DIR}" ]] || rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+
+sha256_file() {
+  printf 'sha256:%s\n' "$(sha256sum "$1" | cut -d' ' -f1)"
 }
 
-require_test_hook_scope() {
-  [[ -n "${RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE:-}" ]] || return 0
-  [[ "$1" =~ ^(localhost|127\.0\.0\.1)(:[0-9]+)?/ ]] ||
-    die "RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE is honoured only for a localhost registry, not $1"
+is_localhost_repo() {
+  [[ "$1" =~ ^(localhost|127\.0\.0\.1)(:[0-9]+)?/ ]]
 }
 
-retag_after_resolve_for_test() {
-  local ref="$1" target="${RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE:-}"
-  [[ -n "${target}" ]] || return 0
-  require_test_hook_scope "${ref}"
-  require_digest "${target}"
-  echo "test hook: re-pointing ${ref} at ${target} after resolving it" >&2
-  docker buildx imagetools create --tag "${ref}" "${ref%:*}@${target}" >&2
-}
-
-# Digests of the manifests DIGEST lists, or DIGEST itself for an image manifest.
-manifest_set() {
-  local repo="$1" digest="$2" raw
-  raw="$(raw_manifest "${repo}@${digest}")"
-  if jq -e 'has("manifests")' <<<"${raw}" >/dev/null; then
-    jq -r '.manifests[].digest' <<<"${raw}"
+# Sets REGISTRY_BASE and REGISTRY_NAME for REPO and, when the registry asks
+# for a bearer token, writes its Authorization header to REGISTRY_AUTH_FILE.
+registry_setup() {
+  local repo="$1" host challenge realm service token
+  local credentials=()
+  host="${repo%%/*}"
+  REGISTRY_NAME="${repo#*/}"
+  if is_localhost_repo "${repo}"; then
+    REGISTRY_BASE="http://${host}"
   else
-    printf '%s\n' "${digest}"
+    REGISTRY_BASE="https://${host}"
   fi
+  REGISTRY_AUTH_FILE="${WORK_DIR}/auth-header"
+  : >"${REGISTRY_AUTH_FILE}"
+  challenge="$(curl -sS -o /dev/null -D - "${REGISTRY_BASE}/v2/" | tr -d '\r' |
+    sed -n 's/^[Ww][Ww][Ww]-[Aa][Uu][Tt][Hh][Ee][Nn][Tt][Ii][Cc][Aa][Tt][Ee]: *//p')" ||
+    die "cannot reach ${REGISTRY_BASE}"
+  [[ "${challenge}" == Bearer* ]] || return 0
+  realm="$(sed -n 's/.*realm="\([^"]*\)".*/\1/p' <<<"${challenge}")"
+  service="$(sed -n 's/.*service="\([^"]*\)".*/\1/p' <<<"${challenge}")"
+  [[ -n "${realm}" ]] || die "cannot read the token realm from ${REGISTRY_BASE}: ${challenge}"
+  if [[ -n "${REGISTRY_USERNAME:-}" ]]; then
+    credentials=(--user "${REGISTRY_USERNAME}:${REGISTRY_PASSWORD:-}")
+  fi
+  token="$(curl -fsS --get ${credentials[@]+"${credentials[@]}"} \
+    --data-urlencode "service=${service}" \
+    --data-urlencode "scope=repository:${REGISTRY_NAME}:pull,push" \
+    "${realm}" | jq -er '.token // .access_token')" ||
+    die "cannot get a registry token for ${repo}"
+  printf 'Authorization: Bearer %s\n' "${token}" >"${REGISTRY_AUTH_FILE}"
+}
+
+# GET the manifest REFERENCE (a tag or a digest) into FILE. Print the sha256
+# of the bytes received; exit 3 when it does not exist.
+fetch_manifest() {
+  local reference="$1" file="$2" status
+  status="$(curl -sS -o "${file}" -w '%{http_code}' -H @"${REGISTRY_AUTH_FILE}" \
+    -H "Accept: ${MANIFEST_ACCEPT}" \
+    "${REGISTRY_BASE}/v2/${REGISTRY_NAME}/manifests/${reference}")" ||
+    die "cannot reach ${REGISTRY_BASE} for ${REGISTRY_NAME}:${reference}"
+  case "${status}" in
+    200) sha256_file "${file}" ;;
+    404) return 3 ;;
+    *) die "GET ${REGISTRY_NAME} manifest ${reference}: HTTP ${status}: $(head -c 500 "${file}")" ;;
+  esac
+}
+
+# PUT FILE as manifest REFERENCE (a tag or a digest) with MEDIA_TYPE.
+put_manifest() {
+  local reference="$1" file="$2" media_type="$3" status headers="${WORK_DIR}/put-headers" body="${WORK_DIR}/put-body"
+  status="$(curl -sS -X PUT -o "${body}" -D "${headers}" -w '%{http_code}' -H @"${REGISTRY_AUTH_FILE}" \
+    -H "Content-Type: ${media_type}" --data-binary @"${file}" \
+    "${REGISTRY_BASE}/v2/${REGISTRY_NAME}/manifests/${reference}")" ||
+    die "cannot reach ${REGISTRY_BASE} to push ${REGISTRY_NAME}:${reference}"
+  [[ "${status}" == 201 ]] ||
+    die "PUT ${REGISTRY_NAME} manifest ${reference}: HTTP ${status}: $(head -c 500 "${body}")"
+}
+
+# Test hooks; see the header. require_test_hook_scope runs before any
+# registry call.
+require_test_hook_scope() {
+  [[ -n "${RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE:-}${RELEASE_IMAGE_TEST_RETAG_AFTER_PUSH:-}" ]] || return 0
+  is_localhost_repo "$1" ||
+    die "RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE and RELEASE_IMAGE_TEST_RETAG_AFTER_PUSH are honoured only for a localhost registry, not $1"
+}
+
+retag_for_test() {
+  local tag="$1" target="$2" file="${WORK_DIR}/hook-target.json" actual media_type
+  [[ -n "${target}" ]] || return 0
+  require_digest "${target}"
+  actual="$(fetch_manifest "${target}" "${file}")" || die "test hook: ${target} does not exist"
+  [[ "${actual}" == "${target}" ]] || die "test hook: ${target} fetched as ${actual}"
+  media_type="$(jq -r '.mediaType' "${file}")"
+  echo "test hook: re-pointing ${REGISTRY_NAME}:${tag} at ${target}" >&2
+  put_manifest "${tag}" "${file}" "${media_type}"
+}
+
+# Print the index the release publishes for the source indexes, as compact
+# JSON with sorted keys: the sources' manifest descriptors, copied verbatim,
+# in argument order. The same sources always give the same bytes.
+build_index() {
+  local source file actual media_type descriptors="${WORK_DIR}/descriptors.jsonl"
+  : >"${descriptors}"
+  for source in "$@"; do
+    file="${WORK_DIR}/source.json"
+    actual="$(fetch_manifest "${source}" "${file}")" || die "source ${source} does not exist in ${REGISTRY_NAME}"
+    [[ "${actual}" == "${source}" ]] || die "source ${source} fetched as ${actual}"
+    media_type="$(jq -r '.mediaType // empty' "${file}")"
+    [[ "${media_type}" == "${INDEX_MEDIA_TYPE}" ]] ||
+      die "source ${source} is ${media_type:-untyped}, not an OCI index (build with BuildKit attestations)"
+    jq -c '.manifests[]' "${file}" >>"${descriptors}"
+  done
+  jq -cSjs --arg media_type "${INDEX_MEDIA_TYPE}" \
+    '{schemaVersion: 2, mediaType: $media_type, manifests: .}' "${descriptors}"
+}
+
+# One line per descriptor (digest, media type, size, platform, annotations),
+# for explaining a mismatch.
+describe_index() {
+  jq -r '"index \(.mediaType)", (.manifests[] | "  \(.digest) \(.mediaType) \(.size) \(.platform // {} | [.os, .architecture, .variant] | map(select(. != null)) | join("/")) \(.annotations // {} | tojson)")' "$1"
 }
 
 platform_digest() {
@@ -148,40 +234,60 @@ verify_revision() {
 }
 
 publish_index() {
-  local repo="$1" tag="$2" expected listed digest
+  local repo="$1" tag="$2" source expected_file expected existing_file existing fetched_file fetched
   shift 2
   require_repo "${repo}"
   [[ "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die "not a tag: '${tag}'"
   (($# > 0)) || die "publish-index needs at least one source digest"
-  require_test_hook_scope "${repo}"
-
-  local source sources=()
   for source in "$@"; do
     require_digest "${source}"
-    sources+=("${repo}@${source}")
   done
-  expected="$(for source in "$@"; do manifest_set "${repo}" "${source}"; done | sort -u)"
+  require_test_hook_scope "${repo}"
 
-  # From here on, only the digest the tag resolved to is inspected or printed.
-  digest="$(resolve_tag "${repo}:${tag}")"
-  if [[ -n "${digest}" ]]; then
-    listed="$(manifest_set "${repo}" "${digest}" | sort -u)"
-    if [[ "${listed}" == "${expected}" ]]; then
-      echo "${repo}:${tag} already names ${digest}, which lists the same manifests; leaving it in place" >&2
-      printf '%s\n' "${digest}"
+  WORK_DIR="$(mktemp -d)"
+  registry_setup "${repo}"
+
+  # The index this run publishes, and its digest, from its exact bytes.
+  expected_file="${WORK_DIR}/index.json"
+  build_index "$@" >"${expected_file}"
+  expected="$(sha256_file "${expected_file}")"
+  echo "index for ${repo}:${tag} is ${expected}:" >&2
+  describe_index "${expected_file}" >&2
+
+  # Read the tag once. An existing tag is reused only when its bytes are
+  # exactly this index; it is never moved.
+  existing_file="${WORK_DIR}/existing.json"
+  if existing="$(fetch_manifest "${tag}" "${existing_file}")"; then
+    retag_for_test "${tag}" "${RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE:-}"
+    if [[ "${existing}" == "${expected}" ]] && cmp -s "${existing_file}" "${expected_file}"; then
+      echo "${repo}:${tag} already names ${expected}, byte for byte; leaving it in place" >&2
+      printf '%s\n' "${expected}"
       return
     fi
-    die "${repo}:${tag} already names ${digest}, which lists other manifests; refusing to move a release tag"
+    echo "${repo}:${tag} names ${existing}:" >&2
+    describe_index "${existing_file}" >&2 || true
+    die "${repo}:${tag} already names ${existing}, not ${expected}; refusing to move a release tag"
+  else
+    (($? == 3)) || exit 1
   fi
 
-  docker buildx imagetools create --tag "${repo}:${tag}" "${sources[@]}" >&2
-  digest="$(resolve_tag "${repo}:${tag}")"
-  [[ -n "${digest}" ]] || die "${repo}:${tag} does not exist right after it was created"
-  listed="$(manifest_set "${repo}" "${digest}" | sort -u)"
-  [[ "${listed}" == "${expected}" ]] ||
-    die "${repo}:${tag} now names ${digest}, which lists '${listed//$'\n'/ }', not '${expected//$'\n'/ }'"
-  echo "${repo}:${tag} now names ${digest}" >&2
-  printf '%s\n' "${digest}"
+  # Push by digest, and confirm the registry holds exactly these bytes.
+  put_manifest "${expected}" "${expected_file}" "${INDEX_MEDIA_TYPE}"
+  fetched_file="${WORK_DIR}/fetched.json"
+  fetched="$(fetch_manifest "${expected}" "${fetched_file}")" || die "${repo}@${expected} is missing after its push"
+  if [[ "${fetched}" != "${expected}" ]] || ! cmp -s "${fetched_file}" "${expected_file}"; then
+    die "${repo}@${expected} came back as ${fetched}, not the bytes pushed"
+  fi
+
+  # Then the tag, and check it names this index; never re-derive the digest.
+  put_manifest "${tag}" "${expected_file}" "${INDEX_MEDIA_TYPE}"
+  retag_for_test "${tag}" "${RELEASE_IMAGE_TEST_RETAG_AFTER_PUSH:-}"
+  fetched="$(fetch_manifest "${tag}" "${fetched_file}")" || die "${repo}:${tag} is missing right after its push"
+  retag_for_test "${tag}" "${RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE:-}"
+  [[ "${fetched}" == "${expected}" ]] ||
+    die "${repo}:${tag} names ${fetched} right after it was pushed as ${expected}; another writer interfered"
+  echo "${repo}:${tag} now names ${expected}" >&2
+  printf '%s\n' "${expected}"
 }
 
 command="${1:-}"

@@ -10,12 +10,11 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-  attestations: write
-  id-token: write
+# Each job declares only the permissions it needs.
+permissions: {}
 
 env:
+  IMAGE_NAME: ghcr.io/daxis-io/arco
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   SBOM_RETENTION_DAYS: 90
@@ -24,6 +23,10 @@ env:
 jobs:
   sbom:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -243,3 +246,253 @@ jobs:
           retention-days: ${{ env.SBOM_RETENTION_DAYS }}
           if-no-files-found: error
           path: ${{ env.EVIDENCE_ARCHIVE }}
+
+  # Container image: built natively per architecture from the same validated
+  # tag commit, pushed by digest only, smoke-tested from the registry, then
+  # joined into one tagged multi-arch index, signed keyless through GitHub
+  # OIDC, and attested. It runs only after the sbom job has verified the signed
+  # tag, the release-tag CI and the changelog discipline.
+  image-build:
+    name: Image build (${{ matrix.arch }})
+    needs: sbom
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Confirm the checkout is the release tag commit
+        run: |
+          git fetch --force --tags origin
+          git cat-file -e "${RELEASE_TAG}^{tag}"
+          tag_commit="$(git rev-list -n 1 "${RELEASE_TAG}^{commit}")"
+          if [ "$(git rev-parse HEAD)" != "${tag_commit}" ]; then
+            echo "checked out commit does not match ${RELEASE_TAG} (${tag_commit})" >&2
+            exit 1
+          fi
+          echo "TAG_COMMIT_SHA=${tag_commit}" >> "${GITHUB_ENV}"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push the platform image by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          no-cache: true
+          provenance: false
+          sbom: false
+          build-args: |
+            ARCO_VERSION=${{ env.RELEASE_TAG }}
+            ARCO_REVISION=${{ env.TAG_COMMIT_SHA }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record the platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          mkdir -p image-digests
+          printf '%s\n' "${DIGEST}" > "image-digests/${ARCH}"
+          echo "PLATFORM_DIGEST=${DIGEST}" >> "${GITHUB_ENV}"
+
+      - name: Smoke-test the pushed platform image
+        run: |
+          docker pull "${IMAGE_NAME}@${PLATFORM_DIGEST}"
+          bash scripts/container_image_smoke.sh "${IMAGE_NAME}@${PLATFORM_DIGEST}"
+
+      - name: Generate platform image SBOM (SPDX JSON)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ github.token }}
+          format: spdx-json
+          output-file: arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Generate platform image SBOM (CycloneDX JSON)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ github.token }}
+          format: cyclonedx-json
+          output-file: arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload platform digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-digest-${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+          path: image-digests/${{ matrix.arch }}
+
+      - name: Upload platform image SBOMs (retained)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-sbom-${{ env.RELEASE_TAG }}-${{ matrix.arch }}
+          retention-days: ${{ env.SBOM_RETENTION_DAYS }}
+          if-no-files-found: error
+          path: |
+            arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.spdx.json
+            arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.cyclonedx.json
+
+  image-publish:
+    name: Image publish
+    needs: image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # attach the image SBOMs and digests to the release
+      packages: write # tag the index and store signatures and attestations
+      attestations: write
+      id-token: write # keyless Sigstore signing and attestations via GitHub OIDC
+    steps:
+      - name: Download platform digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          path: image-digests
+          merge-multiple: true
+
+      - name: Download platform image SBOMs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-sbom-${{ env.RELEASE_TAG }}-*
+          path: image-sboms
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Create the tagged multi-arch image index
+        run: |
+          refs=()
+          for arch in amd64 arm64; do
+            digest="$(cat "image-digests/${arch}")"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "unexpected ${arch} digest: ${digest}" >&2
+              exit 1
+            fi
+            refs+=("${IMAGE_NAME}@${digest}")
+            echo "DIGEST_${arch^^}=${digest}" >> "${GITHUB_ENV}"
+          done
+          docker buildx imagetools create --tag "${IMAGE_NAME}:${RELEASE_TAG}" "${refs[@]}"
+          index_digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [[ ! "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected index digest: ${index_digest}" >&2
+            exit 1
+          fi
+          echo "INDEX_DIGEST=${index_digest}" >> "${GITHUB_ENV}"
+          docker buildx imagetools inspect "${IMAGE_NAME}@${index_digest}"
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Sign the index and each platform image (keyless)
+        run: cosign sign --yes --recursive "${IMAGE_NAME}@${INDEX_DIGEST}"
+
+      - name: Attest build provenance for the image index
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.INDEX_DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest build provenance for the amd64 image
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_AMD64 }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest build provenance for the arm64 image
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_ARM64 }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the amd64 image SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_AMD64 }}
+          sbom-path: image-sboms/arco-image-${{ env.RELEASE_TAG }}-linux-amd64.spdx.json
+          push-to-registry: true
+
+      - name: Attest the arm64 image SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.DIGEST_ARM64 }}
+          sbom-path: image-sboms/arco-image-${{ env.RELEASE_TAG }}-linux-arm64.spdx.json
+          push-to-registry: true
+
+      - name: Write the image digest and SBOM checksum manifests
+        run: |
+          {
+            echo "${IMAGE_NAME}:${RELEASE_TAG} ${INDEX_DIGEST}"
+            echo "${IMAGE_NAME}:${RELEASE_TAG} linux/amd64 ${DIGEST_AMD64}"
+            echo "${IMAGE_NAME}:${RELEASE_TAG} linux/arm64 ${DIGEST_ARM64}"
+          } > "image-sboms/arco-image-${RELEASE_TAG}.digests.txt"
+          (cd image-sboms && sha256sum ./*.spdx.json ./*.cyclonedx.json "arco-image-${RELEASE_TAG}.digests.txt" \
+            | sed 's#  \./#  #' > "arco-image-${RELEASE_TAG}.sbom.sha256")
+          cat "image-sboms/arco-image-${RELEASE_TAG}.sbom.sha256"
+
+      - name: Attest build provenance for the image SBOM files
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-path: |
+            image-sboms/*.spdx.json
+            image-sboms/*.cyclonedx.json
+            image-sboms/arco-image-${{ env.RELEASE_TAG }}.digests.txt
+            image-sboms/arco-image-${{ env.RELEASE_TAG }}.sbom.sha256
+
+      - name: Attach image SBOMs and digests to the GitHub release
+        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            image-sboms/*.spdx.json
+            image-sboms/*.cyclonedx.json
+            image-sboms/arco-image-${{ env.RELEASE_TAG }}.digests.txt
+            image-sboms/arco-image-${{ env.RELEASE_TAG }}.sbom.sha256

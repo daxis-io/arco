@@ -24,15 +24,34 @@ particular cloud belong to the operator.
 The CLI (`arco`) and the maintenance tools (`cargo xtask`, the
 `arco-state-store-qualification` binary) are not services.
 
-The repository `Dockerfile` builds any one binary into a minimal Debian image:
+## Container image
+
+Release tags publish one multi-arch image, `ghcr.io/daxis-io/arco:<release-tag>`
+(`linux/amd64` and `linux/arm64`), signed and attested as described in
+[Installation](../getting-started/installation.md#container-image). The
+repository `Dockerfile` builds the same image.
+
+The image holds all nine service binaries above, each with every storage
+provider compiled in: Amazon S3 and S3-compatible stores, Google Cloud Storage
+and Azure Blob Storage. `arco-api` runs by default. To run another service,
+name its binary as the container command, for example
+`docker run IMAGE arco_flow_dispatcher` or, in Kubernetes,
+`command: ["arco-compactor", "serve"]`.
+
+- The runtime is distroless: no shell or package manager, user `65532`.
+  `arco-api` needs no writable root filesystem; CI runs it read-only with
+  every capability dropped.
+- The image `HEALTHCHECK` runs `arco-api healthcheck` against
+  `ARCO_HTTP_PORT`. Replace it for other services; `arco-compactor` has its own
+  `healthcheck` subcommand. Kubernetes ignores image health checks, so use
+  probes against `/health` and `/ready`.
+
+To build a smaller image with only some services, pass a space-separated list
+that includes `arco-api`:
 
 ```bash
-docker build --build-arg BIN=arco-api --build-arg FEATURES=aws -t arco-api .
+docker build --build-arg ARCO_BINARIES="arco-api arco_control_store_worker" -t arco .
 ```
-
-`FEATURES` selects the storage provider support compiled in: `aws` (Amazon S3
-and S3-compatible stores), `gcp` (Google Cloud Storage), `azure` (Azure Blob
-Storage), or `full` for all three, on the packages that expose them.
 
 ## Required configuration
 

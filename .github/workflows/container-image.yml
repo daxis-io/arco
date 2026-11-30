@@ -1,0 +1,210 @@
+name: Container Image
+
+# Builds the service image on each architecture the release publishes, without
+# pushing it, and proves that it runs as non-root on a read-only root
+# filesystem, answers its health check, refuses to start without its required
+# settings, and yields SPDX and CycloneDX SBOMs that list the Rust crates.
+# The same job builds the development UAT image and runs the local pipeline UAT
+# in it as an unprivileged user.
+#
+# Publishing, signing and attestation happen only for signed release tags, in
+# release-sbom.yml. No secret is used here.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/container-image.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Dockerfile.local-uat'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'scripts/container_image_smoke.sh'
+      - 'scripts/run_local_pipeline_uat*.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/container-image.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Dockerfile.local-uat'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'scripts/container_image_smoke.sh'
+      - 'scripts/run_local_pipeline_uat*.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Image smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      IMAGE: arco:ci-${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Builder images match rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          for dockerfile in Dockerfile Dockerfile.local-uat; do
+            if ! grep -Eq "^ARG RUST_IMAGE=rust:${channel}-slim-bookworm@sha256:[0-9a-f]{64}$" "$dockerfile"; then
+              echo "$dockerfile must build with rust:${channel} pinned by digest" >&2
+              exit 1
+            fi
+          done
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=arco-image-${{ matrix.arch }}
+          cache-to: type=gha,scope=arco-image-${{ matrix.arch }},mode=max
+
+      - name: Image size
+        run: docker image ls "$IMAGE"
+
+      - name: Smoke-test the image
+        run: bash scripts/container_image_smoke.sh "$IMAGE"
+
+      - name: Generate image SBOM (SPDX)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE }}
+          format: spdx-json
+          output-file: arco-image-ci-linux-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Generate image SBOM (CycloneDX)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ${{ env.IMAGE }}
+          format: cyclonedx-json
+          output-file: arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # cargo-auditable embeds the crate graph in each binary; without it the
+      # image SBOM would list only the distroless OS packages.
+      - name: SBOMs list the Rust crates and the OS packages
+        run: |
+          spdx="arco-image-ci-linux-${ARCH}.spdx.json"
+          cyclonedx="arco-image-ci-linux-${ARCH}.cyclonedx.json"
+          jq -e '.spdxVersion == "SPDX-2.3"' "$spdx"
+          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.6"' "$cyclonedx"
+          for crate in tokio axum object_store; do
+            jq -e --arg crate "$crate" \
+              '[.packages[].externalRefs[]?.referenceLocator | select(startswith("pkg:cargo/" + $crate + "@"))] | length > 0' \
+              "$spdx" >/dev/null || { echo "SPDX SBOM lacks crate $crate" >&2; exit 1; }
+            jq -e --arg crate "$crate" \
+              '[.components[]?.purl // "" | select(startswith("pkg:cargo/" + $crate + "@"))] | length > 0' \
+              "$cyclonedx" >/dev/null || { echo "CycloneDX SBOM lacks crate $crate" >&2; exit 1; }
+          done
+          jq -e '[.packages[].externalRefs[]?.referenceLocator | select(startswith("pkg:deb/"))] | length > 0' "$spdx" >/dev/null \
+            || { echo "SPDX SBOM lacks the OS packages" >&2; exit 1; }
+          jq -e '[.components[]?.purl // "" | select(startswith("pkg:deb/"))] | length > 0' "$cyclonedx" >/dev/null \
+            || { echo "CycloneDX SBOM lacks the OS packages" >&2; exit 1; }
+          echo "cargo components: $(jq '[.components[]?.purl // "" | select(startswith("pkg:cargo/"))] | length' "$cyclonedx")"
+          echo "deb components: $(jq '[.components[]?.purl // "" | select(startswith("pkg:deb/"))] | length' "$cyclonedx")"
+
+      - name: Retain image SBOMs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-sbom-ci-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            arco-image-ci-linux-${{ matrix.arch }}.spdx.json
+            arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
+
+      # The release job signs with this cosign; fail here, not at tag time, if
+      # the pinned version drops a flag the release relies on.
+      - name: Install cosign (release signing preflight)
+        if: matrix.arch == 'amd64'
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Release signing flags are available
+        if: matrix.arch == 'amd64'
+        run: |
+          cosign version
+          sign_help="$(cosign sign --help)"
+          verify_help="$(cosign verify --help)"
+          for flag in --yes --recursive; do
+            grep -q -- "$flag" <<<"$sign_help" || { echo "cosign sign lacks $flag" >&2; exit 1; }
+          done
+          for flag in --certificate-identity-regexp --certificate-oidc-issuer; do
+            grep -q -- "$flag" <<<"$verify_help" || { echo "cosign verify lacks $flag" >&2; exit 1; }
+          done
+
+  local-uat:
+    name: Local UAT image (non-root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: arco-local-uat:ci
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+
+      - name: Build the local UAT image
+        run: docker build --file Dockerfile.local-uat --tag "$IMAGE" .
+
+      - name: Image runs as an unprivileged user
+        run: |
+          user="$(docker image inspect --format '{{.Config.User}}' "$IMAGE")"
+          test "$user" = "10001:10001"
+          test "$(docker run --rm "$IMAGE" id -u)" = "10001"
+          test "$(docker run --rm "$IMAGE" id -g)" = "10001"
+
+      - name: Run the no-cloud local pipeline UAT in the image
+        run: bash scripts/run_local_pipeline_uat_container.sh --no-build --image-tag "$IMAGE"

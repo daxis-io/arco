@@ -8,9 +8,19 @@ after the image workflow landed; `v0.3.0` and earlier have none.
 
 Deploy the image by the digest the release names, not by its tag. Each GitHub
 release lists the digests in its notes and in its
-`arco-image-<release-tag>.digests.txt` asset. The digest is what the release
-signed, and it cannot change. The release workflow never moves the
-`ghcr.io/daxis-io/arco:<release-tag>` tag once it exists.
+`arco-image-<release-tag>.digests.txt` asset. A digest names exactly the
+content the release signed.
+
+The `ghcr.io/daxis-io/arco:<release-tag>` tag is a convenience, not a
+guarantee:
+
+- The release workflow refuses to move a version tag that already exists, and
+  only one run per tag publishes at a time.
+- GHCR does not lock tags. Anyone with push access to the package can re-point
+  one later, and another registry writer could do so between the workflow's
+  check and its push.
+
+So resolve the release to its digest, verify that, and deploy that.
 
 ```bash
 RELEASE=v0.4.0  # replace with the release you are installing

@@ -305,10 +305,10 @@ jobs:
   # Container image. Each architecture is built natively from exactly the
   # commit the sbom job verified, pushed by digest only, smoke-tested from the
   # registry, then joined into one index under the release tag. The index is
-  # signed keyless through GitHub OIDC and attested. The tag is never moved
-  # once it exists. Registry steps live in scripts/release_image.sh, which the
-  # Container Image workflow also runs against a local registry on pull
-  # requests.
+  # signed keyless through GitHub OIDC and attested. The workflow does not
+  # move a tag that already exists. Registry steps live in
+  # scripts/release_image.sh, which the Container Image workflow also runs
+  # against a local registry on pull requests.
   image-build:
     name: Image build (${{ matrix.arch }})
     needs: sbom
@@ -564,9 +564,14 @@ jobs:
           done
           echo "BUILD_DIGESTS=${build_digests[*]}" >> "${GITHUB_ENV}"
 
-      # Never moves an existing version tag. A rerun of this job after a later
-      # step failed finds the tag already on these manifests and reuses it;
-      # any other existing index under the tag fails the release.
+      # The tag is resolved once, and the index is checked, signed and
+      # recorded by that digest only. An existing version tag is not moved.
+      # To recover from a partial publish, re-run only the failed jobs of this
+      # run: the build digests are unchanged, so the existing tag is reused. A
+      # full re-run rebuilds the images, and their new BuildKit provenance
+      # changes the index, so it fails closed for a tag already published. The
+      # registry does not lock tags, so the release notes and the digests
+      # asset carry the digest to deploy.
       - name: Publish the multi-arch index under the release tag
         run: |
           read -r -a build_digests <<<"${BUILD_DIGESTS}"
@@ -679,6 +684,6 @@ jobs:
           | linux/amd64 | \`${IMAGE_NAME}@${DIGEST_AMD64}\` |
           | linux/arm64 | \`${IMAGE_NAME}@${DIGEST_ARM64}\` |
 
-          \`${IMAGE_NAME}:${RELEASE_TAG}\` points to the same index. Built from ${VERIFIED_COMMIT_SHA}. The same references are in \`arco-image-${RELEASE_TAG}.digests.txt\`. To verify the signature and attestations, see docs/guide/src/getting-started/installation.md.
+          \`${IMAGE_NAME}:${RELEASE_TAG}\` named this index when the release published it. Built from ${VERIFIED_COMMIT_SHA}. The same references are in \`arco-image-${RELEASE_TAG}.digests.txt\`. To verify the signature and attestations, see docs/guide/src/getting-started/installation.md.
           NOTES
           gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md

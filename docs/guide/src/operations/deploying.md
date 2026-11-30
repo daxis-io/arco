@@ -29,8 +29,9 @@ The CLI (`arco`) and the maintenance tools (`cargo xtask`, the
 Release tags publish one multi-arch image, `ghcr.io/daxis-io/arco`
 (`linux/amd64` and `linux/arm64`), signed and attested as described in
 [Installation](../getting-started/installation.md#container-image). Deploy it
-by the digest the release notes name. The `<release-tag>` tag points to the
-same index and is never moved. The repository `Dockerfile` builds the same
+by the digest the release notes name. The `<release-tag>` tag names the same
+index when the release publishes it, but registries do not lock tags, so the
+digest is the reference to pin. The repository `Dockerfile` builds the same
 image.
 
 The image holds all nine service binaries above, each with every storage

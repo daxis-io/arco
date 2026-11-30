@@ -77,6 +77,12 @@ Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow`
    - `.github/workflows/release-sbom.yml` for SBOM publication and provenance attestation
 7. Ensure the SSH public key used for release-tag signing is present in `.github/release-signers.allowed` so CI can verify `git verify-tag`.
 
+### Recovering a partial container image publish
+
+If `release-sbom.yml` fails after its image builds, re-run only the failed jobs of that same run. Re-running them reuses the pushed build digests, so the publish job finds the version tag already naming those manifests (or creates it) and carries on.
+
+Do not start a full re-run, a new dispatch or a new tag push for a version whose image tag already exists. A rebuild records new BuildKit provenance, so it produces a different index. The publish job then refuses to move the existing tag and fails closed. To ship a changed image, cut a new version.
+
 ## Post-Release
 
 1. Confirm release artifacts are accessible.

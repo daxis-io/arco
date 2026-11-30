@@ -13,12 +13,35 @@
 //!
 //! **The binding is durable before the commit.** A writer first *reserves* the
 //! key: it writes a pending entry, bound to its caller, with `DoesNotExist`.
-//! Only then does it commit, and afterwards it *completes* the entry with the
-//! committed version under the entry's object version. So a crash, a failed
-//! completion or a concurrent request never leaves a committed result that
-//! another principal can replay: the pending entry already binds the key. A
-//! pending entry never reports a completion; only a completed entry carries a
-//! committed version.
+//! Only then does it commit, and afterwards it settles the entry under the
+//! object version it reserved. So a crash, a failed completion or a
+//! concurrent request never leaves a committed result that another principal
+//! can replay: the pending entry already binds the key.
+//!
+//! # Entry lifecycle
+//!
+//! An entry is in exactly one of three states ([`DeltaReplayEntryState`]):
+//!
+//! - **Pending:** the key is bound, and the outcome is not recorded. A pending
+//!   entry never reports a completion. It stays pending until the bound
+//!   request settles it; it is **never reclaimed because of its age**,
+//!   because a pending entry can stand for a commit whose response was lost.
+//!   An identical retry by the same principal re-drives the commit, which is
+//!   idempotent by key, and settles the entry.
+//! - **Completed:** the commit is durable, with its committed version. This is
+//!   terminal: no later write replaces it, and a completion always wins over
+//!   a pending or aborted state, because a commit is proof.
+//! - **Aborted:** the commit failed *definitively* before anything committed,
+//!   with a stable `abortCode`. A writer aborts only on proof: a refusal of
+//!   the request itself, confirmed by finding no commit receipt for the key.
+//!   An ambiguous failure (a timeout, a storage error, an unknown outcome)
+//!   leaves the entry pending. An aborted entry keeps its binding: an
+//!   identical retry by the same principal re-reserves it (back to pending)
+//!   and re-drives the commit, so the key is never wedged, while any other
+//!   request, including a different payload under the same key, is still an
+//!   idempotency conflict.
+//!
+//! The binding of an entry never changes.
 //!
 //! Entries are written only after the scope's format-capability marker
 //! (ADR-045 section 14.3).
@@ -76,6 +99,30 @@ pub struct DeltaReplayIndexEntryV1 {
     /// When the commit was recorded; present exactly with the version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_at_ms: Option<i64>,
+    /// When the reservation was aborted after a definitive pre-commit
+    /// failure; present exactly with [`Self::abort_code`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborted_at_ms: Option<i64>,
+    /// The stable code of the definitive pre-commit failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_code: Option<String>,
+}
+
+/// The state of an entry (see the module's entry lifecycle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaReplayEntryState {
+    /// The key is bound and the outcome is not recorded.
+    Pending,
+    /// The commit is durable.
+    Completed {
+        /// The committed Delta version.
+        committed_version: i64,
+    },
+    /// The commit failed definitively before anything committed.
+    Aborted {
+        /// The stable code of the failure.
+        code: String,
+    },
 }
 
 /// What a matching replay learns: the committed status, without paths.
@@ -106,6 +153,8 @@ impl DeltaReplayIndexEntryV1 {
             reserved_at_ms,
             committed_version: None,
             committed_at_ms: None,
+            aborted_at_ms: None,
+            abort_code: None,
         };
         let scope = entry.binding.scope.authority_scope()?;
         entry.validate(&scope, &entry.table_id.clone(), idempotency_key)?;
@@ -132,9 +181,36 @@ impl DeltaReplayIndexEntryV1 {
                 message: "Delta replay index entry is completed with another version".into(),
             });
         }
+        // A commit is proof: a completion supersedes an abort.
         let mut entry = self.clone();
         entry.committed_version = Some(committed_version);
         entry.committed_at_ms = Some(self.committed_at_ms.unwrap_or(committed_at_ms));
+        entry.aborted_at_ms = None;
+        entry.abort_code = None;
+        Ok(entry)
+    }
+
+    /// This entry, aborted after a definitive pre-commit failure with the
+    /// stable `code`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant violation for a completed entry, which is never
+    /// aborted, and a validation error for an empty code.
+    pub fn aborted(&self, code: &str, aborted_at_ms: i64) -> Result<Self> {
+        if self.is_completed() {
+            return Err(CatalogError::InvariantViolation {
+                message: "a completed Delta replay index entry is never aborted".into(),
+            });
+        }
+        if code.is_empty() {
+            return Err(CatalogError::Validation {
+                message: "invalid Delta replay index entry: empty abort code".into(),
+            });
+        }
+        let mut entry = self.clone();
+        entry.aborted_at_ms = Some(self.aborted_at_ms.unwrap_or(aborted_at_ms));
+        entry.abort_code = Some(code.to_string());
         Ok(entry)
     }
 
@@ -142,6 +218,16 @@ impl DeltaReplayIndexEntryV1 {
     #[must_use]
     pub const fn is_completed(&self) -> bool {
         self.committed_version.is_some()
+    }
+
+    /// The entry's state.
+    #[must_use]
+    pub fn state(&self) -> DeltaReplayEntryState {
+        match (self.committed_version, &self.abort_code) {
+            (Some(committed_version), _) => DeltaReplayEntryState::Completed { committed_version },
+            (None, Some(code)) => DeltaReplayEntryState::Aborted { code: code.clone() },
+            (None, None) => DeltaReplayEntryState::Pending,
+        }
     }
 
     /// Decodes the entry read for `(scope, table_id, idempotency_key)`.
@@ -168,8 +254,9 @@ impl DeltaReplayIndexEntryV1 {
     /// replaying request would write, or `None` when it has no principal.
     ///
     /// A matching request learns the committed status of a completed entry,
-    /// and nothing of a pending one: a pending entry never reports a
-    /// completion.
+    /// and nothing of a pending or aborted one: only a completed entry
+    /// reports a completion. Callers read [`Self::state`] to tell pending
+    /// from aborted.
     ///
     /// # Errors
     ///
@@ -213,10 +300,18 @@ impl DeltaReplayIndexEntryV1 {
             return invalid("idempotency key mismatch");
         }
         match (self.committed_version, self.committed_at_ms) {
-            (None, None) => Ok(()),
-            (Some(version), Some(_)) if version >= 0 => Ok(()),
-            _ => invalid("committed version and time must be present together"),
+            (None, None) | (Some(0..), Some(_)) => {}
+            _ => return invalid("committed version and time must be present together"),
         }
+        match (self.aborted_at_ms, self.abort_code.as_deref()) {
+            (None, None) => {}
+            (Some(_), Some(code)) if !code.is_empty() => {}
+            _ => return invalid("abort time and code must be present together"),
+        }
+        if self.committed_version.is_some() && self.abort_code.is_some() {
+            return invalid("an entry is never both completed and aborted");
+        }
+        Ok(())
     }
 }
 
@@ -631,9 +726,73 @@ mod tests {
         );
     }
 
-    /// The reader decodes both states the writer writes: a pending
-    /// reservation and a completed entry. Lookups read only catalog scope
-    /// storage.
+    #[test]
+    fn aborted_entries_report_no_completion_and_never_follow_a_completion() {
+        let pending = pending("alice");
+        assert_eq!(pending.state(), DeltaReplayEntryState::Pending);
+        let aborted = pending.aborted("delta_commit_conflict", 3).expect("abort");
+        assert_eq!(
+            aborted.state(),
+            DeltaReplayEntryState::Aborted {
+                code: "delta_commit_conflict".into()
+            }
+        );
+        assert_eq!(aborted.admit_replay(Some(&binding("alice"))), Ok(None));
+        assert_eq!(
+            aborted.admit_replay(Some(&binding("bob"))),
+            Err(ReplayBindingMismatch::Principal)
+        );
+        // A commit is proof: completing an aborted entry clears the abort.
+        let completed = aborted.completed(4, 5).expect("complete");
+        assert_eq!(
+            completed.state(),
+            DeltaReplayEntryState::Completed {
+                committed_version: 4
+            }
+        );
+        assert!(completed.abort_code.is_none() && completed.aborted_at_ms.is_none());
+        assert!(completed.aborted("x", 6).is_err(), "never aborted");
+        assert!(pending.aborted("", 1).is_err());
+    }
+
+    #[test]
+    fn decode_refuses_incoherent_abort_fields() {
+        let aborted = pending("alice").aborted("code", 3).expect("abort");
+        let bytes = serde_json::to_vec(&aborted).expect("encode");
+        assert_eq!(
+            DeltaReplayIndexEntryV1::decode(&bytes, &scope(), TABLE, KEY).expect("decode"),
+            aborted
+        );
+        let value = serde_json::to_value(&aborted).expect("encode");
+        let mutations: [fn(&mut serde_json::Value); 3] = [
+            |v| {
+                v.as_object_mut().expect("object").remove("abortCode");
+            },
+            |v| v["abortCode"] = "".into(),
+            |v| {
+                v["committedVersion"] = 1.into();
+                v["committedAtMs"] = 1.into();
+            },
+        ];
+        for mutate in mutations {
+            let mut bad = value.clone();
+            mutate(&mut bad);
+            assert!(
+                DeltaReplayIndexEntryV1::decode(
+                    &serde_json::to_vec(&bad).expect("bytes"),
+                    &scope(),
+                    TABLE,
+                    KEY
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// The reader decodes every state the writer commit writes: a pending
+    /// reservation, a completed entry and an aborted one. Lookups read only
+    /// catalog scope storage.
     #[tokio::test]
     async fn lookups_decode_pending_and_completed_entries() {
         let storage = storage();
@@ -645,7 +804,8 @@ mod tests {
         );
         let pending = pending("alice");
         let completed = pending.completed(9, 2).expect("complete");
-        for entry in [pending, completed] {
+        let aborted = pending.aborted("delta_commit_conflict", 2).expect("abort");
+        for entry in [pending, completed, aborted] {
             storage
                 .put_raw(
                     &delta_replay_index_path(TABLE, KEY),

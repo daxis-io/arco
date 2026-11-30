@@ -589,8 +589,13 @@ groups:
       # increment that creates a series, so the API creates every
       # latest_watermark series at zero when it starts
       # (arco_catalog::metrics::register_metrics), and a replica's first
-      # refusal pages. Only a refusal before Prometheus first scrapes a
-      # replica is missed; the page then fires on that replica's next refusal.
+      # refusal pages. A refusal that no scrape records, before Prometheus
+      # first scrapes a replica or after it last scrapes one (shutdown, crash,
+      # scale-in), is missed; the page then fires on the next recorded
+      # refusal. Each API replica must be its own scrape target with a unique
+      # instance label: a series that alternates between replicas reads as
+      # resets and increases, so once any replica has refused, the page fires
+      # with no new refusal and does not resolve.
       - alert: ArcoMetastoreLedgerHeadBlocked
         expr: |
           sum by (reason) (

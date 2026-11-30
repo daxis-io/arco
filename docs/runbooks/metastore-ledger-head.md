@@ -97,9 +97,13 @@ logged only at debug level.
   recur less than about 90 minutes apart, such as an hourly job, and resolves
   about 90 minutes after the last one. The API creates every
   `latest_watermark` series at zero when it starts, so a replica's first
-  refusal pages. Only a refusal before Prometheus first scrapes a replica is
-  invisible to `increase()`; the page then fires on that replica's next
-  refusal. Follow
+  refusal pages. A refusal that no scrape records, before Prometheus first
+  scrapes a replica or after it last scrapes one (shutdown, crash or
+  scale-in), is missed; the page then fires on the next refusal that a scrape
+  records. Scrape each API replica as its own target, with a unique `instance`
+  label: if one series alternates between replicas, `increase()` counts every
+  alternation as a reset and an increase, so once any replica has refused,
+  the page fires with no new refusal and does not resolve. Follow
   [Blocked states that need escalation](#blocked-states-that-need-escalation).
 - `ArcoMetastoreLedgerHeadSettlementStalled` (warning): reads refused with
   `in_flight`, `settle_race` or `storage_error` for 15 minutes, three times
@@ -143,10 +147,14 @@ Coverage gaps:
 `ArcoMetastoreLedgerHeadBlocked` keeps firing for about 90 minutes after the
 last refusal, also once the head is repaired, and no endpoint reports a
 head's state. To confirm a repair, wait 10 minutes after it, so that the query
-below no longer covers refusals from before the repair. Then let a request in
-the workspace read the head (every Unity Catalog or native Delta request that
-checks authorization does) and, one scrape interval later, check that:
+below no longer covers refusals from before the repair. Then send, or wait
+for, a request in the workspace that its grants allow and that reads the head
+(every Unity Catalog or native Delta request that checks authorization does)
+and, one scrape interval later, check that:
 
+- the request succeeded. A denial that logged neither message below failed
+  before settlement, which records no ledger refusal (see the coverage gaps
+  above), so the head is not confirmed;
 - the API has logged no `metastore ledger head is blocked` or
   `metastore ledger head could not be settled` for the workspace since the
   repair; and
@@ -159,11 +167,22 @@ checks authorization does) and, one scrape interval later, check that:
   ```
 
 The query covers every workspace, because the metric has no workspace label,
-and misses a refusal made before Prometheus first scraped a replica. The logs
-name the workspace and record every refusal. Once both checks hold, silencing
-the page for the rest of its 90 minutes is expected. Vending and managed Delta
-checks can still deny as stale until the projection is republished; see
-[Republish after settlement](#republish-after-settlement).
+but only the last 10 minutes, and it misses a refusal that no scrape recorded.
+The logs name the workspace and record every refusal.
+
+These checks confirm the repaired workspace, not the page. The page carries
+only `reason`, so it also stands for every other workspace refused with that
+reason, including one read less often than every 10 minutes, which the query
+cannot see. Do not silence it: a silence hides those workspaces, and any new
+wedge with the same reason, until it ends. Acknowledge the page and let it
+resolve, about 90 minutes after the repaired workspace's last refusal. Before
+closing the incident, search the API logs of the last 90 minutes, in every
+workspace, for `metastore ledger head is blocked` and
+`metastore ledger head could not be settled`, and repair or escalate each other
+workspace they name. A page that still fires more than 90 minutes and one
+scrape interval after the repair means another workspace is refusing. Vending
+and managed Delta checks can still deny as stale until the projection is
+republished; see [Republish after settlement](#republish-after-settlement).
 
 ## Automatic settlement
 

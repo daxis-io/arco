@@ -533,9 +533,14 @@ sum by (reason) (
 ```
 
 `increase()` cannot see the increment that creates a series, so the zero
-series created at startup are what let a replica's first refusal page. Only a
-refusal before Prometheus first scrapes a replica is missed; the page then
-fires on that replica's next refusal. The drill samples every minute, and its
+series created at startup are what let a replica's first refusal page. A
+refusal that no scrape records, before Prometheus first scrapes a replica or
+after it last scrapes one (shutdown, crash or scale-in), is missed; the page
+then fires on the next refusal that a scrape records. Scrape each API replica
+as its own target, with a unique `instance` label: if one series alternates
+between replicas, `increase()` counts every alternation as a reset and an
+increase, so once any replica has refused, the page fires with no new refusal
+and does not resolve. The drill samples every minute, and its
 gap figures follow Prometheus 3 range selectors, which exclude their left
 edge. The runbook's "Confirming recovery" section gives the query that shows
 a repaired head while the page still fires.

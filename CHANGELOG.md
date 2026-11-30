@@ -15,14 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default now retains the verified-output requirement instead of inferring an opt-out.
   Task responses expose `requiresVisibleOutput`.
 - Automation runs freeze the deployed manifest and its task graph at acceptance.
-  Backfill chunks now create one run per partition; existing chunk records retain
-  their original single-run interpretation. Range and filter backfills resolve
-  partition keys from the deployed manifest. New explicit backfills require
-  canonical partition keys and `maxConcurrentRuns` limits active partition runs.
-  Previously planned multi-partition chunks without a frozen plan and range or
-  filter backfills without a pinned manifest cannot be reconstructed: recreate
-  those backfills with canonical partition keys. Rust callers of
-  `RunRequestProcessor` must await `reconcile_accepted` with scoped storage.
 - Provider-neutral tenant-scoped decision-audit storage groundwork: acknowledged class A attempts, best-effort read and shadow batches with bounded priority shedding and loss counts, a read-back probe, and configurable retention defaulting to 400 days. Class B remains disabled; existing routes do not use this sink or change behavior.
 - Root `docker-compose.yml` with digest-pinned S3 (MinIO-compatible), Azurite, and fake-gcs-server emulators, and a pull-request `Storage Emulators` workflow. It runs the S3 and Azure conformance suites and the fake-gcs-server subset with no cloud credentials. Live-cloud provider qualification runs in private operations tooling against the public `live_conformance` suites (`docs/guide/src/reference/storage-emulator-fidelity.md`).
 - Opt-in `GOOGLE_*` configuration for the GCS adapter: with `ARCO_GCS_USE_ENV_CONFIG=true`, `GcsStorageBackend::new` reads the upstream builder's `GOOGLE_*` settings, such as `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. Without the opt-in, nothing changes: no `GOOGLE_*` variable is read, so an `external_account` `GOOGLE_APPLICATION_CREDENTIALS` file is still ignored in favor of the default discovery (the gcloud user credentials file, then instance metadata). With the opt-in, unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`, and plain HTTP fail construction unless the service-account key's `gcs_base_url` names a host outside `googleapis.com`, such as an emulator. `gcs_base_url` is validated at construction with the HTTP client's URL parser and must keep its meaning when a path is appended. It is refused if it contains control characters, surrounding whitespace, userinfo, a query or fragment, or an invalid port, or if it is not in canonical form apart from host case. One trailing `/` is removed, and a trailing root dot on the host is ignored for the production check. The key must be a JSON object with distinct field names, at most one key source may be set, and a key file is read once for every client. Non-UTF-8 values for the opt-in or a `GOOGLE_*` variable are refused. The bucket argument overrides `GOOGLE_BUCKET`, and the unprefixed `SERVICE_ACCOUNT` alias is not read.
@@ -59,6 +51,24 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- **BREAKING for Flow backfills and automation:** Before upgrading, list running
+  and paused backfills, let them finish or cancel them, and use a drained cutover:
+  no previous-release API or reconciler may serve after this release accepts
+  backfills. Pausing is not a drain; cancel and recreate paused legacy backfills.
+  New backfills require a deployed manifest and canonical explicit partition keys.
+  `maxConcurrentRuns` limits active partition runs rather than chunks. A chunk
+  `runKey` is a versioned prefix, `runId` is absent, and `partitionRuns` lists
+  the per-partition run keys and IDs. Automation uses the manual trigger default
+  and does not include unselected upstream assets. `RunRequestProcessor::reconcile`
+  was removed; Rust callers must await `reconcile_accepted` with scoped storage.
+  If cutover is skipped, unsupported legacy shapes fail with
+  `legacy_shape_unsupported/<reason>`; in-flight runs finish before that failure.
+  Inspect backfill states and reasons through the workspace backfill API, deploy
+  a manifest, and recreate affected backfills with canonical keys. Rollback to the
+  previous release is unsupported while new-shape backfills remain active.
+  Monthly and yearly time partitions use window-start `d:YYYY-MM-01` and
+  `d:YYYY-01-01` keys, respectively.
+
 - **BREAKING for worker-pull pilot operators:** redeploy pilot manifests with
   `publishesOutput: false` on every asset without a native Delta `io`. Previously
   accepted runs are unaffected. Re-posting an old pilot manifest with the same
@@ -66,7 +76,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   redeploy the corrected manifest with a new idempotency key. Otherwise, manifest deployment and `POST /runs`
   reject the asset with `worker-pull pilot assets without a native Delta output
   must declare publishesOutput: false`. This declaration enables computation-only
-  completion for manual runs and reruns; automation still requires verified output.
+  completion for manual runs and reruns. Non-pilot automation also honors this
+  declaration; the worker-pull pilot does not support automation.
 - The flow compactor no longer starts periodic repair automation by default. Deployments that need the previous diagnostic loop must set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run`; set `enforce` explicitly for the existing repair attempts. If the mode is unset while its interval or scope is set, startup warns that the loop is disabled. Without the loop, `arco_flow_orch_repair_backlog_count`, `arco_flow_orch_repair_backlog_age_seconds`, `arco_flow_orch_repair_automation_runs_total`, `arco_flow_orch_repair_automation_findings_total`, `arco_flow_orch_repair_completion_latency_seconds`, and `arco_flow_orch_repair_repeat_findings_total` receive no loop updates. The flow branches of `ArcoControlPlaneRepairAutomationFailures`, `ArcoControlPlaneRepairBacklogAgeHigh`, and `ArcoControlPlaneRepairBacklogCountHigh` consequently lose their input series. Orphans accumulate by default, and enforcement does not provide effective orphan GC because each fresh report is quarantined. Use the authenticated `/internal/reconcile` report to inspect findings.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.
 - The Flow sweeper no longer lists the orchestration ledger to tell an idle workspace from a lagging one. It reads the orchestration compaction lock record, `locks/orchestration.compaction.lock.json` at the root of the bucket, by exact key and compares its fencing sequence with the epoch of the workspace's visible manifest, so it needs read access to that object and no list permission; the storage access contract no longer lists the sweeper as a lister. Once that read is granted, an idle workspace's due retries run and its stuck READY and DISPATCHED tasks are re-driven instead of waiting for unrelated activity, and a stale RUNNING task can be force-failed as `heartbeat_timeout_anti_entropy` where a denied listing used to block that repair. Without the read the sweeper keeps its compaction-lag guard, as it did whenever its listing was denied. The record is shared by every workspace in the bucket, so another workspace's acquisition keeps an idle workspace stale until that workspace publishes again; where the old listing was allowed, a bucket with several orchestration workspaces loses idle-workspace retries this way until the lock is scoped to each workspace. Never delete the record: `docs/runbooks/split-services-topology.md` describes how to recover a deleted or corrupted one (#337).

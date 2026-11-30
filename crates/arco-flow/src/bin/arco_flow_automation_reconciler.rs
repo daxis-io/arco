@@ -21,19 +21,18 @@ use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::FoldState;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::compactor::fold::{
-    BackfillRow, DispatchOutboxRow, TimerRow, TimerState, TimerType,
+    DispatchOutboxRow, TimerRow, TimerState, TimerType,
 };
 use arco_flow::orchestration::compactor::manifest::Watermarks;
 use arco_flow::orchestration::controllers::{
-    BackfillController, HeartbeatAction, HeartbeatHandler, PartitionResolver, PollSensorController,
-    RetryAction, RetryHandler, RunRequestProcessor, ScheduleController,
+    BackfillController, HeartbeatAction, HeartbeatHandler, PollSensorController, RetryAction,
+    RetryHandler, RunRequestProcessor, ScheduleController,
 };
 use arco_flow::orchestration::events::{
-    BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TaskOutcome,
-    TimerType as EventTimerType,
+    OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
-use arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest;
+use arco_flow::orchestration::interim_manifest_planning::partition_resolver;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
@@ -96,123 +95,11 @@ struct PendingTimerEvents {
     emitted: usize,
 }
 
-#[derive(Debug)]
-struct ProjectionPartitionResolver {
-    ranges: HashMap<(String, String, String), Vec<String>>,
-}
-
-impl PartitionResolver for ProjectionPartitionResolver {
-    fn count_range(&self, asset_key: &str, start: &str, end: &str) -> u32 {
-        self.ranges
-            .get(&(asset_key.to_string(), start.to_string(), end.to_string()))
-            .and_then(|keys| u32::try_from(keys.len()).ok())
-            .unwrap_or(0)
-    }
-
-    fn list_range_chunk(
-        &self,
-        asset_key: &str,
-        start: &str,
-        end: &str,
-        offset: u32,
-        limit: u32,
-    ) -> Vec<String> {
-        self.ranges
-            .get(&(asset_key.to_string(), start.to_string(), end.to_string()))
-            .map_or_else(Vec::new, |keys| {
-                keys.iter()
-                    .skip(offset as usize)
-                    .take(limit as usize)
-                    .cloned()
-                    .collect()
-            })
-    }
-}
-
-async fn partition_resolver(
-    state: &AppState,
-    backfills: &HashMap<String, BackfillRow>,
-) -> Result<ProjectionPartitionResolver> {
-    let mut pending = Vec::new();
-    for backfill in backfills
-        .values()
-        .filter(|backfill| backfill.state == BackfillState::Running)
-    {
-        let bounds = match &backfill.partition_selector {
-            PartitionSelector::Explicit { .. } => continue,
-            PartitionSelector::Range { start, end } => (start, end),
-            PartitionSelector::Filter { filters } => {
-                if filters.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "start" | "end" | "partition_start" | "partition_end"
-                    )
-                }) {
-                    return Err(Error::configuration("unsupported backfill filter selector"));
-                }
-                let start = filters
-                    .get("start")
-                    .or_else(|| filters.get("partition_start"))
-                    .ok_or_else(|| {
-                        Error::configuration("backfill filter requires start and end")
-                    })?;
-                let end = filters
-                    .get("end")
-                    .or_else(|| filters.get("partition_end"))
-                    .ok_or_else(|| {
-                        Error::configuration("backfill filter requires start and end")
-                    })?;
-                if filters
-                    .get("partition_start")
-                    .is_some_and(|alias| alias != start)
-                    || filters
-                        .get("partition_end")
-                        .is_some_and(|alias| alias != end)
-                {
-                    return Err(Error::configuration("conflicting backfill filter bounds"));
-                }
-                (start, end)
-            }
-        };
-        let [asset] = backfill.asset_selection.as_slice() else {
-            return Err(Error::configuration(
-                "range backfill requires exactly one asset",
-            ));
-        };
-        pending.push((
-            backfill.backfill_id.clone(),
-            asset.clone(),
-            bounds.0.clone(),
-            bounds.1.clone(),
-        ));
-    }
-    let mut ranges = HashMap::new();
-    if !pending.is_empty() {
-        let storage = state.ledger.storage();
-        for (backfill_id, asset, start, end) in pending {
-            let snapshot = load_backfill_manifest(&storage, &backfill_id)
-                .await?
-                .ok_or_else(|| {
-                    Error::configuration(
-                        "backfill manifest reference is missing; recreate the backfill",
-                    )
-                })?;
-            let keys = snapshot.partition_range(&asset, &start, &end)?;
-            if keys.is_empty() {
-                return Err(Error::configuration(
-                    "backfill range resolves to zero partitions",
-                ));
-            }
-            ranges.insert((asset, start, end), keys);
-        }
-    }
-    Ok(ProjectionPartitionResolver { ranges })
-}
-
 async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 async fn run_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<RunSummary>, ApiError> {
@@ -247,25 +134,6 @@ async fn run_handler(
     summary.sensor_events = sensor_events.len();
     pending.extend(sensor_events);
 
-    let mut backfill_events = Vec::new();
-    for (id, backfill) in &fold_state.backfills {
-        let backfills = HashMap::from([(id.clone(), backfill.clone())]);
-        let controller =
-            BackfillController::new(Arc::new(partition_resolver(&state, &backfills).await?));
-        backfill_events.extend(controller.reconcile(
-            &manifest.watermarks,
-            &backfills,
-            &fold_state.backfill_chunks,
-            &fold_state.runs,
-        ));
-    }
-    let recovery = BackfillController::recover_missing_requests(&fold_state).map_err(|error| {
-        Error::configuration(format!("backfill request recovery failed: {error}"))
-    })?;
-    backfill_events.extend(recovery);
-    summary.backfill_events = backfill_events.len();
-    pending.extend(backfill_events);
-
     let timer_events = process_fired_timers(
         &fold_state,
         &manifest.watermarks,
@@ -274,17 +142,216 @@ async fn run_handler(
         now,
     );
     summary.timer_events = timer_events.emitted;
-    pending.extend(timer_events.events);
+    let mut published = timer_events.events.len();
+    if !timer_events.events.is_empty() {
+        append_events_and_compact(
+            &state.ledger,
+            state
+                .orch_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+            timer_events.events,
+        )
+        .await?;
+    }
+    published += pending.len();
+    if !pending.is_empty() {
+        append_events_and_compact(
+            &state.ledger,
+            state
+                .orch_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+            std::mem::take(&mut pending),
+        )
+        .await?;
+    }
 
+    let mut backfill_events = Vec::new();
+    let mut global_error = None;
+    let storage = state.ledger.storage();
+    for (id, backfill) in &fold_state.backfills {
+        if backfill.state != arco_flow::orchestration::events::BackfillState::Running {
+            continue;
+        }
+        let pin = match &backfill.partition_selector {
+            arco_flow::orchestration::events::PartitionSelector::Range { .. }
+            | arco_flow::orchestration::events::PartitionSelector::Filter { .. } => {
+                match arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest(
+                    &storage, id,
+                )
+                .await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        global_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            arco_flow::orchestration::events::PartitionSelector::Explicit { .. } => None,
+        };
+        let snapshot = match &backfill.partition_selector {
+            arco_flow::orchestration::events::PartitionSelector::Explicit { .. } => {
+                match arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(
+                    &storage,
+                )
+                .await
+                {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        global_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) =
+            arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
+                backfill,
+                &fold_state,
+                pin.is_some(),
+                snapshot.as_ref(),
+                state.partition_time_string_cutoff,
+                now,
+            )
+        {
+            let has_active_run = fold_state.runs.values().any(|run| {
+                let belongs = run.labels.get("arco.backfill_id") == Some(id)
+                    || fold_state.backfill_chunks.values().any(|chunk| {
+                        chunk.backfill_id == *id
+                            && (chunk.run_id.as_deref() == Some(run.run_id.as_str())
+                                || chunk.run_keys().iter().any(|key| {
+                                    fold_state
+                                        .run_key_index
+                                        .get(key)
+                                        .is_some_and(|index| index.run_id == run.run_id)
+                                }))
+                    });
+                belongs
+                    && fold_state
+                        .effective_run_state(&run.run_id)
+                        .is_some_and(|state| !state.is_terminal())
+            });
+            if !has_active_run {
+                let rejection = OrchestrationEvent::new(
+                    &backfill.tenant_id,
+                    &backfill.workspace_id,
+                    OrchestrationEventData::BackfillLegacyRejected {
+                        backfill_id: id.clone(),
+                        reason: format!("legacy_shape_unsupported/{reason}"),
+                    },
+                );
+                match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(
+                    &storage, &rejection,
+                )
+                .await
+                {
+                    Ok(event) => backfill_events.push(event),
+                    Err(error) => {
+                        global_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let backfills = HashMap::from([(id.clone(), backfill.clone())]);
+        let resolver = match partition_resolver(&storage, &backfills).await {
+            Ok(resolver) => resolver,
+            Err(arco_flow::orchestration::interim_manifest_planning::PartitionResolutionError::Global(error)) => {
+                global_error = Some(error);
+                break;
+            }
+            Err(arco_flow::orchestration::interim_manifest_planning::PartitionResolutionError::Rejected { reason, message }) => {
+                let rejection = OrchestrationEvent::new(
+                    &backfill.tenant_id,
+                    &backfill.workspace_id,
+                    OrchestrationEventData::BackfillLegacyRejected {
+                        backfill_id: id.clone(),
+                        reason: format!("invalid_partition_selector/{reason}: {message}"),
+                    },
+                );
+                match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(&storage, &rejection).await {
+                    Ok(event) => backfill_events.push(event),
+                    Err(error) => { global_error = Some(error); break; }
+                }
+                continue;
+            }
+        };
+        let recovered =
+            match BackfillController::recover_missing_requests_for_backfill(&fold_state, id) {
+                Ok(recovered) => recovered,
+                Err(arco_flow::orchestration::controllers::BackfillError::InvalidRequest(
+                    message,
+                )) => {
+                    let rejection = OrchestrationEvent::new(
+                        &backfill.tenant_id,
+                        &backfill.workspace_id,
+                        OrchestrationEventData::BackfillLegacyRejected {
+                            backfill_id: id.clone(),
+                            reason: format!("integrity/backfill_request_conflict: {message}"),
+                        },
+                    );
+                    match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(
+                        &storage, &rejection,
+                    )
+                    .await
+                    {
+                        Ok(event) => backfill_events.push(event),
+                        Err(error) => {
+                            global_error = Some(error);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    global_error = Some(Error::configuration(format!(
+                        "backfill request recovery failed: {error}"
+                    )));
+                    break;
+                }
+            };
+        let controller = BackfillController::new(Arc::new(resolver));
+        backfill_events.extend(controller.reconcile(
+            &manifest.watermarks,
+            &backfills,
+            &fold_state.backfill_chunks,
+            &fold_state.runs,
+        ));
+        backfill_events.extend(recovered);
+    }
+    summary.backfill_events = backfill_events.len();
+    pending.extend(backfill_events);
+    published += pending.len();
+    if !pending.is_empty() {
+        append_events_and_compact(
+            &state.ledger,
+            state
+                .orch_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+            std::mem::take(&mut pending),
+        )
+        .await?;
+    }
+
+    if let Some(error) = global_error {
+        return Err(error.into());
+    }
+    let (_, refreshed) = state.compactor.load_state().await?;
     let run_request_processor = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff);
     let run_request_events = run_request_processor
-        .reconcile_accepted(&state.ledger.storage(), &fold_state)
+        .reconcile_accepted(&state.ledger.storage(), &refreshed)
         .await?;
     summary.run_request_events = run_request_events.len();
     pending.extend(run_request_events);
 
-    summary.total_events = pending.len();
+    published += pending.len();
+    summary.total_events = published;
     if !pending.is_empty() {
         append_events_and_compact(
             &state.ledger,
@@ -515,19 +582,8 @@ fn start() -> Result<FlowService> {
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let port = resolve_port()?;
     let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
-    let partition_time_string_cutoff = match std::env::var("ARCO_PARTITION_TIME_STRING_CUTOFF") {
-        Ok(value) => Some(
-            DateTime::parse_from_rfc3339(&value)
-                .map_err(|_| Error::configuration("invalid ARCO_PARTITION_TIME_STRING_CUTOFF"))?
-                .with_timezone(&Utc),
-        ),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(Error::configuration(
-                "invalid ARCO_PARTITION_TIME_STRING_CUTOFF",
-            ));
-        }
-    };
+    let partition_time_string_cutoff =
+        arco_flow::orchestration::interim_manifest_planning::parse_partition_time_string_cutoff()?;
 
     let backend = from_bucket(&bucket)?;
     let storage = ScopedStorage::new(backend, tenant_id.clone(), workspace_id.clone())?;
@@ -559,10 +615,140 @@ fn start() -> Result<FlowService> {
 mod tests {
     use super::*;
     use arco_core::{WritePrecondition, storage::MemoryBackend};
+    use arco_flow::orchestration::compactor::fold::BackfillRow;
+    use arco_flow::orchestration::controllers::PartitionResolver;
+    use arco_flow::orchestration::events::{BackfillState, PartitionSelector};
     use arco_flow::orchestration::interim_manifest_planning::{
         load_deployed_manifest, pin_backfill_manifest,
     };
     use bytes::Bytes;
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn fired_retry_is_published_before_manifest_outage() {
+        use arco_flow::orchestration::events::{
+            SourceRef, TaskDef, TimerType as EventTimerType, TriggerInfo,
+        };
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        let triggered = event(OrchestrationEventData::RunTriggered {
+            run_id: "manual".into(),
+            plan_id: "plan".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "u".into(),
+            },
+            root_assets: vec![],
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        });
+        let planned = event(OrchestrationEventData::PlanCreated {
+            run_id: "manual".into(),
+            plan_id: "plan".into(),
+            tasks: vec![TaskDef {
+                key: "task".into(),
+                depends_on: vec![],
+                asset_key: Some("task".into()),
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        });
+        let dispatched = event(OrchestrationEventData::DispatchRequested {
+            run_id: "manual".into(),
+            task_key: "task".into(),
+            attempt: 1,
+            attempt_id: "attempt1".into(),
+            worker_queue: "default".into(),
+            dispatch_id: "dispatch1".into(),
+        });
+        let started = event(OrchestrationEventData::TaskStarted {
+            run_id: "manual".into(),
+            task_key: "task".into(),
+            attempt: 1,
+            attempt_id: "attempt1".into(),
+            worker_id: "worker".into(),
+        });
+        let failed = event(OrchestrationEventData::TaskFinished {
+            run_id: "manual".into(),
+            task_key: "task".into(),
+            attempt: 1,
+            attempt_id: "attempt1".into(),
+            worker_id: "worker".into(),
+            outcome: TaskOutcome::Failed,
+            materialization_id: None,
+            error_message: Some("retry".into()),
+            output: None,
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress_json: None,
+            asset_key: None,
+            partition_key: None,
+            code_version: None,
+        });
+        let timer = event(OrchestrationEventData::TimerRequested {
+            timer_id: "retry".into(),
+            timer_type: EventTimerType::Retry,
+            run_id: Some("manual".into()),
+            task_key: Some("task".into()),
+            attempt: Some(1),
+            fire_at: Utc::now(),
+        });
+        let fired = event(OrchestrationEventData::TimerFired {
+            timer_id: "retry".into(),
+            timer_type: EventTimerType::Retry,
+            run_id: Some("manual".into()),
+            task_key: Some("task".into()),
+            attempt: Some(1),
+        });
+        let orphan = event(OrchestrationEventData::RunRequested {
+            run_key: "orphan".into(),
+            request_fingerprint: "fp".into(),
+            asset_selection: vec!["missing".into()],
+            partition_selection: None,
+            trigger_source_ref: SourceRef::Manual {
+                user_id: "u".into(),
+                request_id: "request".into(),
+            },
+            labels: HashMap::new(),
+            code_version: None,
+        });
+        let ledger = LedgerWriter::new(storage.clone());
+        append_events_and_compact(
+            &ledger,
+            None,
+            vec![
+                triggered, planned, dispatched, started, failed, timer, fired, orphan,
+            ],
+        )
+        .await
+        .unwrap();
+        let state = AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage),
+            ledger,
+            orch_compactor_url: None,
+            partition_time_string_cutoff: None,
+        };
+        assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());
+        let (_, folded) = state.compactor.load_state().await.unwrap();
+        assert!(
+            folded
+                .dispatch_outbox
+                .values()
+                .any(|row| row.run_id == "manual" && row.attempt == 2)
+        );
+        assert!(
+            !folded
+                .idempotency_keys
+                .keys()
+                .any(|key| key.starts_with("run_request_rejected:"))
+        );
+    }
 
     #[tokio::test]
     async fn range_resolver_recovers_its_original_manifest() {
@@ -610,12 +796,18 @@ mod tests {
             row_version: "event".into(),
         };
         let backfills = HashMap::from([("bf".into(), row)]);
-        assert!(partition_resolver(&state, &backfills).await.is_err());
+        assert!(
+            partition_resolver(&state.ledger.storage(), &backfills)
+                .await
+                .is_err()
+        );
         let manifest = load_deployed_manifest(&storage).await.unwrap();
         pin_backfill_manifest(&storage, "bf", &manifest.manifest)
             .await
             .unwrap();
-        let resolver = partition_resolver(&state, &backfills).await.unwrap();
+        let resolver = partition_resolver(&state.ledger.storage(), &backfills)
+            .await
+            .unwrap();
         assert_eq!(resolver.count_range("a.x", "a", "c"), 3);
         assert_eq!(
             resolver.list_range_chunk("a.x", "a", "c", 1, 2),
@@ -631,7 +823,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let replay = partition_resolver(&state, &backfills).await.unwrap();
+        let replay = partition_resolver(&state.ledger.storage(), &backfills)
+            .await
+            .unwrap();
         assert_eq!(
             replay.list_range_chunk("a.x", "a", "c", 0, 3),
             vec!["region=s:YQ", "region=s:Yg", "region=s:Yw"]

@@ -19,8 +19,8 @@ use crate::orchestration::compactor::FoldState;
 use crate::orchestration::compactor::fold::{BackfillChunkRow, RunKeyIndexRow};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
 use crate::orchestration::interim_manifest_planning::{
-    AutomationPlanRequest, freeze_plan, load_deployed_manifest, load_frozen_plan, plan_automation,
-    publication_events,
+    AutomationPlanRequest, freeze_plan, freeze_rejection, load_deployed_manifest, load_frozen_plan,
+    plan_automation, publication_events,
 };
 
 /// Smallest heartbeat timeout a planned task may carry.
@@ -36,6 +36,25 @@ use crate::orchestration::interim_manifest_planning::{
 /// rejects an envelope carrying anything lower rather than reinterpreting it,
 /// so the two sides cannot disagree about what the value means.
 pub const MIN_HEARTBEAT_TIMEOUT_SEC: u32 = 30;
+
+#[derive(Debug)]
+enum PlanningError {
+    Global(Error),
+    Rejected {
+        reason: &'static str,
+        message: String,
+    },
+    Integrity {
+        reason: &'static str,
+        message: String,
+    },
+}
+
+impl From<Error> for PlanningError {
+    fn from(error: Error) -> Self {
+        Self::Global(error)
+    }
+}
 
 /// Runtime processor that materializes durable runs from `RunRequested` state.
 #[derive(Debug, Clone)]
@@ -79,7 +98,7 @@ impl RunRequestProcessor {
         state: &FoldState,
     ) -> Result<Vec<OrchestrationEvent>> {
         let mut keys: Vec<&RunKeyIndexRow> = state.run_key_index.values().collect();
-        keys.sort_by(|a, b| a.run_key.cmp(&b.run_key));
+        keys.sort_by(|a, b| compare_run_keys(&a.run_key, &b.run_key));
         let mut events = Vec::new();
         let mut active_backfill_runs = HashMap::<String, u32>::new();
         for chunk in state.backfill_chunks.values() {
@@ -115,105 +134,221 @@ impl RunRequestProcessor {
                 }
             }
         }
-        for key in keys {
-            let run_exists = state.runs.contains_key(&key.run_id);
-            if run_exists && run_has_tasks(state, &key.run_id) {
+        let mut frozen_plans = HashMap::new();
+        let mut needs_manifest = false;
+        for key in &keys {
+            if !state.runs.contains_key(&key.run_id) && backfill_is_inactive(state, key) {
                 continue;
             }
-            let plan_id = deterministic_plan_id(&key.run_id);
-            let frozen = load_frozen_plan(storage, &key.run_id, &plan_id).await?;
-            let (plan, sha256) = if let Some((plan, sha256)) = frozen {
-                if !run_exists {
+            if state.runs.contains_key(&key.run_id) && run_has_tasks(state, &key.run_id) {
+                continue;
+            }
+            if state
+                .idempotency_keys
+                .contains_key(&format!("run_request_rejected:{}", key.run_key))
+            {
+                continue;
+            }
+            let frozen =
+                match load_frozen_plan(storage, &key.run_id, &deterministic_plan_id(&key.run_id))
+                    .await
+                {
+                    Ok(plan) => Ok(plan),
+                    Err(error @ Error::Serialization { .. }) => Err(PlanningError::Integrity {
+                        reason: "FrozenPlanCorrupt",
+                        message: error.to_string(),
+                    }),
+                    Err(error) => return Err(error),
+                };
+            needs_manifest |= matches!(&frozen, Ok(None)) && !state.runs.contains_key(&key.run_id);
+            frozen_plans.insert(key.run_key.clone(), frozen);
+        }
+        let snapshot = if needs_manifest {
+            Some(load_deployed_manifest(storage).await?)
+        } else {
+            None
+        };
+        for key in keys {
+            if !state.runs.contains_key(&key.run_id) && backfill_is_inactive(state, key) {
+                continue;
+            }
+            if state
+                .idempotency_keys
+                .contains_key(&format!("run_request_rejected:{}", key.run_key))
+            {
+                continue;
+            }
+            let mut admitted = active_backfill_runs.clone();
+            let mut slot = None;
+            let result: std::result::Result<Option<Vec<OrchestrationEvent>>, PlanningError> =
+                async {
+                    let run_exists = state.runs.contains_key(&key.run_id);
+                    if run_exists && run_has_tasks(state, &key.run_id) {
+                        return Ok(None);
+                    }
+                    let plan_id = deterministic_plan_id(&key.run_id);
+                    let frozen = frozen_plans.remove(&key.run_key).unwrap_or(Ok(None))?;
+                    let (plan, sha256) = if let Some((plan, sha256)) = frozen {
+                        if !run_exists {
+                            let Some(OrchestrationEvent {
+                                data: OrchestrationEventData::RunTriggered { labels, .. },
+                                ..
+                            }) = plan.events.first()
+                            else {
+                                return Err(PlanningError::Integrity {
+                                    reason: "FrozenPlanCorrupt",
+                                    message: "frozen automation plan lacks a run event".into(),
+                                });
+                            };
+                            if let Some(backfill_id) = labels.get("arco.backfill_id") {
+                                let backfill =
+                                    state.backfills.get(backfill_id).ok_or_else(|| {
+                                        Error::configuration("backfill plan has no backfill")
+                                    })?;
+                                if backfill.state
+                                    != crate::orchestration::events::BackfillState::Running
+                                {
+                                    return Ok(None);
+                                }
+                                let active = admitted.entry(backfill_id.clone()).or_default();
+                                if *active >= backfill.max_concurrent_runs {
+                                    return Ok(None);
+                                }
+                                slot = Some(backfill_id.clone());
+                            }
+                        }
+                        (plan, sha256)
+                    } else {
+                        if run_exists {
+                            return Err(PlanningError::Integrity {
+                                reason: "FrozenPlanMissing",
+                                message: "existing automation run has no frozen plan".into(),
+                            });
+                        }
+                        let resolved = resolve_request_payload(state, key).ok_or_else(|| {
+                            PlanningError::Rejected {
+                                reason: "OrphanedRunRequested",
+                                message: format!("unresolved run request: {}", key.run_key),
+                            }
+                        })?;
+                        if let Some(backfill_id) = resolved.labels.get("arco.backfill_id") {
+                            let backfill = state.backfills.get(backfill_id).ok_or_else(|| {
+                                Error::configuration("backfill request has no backfill")
+                            })?;
+                            if backfill.state
+                                != crate::orchestration::events::BackfillState::Running
+                            {
+                                return Ok(None);
+                            }
+                            let active = admitted.entry(backfill_id.clone()).or_default();
+                            if *active >= backfill.max_concurrent_runs {
+                                return Ok(None);
+                            }
+                            slot = Some(backfill_id.clone());
+                        }
+                        let snapshot = snapshot.as_ref().ok_or_else(|| {
+                            PlanningError::Global(Error::configuration("missing loaded manifest"))
+                        })?;
+                        let plan = plan_automation(
+                            snapshot,
+                            AutomationPlanRequest {
+                                tenant: &resolved.tenant_id,
+                                workspace: &resolved.workspace_id,
+                                run_id: &key.run_id,
+                                plan_id: &plan_id,
+                                run_key: &key.run_key,
+                                selection: &resolved.asset_selection,
+                                partitions: resolved.partition_selection.as_deref(),
+                                trigger: resolved.trigger,
+                                labels: resolved.labels,
+                                partition_time_string_cutoff: self.partition_time_string_cutoff,
+                                evaluation_time: key.created_at,
+                            },
+                        )
+                        .map_err(|error| match error {
+                            Error::AutomationRejected { reason, message } => {
+                                PlanningError::Rejected { reason, message }
+                            }
+                            Error::AutomationIntegrity { reason, message } => {
+                                PlanningError::Integrity { reason, message }
+                            }
+                            Error::PartitionKey(error) => PlanningError::Rejected {
+                                reason: error.reason,
+                                message: error.message,
+                            },
+                            other => PlanningError::Global(other),
+                        })?;
+                        freeze_plan(storage, &key.run_id, &plan_id, plan).await?
+                    };
+                    if let Some(run) = state.runs.get(&key.run_id) {
+                        if run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256) {
+                            return Err(PlanningError::Integrity {
+                                reason: "FrozenPlanMismatch",
+                                message: "existing automation run has a mismatched frozen plan"
+                                    .into(),
+                            });
+                        }
+                    }
                     let Some(OrchestrationEvent {
-                        data: OrchestrationEventData::RunTriggered { labels, .. },
+                        data:
+                            OrchestrationEventData::RunTriggered {
+                                run_key: Some(frozen_key),
+                                ..
+                            },
                         ..
                     }) = plan.events.first()
                     else {
-                        return Err(Error::configuration(
-                            "frozen automation plan lacks a run event",
-                        ));
+                        return Err(PlanningError::Integrity {
+                            reason: "FrozenPlanCorrupt",
+                            message: "frozen automation plan lacks a run key".into(),
+                        });
                     };
-                    if let Some(backfill_id) = labels.get("arco.backfill_id") {
-                        let backfill = state
-                            .backfills
-                            .get(backfill_id)
-                            .ok_or_else(|| Error::configuration("backfill plan has no backfill"))?;
-                        if backfill.state != crate::orchestration::events::BackfillState::Running {
-                            continue;
-                        }
-                        let active = active_backfill_runs.entry(backfill_id.clone()).or_default();
-                        if *active >= backfill.max_concurrent_runs {
-                            continue;
-                        }
-                        *active += 1;
+                    if frozen_key != &key.run_key {
+                        return Err(PlanningError::Integrity {
+                            reason: "FrozenPlanMismatch",
+                            message: "frozen automation run key mismatch".into(),
+                        });
                     }
-                }
-                (plan, sha256)
-            } else {
-                if run_exists {
-                    return Err(Error::configuration(
-                        "existing automation run has no frozen plan",
-                    ));
-                }
-                let resolved = resolve_request_payload(state, key).ok_or_else(|| {
-                    Error::configuration(format!("unresolved run request: {}", key.run_key))
-                })?;
-                if let Some(backfill_id) = resolved.labels.get("arco.backfill_id") {
-                    let backfill = state
-                        .backfills
-                        .get(backfill_id)
-                        .ok_or_else(|| Error::configuration("backfill request has no backfill"))?;
-                    if backfill.state != crate::orchestration::events::BackfillState::Running {
-                        continue;
+                    if let Some(backfill_id) = slot {
+                        *admitted.entry(backfill_id).or_default() += 1;
                     }
-                    let active = active_backfill_runs.entry(backfill_id.clone()).or_default();
-                    if *active >= backfill.max_concurrent_runs {
-                        continue;
-                    }
-                    *active += 1;
+                    Ok(Some(publication_events(&plan, &sha256)))
                 }
-                let snapshot = load_deployed_manifest(storage).await?;
-                let plan = plan_automation(
-                    snapshot,
-                    AutomationPlanRequest {
-                        tenant: &resolved.tenant_id,
-                        workspace: &resolved.workspace_id,
-                        run_id: &key.run_id,
-                        plan_id: &plan_id,
-                        run_key: &key.run_key,
-                        selection: &resolved.asset_selection,
-                        partitions: resolved.partition_selection.as_deref(),
-                        trigger: resolved.trigger,
-                        labels: resolved.labels,
-                        partition_time_string_cutoff: self.partition_time_string_cutoff,
-                    },
-                )?;
-                freeze_plan(storage, &key.run_id, &plan_id, plan).await?
-            };
-            if let Some(run) = state.runs.get(&key.run_id) {
-                if run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256) {
-                    return Err(Error::configuration(
-                        "existing automation run has a mismatched frozen plan",
+                .await;
+            match result {
+                Ok(Some(planned)) => {
+                    active_backfill_runs = admitted;
+                    events.extend(planned);
+                }
+                Ok(None) => {}
+                Err(PlanningError::Global(error)) => return Err(error),
+                Err(
+                    PlanningError::Rejected { reason, message }
+                    | PlanningError::Integrity { reason, message },
+                ) => {
+                    events.push(OrchestrationEvent::new(
+                        &key.tenant_id,
+                        &key.workspace_id,
+                        OrchestrationEventData::RunRequestRejected {
+                            run_key: key.run_key.clone(),
+                            reason: reason.to_string(),
+                            message,
+                            manifest_sha256: snapshot
+                                .as_ref()
+                                .map(|snapshot| snapshot.manifest.sha256.clone()),
+                            planner_version: 1,
+                        },
                     ));
                 }
             }
-            let Some(OrchestrationEvent {
-                data:
-                    OrchestrationEventData::RunTriggered {
-                        run_key: Some(frozen_key),
-                        ..
-                    },
-                ..
-            }) = plan.events.first()
-            else {
-                return Err(Error::configuration(
-                    "frozen automation plan lacks a run key",
-                ));
-            };
-            if frozen_key != &key.run_key {
-                return Err(Error::configuration("frozen automation run key mismatch"));
+        }
+        for event in &mut events {
+            if matches!(
+                event.data,
+                OrchestrationEventData::RunRequestRejected { .. }
+            ) {
+                *event = freeze_rejection(storage, event).await?;
             }
-            events.extend(publication_events(&plan, &sha256));
         }
         Ok(events)
     }
@@ -227,6 +362,17 @@ struct ResolvedRunRequest {
     partition_selection: Option<Vec<String>>,
     trigger: TriggerInfo,
     labels: HashMap<String, String>,
+}
+
+fn backfill_is_inactive(state: &FoldState, key: &RunKeyIndexRow) -> bool {
+    state
+        .backfill_chunks
+        .values()
+        .find(|chunk| chunk.run_keys().contains(&key.run_key))
+        .and_then(|chunk| state.backfills.get(&chunk.backfill_id))
+        .is_some_and(|backfill| {
+            backfill.state != crate::orchestration::events::BackfillState::Running
+        })
 }
 
 fn run_has_tasks(state: &FoldState, run_id: &str) -> bool {
@@ -357,6 +503,14 @@ fn resolve_from_backfill_chunks(
     })
 }
 
+fn compare_run_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |key: &str| match key.rsplit_once(":part:") {
+        Some((prefix, index)) => (prefix.to_string(), index.parse::<u64>().ok()),
+        None => (key.to_string(), None),
+    };
+    parts(a).cmp(&parts(b)).then_with(|| a.cmp(b))
+}
+
 fn backfill_chunk_order(a: &BackfillChunkRow, b: &BackfillChunkRow) -> std::cmp::Ordering {
     a.chunk_index
         .cmp(&b.chunk_index)
@@ -448,7 +602,12 @@ mod tests {
                 schedule_id: "daily".into(),
                 scheduled_for: Utc::now(),
                 definition_version: "v1".into(),
-                asset_selection: vec!["a.result".into()],
+                asset_selection: vec![
+                    "a.source".into(),
+                    "a.other".into(),
+                    "a.joined".into(),
+                    "a.result".into(),
+                ],
                 partition_selection: None,
                 status: TickStatus::Triggered,
                 run_key: Some(run_key.into()),
@@ -628,6 +787,63 @@ mod tests {
             state.fold_event(event);
         }
         assert_eq!(state.backfill_chunks["bf:0"].run_keys().len(), 3);
+        // An invalid first partition must not consume the only admission slot.
+        let isolated = ScopedStorage::new(
+            Arc::new(MemoryBackend::new()),
+            "tenant-abc",
+            "workspace-prod",
+        )
+        .unwrap();
+        isolated
+            .put_raw(
+                ApiPaths::manifest_latest_index_path(),
+                Bytes::from_static(
+                    br#"{"latestManifestId":"m1","deployedAt":"2025-01-01T00:00:00Z"}"#,
+                ),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        isolated
+            .put_raw(
+                &ApiPaths::manifest_path("m1"),
+                Bytes::from_static(manifest),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let mut invalid_first = state.clone();
+        invalid_first
+            .backfills
+            .get_mut("bf")
+            .unwrap()
+            .max_concurrent_runs = 1;
+        invalid_first
+            .backfill_chunks
+            .get_mut("bf:0")
+            .unwrap()
+            .partition_keys[0] = "region=s:eg".into();
+        let admitted = RunRequestProcessor::new()
+            .reconcile_accepted(&isolated, &invalid_first)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|event| matches!(
+                    event.data,
+                    OrchestrationEventData::RunRequestRejected { .. }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|event| matches!(event.data, OrchestrationEventData::RunTriggered { .. }))
+                .count(),
+            1
+        );
         let processor = RunRequestProcessor::new();
         let plans = processor
             .reconcile_accepted(&storage, &state)
@@ -637,9 +853,9 @@ mod tests {
         let mut found = BTreeSet::new();
         for event in &plans {
             if let OrchestrationEventData::PlanCreated { tasks, .. } = &event.data {
-                assert_eq!(tasks.len(), 4);
+                assert_eq!(tasks.len(), 1);
                 let total = tasks.iter().find(|task| task.key == "a.total").unwrap();
-                assert_eq!(total.depends_on, vec!["a.join"]);
+                assert!(total.depends_on.is_empty());
                 assert!(!total.requires_visible_output);
                 let key = total.partition_key.clone().unwrap();
                 assert!(
@@ -722,6 +938,109 @@ mod tests {
             .unwrap();
         storage.put_raw(&ApiPaths::manifest_path("m1"), Bytes::from_static(br#"{"manifestId":"m1","tenantId":"tenant-abc","workspaceId":"workspace-prod","codeVersionId":"deployed-v2","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[{"key":{"namespace":"analytics","name":"daily_summary"},"id":"a"}]}"#), WritePrecondition::None).await.unwrap();
         storage
+    }
+
+    #[test]
+    fn partition_run_keys_are_admitted_in_numeric_order() {
+        let mut keys = [
+            "backfill:a:chunk:0:v2:part:10",
+            "backfill:a:chunk:0:v2:part:2",
+            "backfill:a:chunk:0:v2:part:1",
+        ];
+        keys.sort_by(|a, b| compare_run_keys(a, b));
+        assert_eq!(
+            keys,
+            [
+                "backfill:a:chunk:0:v2:part:1",
+                "backfill:a:chunk:0:v2:part:2",
+                "backfill:a:chunk:0:v2:part:10"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_request_is_rejected_without_blocking_valid_request() {
+        let mut state = FoldState::new();
+        for (suffix, asset) in [
+            ("bad", "analytics.missing"),
+            ("good", "analytics.daily_summary"),
+        ] {
+            let key = format!("sched:{suffix}:1");
+            state.run_key_index.insert(
+                key.clone(),
+                RunKeyIndexRow {
+                    tenant_id: "tenant-abc".into(),
+                    workspace_id: "workspace-prod".into(),
+                    run_key: key.clone(),
+                    run_id: format!("run_{suffix}"),
+                    request_fingerprint: "fp".into(),
+                    code_version: None,
+                    created_at: Utc::now(),
+                    row_version: "event".into(),
+                },
+            );
+            state.schedule_ticks.insert(
+                suffix.into(),
+                ScheduleTickRow {
+                    tenant_id: "tenant-abc".into(),
+                    workspace_id: "workspace-prod".into(),
+                    tick_id: suffix.into(),
+                    schedule_id: suffix.into(),
+                    scheduled_for: Utc::now(),
+                    definition_version: "v1".into(),
+                    asset_selection: vec![asset.into()],
+                    partition_selection: None,
+                    status: TickStatus::Triggered,
+                    run_key: Some(key),
+                    run_id: None,
+                    request_fingerprint: Some("fp".into()),
+                    row_version: "event".into(),
+                },
+            );
+        }
+        let storage = schedule_storage().await;
+        let first = RunRequestProcessor::new();
+        let second = RunRequestProcessor::new();
+        let (events, concurrent) = tokio::join!(
+            first.reconcile_accepted(&storage, &state),
+            second.reconcile_accepted(&storage, &state)
+        );
+        let events = events.unwrap();
+        let concurrent = concurrent.unwrap();
+        let rejection = events
+            .iter()
+            .find(|event| event.event_type == "RunRequestRejected")
+            .unwrap();
+        let replay = concurrent
+            .iter()
+            .find(|event| event.event_type == "RunRequestRejected")
+            .unwrap();
+        assert_eq!(rejection.event_id, replay.event_id);
+        assert_eq!(
+            serde_json::to_vec(rejection).unwrap(),
+            serde_json::to_vec(replay).unwrap()
+        );
+        let ledger = crate::orchestration::LedgerWriter::new(storage.clone());
+        let (written, repeated) = tokio::join!(
+            ledger.append(rejection.clone()),
+            ledger.append(replay.clone())
+        );
+        written.unwrap();
+        repeated.unwrap();
+        let mut folded = state.clone();
+        folded.fold_event(rejection);
+        folded.fold_event(replay);
+        let after_replay = first.reconcile_accepted(&storage, &folded).await.unwrap();
+        assert!(!after_replay.iter().any(|event| matches!(
+            event.data,
+            OrchestrationEventData::RunRequestRejected { .. }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "RunRequestRejected")
+        );
+        assert!(events.iter().any(|event| matches!(&event.data, OrchestrationEventData::RunTriggered { run_id, .. } if run_id == "run_good")));
     }
 
     #[tokio::test]

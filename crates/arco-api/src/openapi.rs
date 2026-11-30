@@ -69,6 +69,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::orchestration::create_backfill,
         crate::routes::orchestration::list_backfills,
         crate::routes::orchestration::get_backfill,
+        crate::routes::orchestration::resume_backfill,
         crate::routes::orchestration::list_backfill_chunks,
         crate::routes::orchestration::list_partitions,
         crate::routes::orchestration::get_asset_partition_summary,

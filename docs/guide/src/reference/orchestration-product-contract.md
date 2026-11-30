@@ -96,7 +96,17 @@ current manual-run planner. Range and filter backfills bind the manifest used
 to resolve their partition list when the backfill is accepted; each resulting
 run separately binds the deployed manifest when that run is accepted. Range
 selection supports a single static or time dimension. Multi-asset backfills
-and other range selectors are rejected.
+and other range selectors are rejected. Static ranges compare values in string
+order. Schedules and backfills use the manual default: unselected upstream
+assets are not added. Select every desired asset in a schedule. Automation is
+unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
+new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
+Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+
+Backfill pause, resume, and cancel commands are evaluated against the current
+state in event fold order. Terminal states remain terminal; an invalid state
+change is recorded as rejected. Projection merges select the greatest state
+version and then row version.
 
 ## Run Code Version
 

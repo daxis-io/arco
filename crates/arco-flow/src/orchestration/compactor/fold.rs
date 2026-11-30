@@ -1291,19 +1291,35 @@ impl FoldState {
         self.fold_event_with_rivers_retry(event, false);
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub(crate) fn fold_event_with_rivers_retry(
         &mut self,
         event: &OrchestrationEvent,
         rivers_retry: bool,
     ) {
-        if self
+        if matches!(
+            event.data,
+            OrchestrationEventData::BackfillStateChanged { .. }
+        ) {
+            if self
+                .idempotency_keys
+                .get(event.idempotency_key.as_str())
+                .is_some_and(|row| row.event_id == event.event_id)
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_applied:{}", event.event_id))
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_rejected:{}", event.event_id))
+            {
+                return;
+            }
+        } else if self
             .idempotency_keys
             .contains_key(event.idempotency_key.as_str())
         {
             return;
         }
-
         let applied: bool;
         match &event.data {
             OrchestrationEventData::RunTriggered {
@@ -1757,6 +1773,9 @@ impl FoldState {
                     );
                 }
             }
+            OrchestrationEventData::RunRequestRejected { .. } => {
+                applied = true;
+            }
             OrchestrationEventData::BackfillCreated {
                 backfill_id,
                 client_request_id: _,
@@ -1783,6 +1802,55 @@ impl FoldState {
                     &event.event_id,
                 );
             }
+            OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let shape = match reason.as_str() {
+                        "legacy_shape_unsupported/unpinned_range" => "unpinned_range",
+                        "legacy_shape_unsupported/unpinned_filter" => "unpinned_filter",
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_single" => {
+                            "legacy_chunk_unstarted_single"
+                        }
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_multi" => {
+                            "legacy_chunk_unstarted_multi"
+                        }
+                        "legacy_shape_unsupported/noncanonical_explicit_keys" => {
+                            "noncanonical_explicit_keys"
+                        }
+                        _ => "other",
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_LEGACY_REJECTIONS_TOTAL, "reason" => shape).increment(1);
+                    tracing::warn!(%backfill_id, %reason, "legacy backfill requires recreation");
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillLegacyRejected:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
             OrchestrationEventData::BackfillChunkPlanned {
                 backfill_id,
                 chunk_id,
@@ -1807,15 +1875,48 @@ impl FoldState {
                 from_state,
                 to_state,
                 state_version,
-                changed_by: _,
+                changed_by,
             } => {
                 applied = self.fold_backfill_state_changed(
                     backfill_id,
                     *from_state,
                     *to_state,
                     *state_version,
+                    changed_by.is_some()
+                        || matches!(to_state, BackfillState::Paused | BackfillState::Cancelled)
+                        || (*from_state == BackfillState::Paused
+                            && *to_state == BackfillState::Running),
                     &event.event_id,
                 );
+                if applied {
+                    let applied_key = format!("backfill_state_applied:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        applied_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: applied_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeApplied".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                } else {
+                    let rejected_key = format!("backfill_state_rejected:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        rejected_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: rejected_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeRejected:InvalidTransition".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
             }
             OrchestrationEventData::Unknown => {
                 applied = false;
@@ -3476,7 +3577,9 @@ impl FoldState {
 
             if next_index != backfill.planned_chunks {
                 backfill.planned_chunks = next_index;
-                backfill.row_version = event_id.to_string();
+                if event_id > backfill.row_version.as_str() {
+                    backfill.row_version = event_id.to_string();
+                }
                 changed = true;
             }
         }
@@ -3489,17 +3592,14 @@ impl FoldState {
         from_state: BackfillState,
         to_state: BackfillState,
         state_version: u32,
+        operator: bool,
         event_id: &str,
     ) -> bool {
         let Some(backfill) = self.backfills.get_mut(backfill_id) else {
             return false;
         };
 
-        if event_id <= backfill.row_version.as_str() {
-            return false;
-        }
-
-        if backfill.state != from_state {
+        if !operator && backfill.state != from_state {
             return false;
         }
 
@@ -3508,13 +3608,15 @@ impl FoldState {
         }
 
         let expected_version = backfill.state_version.saturating_add(1);
-        if state_version != expected_version {
+        if !operator && state_version != expected_version {
             return false;
         }
 
         backfill.state = to_state;
-        backfill.state_version = state_version;
-        backfill.row_version = event_id.to_string();
+        backfill.state_version = expected_version;
+        if event_id > backfill.row_version.as_str() {
+            backfill.row_version = event_id.to_string();
+        }
         true
     }
 
@@ -6939,6 +7041,39 @@ mod tests {
         state.runs.get_mut(&first).unwrap().state = RunState::Succeeded;
         state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_05_first_done");
         assert_eq!(state.backfill_chunks["bf_new:0"].state, ChunkState::Running);
+        let mut paused = state.clone();
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Paused);
+        let reloaded = merge_backfill_rows(vec![
+            state.backfills["bf_new"].clone(),
+            paused.backfills["bf_new"].clone(),
+        ])
+        .unwrap();
+        assert_eq!(reloaded.state, BackfillState::Paused);
+        assert!(reloaded.row_version >= state.backfills["bf_new"].row_version);
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Paused,
+            BackfillState::Running,
+            3,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Running);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        assert_eq!(
+            cancelled.backfills["bf_new"].state,
+            BackfillState::Cancelled
+        );
         assert_eq!(state.backfills["bf_new"].completed_chunks, 0);
         state.runs.get_mut(&second).unwrap().state = RunState::Succeeded;
         state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_all_done");
@@ -6954,6 +7089,88 @@ mod tests {
         state.idempotency_keys.remove(&created.idempotency_key);
         state.fold_event(&created);
         assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+    }
+
+    #[test]
+    fn legacy_rejection_fails_running_backfill_once_and_respects_cancel() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_legacy"));
+        let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+            "type": "backfill_legacy_rejected", "backfill_id": "bf_legacy",
+            "reason": "legacy_shape_unsupported/unpinned_range"
+        }))
+        .unwrap();
+        let event = OrchestrationEvent::new("tenant-abc", "workspace-prod", data);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_legacy",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        cancelled.fold_event(&event);
+        assert_eq!(
+            cancelled.backfills["bf_legacy"].state,
+            BackfillState::Cancelled
+        );
+        state.fold_event(&event);
+        state.fold_event(&event);
+        assert_eq!(state.backfills["bf_legacy"].state, BackfillState::Failed);
+        assert_eq!(state.backfills["bf_legacy"].state_version, 2);
+    }
+
+    #[test]
+    fn operator_pause_then_same_version_cancel_is_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_race"));
+        let pause = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        let mut cancel = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_bf_race_04_cancel".into();
+        state.fold_event(&pause);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state, BackfillState::Cancelled);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state_version, 3);
+    }
+
+    #[test]
+    fn terminal_backfill_rejects_later_operator_change() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_terminal"));
+        state.fold_event(&backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Succeeded,
+            2,
+        ));
+        let mut cancel = backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_terminal_cancel".into();
+        state.fold_event(&cancel);
+        state.fold_event(&cancel);
+        assert_eq!(
+            state.backfills["bf_terminal"].state,
+            BackfillState::Succeeded
+        );
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_terminal_cancel")
+        );
     }
 
     #[test]
@@ -6978,7 +7195,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fold_backfill_state_changed_rejects_invalid_version() {
+    fn test_operator_state_changed_uses_current_version() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_004"));
@@ -6994,12 +7211,49 @@ mod tests {
             .backfills
             .get("bf_004")
             .expect("backfill should exist");
-        assert_eq!(backfill.state, BackfillState::Running);
-        assert_eq!(backfill.state_version, 1);
+        assert_eq!(backfill.state, BackfillState::Paused);
+        assert_eq!(backfill.state_version, 2);
     }
 
     #[test]
-    fn test_rejected_backfill_state_changed_does_not_consume_idempotency_key() {
+    fn distinct_operator_events_with_same_version_are_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_same"));
+        let mut pause = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        pause.event_id = "evt_pause_1".into();
+        state.fold_event(&pause);
+        let mut resume = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Paused,
+            BackfillState::Running,
+            2,
+        );
+        resume.event_id = "evt_resume".into();
+        state.fold_event(&resume);
+        let mut second_pause = pause.clone();
+        second_pause.event_id = "evt_pause_2".into();
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state, BackfillState::Paused);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        let mut invalid = pause;
+        invalid.event_id = "evt_pause_3".into();
+        state.fold_event(&invalid);
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_pause_3")
+        );
+    }
+
+    #[test]
+    fn test_rejected_backfill_state_changed_records_rejection() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_005"));
@@ -7020,8 +7274,10 @@ mod tests {
         assert_eq!(backfill.state, BackfillState::Running);
         assert_eq!(backfill.state_version, 1);
         assert!(
-            !state.idempotency_keys.contains_key(&rejected_key),
-            "rejected transition must not poison the shared idempotency key"
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_bf_005_03_rejected"),
+            "rejected transition must record its outcome without poisoning the shared key"
         );
 
         let mut accepted = backfill_state_changed_event(

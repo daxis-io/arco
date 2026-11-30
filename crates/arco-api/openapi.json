@@ -3320,6 +3320,60 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Resume a paused backfill if its persisted shape remains supported.",
+        "operationId": "resume_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backfill resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/manifests": {
       "get": {
         "tags": [
@@ -5512,18 +5566,18 @@
             "items": {
               "$ref": "#/components/schemas/BackfillPartitionRunResponse"
             },
-            "description": "Run keys and their resolved IDs for run-per-partition chunks."
+            "description": "Per-partition run keys and their resolved IDs for run-per-partition chunks."
           },
           "runId": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Run ID if resolved."
+            "description": "Legacy chunk run ID if resolved; omitted for run-per-partition chunks."
           },
           "runKey": {
             "type": "string",
-            "description": "Legacy run key, or the versioned chunk key for run-per-partition chunks."
+            "description": "Legacy run key, or a versioned prefix for per-partition run keys."
           },
           "state": {
             "$ref": "#/components/schemas/ChunkStateResponse",
@@ -5596,6 +5650,13 @@
             "type": "string",
             "format": "date-time",
             "description": "When the backfill was created."
+          },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable reason when a legacy backfill cannot be planned."
           },
           "maxConcurrentRuns": {
             "type": "integer",

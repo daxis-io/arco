@@ -2536,6 +2536,38 @@ fn orchestration_families() -> Vec<Family> {
             note: "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
         },
         Family {
+            id: "orchestration-automation-rejections",
+            root: Root::Workspace,
+            prefix: "automation_rejections/".into(),
+            key_template: "automation_rejections/{request_digest}.json",
+            samples: strings(["automation_rejections/abcd.json"]),
+            access: vec![always(FlowAutomationReconciler, &[Read, Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    r#""automation_rejections/{digest}.json""#,
+                ),
+                does(
+                    Create,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "read_metadata(storage, &path)",
+                ),
+            ],
+            note: "automation reserves a stable event identity for each rejected request or legacy backfill",
+        },
+        Family {
             id: "orchestration-task-logs",
             root: Root::Workspace,
             prefix: "logs/".into(),

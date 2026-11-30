@@ -13,7 +13,12 @@ use sha2::{Digest, Sha256};
 use super::accepted_plan::{
     AcceptedManifestRef, AcceptedRunPlan, load_accepted_run_plan, plan_path, read_metadata,
 };
-use super::events::{OrchestrationEvent, OrchestrationEventData, TriggerInfo};
+use super::compactor::FoldState;
+use super::compactor::fold::BackfillRow;
+use super::controllers::{BackfillController, PartitionResolver};
+use super::events::{
+    BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
+};
 use super::{AssetGraph, SelectionOptions, build_task_defs_for_selection, canonicalize_asset_key};
 use crate::error::{Error, Result};
 
@@ -137,6 +142,23 @@ fn canonical_key(key: &AssetKey) -> std::result::Result<String, String> {
     canonicalize_asset_key(&format!("{}/{}", key.namespace, key.name))
 }
 
+/// Reads the shared legacy time-string cutoff from the process environment.
+///
+/// # Errors
+/// Returns an error when the value is not valid UTF-8 or RFC3339.
+pub fn parse_partition_time_string_cutoff() -> Result<Option<DateTime<Utc>>> {
+    match std::env::var("ARCO_PARTITION_TIME_STRING_CUTOFF") {
+        Ok(value) if value.trim().is_empty() => Ok(None),
+        Ok(value) => DateTime::parse_from_rfc3339(value.trim())
+            .map(|value| Some(value.with_timezone(&Utc)))
+            .map_err(|_| Error::configuration("invalid ARCO_PARTITION_TIME_STRING_CUTOFF")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::configuration(
+            "invalid ARCO_PARTITION_TIME_STRING_CUTOFF",
+        )),
+    }
+}
+
 /// Immutable view of the deployed manifest for one acceptance attempt.
 pub struct ManifestSnapshot {
     /// Exact stored manifest identity.
@@ -149,6 +171,405 @@ pub struct ManifestSnapshot {
     pub task_payloads: BTreeMap<String, Value>,
     /// Partition declarations keyed by canonical asset key.
     pub partitioning: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(missing_docs)]
+pub struct PartitioningSpec {
+    pub is_partitioned: bool,
+    pub dimensions: Vec<DimensionSpec>,
+}
+
+#[allow(missing_docs)]
+impl PartitioningSpec {
+    pub fn from_value(value: &Value) -> Self {
+        let Some(obj) = value.as_object() else {
+            return Self::default();
+        };
+
+        let dimensions: Vec<DimensionSpec> = obj
+            .get("dimensions")
+            .and_then(|dims| dims.as_array())
+            .map(|dims| dims.iter().filter_map(DimensionSpec::from_value).collect())
+            .unwrap_or_default();
+
+        let is_partitioned_value = obj
+            .get("is_partitioned")
+            .or_else(|| obj.get("isPartitioned"))
+            .and_then(Value::as_bool);
+        let is_partitioned = if is_partitioned_value == Some(false) && !dimensions.is_empty() {
+            let dimension_names = dimensions
+                .iter()
+                .map(|dim| dim.name.clone())
+                .collect::<Vec<_>>();
+            tracing::warn!(
+                dimensions = ?dimension_names,
+                "manifest partitioning marked unpartitioned despite dimensions; treating as partitioned"
+            );
+            true
+        } else {
+            is_partitioned_value.unwrap_or(!dimensions.is_empty())
+        };
+
+        Self {
+            is_partitioned,
+            dimensions,
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.is_partitioned != other.is_partitioned {
+            return false;
+        }
+        if !self.is_partitioned {
+            return true;
+        }
+        partitioning_signature(self) == partitioning_signature(other)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DimensionSignature {
+    kind: String,
+    granularity: Option<String>,
+    values: Option<BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct DimensionSpec {
+    pub name: String,
+    pub kind: String,
+    pub granularity: Option<String>,
+    pub values: Option<Vec<String>>,
+}
+
+impl DimensionSpec {
+    fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let name = obj.get("name")?.as_str()?.to_string();
+        let kind = obj.get("kind")?.as_str()?.to_string();
+        let granularity = obj
+            .get("granularity")
+            .and_then(|value| value.as_str())
+            .map(str::to_string);
+        let values = obj
+            .get("values")
+            .and_then(|value| value.as_array())
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            });
+
+        Some(Self {
+            name,
+            kind,
+            granularity,
+            values,
+        })
+    }
+
+    fn signature(&self) -> DimensionSignature {
+        let values = self
+            .values
+            .as_ref()
+            .filter(|values| !values.is_empty())
+            .map(|values| values.iter().cloned().collect::<BTreeSet<_>>());
+
+        DimensionSignature {
+            kind: self.kind.clone(),
+            granularity: self.granularity.clone(),
+            values,
+        }
+    }
+}
+
+fn partitioning_signature(spec: &PartitioningSpec) -> BTreeMap<String, DimensionSignature> {
+    spec.dimensions
+        .iter()
+        .map(|dim| (dim.name.clone(), dim.signature()))
+        .collect()
+}
+
+/// A partition validation failure shared by API and automation acceptance.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct PartitionKeyError {
+    /// Stable machine-readable reason.
+    pub reason: &'static str,
+    /// Human-readable explanation.
+    pub message: String,
+}
+
+impl PartitionKeyError {
+    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new("InvalidPartitionKey", message)
+    }
+}
+
+/// Normalizes a key according to the deployed partition definition.
+///
+/// # Errors
+/// Returns a typed error if the key does not satisfy the definition.
+pub fn normalize_partition_key<S: std::hash::BuildHasher>(
+    raw_dimensions: &HashMap<String, ScalarValue, S>,
+    partitioning: &PartitioningSpec,
+    cutoff: Option<DateTime<Utc>>,
+    evaluation_time: DateTime<Utc>,
+) -> std::result::Result<(PartitionKey, bool), PartitionKeyError> {
+    let provided_keys: HashSet<&str> = raw_dimensions.keys().map(String::as_str).collect();
+    let expected_keys: HashSet<&str> = partitioning
+        .dimensions
+        .iter()
+        .map(|dim| dim.name.as_str())
+        .collect();
+
+    if partitioning.is_partitioned && provided_keys != expected_keys {
+        let expected = partitioning
+            .dimensions
+            .iter()
+            .map(|dim| dim.name.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let provided = provided_keys
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(PartitionKeyError::new(
+            "DimensionMismatch",
+            format!(
+                "partitionKey dimensions must match manifest dimensions: expected [{expected}], got [{provided}]"
+            ),
+        ));
+    }
+
+    let cutoff_active = cutoff.is_some_and(|cutoff| evaluation_time >= cutoff);
+    let mut normalized = PartitionKey::new();
+    let mut normalized_time_string = false;
+
+    for dim in &partitioning.dimensions {
+        let Some(value) = raw_dimensions.get(&dim.name) else {
+            continue;
+        };
+
+        let (normalized_value, did_normalize) = match dim.kind.as_str() {
+            "time" => normalize_time_dimension_value(dim, value, cutoff_active)?,
+            "static" => normalize_static_dimension_value(dim, value)?,
+            "tenant" => normalize_tenant_dimension_value(dim, value)?,
+            _ => {
+                return Err(PartitionKeyError::new(
+                    "UnsupportedKind",
+                    format!(
+                        "unsupported partition dimension kind '{}' for '{}'",
+                        dim.kind, dim.name
+                    ),
+                ));
+            }
+        };
+
+        if did_normalize {
+            normalized_time_string = true;
+        }
+
+        normalized.insert(dim.name.clone(), normalized_value);
+    }
+
+    Ok((normalized, normalized_time_string))
+}
+
+fn normalize_time_dimension_value(
+    dim: &DimensionSpec,
+    value: &ScalarValue,
+    cutoff_active: bool,
+) -> std::result::Result<(ScalarValue, bool), PartitionKeyError> {
+    match value {
+        ScalarValue::Date(date) => {
+            match dim.granularity.as_deref() {
+                Some("month" | "year") => {
+                    let date_value = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                        .map_err(|_| PartitionKeyError::invalid("invalid time partition date"))?;
+                    if date_value.day() != 1
+                        || (dim.granularity.as_deref() == Some("year") && date_value.month() != 1)
+                    {
+                        return Err(PartitionKeyError::invalid(
+                            "time partition must be aligned to the window start",
+                        ));
+                    }
+                }
+                _ => enforce_time_granularity(dim, "day")?,
+            }
+            Ok((ScalarValue::Date(date.clone()), false))
+        }
+        ScalarValue::Timestamp(timestamp) => {
+            enforce_time_granularity(dim, "hour")?;
+
+            if dim.granularity.as_deref() == Some("hour") {
+                // Hour-partitioned dimensions must be aligned to the hour.
+                let parsed = DateTime::parse_from_rfc3339(timestamp).map_err(|_| {
+                    PartitionKeyError::invalid(format!(
+                        "time dimension '{}' must use canonical UTC timestamp",
+                        dim.name
+                    ))
+                })?;
+                let utc = parsed.with_timezone(&Utc);
+                if utc.minute() != 0 || utc.second() != 0 || utc.nanosecond() != 0 {
+                    return Err(PartitionKeyError::invalid(format!(
+                        "time dimension '{}' must be aligned to the hour",
+                        dim.name
+                    )));
+                }
+            }
+
+            Ok((ScalarValue::Timestamp(timestamp.clone()), false))
+        }
+        ScalarValue::String(raw) => {
+            if cutoff_active {
+                return Err(PartitionKeyError::new(
+                    "TimeStringAfterCutoff",
+                    format!(
+                        "time partition values must use d:/t: tags for '{}'",
+                        dim.name
+                    ),
+                ));
+            }
+
+            let normalized = match dim.granularity.as_deref() {
+                Some("day") => {
+                    let parsed = parse_date(raw).ok_or_else(|| {
+                        PartitionKeyError::invalid(format!(
+                            "time dimension '{}' expects YYYY-MM-DD",
+                            dim.name
+                        ))
+                    })?;
+                    ScalarValue::Date(parsed)
+                }
+                Some("hour") => {
+                    let parsed = parse_rfc3339_timestamp(raw, true).ok_or_else(|| {
+                        PartitionKeyError::invalid(format!(
+                            "time dimension '{}' expects RFC3339 timestamp",
+                            dim.name
+                        ))
+                    })?;
+                    ScalarValue::Timestamp(parsed)
+                }
+                Some(granularity) => {
+                    return Err(PartitionKeyError::invalid(format!(
+                        "unsupported time granularity '{}' for '{}'",
+                        granularity, dim.name
+                    )));
+                }
+                None => {
+                    if let Some(parsed) = parse_date(raw) {
+                        ScalarValue::Date(parsed)
+                    } else if let Some(parsed) = parse_rfc3339_timestamp(raw, false) {
+                        ScalarValue::Timestamp(parsed)
+                    } else {
+                        return Err(PartitionKeyError::invalid(format!(
+                            "time dimension '{}' expects YYYY-MM-DD or RFC3339 timestamp",
+                            dim.name
+                        )));
+                    }
+                }
+            };
+
+            tracing::warn!(
+                dimension = %dim.name,
+                value = %raw,
+                "normalized time partition string to tagged value"
+            );
+
+            Ok((normalized, true))
+        }
+        _ => Err(PartitionKeyError::invalid(format!(
+            "time dimension '{}' must use d:/t: or s: value",
+            dim.name
+        ))),
+    }
+}
+
+fn normalize_static_dimension_value(
+    dim: &DimensionSpec,
+    value: &ScalarValue,
+) -> std::result::Result<(ScalarValue, bool), PartitionKeyError> {
+    let ScalarValue::String(raw) = value else {
+        return Err(PartitionKeyError::invalid(format!(
+            "dimension '{}' must use string values",
+            dim.name
+        )));
+    };
+
+    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty()) {
+        if !values.contains(raw) {
+            return Err(PartitionKeyError::new(
+                "ValueNotAllowed",
+                format!("dimension '{}' value '{}' is not allowed", dim.name, raw),
+            ));
+        }
+    }
+
+    Ok((ScalarValue::String(raw.clone()), false))
+}
+
+fn normalize_tenant_dimension_value(
+    dim: &DimensionSpec,
+    value: &ScalarValue,
+) -> std::result::Result<(ScalarValue, bool), PartitionKeyError> {
+    let ScalarValue::String(raw) = value else {
+        return Err(PartitionKeyError::invalid(format!(
+            "dimension '{}' must use string values",
+            dim.name
+        )));
+    };
+
+    Ok((ScalarValue::String(raw.clone()), false))
+}
+
+fn enforce_time_granularity(
+    dim: &DimensionSpec,
+    expected: &str,
+) -> std::result::Result<(), PartitionKeyError> {
+    match dim.granularity.as_deref() {
+        Some(granularity) if granularity == expected => Ok(()),
+        Some(_granularity) => Err(PartitionKeyError::new(
+            "GranularityMismatch",
+            format!(
+                "time dimension '{}' expects {} granularity",
+                dim.name, expected
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn parse_date(value: &str) -> Option<String> {
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .map(|date| date.format("%Y-%m-%d").to_string())
+}
+
+fn parse_rfc3339_timestamp(value: &str, require_hour_boundary: bool) -> Option<String> {
+    let parsed = DateTime::parse_from_rfc3339(value).ok()?;
+    let utc = parsed.with_timezone(&Utc);
+
+    if require_hour_boundary && (utc.minute() != 0 || utc.second() != 0 || utc.nanosecond() != 0) {
+        return None;
+    }
+
+    Some(utc.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
 }
 
 /// Automation request to plan against one deployed manifest snapshot.
@@ -173,6 +594,8 @@ pub struct AutomationPlanRequest<'a> {
     pub labels: HashMap<String, String>,
     /// Cutoff for legacy time-string partition values.
     pub partition_time_string_cutoff: Option<DateTime<Utc>>,
+    /// Time at which the request was evaluated.
+    pub evaluation_time: DateTime<Utc>,
 }
 
 /// Constructs the immutable execution intent for an automation request.
@@ -180,13 +603,18 @@ pub struct AutomationPlanRequest<'a> {
 /// # Errors
 /// Rejects unknown assets, incompatible partitions, and missing execution declarations.
 pub fn plan_automation(
-    snapshot: ManifestSnapshot,
+    snapshot: &ManifestSnapshot,
     request: AutomationPlanRequest<'_>,
 ) -> Result<AcceptedRunPlan> {
     let roots = request
         .selection
         .iter()
-        .map(|root| canonicalize_asset_key(root).map_err(Error::configuration))
+        .map(|root| {
+            canonicalize_asset_key(root).map_err(|message| Error::AutomationRejected {
+                reason: "InvalidAssetKey",
+                message,
+            })
+        })
         .collect::<Result<BTreeSet<_>>>()?
         .into_iter()
         .collect::<Vec<_>>();
@@ -195,9 +623,10 @@ pub fn plan_automation(
             .iter()
             .any(|root| !snapshot.task_payloads.contains_key(root))
     {
-        return Err(Error::configuration(
-            "automation selection contains no assets or an unknown asset",
-        ));
+        return Err(Error::AutomationRejected {
+            reason: "AssetNotInManifest",
+            message: "automation selection contains no assets or an unknown asset".into(),
+        });
     }
     let partition = match request.partitions {
         None | Some([]) => None,
@@ -205,23 +634,28 @@ pub fn plan_automation(
             &roots,
             key,
             request.partition_time_string_cutoff,
+            request.evaluation_time,
         )?),
         Some(_) => {
-            return Err(Error::configuration(
-                "automation run requires at most one partition key",
-            ));
+            return Err(Error::AutomationRejected {
+                reason: "MultiplePartitions",
+                message: "automation run requires at most one partition key".into(),
+            });
         }
     };
     let tasks = build_task_defs_for_selection(
         &snapshot.graph,
         &roots,
         SelectionOptions {
-            include_upstream: true,
+            include_upstream: false,
             include_downstream: false,
         },
         partition.as_deref(),
     )
-    .map_err(Error::configuration)?;
+    .map_err(|message| Error::AutomationRejected {
+        reason: "InvalidSelection",
+        message,
+    })?;
     let task_payloads = tasks
         .iter()
         .map(|task| {
@@ -230,7 +664,10 @@ pub fn plan_automation(
                 .get(&task.key)
                 .cloned()
                 .map(|payload| (task.key.clone(), payload))
-                .ok_or_else(|| Error::configuration("planned task has no manifest declaration"))
+                .ok_or_else(|| Error::AutomationIntegrity {
+                    reason: "MissingTaskDeclaration",
+                    message: "planned task has no manifest declaration".into(),
+                })
         })
         .collect::<Result<_>>()?;
     let triggered = OrchestrationEvent::new(
@@ -243,7 +680,7 @@ pub fn plan_automation(
             root_assets: roots,
             run_key: Some(request.run_key.to_string()),
             labels: request.labels,
-            code_version: Some(snapshot.code_version_id),
+            code_version: Some(snapshot.code_version_id.clone()),
         },
     );
     let planned = OrchestrationEvent::new(
@@ -257,7 +694,7 @@ pub fn plan_automation(
     );
     Ok(AcceptedRunPlan {
         version: 1,
-        manifest: Some(snapshot.manifest),
+        manifest: Some(snapshot.manifest.clone()),
         native_delta: None,
         events: vec![triggered, planned],
         task_payloads,
@@ -423,16 +860,14 @@ impl ManifestSnapshot {
                             .ok_or_else(|| Error::configuration("partition range overflows"))?;
                     }
                 } else {
-                    let format = match granularity {
-                        "day" => "%Y-%m-%d",
-                        "month" => "%Y-%m",
-                        "year" => "%Y",
+                    match granularity {
+                        "day" | "month" | "year" => (),
                         _ => {
                             return Err(Error::configuration(format!(
                                 "unsupported time granularity: {granularity}"
                             )));
                         }
-                    };
+                    }
                     let parse = |value: &str| -> Result<NaiveDate> {
                         let full = match granularity {
                             "month" => format!("{value}-01"),
@@ -454,12 +889,8 @@ impl ManifestSnapshot {
                                 "partition range exceeds one million keys",
                             ));
                         }
-                        let value = current.format(format).to_string();
-                        values.push(if granularity == "day" {
-                            ScalarValue::Date(value)
-                        } else {
-                            ScalarValue::String(value)
-                        });
+                        let value = current.format("%Y-%m-%d").to_string();
+                        values.push(ScalarValue::Date(value));
                         current = match granularity {
                             "day" => current.succ_opt(),
                             "month" => current.checked_add_months(Months::new(1)),
@@ -503,174 +934,299 @@ impl ManifestSnapshot {
         roots: &[String],
         raw: &str,
         cutoff: Option<DateTime<Utc>>,
-    ) -> Result<String> {
+        evaluation_time: DateTime<Utc>,
+    ) -> std::result::Result<String, PartitionKeyError> {
         if raw.len() > 1024 {
-            return Err(Error::configuration("partition key exceeds 1024 bytes"));
+            return Err(PartitionKeyError::new(
+                "TooLong",
+                "partition key exceeds 1024 bytes",
+            ));
         }
-        let key = PartitionKey::parse(raw)
-            .map_err(|error| Error::configuration(format!("invalid partition key: {error}")))?;
+        let key = PartitionKey::parse(raw).map_err(|error| {
+            PartitionKeyError::invalid(format!("invalid partition key: {error}"))
+        })?;
         if key.is_empty() || key.canonical_string() != raw {
-            return Err(Error::configuration(
+            return Err(PartitionKeyError::new(
+                "NonCanonicalPartitionKey",
                 "partition key must be nonempty and canonical",
             ));
         }
-        let mut signature = None;
-        let mut normalized = PartitionKey::new();
+        let dimensions: HashMap<_, _> = key
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let mut signature: Option<PartitioningSpec> = None;
+        let mut normalized = None;
         for root in roots {
-            let spec = self
-                .partitioning
-                .get(root)
-                .ok_or_else(|| Error::configuration("unknown partitioned asset"))?;
-            let dimensions = spec
-                .get("dimensions")
-                .and_then(Value::as_array)
-                .filter(|dimensions| !dimensions.is_empty())
-                .ok_or_else(|| {
-                    Error::configuration("partition key provided for unpartitioned asset")
-                })?;
-            let mut actual = BTreeMap::new();
-            for dimension in dimensions {
-                let name = dimension
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Error::configuration("partition dimension has no name"))?;
-                let kind = dimension
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| Error::configuration("partition dimension has no kind"))?;
-                let granularity = dimension.get("granularity").and_then(Value::as_str);
-                let value = key.get(name).ok_or_else(|| {
-                    Error::configuration("partition key dimensions do not match manifest")
-                })?;
-                let normalized_value = match (kind, value) {
-                    ("static", ScalarValue::String(value)) => {
-                        if let Some(allowed) = dimension
-                            .get("values")
-                            .and_then(Value::as_array)
-                            .filter(|v| !v.is_empty())
-                        {
-                            if !allowed
-                                .iter()
-                                .any(|candidate| candidate.as_str() == Some(value.as_str()))
-                            {
-                                return Err(Error::configuration(format!(
-                                    "partition value is not allowed for {name}"
-                                )));
-                            }
-                        }
-                        ScalarValue::String(value.clone())
-                    }
-                    ("tenant", ScalarValue::String(value)) => ScalarValue::String(value.clone()),
-                    ("time", ScalarValue::Date(_))
-                        if granularity.is_none_or(|value| value == "day") =>
-                    {
-                        value.clone()
-                    }
-                    ("time", ScalarValue::Timestamp(value))
-                        if granularity.is_none_or(|value| value == "hour") =>
-                    {
-                        if granularity == Some("hour") {
-                            let time = DateTime::parse_from_rfc3339(value)
-                                .map_err(|_| Error::configuration("invalid partition timestamp"))?
-                                .with_timezone(&Utc);
-                            if time.minute() != 0 || time.second() != 0 || time.nanosecond() != 0 {
-                                return Err(Error::configuration(
-                                    "hourly partition must align to the hour",
-                                ));
-                            }
-                        }
-                        ScalarValue::Timestamp(value.clone())
-                    }
-                    ("time", ScalarValue::String(value))
-                        if matches!(granularity, Some("month" | "year")) =>
-                    {
-                        let format = if granularity == Some("month") {
-                            format!("{value}-01")
-                        } else {
-                            format!("{value}-01-01")
-                        };
-                        NaiveDate::parse_from_str(&format, "%Y-%m-%d")
-                            .map_err(|_| Error::configuration("invalid time partition value"))?;
-                        ScalarValue::String(value.clone())
-                    }
-                    ("time", ScalarValue::String(value)) => {
-                        if cutoff.is_some_and(|cutoff| Utc::now() >= cutoff) {
-                            return Err(Error::configuration(
-                                "time partition values must use d:/t: tags",
-                            ));
-                        }
-                        if granularity.is_none_or(|g| g == "day") {
-                            if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                                ScalarValue::Date(date.format("%Y-%m-%d").to_string())
-                            } else if granularity == Some("day") {
-                                return Err(Error::configuration("invalid daily partition value"));
-                            } else {
-                                let time = DateTime::parse_from_rfc3339(value)
-                                    .map_err(|_| {
-                                        Error::configuration("invalid time partition value")
-                                    })?
-                                    .with_timezone(&Utc);
-                                ScalarValue::Timestamp(
-                                    time.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
-                                )
-                            }
-                        } else if granularity == Some("hour") {
-                            let time = DateTime::parse_from_rfc3339(value)
-                                .map_err(|_| {
-                                    Error::configuration("invalid hourly partition value")
-                                })?
-                                .with_timezone(&Utc);
-                            if time.minute() != 0 || time.second() != 0 || time.nanosecond() != 0 {
-                                return Err(Error::configuration(
-                                    "hourly partition must align to the hour",
-                                ));
-                            }
-                            ScalarValue::Timestamp(
-                                time.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
-                            )
-                        } else {
-                            return Err(Error::configuration(
-                                "unsupported time partition granularity",
-                            ));
-                        }
-                    }
-                    _ => {
-                        return Err(Error::configuration(format!(
-                            "invalid value for partition dimension {name}"
-                        )));
-                    }
-                };
-                normalized.insert(name, normalized_value);
-                let allowed = dimension
-                    .get("values")
-                    .and_then(Value::as_array)
-                    .filter(|values| !values.is_empty())
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<BTreeSet<_>>()
-                    });
-                actual.insert(
-                    name.to_string(),
-                    (kind.to_string(), granularity.map(str::to_string), allowed),
-                );
-            }
-            if key.len() != actual.len() {
-                return Err(Error::configuration(
-                    "partition key dimensions do not match manifest",
+            let spec = self.partitioning.get(root).ok_or_else(|| {
+                PartitionKeyError::new("AssetNotInManifest", "unknown partitioned asset")
+            })?;
+            let spec = PartitioningSpec::from_value(spec);
+            if !spec.is_partitioned {
+                return Err(PartitionKeyError::new(
+                    "PartitionedAssetChanged",
+                    "partition key provided for unpartitioned asset",
                 ));
             }
-            if signature.as_ref().is_some_and(|other| other != &actual) {
-                return Err(Error::configuration(
+            if signature
+                .as_ref()
+                .is_some_and(|other| !other.matches(&spec))
+            {
+                return Err(PartitionKeyError::new(
+                    "RootsPartitioningDiffer",
                     "partitioned root assets must share identical partitioning",
                 ));
             }
-            signature = Some(actual);
+            normalized = Some(
+                normalize_partition_key(&dimensions, &spec, cutoff, evaluation_time)?
+                    .0
+                    .canonical_string(),
+            );
+            signature = Some(spec);
         }
-        Ok(normalized.canonical_string())
+        normalized
+            .ok_or_else(|| PartitionKeyError::invalid("partitioned run has no selected roots"))
     }
+}
+
+/// Reserves one durable identity for a rejected automation decision.
+///
+/// # Errors
+/// Returns an error when the reservation cannot be written or verified.
+pub async fn freeze_rejection(
+    storage: &ScopedStorage,
+    event: &OrchestrationEvent,
+) -> Result<OrchestrationEvent> {
+    let digest = hex::encode(Sha256::digest(event.idempotency_key.as_bytes()));
+    let path = format!("automation_rejections/{digest}.json");
+    let bytes =
+        serde_json::to_vec(event).map_err(|error| Error::serialization(error.to_string()))?;
+    match storage
+        .put_raw(&path, Bytes::from(bytes), WritePrecondition::DoesNotExist)
+        .await?
+    {
+        WriteResult::Success { .. } => {
+            if let OrchestrationEventData::RunRequestRejected {
+                run_key, reason, ..
+            } = &event.data
+            {
+                let controller = if run_key.starts_with("sched:") {
+                    "schedule"
+                } else if run_key.starts_with("backfill:") {
+                    "backfill"
+                } else {
+                    "sensor_or_other"
+                };
+                let reason_code = match reason.as_str() {
+                    "AssetNotInManifest" => "AssetNotInManifest",
+                    "InvalidAssetKey" => "InvalidAssetKey",
+                    "MultiplePartitions" => "MultiplePartitions",
+                    "InvalidSelection" => "InvalidSelection",
+                    "OrphanedRunRequested" => "OrphanedRunRequested",
+                    "FrozenPlanCorrupt" => "FrozenPlanCorrupt",
+                    "FrozenPlanMismatch" => "FrozenPlanMismatch",
+                    "FrozenPlanMissing" => "FrozenPlanMissing",
+                    "InvalidPartitionKey" => "InvalidPartitionKey",
+                    "NonCanonicalPartitionKey" => "NonCanonicalPartitionKey",
+                    "DimensionMismatch" => "DimensionMismatch",
+                    "TimeStringAfterCutoff" => "TimeStringAfterCutoff",
+                    "ValueNotAllowed" => "ValueNotAllowed",
+                    _ => "Other",
+                };
+                metrics::counter!(crate::metrics::names::RUN_REQUESTS_REJECTED_TOTAL,
+                    "reason" => reason_code, "controller" => controller)
+                .increment(1);
+            }
+            Ok(event.clone())
+        }
+        WriteResult::PreconditionFailed { .. } => {
+            let bytes = read_metadata(storage, &path).await?;
+            let winner: OrchestrationEvent = serde_json::from_slice(&bytes)
+                .map_err(|error| Error::serialization(error.to_string()))?;
+            if winner.idempotency_key != event.idempotency_key
+                || winner.tenant_id != event.tenant_id
+                || winner.workspace_id != event.workspace_id
+                || !matches!(
+                    winner.data,
+                    OrchestrationEventData::RunRequestRejected { .. }
+                        | OrchestrationEventData::BackfillLegacyRejected { .. }
+                )
+            {
+                return Err(Error::configuration(
+                    "rejection reservation identity mismatch",
+                ));
+            }
+            Ok(winner)
+        }
+    }
+}
+
+/// Classifies backfills that cannot be safely planned after the upgrade.
+#[must_use]
+pub fn legacy_backfill_shape(
+    backfill: &BackfillRow,
+    state: &FoldState,
+    pin_present: bool,
+    snapshot: Option<&ManifestSnapshot>,
+    cutoff: Option<DateTime<Utc>>,
+    evaluation_time: DateTime<Utc>,
+) -> Option<&'static str> {
+    match &backfill.partition_selector {
+        PartitionSelector::Range { .. } if !pin_present => return Some("unpinned_range"),
+        PartitionSelector::Filter { .. } if !pin_present => return Some("unpinned_filter"),
+        PartitionSelector::Explicit { partition_keys } => {
+            let roots: Vec<String> = backfill
+                .asset_selection
+                .iter()
+                .filter_map(|key| canonicalize_asset_key(key).ok())
+                .collect();
+            for raw in partition_keys {
+                let canonical = PartitionKey::parse(raw)
+                    .ok()
+                    .is_some_and(|key| !key.is_empty() && key.canonical_string() == *raw);
+                if !canonical
+                    || snapshot.is_some_and(|snapshot| {
+                        snapshot
+                            .validate_partition_key(&roots, raw, cutoff, evaluation_time)
+                            .map_or(true, |normalized| normalized != *raw)
+                    })
+                {
+                    return Some("noncanonical_explicit_keys");
+                }
+            }
+        }
+        _ => {}
+    }
+    for chunk in state.backfill_chunks.values().filter(|chunk| {
+        chunk.backfill_id == backfill.backfill_id && !chunk.is_partitioned_run_format()
+    }) {
+        if let Some(index) = state.run_key_index.get(&chunk.run_key) {
+            if !state.runs.contains_key(&index.run_id) {
+                return Some(if chunk.partition_keys.len() == 1 {
+                    "legacy_chunk_unstarted_single"
+                } else {
+                    "legacy_chunk_unstarted_multi"
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Manifest-backed resolver for one backfill activation.
+#[derive(Debug)]
+pub struct ProjectionPartitionResolver {
+    ranges: HashMap<(String, String, String), Vec<String>>,
+}
+
+impl PartitionResolver for ProjectionPartitionResolver {
+    fn count_range(&self, asset_key: &str, start: &str, end: &str) -> u32 {
+        self.ranges
+            .get(&(asset_key.to_string(), start.to_string(), end.to_string()))
+            .and_then(|keys| u32::try_from(keys.len()).ok())
+            .unwrap_or(0)
+    }
+
+    fn list_range_chunk(
+        &self,
+        asset_key: &str,
+        start: &str,
+        end: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<String> {
+        self.ranges
+            .get(&(asset_key.to_string(), start.to_string(), end.to_string()))
+            .map_or_else(Vec::new, |keys| {
+                keys.iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .cloned()
+                    .collect()
+            })
+    }
+}
+
+/// Classifies partition resolution failures without treating outages as bad inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum PartitionResolutionError {
+    /// Storage or another unclassified failure; retry the activation.
+    #[error("{0}")]
+    Global(#[from] Error),
+    /// A selector cannot be resolved from its pinned manifest.
+    #[error("{message}")]
+    Rejected {
+        /// Stable reason code.
+        reason: &'static str,
+        /// Human-readable explanation.
+        message: String,
+    },
+}
+
+/// Loads the partition ranges pinned by the supplied backfills.
+///
+/// # Errors
+/// Returns an error if a pinned manifest or selector is invalid or unavailable.
+pub async fn partition_resolver<S: std::hash::BuildHasher + Sync>(
+    storage: &ScopedStorage,
+    backfills: &HashMap<String, BackfillRow, S>,
+) -> std::result::Result<ProjectionPartitionResolver, PartitionResolutionError> {
+    let mut pending = Vec::new();
+    for backfill in backfills
+        .values()
+        .filter(|backfill| backfill.state == BackfillState::Running)
+    {
+        let bounds = match &backfill.partition_selector {
+            PartitionSelector::Explicit { .. } => continue,
+            PartitionSelector::Range { start, end } => (start.as_str(), end.as_str()),
+            PartitionSelector::Filter { filters } => BackfillController::filter_start_end(filters)
+                .ok_or_else(|| PartitionResolutionError::Rejected {
+                    reason: "UnsupportedFilter",
+                    message: "unsupported backfill filter selector".into(),
+                })?,
+        };
+        let [asset] = backfill.asset_selection.as_slice() else {
+            return Err(PartitionResolutionError::Rejected {
+                reason: "MultiAssetBackfill",
+                message: "range backfill requires exactly one asset".into(),
+            });
+        };
+        pending.push((
+            backfill.backfill_id.clone(),
+            asset.clone(),
+            bounds.0.to_string(),
+            bounds.1.to_string(),
+        ));
+    }
+    let mut ranges = HashMap::new();
+    if !pending.is_empty() {
+        for (backfill_id, asset, start, end) in pending {
+            let snapshot = load_backfill_manifest(storage, &backfill_id)
+                .await?
+                .ok_or_else(|| PartitionResolutionError::Rejected {
+                    reason: "UnpinnedManifest",
+                    message: "backfill manifest reference is missing; recreate the backfill".into(),
+                })?;
+            let keys =
+                snapshot
+                    .partition_range(&asset, &start, &end)
+                    .map_err(|error| match error {
+                        Error::Configuration { message } => PartitionResolutionError::Rejected {
+                            reason: "InvalidPartitionRange",
+                            message,
+                        },
+                        other => PartitionResolutionError::Global(other),
+                    })?;
+            if keys.is_empty() {
+                return Err(PartitionResolutionError::Rejected {
+                    reason: "EmptyPartitionRange",
+                    message: "backfill range resolves to zero partitions".into(),
+                });
+            }
+            ranges.insert((asset, start, end), keys);
+        }
+    }
+    Ok(ProjectionPartitionResolver { ranges })
 }
 
 /// Reads the current deployed manifest, without falling back on storage failures.
@@ -796,9 +1352,9 @@ pub async fn freeze_plan(
     storage: &ScopedStorage,
     run_id: &str,
     plan_id: &str,
-    plan: AcceptedRunPlan,
+    mut plan: AcceptedRunPlan,
 ) -> Result<(AcceptedRunPlan, String)> {
-    match persist_plan(storage, run_id, plan_id, &plan).await {
+    match persist_plan(storage, run_id, plan_id, &mut plan).await {
         Ok(sha256) => Ok((plan, sha256)),
         Err(error) => load_frozen_plan(storage, run_id, plan_id)
             .await?
@@ -810,11 +1366,12 @@ pub async fn freeze_plan(
 ///
 /// # Errors
 /// Returns an error if the plan cannot be validated or persisted.
+#[allow(clippy::needless_pass_by_ref_mut)] // Admission policies can amend the plan before it is frozen.
 pub async fn persist_plan(
     storage: &ScopedStorage,
     run_id: &str,
     plan_id: &str,
-    plan: &AcceptedRunPlan,
+    plan: &mut AcceptedRunPlan,
 ) -> Result<String> {
     plan.persist(storage, run_id, plan_id).await
 }
@@ -871,6 +1428,38 @@ mod tests {
     use arco_core::WritePrecondition;
     use arco_core::storage::MemoryBackend;
     use bytes::Bytes;
+
+    #[test]
+    fn legacy_ledger_shapes_are_classified_without_adoption() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/legacy_backfill_shapes.json"
+        ))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut state = FoldState::new();
+            for data in case["events"].as_array().unwrap() {
+                let event_data: OrchestrationEventData =
+                    serde_json::from_value(data.clone()).unwrap();
+                state.fold_event(&OrchestrationEvent::new("tenant", "workspace", event_data));
+            }
+            let row = &state.backfills[name];
+            assert_eq!(
+                legacy_backfill_shape(row, &state, false, None, None, Utc::now()),
+                case["expected"].as_str(),
+                "{name}"
+            );
+            if matches!(
+                row.partition_selector,
+                PartitionSelector::Range { .. } | PartitionSelector::Filter { .. }
+            ) {
+                assert_eq!(
+                    legacy_backfill_shape(row, &state, true, None, None, Utc::now()),
+                    None
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn manifest_loading_fails_closed_and_binds_stored_bytes() {
@@ -984,26 +1573,49 @@ mod tests {
                 "date=d:2025-01-03"
             ]
         );
+        for (asset, start, end) in [
+            ("a.regions", "central", "west"),
+            ("a.daily", "2025-01-01", "2025-01-03"),
+        ] {
+            for key in snapshot.partition_range(asset, start, end).unwrap() {
+                assert_eq!(
+                    snapshot
+                        .validate_partition_key(&[asset.into()], &key, None, Utc::now())
+                        .unwrap(),
+                    key
+                );
+            }
+        }
         assert!(snapshot.partition_range("a.multi", "a", "z").is_err());
         assert_eq!(
             snapshot
-                .validate_partition_key(&["a.regions".into()], "region=s:ZWFzdA", None)
+                .validate_partition_key(&["a.regions".into()], "region=s:ZWFzdA", None, Utc::now())
                 .unwrap(),
             "region=s:ZWFzdA"
         );
         assert!(
             snapshot
-                .validate_partition_key(&["a.regions".into()], "region=s:bm9ydGg", None)
+                .validate_partition_key(&["a.regions".into()], "region=s:bm9ydGg", None, Utc::now())
                 .is_err()
         );
         assert!(
             snapshot
-                .validate_partition_key(&["a.regions".into()], "date=d:2025-01-01", None)
+                .validate_partition_key(
+                    &["a.regions".into()],
+                    "date=d:2025-01-01",
+                    None,
+                    Utc::now()
+                )
                 .is_err()
         );
         assert_eq!(
             snapshot
-                .validate_partition_key(&["a.daily".into()], "date=s:MjAyNS0wMS0wMQ", None)
+                .validate_partition_key(
+                    &["a.daily".into()],
+                    "date=s:MjAyNS0wMS0wMQ",
+                    None,
+                    Utc::now()
+                )
                 .unwrap(),
             "date=d:2025-01-01"
         );
@@ -1012,7 +1624,8 @@ mod tests {
                 .validate_partition_key(
                     &["a.daily".into()],
                     "date=s:MjAyNS0wMS0wMQ",
-                    Some(Utc::now() - Duration::seconds(1))
+                    Some(Utc::now() - Duration::seconds(1)),
+                    Utc::now()
                 )
                 .is_err()
         );
@@ -1035,14 +1648,49 @@ mod tests {
             snapshot
                 .partition_range("a.monthly", "2025-01", "2025-02")
                 .unwrap(),
-            vec!["month=s:MjAyNS0wMQ", "month=s:MjAyNS0wMg"]
+            vec!["month=d:2025-01-01", "month=d:2025-02-01"]
         );
         assert_eq!(
             snapshot
                 .partition_range("a.yearly", "2024", "2025")
                 .unwrap(),
-            vec!["year=s:MjAyNA", "year=s:MjAyNQ"]
+            vec!["year=d:2024-01-01", "year=d:2025-01-01"]
         );
+        for (asset, start, end) in [
+            ("a.hourly", "2025-01-01T00:00:00Z", "2025-01-01T01:00:00Z"),
+            ("a.monthly", "2025-01", "2025-02"),
+            ("a.yearly", "2024", "2025"),
+        ] {
+            for key in snapshot.partition_range(asset, start, end).unwrap() {
+                assert_eq!(
+                    snapshot
+                        .validate_partition_key(&[asset.into()], &key, Some(Utc::now()), Utc::now())
+                        .unwrap(),
+                    key
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    proptest::proptest! {
+        #[test]
+        fn generated_month_keys_are_normalizer_fixed_points(year in 1970_i32..2100, month in 1_u32..13) {
+            let bytes = br#"{"manifestId":"m1","tenantId":"tenant","workspaceId":"workspace","codeVersionId":"v1","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[{"key":{"namespace":"a","name":"monthly"},"id":"m","partitioning":{"dimensions":[{"name":"date","kind":"time","granularity":"month"}]}}]}"#;
+            let snapshot = ManifestSnapshot::from_bytes("tenant", "workspace", "m1", bytes).unwrap();
+            let bound = format!("{year:04}-{month:02}");
+            let now = Utc::now();
+            let generated = snapshot.partition_range("a.monthly", &bound, &bound).unwrap();
+            for key in generated {
+                let parsed = PartitionKey::parse(&key).unwrap();
+                let dimensions: HashMap<_, _> = parsed.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                let spec = PartitioningSpec::from_value(&snapshot.partitioning["a.monthly"]);
+                let manual = normalize_partition_key(&dimensions, &spec, Some(now), now).unwrap().0.canonical_string();
+                let automation = snapshot.validate_partition_key(&["a.monthly".into()], &key, Some(now), now).unwrap();
+                proptest::prop_assert_eq!(&manual, &key);
+                proptest::prop_assert_eq!(&automation, &key);
+            }
+        }
     }
 
     #[test]

@@ -462,11 +462,30 @@ impl BackfillController {
     pub fn recover_missing_requests(
         state: &FoldState,
     ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
+        Self::recover_missing_requests_inner(state, None)
+    }
+
+    /// Recovers missing requests for a single backfill.
+    ///
+    /// # Errors
+    /// Rejects a conflicting request fingerprint or missing run index.
+    pub fn recover_missing_requests_for_backfill(
+        state: &FoldState,
+        backfill_id: &str,
+    ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
+        Self::recover_missing_requests_inner(state, Some(backfill_id))
+    }
+
+    fn recover_missing_requests_inner(
+        state: &FoldState,
+        backfill_id: Option<&str>,
+    ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
         let mut chunks: Vec<_> = state
             .backfill_chunks
             .values()
             .filter(|chunk| {
-                chunk.is_partitioned_run_format()
+                backfill_id.is_none_or(|id| id == chunk.backfill_id)
+                    && chunk.is_partitioned_run_format()
                     && matches!(chunk.state, ChunkState::Planned | ChunkState::Running)
             })
             .collect();
@@ -974,7 +993,9 @@ impl BackfillController {
         total_partitions.div_ceil(backfill.chunk_size)
     }
 
-    fn filter_start_end(filters: &HashMap<String, String>) -> Option<(&str, &str)> {
+    /// Returns the bounds of a supported filter selector.
+    #[must_use]
+    pub fn filter_start_end(filters: &HashMap<String, String>) -> Option<(&str, &str)> {
         if filters.keys().any(|key| {
             !matches!(
                 key.as_str(),
@@ -989,6 +1010,15 @@ impl BackfillController {
         let end = filters
             .get("end")
             .or_else(|| filters.get("partition_end"))?;
+        if filters
+            .get("partition_start")
+            .is_some_and(|alias| alias != start)
+            || filters
+                .get("partition_end")
+                .is_some_and(|alias| alias != end)
+        {
+            return None;
+        }
         Some((start.as_str(), end.as_str()))
     }
 

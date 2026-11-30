@@ -646,6 +646,28 @@ fn event_data_to_proto(
             labels: hash_to_btree(labels),
             code_version: code_version.clone(),
         }),
+        OrchestrationEventData::RunRequestRejected {
+            run_key,
+            reason,
+            message,
+            manifest_sha256,
+            planner_version,
+        } => orchestration_event_envelope::Event::RunRequestRejected(proto::RunRequestRejected {
+            run_key: run_key.clone(),
+            reason: reason.clone(),
+            message: message.clone(),
+            manifest_sha256: manifest_sha256.clone(),
+            planner_version: *planner_version,
+        }),
+        OrchestrationEventData::BackfillLegacyRejected {
+            backfill_id,
+            reason,
+        } => orchestration_event_envelope::Event::BackfillLegacyRejected(
+            proto::BackfillLegacyRejected {
+                backfill_id: backfill_id.clone(),
+                reason: reason.clone(),
+            },
+        ),
         OrchestrationEventData::BackfillCreated {
             backfill_id,
             client_request_id,
@@ -967,6 +989,21 @@ fn proto_event_to_runtime(
                 )?,
                 labels: btree_to_hash(&event.labels),
                 code_version: event.code_version.clone(),
+            }
+        }
+        orchestration_event_envelope::Event::RunRequestRejected(event) => {
+            OrchestrationEventData::RunRequestRejected {
+                run_key: event.run_key.clone(),
+                reason: event.reason.clone(),
+                message: event.message.clone(),
+                manifest_sha256: event.manifest_sha256.clone(),
+                planner_version: event.planner_version,
+            }
+        }
+        orchestration_event_envelope::Event::BackfillLegacyRejected(event) => {
+            OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id: event.backfill_id.clone(),
+                reason: event.reason.clone(),
             }
         }
         orchestration_event_envelope::Event::BackfillCreated(event) => {

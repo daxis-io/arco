@@ -637,6 +637,21 @@ pub enum OrchestrationEventData {
         code_version: Option<String>,
     },
 
+    /// A deterministic automation request rejection, retained in the event ledger.
+    RunRequestRejected {
+        /// Idempotent request key.
+        run_key: String,
+        /// Stable machine-readable rejection reason.
+        reason: String,
+        /// Human-readable explanation.
+        message: String,
+        /// Manifest checksum used for the decision, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_sha256: Option<String>,
+        /// Planner version used for the decision.
+        planner_version: u32,
+    },
+
     // ========================================================================
     // Backfill Events (Layer 2)
     // ========================================================================
@@ -662,6 +677,14 @@ pub enum OrchestrationEventData {
         /// Parent backfill ID (for retry-failed).
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_backfill_id: Option<String>,
+    },
+
+    /// A legacy backfill cannot be planned safely by this release.
+    BackfillLegacyRejected {
+        /// Backfill identifier.
+        backfill_id: String,
+        /// Stable legacy shape reason.
+        reason: String,
     },
 
     /// A backfill chunk has been planned.
@@ -725,7 +748,9 @@ impl OrchestrationEventData {
             Self::ScheduleTicked { .. } => "ScheduleTicked",
             Self::SensorEvaluated { .. } => "SensorEvaluated",
             Self::RunRequested { .. } => "RunRequested",
+            Self::RunRequestRejected { .. } => "RunRequestRejected",
             Self::BackfillCreated { .. } => "BackfillCreated",
+            Self::BackfillLegacyRejected { .. } => "BackfillLegacyRejected",
             Self::BackfillChunkPlanned { .. } => "BackfillChunkPlanned",
             Self::BackfillStateChanged { .. } => "BackfillStateChanged",
             Self::Unknown => "Unknown",
@@ -832,10 +857,16 @@ impl OrchestrationEventData {
                 ..
             } => Self::run_requested_idempotency_key(run_key, request_fingerprint),
 
+            Self::RunRequestRejected { run_key, .. } => format!("run_request_rejected:{run_key}"),
+
             Self::BackfillCreated {
                 client_request_id, ..
             } => {
                 format!("backfill_create:{client_request_id}")
+            }
+
+            Self::BackfillLegacyRejected { backfill_id, .. } => {
+                format!("backfill_legacy_rejected:{backfill_id}")
             }
 
             Self::BackfillChunkPlanned {
@@ -956,7 +987,9 @@ impl OrchestrationEventData {
             | Self::ScheduleTicked { .. }
             | Self::SensorEvaluated { .. }
             | Self::RunRequested { .. }
+            | Self::RunRequestRejected { .. }
             | Self::BackfillCreated { .. }
+            | Self::BackfillLegacyRejected { .. }
             | Self::BackfillChunkPlanned { .. }
             | Self::BackfillStateChanged { .. }
             | Self::Unknown => None,

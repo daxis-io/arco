@@ -95,6 +95,10 @@ pub mod names {
     pub const SCHEDULE_TICKS_TOTAL: &str = "arco_flow_schedule_ticks_total";
     /// Counter: Run requests by source.
     pub const RUN_REQUESTS_TOTAL: &str = "arco_flow_run_requests_total";
+    /// Counter: newly reserved automation request rejections.
+    pub const RUN_REQUESTS_REJECTED_TOTAL: &str = "arco_flow_run_requests_rejected_total";
+    /// Counter: legacy backfills rejected by shape.
+    pub const BACKFILL_LEGACY_REJECTIONS_TOTAL: &str = "arco_flow_backfill_legacy_rejections_total";
     /// Counter: Sensor evaluations by type and status.
     pub const SENSOR_EVALS_TOTAL: &str = "arco_flow_sensor_evals_total";
     /// Counter: Orchestration compaction acknowledgements.
@@ -262,6 +266,14 @@ pub fn register_metrics() {
     );
     describe_counter!(names::SCHEDULE_TICKS_TOTAL, "Schedule ticks by outcome");
     describe_counter!(names::RUN_REQUESTS_TOTAL, "Run requests by source");
+    describe_counter!(
+        names::RUN_REQUESTS_REJECTED_TOTAL,
+        "Automation request rejections by reason and controller"
+    );
+    describe_counter!(
+        names::BACKFILL_LEGACY_REJECTIONS_TOTAL,
+        "Legacy backfill rejections by shape"
+    );
     describe_counter!(
         names::SENSOR_EVALS_TOTAL,
         "Sensor evaluations by type and status"

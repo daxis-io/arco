@@ -43,6 +43,79 @@ impl PartitionResolver for NoRangeResolver {
     }
 }
 
+#[tokio::test]
+async fn operator_pause_survives_l0_reload_after_newer_chunk_progress() {
+    use arco_flow::orchestration::events::BackfillState;
+    let storage = ScopedStorage::new(
+        Arc::new(MemoryBackend::new()),
+        "tenant-abc",
+        "workspace-prod",
+    )
+    .unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    let compactor = MicroCompactor::new(storage);
+    let timestamp = ulid::Ulid::new().timestamp_ms();
+    let mut created = OrchestrationEvent::new(
+        "tenant-abc",
+        "workspace-prod",
+        OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf_l0".into(),
+            client_request_id: "request".into(),
+            asset_selection: vec!["a.total".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: vec!["region=s:YQ".into()],
+            },
+            total_partitions: 1,
+            chunk_size: 1,
+            max_concurrent_runs: 1,
+            parent_backfill_id: None,
+        },
+    );
+    created.event_id = ulid::Ulid::from_parts(timestamp, 1).to_string();
+    let mut pause = OrchestrationEvent::new(
+        "tenant-abc",
+        "workspace-prod",
+        OrchestrationEventData::BackfillStateChanged {
+            backfill_id: "bf_l0".into(),
+            from_state: BackfillState::Running,
+            to_state: BackfillState::Paused,
+            state_version: 2,
+            changed_by: Some("operator".into()),
+        },
+    );
+    pause.event_id = ulid::Ulid::from_parts(timestamp, 2).to_string();
+    let mut progress = OrchestrationEvent::new(
+        "tenant-abc",
+        "workspace-prod",
+        OrchestrationEventData::BackfillChunkPlanned {
+            backfill_id: "bf_l0".into(),
+            chunk_id: "bf_l0:0".into(),
+            chunk_index: 0,
+            partition_keys: vec!["region=s:YQ".into()],
+            run_key: "backfill:bf_l0:chunk:0".into(),
+            request_fingerprint: "fp".into(),
+        },
+    );
+    progress.event_id = ulid::Ulid::from_parts(timestamp, 3).to_string();
+    append_events_and_compact(&ledger, None, vec![created, progress.clone()])
+        .await
+        .unwrap();
+    append_events_and_compact(&ledger, None, vec![pause.clone()])
+        .await
+        .unwrap();
+    let (_, loaded) = compactor.load_state().await.unwrap();
+    let row = &loaded.backfills["bf_l0"];
+    assert_eq!(row.state, BackfillState::Paused);
+    assert!(row.row_version >= progress.event_id);
+    assert_eq!(row.state_version, 2);
+    append_events_and_compact(&ledger, None, vec![pause])
+        .await
+        .unwrap();
+    let (_, replayed) = compactor.load_state().await.unwrap();
+    assert_eq!(replayed.backfills["bf_l0"].state_version, 2);
+}
+
 // G0-AUTO-DEPS, G0-AUTO-PLAN and G0-BACKFILL-PARTITIONS.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
@@ -175,7 +248,7 @@ async fn backfill_persists_partitioned_graphs_and_worker_payloads() {
                 .values()
                 .filter(|edge| edge.run_id == run.run_id)
                 .count(),
-            3
+            0
         );
         let task = state
             .tasks
@@ -369,13 +442,17 @@ async fn run_request_processor_rejects_existing_run_without_frozen_proof() {
     );
 
     let processor = RunRequestProcessor::new();
-    assert!(
-        processor
-            .reconcile_accepted(&manifest_storage().await, &state)
-            .await
-            .is_err(),
-        "runtime must not reconstruct an existing run without its frozen plan"
-    );
+    let events = processor
+        .reconcile_accepted(&manifest_storage().await, &state)
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [OrchestrationEvent {
+            data: OrchestrationEventData::RunRequestRejected { reason, .. },
+            ..
+        }] if reason == "FrozenPlanMissing"
+    ));
 }
 
 #[tokio::test]

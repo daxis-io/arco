@@ -2625,6 +2625,42 @@
       ]
     },
     {
+      "id": "orchestration-automation-rejections",
+      "root": "workspace",
+      "prefix": "automation_rejections/",
+      "key_template": "automation_rejections/{request_digest}.json",
+      "description": "automation reserves a stable event identity for each rejected request or legacy backfill",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn freeze_rejection",
+          "shows": [
+            "key",
+            "read",
+            "create"
+          ]
+        }
+      ]
+    },
+    {
       "id": "orchestration-task-logs",
       "root": "workspace",
       "prefix": "logs/",

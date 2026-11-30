@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arco_catalog::authz::access::{
-    AdmissionFailure, CatalogOperation, CredentialAccess, ManageVerb, PlacementEvidence,
-    SourceEvidence, TablePlacement, UpdateField, managed_placement,
+    AdmissionFailure, ApprovedRoot, CatalogOperation, CredentialAccess, ManageVerb,
+    PlacementEvidence, SourceEvidence, TablePlacement, UpdateField, managed_placement,
 };
 use arco_catalog::authz::compiler::{
     CompiledPermissionSet, GrantProvenance, PermissionCompileInput, SecurableObject,
@@ -37,7 +37,7 @@ use arco_catalog::authz::visibility::{
 use arco_catalog::error::CatalogError;
 use arco_catalog::identity::memberships::IdentitySnapshot;
 use arco_catalog::metastore::events::{
-    GrantRecord, LifecycleState, PrincipalKind, PrincipalRecord,
+    GrantRecord, LifecycleState, ManagedRootRecord, PrincipalKind, PrincipalRecord,
 };
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_core::ControlPlaneScope;
@@ -319,19 +319,49 @@ fn decide_with(
     )
 }
 
-/// The placement the server derives for a new table in `sch`.
-fn derived_placement() -> AdmissionInputs {
+/// An approved managed root, as the governance projection records it for the
+/// scope's workspace.
+fn approved_root(root_id: &str, url: &str) -> ApprovedRoot {
+    let record = ManagedRootRecord {
+        root_id: root_id.to_string(),
+        name: root_id.to_string(),
+        workspace_id: METASTORE.to_string(),
+        url: url.to_string(),
+        owner: "admin".to_string(),
+        lifecycle_state: LifecycleState::Active,
+        updated_at_ms: 0,
+        properties: BTreeMap::new(),
+    };
+    ApprovedRoot::from_managed_root(&record, METASTORE).expect("approved root")
+}
+
+/// The placement the server derives for the pre-minted table `table_id` in
+/// `sch`.
+fn derived_placement_for(table_id: &str) -> AdmissionInputs {
     AdmissionInputs {
         managed_placement: Some(
             managed_placement(
                 &schema_ref(),
-                Some("s3://bucket/managed/sch"),
-                Some("s3://bucket/managed"),
-                "t_new",
+                Some(&approved_root("root_sch", "s3://bucket/managed/sch")),
+                Some(&approved_root("root_cat", "s3://bucket/managed")),
+                table_id,
             )
             .expect("derived placement"),
         ),
         ..AdmissionInputs::default()
+    }
+}
+
+/// The placement the server derives for the pre-minted table `t_new` in `sch`.
+fn derived_placement() -> AdmissionInputs {
+    derived_placement_for("t_new")
+}
+
+/// A server-managed create of the pre-minted table `t_new`.
+fn managed_create() -> CatalogOperation {
+    CatalogOperation::CreateTable {
+        placement: TablePlacement::ServerManaged,
+        table_id: Some("t_new".to_string()),
     }
 }
 
@@ -600,9 +630,7 @@ fn an_inherited_manage_holder_cannot_create() {
     let schema = level(&table, SecurableType::Schema);
     let catalog = level(&table, SecurableType::Catalog);
     let metastore = level(&table, SecurableType::Metastore);
-    let managed = CatalogOperation::CreateTable {
-        placement: TablePlacement::ServerManaged,
-    };
+    let managed = managed_create();
     let metastore_admin = World::new().grant("admin", &metastore_ref(), "MANAGE");
     let catalog_admin = World::new().grant("admin", &catalog_ref(), "MANAGE");
     let catalog_owner = World::new();
@@ -735,9 +763,7 @@ fn the_exact_creation_privilege_with_usage_can_create() {
 #[test]
 fn the_exact_create_table_privilege_with_usage_can_create() {
     let schema = level(&table(), SecurableType::Schema);
-    let managed = CatalogOperation::CreateTable {
-        placement: TablePlacement::ServerManaged,
-    };
+    let managed = managed_create();
     let table_creator = World::new()
         .grant("alice", &catalog_ref(), "USE_CATALOG")
         .grant("alice", &schema_ref(), "USE_SCHEMA")
@@ -783,6 +809,7 @@ fn the_exact_create_table_privilege_with_usage_can_create() {
     // A client-supplied location also needs metastore MANAGE and placement.
     let client = CatalogOperation::CreateTable {
         placement: TablePlacement::ClientLocation,
+        table_id: Some("t_new".to_string()),
     };
     assert!(!decide(&table_creator, "alice", client, &schema).is_allowed());
 }
@@ -1922,12 +1949,8 @@ fn the_chain_rule_refuses_a_principal_admitted_on_another_cut() {
 }
 
 #[test]
-fn server_managed_creation_requires_a_server_derived_placement() {
-    let table = table();
-    let schema = level(&table, SecurableType::Schema);
-    let create = CatalogOperation::CreateTable {
-        placement: TablePlacement::ServerManaged,
-    };
+fn server_managed_creation_requires_a_server_derived_placement_for_the_same_table() {
+    let schema = level(&table(), SecurableType::Schema);
     let creator = World::new()
         .grant("alice", &catalog_ref(), "USE_CATALOG")
         .grant("alice", &schema_ref(), "USE_SCHEMA")
@@ -1936,7 +1959,7 @@ fn server_managed_creation_requires_a_server_derived_placement() {
     let allowed = decide_with(
         &creator,
         "alice",
-        create.clone(),
+        managed_create(),
         &schema,
         derived_placement(),
     );
@@ -1957,17 +1980,19 @@ fn server_managed_creation_requires_a_server_derived_placement() {
     };
     let other_schema = managed_placement(
         &SecurableRef::schema("other"),
-        Some("s3://bucket/managed/other"),
+        Some(&approved_root("root_other", "s3://bucket/managed/other")),
         None,
         "t_new",
     )
     .expect("derived for another schema");
-    for (admissions, reason) in [
+    let cases = [
         (
+            managed_create(),
             AdmissionInputs::default(),
             AdmissionFailure::ManagedPlacementMissing,
         ),
         (
+            managed_create(),
             AdmissionInputs {
                 placement: Some(client.clone()),
                 ..AdmissionInputs::default()
@@ -1975,6 +2000,7 @@ fn server_managed_creation_requires_a_server_derived_placement() {
             AdmissionFailure::ClientPlacementOnManagedCreate,
         ),
         (
+            managed_create(),
             AdmissionInputs {
                 placement: Some(client),
                 ..derived_placement()
@@ -1982,14 +2008,33 @@ fn server_managed_creation_requires_a_server_derived_placement() {
             AdmissionFailure::ClientPlacementOnManagedCreate,
         ),
         (
+            managed_create(),
             AdmissionInputs {
                 managed_placement: Some(other_schema),
                 ..AdmissionInputs::default()
             },
             AdmissionFailure::ManagedPlacementSchemaMismatch,
         ),
-    ] {
-        let decision = decide_with(&creator, "alice", create.clone(), &schema, admissions);
+        // A placement derived for table A cannot create table B.
+        (
+            CatalogOperation::CreateTable {
+                placement: TablePlacement::ServerManaged,
+                table_id: Some("t_b".to_string()),
+            },
+            derived_placement_for("t_a"),
+            AdmissionFailure::ManagedPlacementTableMismatch,
+        ),
+        (
+            CatalogOperation::CreateTable {
+                placement: TablePlacement::ServerManaged,
+                table_id: None,
+            },
+            derived_placement(),
+            AdmissionFailure::ManagedTableIdMissing,
+        ),
+    ];
+    for (operation, admissions, reason) in cases {
+        let decision = decide_with(&creator, "alice", operation, &schema, admissions);
         assert_eq!(
             status(&decision),
             Some(RefusalStatus::Forbidden),
@@ -2001,30 +2046,57 @@ fn server_managed_creation_requires_a_server_derived_placement() {
         managed_placement(&schema_ref(), None, None, "t_new"),
         Err(AdmissionFailure::ManagedRootUnavailable)
     );
+}
 
-    // The placement check is a common check: it also gates the legacy arm.
+#[test]
+fn managed_placement_evidence_binds_only_the_new_evaluator() {
+    let schema = level(&table(), SecurableType::Schema);
+    let creator = World::new()
+        .grant("alice", &catalog_ref(), "USE_CATALOG")
+        .grant("alice", &schema_ref(), "USE_SCHEMA")
+        .grant("alice", &schema_ref(), "CREATE_TABLE");
     let always = |_: &CompiledPermissionSet| true;
-    let transition = CatalogAuthorizer::new(
-        creator.view(&[&schema]),
-        DecisionMode::Transition {
-            binding_step_passed: true,
-        },
-        false,
-    );
     let request = |admissions: AdmissionInputs| {
-        AccessRequest::new(create.clone(), ResolvedPath::found(schema.clone()), "s")
+        AccessRequest::new(managed_create(), ResolvedPath::found(schema.clone()), "s")
             .with_admissions(admissions)
             .with_legacy_check(&always)
     };
+    let authorizer = |mode| {
+        CatalogAuthorizer::new(creator.view(&[&schema]), mode, false)
+            .with_identity_configuration(binding())
+    };
+    let transition = DecisionMode::Transition {
+        binding_step_passed: true,
+    };
+
+    // Today's decision is authoritative in release 1: without the new
+    // evidence, the legacy allow stands, and the disagreement is recorded.
+    for mode in [transition, DecisionMode::Shadow] {
+        let decision =
+            authorizer(mode).authorize(&caller("alice"), &request(AdmissionInputs::default()));
+        assert_eq!(verdict_via(&decision), Some(AllowVia::Legacy), "{mode:?}");
+        assert_eq!(
+            kinds(&decision),
+            vec![RecordKind::Allow, RecordKind::WouldDeny],
+            "{mode:?}"
+        );
+        assert_eq!(
+            decision.records()[1].internal_reason,
+            AdmissionFailure::ManagedPlacementMissing.code(),
+            "{mode:?}"
+        );
+    }
+    // With the evidence, no disagreement is recorded.
+    let decision =
+        authorizer(transition).authorize(&caller("alice"), &request(derived_placement()));
+    assert_eq!(verdict_via(&decision), Some(AllowVia::Legacy));
+    assert_eq!(kinds(&decision), vec![RecordKind::Allow]);
+    // The new evaluator denies without the evidence.
+    let decision = authorizer(DecisionMode::Enforce)
+        .authorize(&caller("alice"), &request(AdmissionInputs::default()));
     assert_eq!(
-        transition
-            .authorize(&caller("alice"), &request(AdmissionInputs::default()))
-            .verdict(),
-        &Verdict::LegacyDeny
-    );
-    assert_eq!(
-        verdict_via(&transition.authorize(&caller("alice"), &request(derived_placement()))),
-        Some(AllowVia::Legacy)
+        refusal_reason(&decision).as_deref(),
+        Some(AdmissionFailure::ManagedPlacementMissing.code())
     );
 }
 

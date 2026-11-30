@@ -612,7 +612,10 @@ impl CatalogAuthorizer {
     ///
     /// A new owner must be bound to this configuration (ADR-045 section 4.3).
     /// It is passed explicitly so the check never depends on how one caller
-    /// was verified. Without it, every ownership transfer is refused.
+    /// was verified. The new-owner check belongs to the new evaluator: without
+    /// a configuration, it refuses every ownership transfer, which is the
+    /// decision in `Enforce` and a recorded `would_deny` in `Shadow` and
+    /// `Transition`.
     #[must_use]
     pub fn with_identity_configuration(mut self, configuration: IdentityBinding) -> Self {
         self.identity_configuration = Some(configuration);
@@ -764,9 +767,12 @@ impl CatalogAuthorizer {
             return false;
         };
         // Common checks on both arms (ADR-045 section 14.2): view freshness,
-        // the identity cut, principal lifecycle and kind, placement and the
-        // profile allowlist. Revocation tombstones are applied by both
-        // compilers.
+        // the identity cut, principal lifecycle and kind, the existing
+        // placement decision and the profile allowlist. Revocation tombstones
+        // are applied by both compilers. Server-managed placement evidence is
+        // new, so only the new evaluator requires it: a legacy allow without
+        // it stays an allow and records `would_deny`, because today's
+        // decision is authoritative in release 1.
         self.view_admits(caller)
             && admit_principal(
                 self.view.typed(),
@@ -783,9 +789,7 @@ impl CatalogAuthorizer {
                 .filter(|check| {
                     matches!(
                         check,
-                        AdmissionCheck::ServerManagedPlacement
-                            | AdmissionCheck::Placement
-                            | AdmissionCheck::ProfileAllowlist
+                        AdmissionCheck::Placement | AdmissionCheck::ProfileAllowlist
                     )
                 })
                 .all(|check| {
@@ -972,6 +976,10 @@ impl CatalogAuthorizer {
                 inputs.managed_placement.as_ref(),
                 inputs.placement.as_ref(),
                 subject,
+                match &request.operation {
+                    CatalogOperation::CreateTable { table_id, .. } => table_id.as_deref(),
+                    _ => None,
+                },
             ),
             AdmissionCheck::Placement => inputs
                 .placement

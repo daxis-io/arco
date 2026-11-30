@@ -206,13 +206,13 @@ After upgrading a workspace that failed this way:
 
 Three errors make the check and the repair fail closed, so nothing is deleted while they remain.
 Repair automation counts each such run as `check_failed`, so
-`ArcoControlPlaneRepairAutomationFailures` fires, and logs the message as `orchestration repair
-automation check failed`. The reconcile endpoint returns it in the body of its 500 response, which
-`curl -f` discards: run the dry-run command above with `--fail-with-body` in place of `-f` to see
-it. The two chain messages name the current manifest
-and the hops, each with the manifest id, revision and epoch that the manifest records. On chains
-longer than 16 hops they name the first eight hops, the last eight and, for a cycle, the revisited
-one, and count the rest. Do not delete or edit snapshots while investigating any of the errors.
+`ArcoControlPlaneRepairAutomationFailures` fires, and logs the message in the `error` field of its
+`orchestration repair automation check failed` event. The reconcile endpoint returns the message in
+the body of its 500 response, which `curl -f` discards: to see it, run the dry-run command above
+with `curl -sS`, without `-f`. The two chain messages name the current manifest and the hops, each
+with the manifest id, revision and epoch that the manifest records. On chains longer than 16 hops
+they name the first eight hops, the last eight and, for a cycle, the revisited one, and count the
+rest. Do not delete or edit snapshots while investigating any of the errors.
 
 **The pointer is missing while manifest snapshots exist:**
 
@@ -232,8 +232,21 @@ orphan instead. While the pointer is still missing, a repair whose report has ag
 quarantine fails the same way, without deleting anything, when the report or storage lists any
 snapshot.
 
-Restore the pointer instead of running a repair. It must select the newest snapshot, the first one
-the message names. The pointer changes on every publish, so a backup, or any object version but
+First check whether the workspace uses the opt-in worker-pull pilot: its snapshots then carry a
+`worker_pull` section. Such a workspace does not wait for an operator after a lost pointer. Its
+next pull request, even a worker's idle claim poll, starts over from empty state: it publishes a
+snapshot with an id above every existing one and no `previous_manifest_path`, and writes a new
+pointer. Accepted runs, permits and receipts are lost, the check passes again, and the old chain is
+reported as orphans. So stop the workspace's workers and take the pilot out of service on the API
+(`ARCO_FLOW_WORKER_PULL_PILOT_PATH`) before anything else, delete nothing, and escalate; the
+restore below does not apply there. If the check passes while its report lists older snapshots
+with a `worker_pull` section as orphans and the current snapshot has no `previous_manifest_path`,
+such a reset has already happened: delete nothing and escalate. A first proposal abandoned before
+its pointer write also leaves a snapshot without a pointer, and the next publish clears that error;
+when you cannot tell it from a lost pointer, treat it as one.
+
+In any other workspace, restore the pointer instead of running a repair. It must select the newest
+snapshot, the first one the message names. The pointer changes on every publish, so a backup, or any object version but
 the latest, is almost always older than the head. A pointer that selects an older snapshot passes
 the check, but the visible orchestration state rolls back, the check reports the newer snapshots
 and the directories only they reference as orphans, and compactions keep failing with
@@ -243,8 +256,9 @@ after the selected snapshot.
 - If object versioning keeps the pointer's latest version, restore that version only when its
   `manifest_path` is the newest snapshot and its `manifest_id` is that snapshot's id.
 - Otherwise select the newest snapshot once you have checked that its `manifest_id` matches the id
-  in its path and that the base and L0 objects it references exist. Create the pointer with that
-  id, the snapshot's path and the snapshot's `epoch`:
+  in its path and that the base and L0 objects it references exist. If it fails these checks,
+  escalate; never select an older snapshot. Create the pointer with that id, the snapshot's path
+  and the snapshot's `epoch`:
 
   ```
   {
@@ -255,18 +269,11 @@ after the selected snapshot.
   }
   ```
 
-Then rerun the dry-run reconcile command above. Confirm that the check passes and that its report
-lists no orphan snapshot whose id is greater than the id of the snapshot the pointer selects. If it
-lists one, the pointer is stale: point it at the newest snapshot as above, and delete nothing. Do
-not delete reported orphans while compactions fail with `immutable manifest snapshot already
-exists`.
-
-Workspaces on the opt-in worker-pull pilot, whose snapshots carry a `worker_pull` section, differ.
-There a proposal abandoned before its pointer write leaves a snapshot that never becomes
-authoritative. A first proposal abandoned this way fails the check with this error once it has
-settled, until the next publish writes the pointer; do not create a pointer for it. After a lost
-pointer, the newest snapshot there can be an abandoned proposal, so do not select it: restore the
-pointer's latest version as above, or escalate.
+Then rerun the dry-run reconcile command above. Confirm that the check passes, that the pointer's
+`manifest_id` is the id in its `manifest_path`, and that the report lists no orphan snapshot whose
+id is greater than the id of the snapshot the pointer selects. If it lists one, the pointer is
+stale: point it at the newest snapshot as above, and delete nothing. Do not delete reported
+orphans while compactions fail with `immutable manifest snapshot already exists`.
 
 **The legacy root ends the chain above older snapshots:**
 

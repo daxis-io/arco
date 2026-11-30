@@ -111,9 +111,13 @@ real bucket use the same code path:
   - Unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`,
     and plain HTTP are refused unless `gcs_base_url` names a host outside
     `googleapis.com`.
-  - `gcs_base_url` is parsed with the HTTP client's URL parser. The host is
-    lowercased and IDNA-mapped, and one trailing root dot is ignored. An
-    invalid port fails construction.
+  - `gcs_base_url` is parsed with the HTTP client's URL parser, and it must
+    keep its meaning when the client appends `/<bucket>/<object>` to it. That
+    rules out control characters, surrounding whitespace, userinfo, a query
+    or fragment, an invalid port, and any spelling that differs from the
+    parser's canonical form other than host letter case. One trailing `/` is
+    accepted and removed. For the production check, one trailing root dot on
+    the host is ignored.
 
   The unit tests in `crates/arco-storage-gcs/src/lib.rs` cover the default,
   the opt-in mapping, and each rejection.

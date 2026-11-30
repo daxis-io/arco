@@ -200,6 +200,9 @@ fn configured_gcs_builder(
         .transpose()?
         .unwrap_or_default();
     reject_insecure_settings_without_endpoint(&inspection, settings)?;
+    // A key whose gcs_base_url had its trailing '/' removed is handed on in its
+    // re-serialized form, so the clients see exactly what was validated.
+    let key = inspection.rewritten_key.or(key);
     let builder = settings
         .iter()
         .filter(|setting| {
@@ -268,36 +271,99 @@ fn service_account_key(settings: &[GoogleSetting]) -> Result<Option<String>> {
 struct KeyInspection {
     disable_oauth: bool,
     endpoint: Option<GcsEndpoint>,
+    /// The key re-serialized with its trailing-slash-free `gcs_base_url`,
+    /// when the original `gcs_base_url` ended with one `/`.
+    rewritten_key: Option<String>,
+}
+
+/// A JSON object whose field names are all distinct.
+///
+/// `serde_json::Value` keeps the last of repeated fields, while the vendored
+/// typed deserializer rejects them. Refusing them here keeps both readings
+/// identical, including after Arco re-serializes a key.
+struct DistinctFieldObject(serde_json::Map<String, serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for DistinctFieldObject {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ObjectVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+            type Value = DistinctFieldObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut fields = serde_json::Map::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if fields.contains_key(&name) {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "repeats field '{name}'"
+                        )));
+                    }
+                    fields.insert(name, value);
+                }
+                Ok(DistinctFieldObject(fields))
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }
 
 /// Reads `disable_oauth` and `gcs_base_url` as the vendored typed
 /// deserializer will.
 ///
 /// That deserializer also accepts a positional JSON array, which can set
-/// `disable_oauth` without naming any field, so only a JSON object is
-/// accepted. A guard field of the wrong type is refused rather than skipped.
-/// A repeated field makes the typed deserializer fail, so construction fails
-/// whichever occurrence this inspection sees.
+/// `disable_oauth` without naming any field, so only a JSON object with
+/// distinct field names is accepted. A guard field of the wrong type is
+/// refused rather than skipped.
 fn inspect_service_account_key(key: &str) -> Result<KeyInspection> {
     let invalid = |reason: &str| Error::InvalidInput(format!("GCS service-account key {reason}"));
-    let value = serde_json::from_str::<serde_json::Value>(key)
-        .map_err(|error| invalid(&format!("is not valid JSON: {error}")))?;
-    let serde_json::Value::Object(fields) = value else {
-        return Err(invalid("must be a JSON object"));
-    };
+    let DistinctFieldObject(fields) = serde_json::from_str(key).map_err(|error| {
+        invalid(&format!(
+            "must be a JSON object with distinct field names: {error}"
+        ))
+    })?;
     let disable_oauth = match fields.get("disable_oauth") {
         None => false,
         Some(serde_json::Value::Bool(flag)) => *flag,
         Some(_) => return Err(invalid("field disable_oauth must be a boolean")),
     };
-    let endpoint = match fields.get("gcs_base_url") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(base_url)) => Some(classify_endpoint(base_url)?),
+    let (endpoint, rewritten_key) = match fields.get("gcs_base_url") {
+        None | Some(serde_json::Value::Null) => (None, None),
+        Some(serde_json::Value::String(base_url)) => {
+            let (endpoint, normalized) = validate_endpoint(base_url)?;
+            let rewritten_key = if normalized == base_url {
+                None
+            } else {
+                let mut fields = fields.clone();
+                fields.insert(
+                    "gcs_base_url".to_string(),
+                    serde_json::Value::String(normalized.to_string()),
+                );
+                Some(
+                    serde_json::to_string(&serde_json::Value::Object(fields)).map_err(|error| {
+                        Error::storage_with_source("failed to re-serialize GCS key", error)
+                    })?,
+                )
+            };
+            (Some(endpoint), rewritten_key)
+        }
         Some(_) => return Err(invalid("field gcs_base_url must be a string")),
     };
     Ok(KeyInspection {
         disable_oauth,
         endpoint,
+        rewritten_key,
     })
 }
 
@@ -312,24 +378,59 @@ enum GcsEndpoint {
     Override,
 }
 
-/// Classifies `gcs_base_url` with the URL parser the HTTP client uses.
+/// Validates `gcs_base_url` and returns where it points plus the base URL
+/// the client should use.
 ///
-/// `url` lowercases, percent-decodes, and IDNA-maps the host, and it rejects
-/// out-of-range ports, so the host checked here is the host connected to.
-/// One trailing root dot is removed before the comparison, because
-/// `storage.googleapis.com.` resolves to the same production host.
-fn classify_endpoint(base_url: &str) -> Result<GcsEndpoint> {
+/// The vendored client appends `/<bucket>/<object>` to the raw string, while
+/// `url` (the parser the HTTP client uses) trims surrounding whitespace,
+/// drops tabs and newlines, and normalizes the authority. So a base URL is
+/// accepted only if appending a path cannot change its meaning:
+///
+/// - it has no control characters and no surrounding whitespace;
+/// - it has no userinfo, query, or fragment;
+/// - it equals its own `url` serialization except for host letter case and
+///   one trailing `/`.
+///
+/// One trailing `/` is accepted and removed from the returned base URL, since
+/// keeping it would make the client request `//<bucket>/<object>`.
+///
+/// For the production check, `url` has already lowercased the host, and one
+/// trailing root dot is ignored, because `storage.googleapis.com.` resolves to
+/// the same production host. An out-of-range port fails parsing.
+fn validate_endpoint(base_url: &str) -> Result<(GcsEndpoint, &str)> {
     let invalid = |reason: &dyn std::fmt::Display| {
         Error::InvalidInput(format!(
             "GCS gcs_base_url is not a valid http or https endpoint: {reason}"
         ))
     };
+    if base_url.chars().any(char::is_control) {
+        return Err(invalid(&"it contains a control character"));
+    }
+    if base_url.trim() != base_url {
+        return Err(invalid(&"it has leading or trailing whitespace"));
+    }
     let url = url::Url::parse(base_url).map_err(|error| invalid(&error))?;
     let plain_http = match url.scheme() {
         "https" => false,
         "http" => true,
         scheme => return Err(invalid(&format_args!("unsupported scheme '{scheme}'"))),
     };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(&"it must not contain userinfo"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(&"it must not contain a query or fragment"));
+    }
+    let normalized = base_url.strip_suffix('/').unwrap_or(base_url);
+    if normalized.ends_with('/') {
+        return Err(invalid(&"it must not end with more than one '/'"));
+    }
+    if !matches_serialization(normalized, url.as_str()) {
+        return Err(invalid(&format_args!(
+            "it is not in canonical form; write it as '{}'",
+            url.as_str().strip_suffix('/').unwrap_or(url.as_str())
+        )));
+    }
     let production = match url.host() {
         Some(url::Host::Domain(domain)) => {
             is_production_domain(domain).ok_or_else(|| invalid(&"empty label in host"))?
@@ -337,11 +438,33 @@ fn classify_endpoint(base_url: &str) -> Result<GcsEndpoint> {
         Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => false,
         None => return Err(invalid(&"missing host")),
     };
-    Ok(match (production, plain_http) {
+    let endpoint = match (production, plain_http) {
         (false, _) => GcsEndpoint::Override,
         (true, false) => GcsEndpoint::Production,
         (true, true) => GcsEndpoint::ProductionOverHttp,
-    })
+    };
+    Ok((endpoint, normalized))
+}
+
+/// Compares a trailing-slash-free base URL with its `url` serialization,
+/// allowing only the host's letter case to differ.
+///
+/// Userinfo, query, and fragment are already refused, so both strings are
+/// `scheme://host[:port][/path]`: the scheme and path must match exactly.
+fn matches_serialization(normalized: &str, serialized: &str) -> bool {
+    let serialized = serialized.strip_suffix('/').unwrap_or(serialized);
+    if !normalized.eq_ignore_ascii_case(serialized) {
+        return false;
+    }
+    let Some(authority_start) = serialized.find("://").map(|index| index + 3) else {
+        return false;
+    };
+    let path_start = serialized
+        .get(authority_start..)
+        .and_then(|rest| rest.find('/'))
+        .map_or(serialized.len(), |index| authority_start + index);
+    normalized.get(..authority_start) == serialized.get(..authority_start)
+        && normalized.get(path_start..) == serialized.get(path_start..)
 }
 
 /// Returns whether a parsed URL host is in [`PRODUCTION_DOMAIN`], after
@@ -486,8 +609,8 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{
-        ENV_CONFIG_OPT_IN, GcsEndpoint, GcsStorageBackend, classify_endpoint, gcs_builder_from_env,
-        normalize_bucket,
+        ENV_CONFIG_OPT_IN, GcsEndpoint, GcsStorageBackend, gcs_builder_from_env, normalize_bucket,
+        validate_endpoint,
     };
 
     type Vars = Vec<(OsString, OsString)>;
@@ -803,16 +926,7 @@ mod tests {
             ("https://storage.googleapis.com.", GcsEndpoint::Production),
             ("https://STORAGE.GoogleAPIs.COM", GcsEndpoint::Production),
             (
-                "https://storage.googleapis.com:443",
-                GcsEndpoint::Production,
-            ),
-            (
                 "https://storage.googleapis.com:8443/",
-                GcsEndpoint::Production,
-            ),
-            ("https://storage%2Egoogleapis.com", GcsEndpoint::Production),
-            (
-                "https://storage\u{ff0e}googleapis\u{ff0e}com",
                 GcsEndpoint::Production,
             ),
             ("https://restricted.googleapis.com", GcsEndpoint::Production),
@@ -823,15 +937,108 @@ mod tests {
             ),
             ("https://storage.googleapis.com.evil", GcsEndpoint::Override),
             ("https://evilgoogleapis.com", GcsEndpoint::Override),
-            (
-                "https://storage.googleapis.com@emulator.internal",
-                GcsEndpoint::Override,
-            ),
             ("http://localhost:4443", GcsEndpoint::Override),
+            ("http://localhost:4443/", GcsEndpoint::Override),
             ("http://127.0.0.1:4443", GcsEndpoint::Override),
             ("http://[::1]:4443", GcsEndpoint::Override),
         ] {
-            assert_eq!(classify_endpoint(base_url).unwrap(), expected, "{base_url}");
+            assert_eq!(
+                validate_endpoint(base_url).unwrap().0,
+                expected,
+                "{base_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_one_trailing_slash_and_removes_it() {
+        for (base_url, normalized) in [
+            ("http://localhost:4443", "http://localhost:4443"),
+            ("http://localhost:4443/", "http://localhost:4443"),
+            ("http://LocalHost:4443/", "http://LocalHost:4443"),
+            (
+                "http://localhost:4443/storage",
+                "http://localhost:4443/storage",
+            ),
+            (
+                "http://localhost:4443/storage/",
+                "http://localhost:4443/storage",
+            ),
+        ] {
+            assert_eq!(
+                validate_endpoint(base_url).unwrap().1,
+                normalized,
+                "{base_url}"
+            );
+        }
+        let configured = builder(opted_in(&[(
+            "GOOGLE_SERVICE_ACCOUNT_KEY",
+            &emulator_service_account_key("http://localhost:4443/"),
+        )]))
+        .unwrap();
+        let key = configured
+            .get_config_value(&GoogleConfigKey::ServiceAccountKey)
+            .unwrap();
+        let key: serde_json::Value = serde_json::from_str(&key).unwrap();
+        assert_eq!(key["gcs_base_url"], "http://localhost:4443");
+        assert_eq!(key["disable_oauth"], true);
+    }
+
+    #[test]
+    fn rejects_base_urls_that_change_meaning_when_a_path_is_appended() {
+        for (base_url, reason) in [
+            ("http://localhost:4443 ", "leading or trailing whitespace"),
+            (" http://localhost:4443", "leading or trailing whitespace"),
+            (
+                "http://localhost:4443\u{a0}",
+                "leading or trailing whitespace",
+            ),
+            ("http://local\thost:4443", "control character"),
+            ("http://localhost:4443\t", "control character"),
+            ("http://localhost:4443\n", "control character"),
+            ("http://local\nhost:4443", "control character"),
+            ("http://localhost:4443\r", "control character"),
+            ("http://localhost:4443?x", "query or fragment"),
+            ("http://localhost:4443/?", "query or fragment"),
+            ("http://localhost:4443#x", "query or fragment"),
+            ("http://localhost:4443/#", "query or fragment"),
+            ("http://user:pass@localhost:4443", "userinfo"),
+            ("http://user@localhost:4443", "userinfo"),
+            (
+                "https://storage.googleapis.com@emulator.internal",
+                "userinfo",
+            ),
+            ("http://localhost:4443//", "more than one '/'"),
+            ("http://@localhost:4443", "canonical form"),
+            ("HTTP://localhost:4443", "canonical form"),
+            ("https://storage.googleapis.com:443", "canonical form"),
+            ("https://storage%2Egoogleapis.com", "canonical form"),
+            (
+                "https://storage\u{ff0e}googleapis\u{ff0e}com",
+                "canonical form",
+            ),
+            ("http://localhost:4443/a/../b", "canonical form"),
+            ("http://localhost:4443/a b", "canonical form"),
+            ("http:\\\\localhost:4443", "canonical form"),
+            ("http://0x7f.1:4443", "canonical form"),
+        ] {
+            let message = validate_endpoint(base_url)
+                .expect_err("a base URL whose meaning changes must be refused")
+                .to_string();
+            assert!(
+                message.contains("not a valid http or https endpoint") && message.contains(reason),
+                "{base_url:?}: {message}"
+            );
+            let key = serde_json::json!({
+                "gcs_base_url": base_url,
+                "disable_oauth": true,
+                "client_email": "",
+                "private_key": "",
+                "private_key_id": "",
+            })
+            .to_string();
+            let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", &key)]);
+            assert!(message.contains(reason), "{base_url:?}: {message}");
         }
     }
 
@@ -960,11 +1167,11 @@ mod tests {
             r#"{"disable_oauth":false,"disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}"#,
             r#"{"disable_oauth":true,"disable_oauth":false,"client_email":"","private_key":"","private_key_id":""}"#,
         ] {
-            let result = backend(
-                "authority",
-                opted_in(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]),
+            let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]);
+            assert!(
+                message.contains("repeats field 'disable_oauth'"),
+                "{key}: {message}"
             );
-            assert!(result.is_err(), "{key}: {result:?}");
         }
     }
 
@@ -1025,10 +1232,12 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    #[tokio::test]
-    async fn emulator_key_redirects_requests_without_oauth() {
+    /// Drives one conditional PUT and one HEAD through the adapter against a
+    /// loopback server whose address is followed by `base_url_suffix`, and
+    /// returns the raw requests the server received.
+    async fn loopback_requests(base_url_suffix: &str) -> Vec<String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let base_url = format!("http://{}{base_url_suffix}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
             for response in [
@@ -1074,8 +1283,10 @@ mod tests {
         .expect("HEAD reached the emulator endpoint")
         .unwrap();
         assert!(head.is_none());
+        server.await.unwrap()
+    }
 
-        let requests = server.await.unwrap();
+    fn assert_emulator_requests(requests: &[String]) {
         let put = requests[0].to_ascii_lowercase();
         assert!(
             put.starts_with("put /emulated/authority%2fhead%2ejson "),
@@ -1094,5 +1305,15 @@ mod tests {
             "{head}"
         );
         assert!(!head.contains("authorization:"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn emulator_key_redirects_requests_without_oauth() {
+        assert_emulator_requests(&loopback_requests("").await);
+    }
+
+    #[tokio::test]
+    async fn emulator_base_url_trailing_slash_keeps_request_paths() {
+        assert_emulator_requests(&loopback_requests("/").await);
     }
 }

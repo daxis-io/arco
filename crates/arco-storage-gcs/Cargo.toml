@@ -21,6 +21,7 @@ arco-storage-object-store = { path = "../arco-storage-object-store" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 object_store = { workspace = true, features = ["gcp"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 

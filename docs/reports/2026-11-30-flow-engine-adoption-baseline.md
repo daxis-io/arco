@@ -146,11 +146,29 @@ When a gap is fixed, an interface is defined, or a requirement is accepted,
 remove that case's `#[ignore]` in the same change. A proposed requirement the
 owner rejects is deleted or inverted rather than fixed.
 
-The same file, applied unchanged on top of main at
-`7185fa02f484b26778a4c4806d44044245ecf7ab`, gave identical results: 9 passed,
-9 ignored, and the ignored run failed the same 9 cases. That check
-confirms the harness merges cleanly. The pinned results below are from
-`551f1c49`.
+**Evidence boundary for these figures.**
+
+| | |
+| --- | --- |
+| Commands | `cargo test -p arco-api --all-features --test flow_engine_baseline_g0 -- --nocapture` (default run) and `cargo test -p arco-api --all-features --test flow_engine_baseline_g0 -- --ignored --test-threads=1` (ignored run) |
+| Base commit | `551f1c49a53f4d255e8c4b3dfc8cf46624792267`; the branch changes no other file |
+| Test file | As committed in `57db58cd`; later commits change only this report |
+| When and how | 2026-11-30, rustc 1.88.0, run after touching `arco-worker-contract`, `arco-core`, `arco-flow`, `arco-api` and the test file, so that no stale shared build was reused |
+
+The table below matches that pair of runs:
+- each PASS row describes assertions that passed in the default run;
+- each observed value (states, errors, shapes, partitions, verdicts and
+  timings) is the value that run printed;
+- each ignored row's observation is the failure message from the ignored
+  run.
+
+Earlier runs, recorded as history only (they are not the figures above):
+- The revision-3 test file (`54c1949d`) on main `7185fa02f484b26778a4c4806d44044245ecf7ab`: 9 passed, 9 ignored; the ignored run failed the same 9 cases.
+- The revision-2 test file (`93d007dc`) on `7185fa02`: 8 passed, 9 ignored.
+
+The current test file has **not** been run on `7185fa02`. Since revision 3 it
+changes only harness-side code: retry-window attribution, verdicts and the
+self-check.
 
 | Item | Case | Result | Observed |
 | --- | --- | --- | --- |
@@ -159,7 +177,7 @@ confirms the harness merges cleanly. The pinned results below are from
 | (b) | `g0_b_one_run_selects_the_partition_set` | PROPOSED `G0-PROPOSED-PARTITION-SET` | See section 6. The established requirement (three partitions, one task each) is met by the per-partition runs above |
 | (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` | See section 6 |
 | (c) | `g0_c_failing_source_leaves_downstream_not_run` | PASS | `g0.src_a` failed with a non-retryable error. Only the two sources were ever dispatched. API states: `g0.src_a` `FAILED`, `g0.src_b` `SUCCEEDED`, `g0.joined` `SKIPPED`, `g0.region_totals` `SKIPPED`, run `FAILED`. A sweeper activation afterwards created no repairs |
-| (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,977 ms in the final recorded run; the value varies by a few milliseconds per run). Timing is judged from authoritative action times, not from when a call returned: the harness clock at the queue handoff of attempt 2, and the server-minted event-id times of the engine's `DispatchRequested` and `DispatchEnqueued` facts for it. Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`; the sweeper activation after the deadline `ON-TIME` (`DispatchRequested` about 1.5 s after the deadline); dispatch and delivery `ON-TIME` (`DispatchEnqueued` and the queue handoff). Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
+| (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,981 ms in the recorded run; the value varies by a few milliseconds per run). Timing is judged from reliable action times, not from when a call returned (see "Retry timing" below). Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`. The sweeper activation after the deadline was `ON-TIME`, with `DispatchRequested` 1,516 ms after the deadline. Dispatch and delivery was `ON-TIME`, with `DispatchEnqueued` and the queue handoff both 1,551 ms after it. Run result: **CONCLUSIVE**, meaning no window was `INCONCLUSIVE`. Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
 | (e) | `g0_e_missing_publication_cannot_complete_run` | PASS | The aggregate reported success with no publication. Read after the workflow quiesced: run `RUNNING`, task `SUCCEEDED`, output visibility `PENDING`. This matches the publication contract (`docs/guide/src/reference/publication-contract-030.md`): required-output computation with no publication state remains pending in public run inspection |
 | (e) | `g0_e_forged_publication_cannot_complete_run` | PASS | The aggregate claimed a checksum that does not match its object. Read after quiescence: visibility `FAILED`, `publishError = "publication checksum mismatch"`, run `FAILED` |
 | (e) | `g0_e_forged_upstream_publication_holds_downstream` | PROPOSED `G0-PROPOSED-PUB-GATE` | See section 6 |
@@ -248,6 +266,13 @@ verdicts and a run result: CONCLUSIVE when no window is INCONCLUSIVE,
 otherwise INCONCLUSIVE. A run that passes with an INCONCLUSIVE window has not
 proven the requirement for that window, and this report must say so for any
 recorded run.
+
+The recorded run was **CONCLUSIVE**:
+- the three early windows were NO-RETRY-ACTION;
+- the sweeper activation after the deadline was ON-TIME, with its
+  `DispatchRequested`;
+- the final dispatch and delivery was ON-TIME, with its `DispatchEnqueued`
+  and the queue handoff.
 
 A correct engine cannot produce EARLY or INCONCLUSIVE, so
 `harness_self_check_retry_action_classification` pins the verdicts with

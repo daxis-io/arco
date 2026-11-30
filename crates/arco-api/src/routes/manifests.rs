@@ -125,7 +125,8 @@ pub struct AssetEntry {
     /// I/O configuration.
     #[serde(default)]
     pub io: serde_json::Value,
-    /// Whether task completion requires an Arco-verified output.
+    /// Whether an Arco-verified output is required. Applies only to manual runs and reruns; defaults to true.
+    #[schema(default = true)]
     #[serde(default = "default_publishes_output", skip_serializing_if = "is_true")]
     pub publishes_output: bool,
     /// Transform fingerprint for change detection.
@@ -318,10 +319,7 @@ fn validate_manifest(request: &DeployManifestRequest) -> Result<(), ApiError> {
         if asset.id.trim().is_empty() {
             return Err(ApiError::bad_request("asset id is required"));
         }
-        if !asset.publishes_output
-            && asset.io.get("tableId").is_some()
-            && asset.io.get("format").and_then(serde_json::Value::as_str) == Some("delta")
-        {
+        if !asset.publishes_output && crate::worker_pull_pilot::is_native_destination(&asset.io)? {
             return Err(ApiError::bad_request(
                 "publishesOutput=false conflicts with a native publication destination",
             ));
@@ -601,7 +599,11 @@ pub(crate) async fn deploy_manifest(
         }
         for asset in &request.assets {
             crate::worker_pull_pilot::ExecutionLimits::parse(&asset.execution)?;
-            crate::worker_pull_pilot::native_output(&asset.io, pilot.native_delta_table_id)?;
+            crate::worker_pull_pilot::validate_pilot_output(
+                &asset.io,
+                pilot.native_delta_table_id,
+                asset.publishes_output,
+            )?;
         }
     }
 
@@ -982,6 +984,9 @@ mod tests {
         .unwrap();
         let err = validate_manifest(&request).expect_err("conflicting output");
         assert!(err.message().contains("publishesOutput=false"));
+        let mut malformed = request;
+        malformed.assets[0].io["extra"] = serde_json::json!(true);
+        assert!(validate_manifest(&malformed).is_err());
     }
 
     #[test]

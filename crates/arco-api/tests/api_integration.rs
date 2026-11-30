@@ -2121,6 +2121,7 @@ mod orchestration {
             let (status, _): (_, TaskCallbackResponse) = helpers::post_json_with_headers(router.clone(), &format!("/api/v1/tasks/{task_key}/completed"), serde_json::json!({"attempt": attempt, "attemptId": attempt_id, "workerId": "worker-1", "outcome": "SUCCEEDED", "completedAt": Utc::now().to_rfc3339()}), &[("Authorization", "Bearer test-token")]).await?;
             assert_eq!(status, StatusCode::OK);
             let (_, run): (_, serde_json::Value) = helpers::get_json(router, &run_path).await?;
+            assert_eq!(run["tasks"][0]["requiresVisibleOutput"], publishes_output);
             if publishes_output {
                 assert_ne!(run["state"], "SUCCEEDED");
                 assert_eq!(run["tasks"][0]["outputVisibilityState"], "PENDING");

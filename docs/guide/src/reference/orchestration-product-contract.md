@@ -80,8 +80,11 @@ published projection evidence, OpenAPI/proto contracts, or a runnable test.
 A workspace manifest deployer may declare an asset with
 `publishes_output=False`. Manual, scheduled, sensor, and backfill runs and
 reruns freeze this choice in their accepted plans and may complete it without
-a verified output. Downstream assets can rely on the upstream computation
-succeeding, not on a visible data version. Assets publish output by default.
+a verified output. Dependencies are released on computation success for every
+upstream task, including tasks that publish output; downstream execution does not
+wait for publication verification. Computation-only partitions update
+`last_materialization_*` and appear materialized even though no verified data
+version is created. Assets publish output by default.
 
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,

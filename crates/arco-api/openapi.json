@@ -5400,7 +5400,8 @@
           },
           "publishesOutput": {
             "type": "boolean",
-            "description": "Whether task completion requires an Arco-verified output."
+            "description": "Whether an Arco-verified output is required. Applies only to manual runs and reruns; defaults to true.",
+            "default": true
           },
           "resources": {
             "description": "Resource requirements."
@@ -9446,6 +9447,7 @@
         "required": [
           "taskKey",
           "state",
+          "requiresVisibleOutput",
           "attempt"
         ],
         "properties": {
@@ -9531,6 +9533,10 @@
             ],
             "format": "date-time",
             "description": "When output became visible."
+          },
+          "requiresVisibleOutput": {
+            "type": "boolean",
+            "description": "Whether successful completion requires a visible output."
           },
           "retryAttribution": {
             "oneOf": [

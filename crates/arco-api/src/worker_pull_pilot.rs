@@ -183,6 +183,36 @@ struct DeltaOutput {
     table_id: Uuid,
 }
 
+const MISSING_OUTPUT_OPT_OUT: &str =
+    "worker-pull pilot assets without a native Delta output must declare publishesOutput: false";
+const CONFLICTING_OUTPUT: &str =
+    "publishesOutput=false conflicts with a native publication destination";
+
+fn parse_native_output(io: &Value) -> ApiResult<DeltaOutput> {
+    DeltaOutput::deserialize(io)
+        .map_err(|_| ApiError::bad_request("native Delta output requires format and tableId"))
+}
+
+pub fn is_native_destination(io: &Value) -> ApiResult<bool> {
+    if io.get("format").and_then(Value::as_str) != Some("delta") || io.get("tableId").is_none() {
+        return Ok(false);
+    }
+    Ok(parse_native_output(io)?.format == "delta")
+}
+
+pub fn validate_pilot_output(
+    io: &Value,
+    configured: Option<Uuid>,
+    requires_visible_output: bool,
+) -> ApiResult<Option<Uuid>> {
+    let output = native_output(io, configured)?;
+    match (output.is_some(), requires_visible_output) {
+        (true, false) => Err(ApiError::bad_request(CONFLICTING_OUTPUT)),
+        (false, true) => Err(ApiError::bad_request(MISSING_OUTPUT_OPT_OUT)),
+        _ => Ok(output),
+    }
+}
+
 pub fn native_output(io: &Value, configured: Option<Uuid>) -> ApiResult<Option<Uuid>> {
     if io.is_null() || io.as_object().is_some_and(serde_json::Map::is_empty) {
         return Ok(None);
@@ -192,8 +222,7 @@ pub fn native_output(io: &Value, configured: Option<Uuid>) -> ApiResult<Option<U
             "worker-pull pilot assets must omit native I/O declarations",
         ));
     };
-    let output = DeltaOutput::deserialize(io)
-        .map_err(|_| ApiError::bad_request("native Delta output requires format and tableId"))?;
+    let output = parse_native_output(io)?;
     if output.format != "delta" || output.table_id != configured {
         return Err(ApiError::bad_request(
             "native Delta output must match the configured table",

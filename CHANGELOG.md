@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   completion in manual, scheduled, sensor, and backfill runs and reruns.
   Worker-pull pilot assets without a native output must explicitly opt out; the
   default now retains the verified-output requirement instead of inferring an opt-out.
+  Task responses expose `requiresVisibleOutput`.
 - Automation runs freeze the deployed manifest and its task graph at acceptance.
   Backfill chunks now create one run per partition; existing chunk records retain
   their original single-run interpretation. Range and filter backfills resolve
@@ -55,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+
+- **BREAKING for worker-pull pilot operators:** redeploy pilot manifests with
+  `publishesOutput: false` on every asset without a native Delta `io`. Previously
+  accepted runs are unaffected. Re-posting an old pilot manifest with the same
+  idempotency key returns 400 because validation precedes the idempotency lookup;
+  redeploy the corrected manifest with a new idempotency key. Otherwise, manifest deployment and `POST /runs`
+  reject the asset with `worker-pull pilot assets without a native Delta output
+  must declare publishesOutput: false`. This declaration enables computation-only
+  completion for manual runs and reruns; automation still requires verified output.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.
 - Deployment infrastructure (Terraform, Cloud Build, and the deploy, rollback, revision-refresh and repair scripts) and credentialed live-cloud qualification (the provider workflows that read cloud secrets, the deployed IAM smoke job and the deployed UAT modes) moved to private operations tooling. Arco is cloud-neutral: operators deploy it with their own infrastructure (`docs/guide/src/operations/deploying.md`), the live provider suites stay public as `#[ignore]`d tests that run against a bucket and credentials you supply (`docs/guide/src/operations/live-provider-suites.md`), and provider adapters are covered in CI by the emulator-backed lanes (#504). A repository-hygiene guard now rejects tracked Terraform, Cloud Build and `infra/` files, and workflows that read secrets other than `GITHUB_TOKEN`, read repository variables, declare deployment environments or request OIDC tokens outside the allowlist.
 - `infra/monitoring/` moved to `monitoring/`, and its OpenTelemetry Collector config exports through a neutral `otlp` exporter (`OTLP_EXPORT_ENDPOINT`) instead of Google Cloud Monitoring. `Dockerfile.cloudrun` is now the generic `Dockerfile`. `scripts/run_user_acceptance_pipeline_uat.sh` keeps only its deterministic and hygiene modes.

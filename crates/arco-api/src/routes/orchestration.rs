@@ -400,6 +400,8 @@ pub struct TaskSummary {
     pub asset_key: Option<String>,
     /// Task state.
     pub state: TaskStateResponse,
+    /// Whether successful completion requires a visible output.
+    pub requires_visible_output: bool,
     /// Current attempt number.
     pub attempt: u32,
     /// Task start time.
@@ -2858,6 +2860,7 @@ fn task_summary_from_flow(task: flow_state::TaskSummary) -> TaskSummary {
         task_key: task.task_key,
         asset_key: task.asset_key,
         state: task_state_from_flow(task.state),
+        requires_visible_output: task.requires_visible_output,
         attempt: task.attempt,
         started_at: task.started_at,
         completed_at: task.completed_at,
@@ -4641,15 +4644,11 @@ pub(crate) async fn trigger_run(
                 let asset = payload
                     .get("asset")
                     .ok_or_else(|| ApiError::internal("accepted task lacks asset declaration"))?;
-                let output = crate::worker_pull_pilot::native_output(
+                let output = crate::worker_pull_pilot::validate_pilot_output(
                     asset.get("io").unwrap_or(&serde_json::Value::Null),
                     pull.native_delta_table_id,
+                    task.requires_visible_output,
                 )?;
-                if output.is_some() && !task.requires_visible_output {
-                    return Err(ApiError::bad_request(
-                        "publishesOutput=false conflicts with a native publication destination",
-                    ));
-                }
                 native_table = output.or(native_table);
                 crate::worker_pull_pilot::ExecutionLimits::parse(
                     asset.get("execution").unwrap_or(&serde_json::Value::Null),
@@ -8010,6 +8009,7 @@ mod tests {
     #[test]
     fn test_task_summary_serialization_includes_output_visibility() {
         let summary = TaskSummary {
+            requires_visible_output: true,
             task_key: "analytics.daily".to_string(),
             asset_key: Some("analytics.daily".to_string()),
             state: TaskStateResponse::Succeeded,
@@ -8029,6 +8029,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&summary).expect("serialize");
+        assert!(json.contains("\"requiresVisibleOutput\":true"));
         assert!(json.contains("\"outputVisibilityState\":\"FAILED\""));
         assert!(json.contains("\"publishError\":\"publisher exhausted retries\""));
     }
@@ -8047,6 +8048,7 @@ mod tests {
             started_at: Some(started_at),
             completed_at: Some(completed_at),
             tasks: vec![arco_flow::orchestration::state::TaskSummary {
+                requires_visible_output: true,
                 task_key: "asset.a".to_string(),
                 asset_key: Some("asset.a".to_string()),
                 state: arco_flow::orchestration::state::TaskStateView::Succeeded,

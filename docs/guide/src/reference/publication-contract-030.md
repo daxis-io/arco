@@ -32,11 +32,14 @@ readable output retain their existing computation-only completion behavior.
 An asset definition may declare `publishes_output=False` in the Python SDK
 (`publishesOutput: false` in the manifest). The workspace-scoped manifest
 deployer chooses this declaration. It defaults to true when absent. For manual
-runs, automation-created runs, and reruns, the accepted plan freezes the declaration: a successful
-computation-only task completes without a verified publication. A downstream
-task may rely on successful computation, but must not infer a visible data
-version from that success. A native publication destination conflicts with a
-computation-only declaration and is rejected.
+runs, automation-created runs, and reruns, the accepted plan freezes the
+declaration: a successful computation-only task completes without a verified
+publication. Dependencies are released on computation success for every upstream
+task, including tasks that publish output; they do not wait for publication
+verification. Computation-only partitions update `last_materialization_*` and
+appear materialized even though no verified data version is created. A native
+publication destination conflicts with a computation-only declaration and is
+rejected.
 
 A callback replay for the same successful attempt may finish publication
 verification without rerunning computation. Once an attempt has a descriptor,

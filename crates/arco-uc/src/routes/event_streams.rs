@@ -22,6 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt, stream};
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
@@ -57,6 +58,7 @@ pub(super) use pins::load_pin;
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_OBJECT_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_SIZE: i64 = 50;
+const MAX_CONCURRENT_VERSION_READS: usize = 4;
 const BOOTSTRAP_KEY: &str = "00000000-0000-7000-8000-000000000000";
 const EVENT_TAG: &str = "arco.activity.event.v1";
 const EVENT_DIGEST: &str = "arco.activity.event.sha256";
@@ -695,20 +697,19 @@ async fn read_page(
     }
     let last = through.min(before - 1);
     let first = (last - limit + 1).max(1);
-    let mut events = Vec::new();
-    for version in (first..=last).rev() {
-        events.extend(
-            read_events(
-                &storage,
-                &root.paths,
-                &coordinator,
-                &binding.schema,
-                &ctx.workspace,
-                version,
-            )
-            .await?,
-        );
-    }
+    let events = stream::iter((first..=last).rev().map(|version| {
+        read_events(
+            &storage,
+            &root.paths,
+            &coordinator,
+            &binding.schema,
+            &ctx.workspace,
+            version,
+        )
+    }))
+    .buffered(MAX_CONCURRENT_VERSION_READS)
+    .try_concat()
+    .await?;
     load_stream_root(state, ctx, binding).await?;
     authorization.revalidate(state, ctx).await?;
     Ok(ActivityPage {

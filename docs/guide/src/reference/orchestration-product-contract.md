@@ -151,13 +151,18 @@ fold capabilities (ADR-020 addendum):
 - Every compactor publication lists the capabilities its build implements.
 - Writers enable the new semantics for new work only when the visible manifest
   lists the capability.
-- The first compaction that folds such work records the capability as required
-  and raises the manifest schema version, which older compactors refuse.
+- Before the first capability-dependent work in a workspace, the writer
+  publishes the rollout barrier through the fenced compaction path. The
+  barrier is a manifest that records the capability as required, at a schema
+  version older compactors refuse on every compaction and rebuild path. The
+  writer checks that the barrier is visible before writing any
+  capability-dependent event. If the barrier cannot be published, the work
+  keeps the old rules.
 
 Deploy compactors, and every binary that compacts in process, before the API
-and controllers. Rolling a compactor back after capability-dependent work has
-been accepted halts compaction for that workspace until the compactor is
-upgraded again. It never folds that work under the old rules.
+and controllers. Rolling a compactor back after a barrier exists halts
+compaction for that workspace until the compactor is upgraded again. It never
+folds capability-dependent work under the old rules.
 
 ## Run Code Version
 

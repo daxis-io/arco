@@ -56,9 +56,18 @@ defines the rule.
 Verification distinguishes a definitive verdict from an unavailable owner. An
 invalid descriptor, a missing object, or a version, size, checksum, header,
 schema or format mismatch records `Failed`. A storage read error or the 30-second
-deadline records nothing: the output stays `Pending`, and the completion
+deadline records no verdict: the output stays `Pending`, and the completion
 callback returns a retryable server error so the worker replays the same
 completion and the same immutable claim is verified again.
+
+Arco binds a claim to its attempt before any owner I/O. A late publication is
+a completion replay for an attempt that succeeded without a claim. It first
+records a `Pending` visibility fact carrying the descriptor, then verifies it.
+After a transient failure the claim stays bound and pending:
+- a replay naming the same claim verifies it again;
+- a replay naming a different claim is a 409 conflict;
+- the task output upload route answers an identical re-upload with the bound
+  claim and refuses different bytes with a 409.
 
 Scheduled, sensor, and backfill runs still require verified output, even for
 assets that opt out, until automation runs are planned from the manifest.

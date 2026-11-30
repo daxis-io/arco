@@ -174,30 +174,47 @@ change:
   Events converted from client-supplied protobuf envelopes never carry it, and
   no event written before the field existed contains it. Client-settable values,
   such as run labels, never select fold semantics.
-- **Fail closed after enabling.** The compaction that first folds bound work
-  records each capability in the manifest's `required_fold_capabilities` and
-  raises `schema_version` to 4 (`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`).
-  The delete-channel and worker-pull level moves to `base_schema_version`.
-  Compactors released before the barrier accept at most schema version 3 and
-  refuse to compact this manifest. A capability-aware compactor refuses a
-  manifest, or an event, that requires a capability it does not implement.
-  Remote compaction requests for bound work also send
+- **Barrier before the first bound work.** Before a writer appends any event
+  that depends on a capability, the visible manifest must already record the
+  capability in `required_fold_capabilities` at schema version 4
+  (`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`). The delete-channel and
+  worker-pull level moves to `base_schema_version`. The first time it needs the
+  capability, the writer gets there through the fenced compaction path with a
+  capability-only request (`MicroCompactor::require_fold_capabilities_fenced`,
+  or `required_fold_capabilities` with no event paths on a remote `/compact`).
+  That request publishes the manifest without folding any event, and the
+  writer checks that it is visible before binding. If the barrier cannot be
+  established, for example because the compactor rejects the request or the
+  publication fails, the writer keeps the legacy behaviour for that work and
+  writes no bound event. The worker-pull pilot accepts a plan by publishing its
+  events and the requirement in the same manifest, so there the barrier is
+  atomic with the work.
+- **Fail closed after enabling.** Compactors released before the barrier accept
+  at most schema version 3. They refuse a version 4 head on every path that
+  folds events, including `/compact` and `/rebuild`, both of which validate the
+  head manifest first. A capability-aware compactor refuses a manifest, or an
+  event, that requires a capability it does not implement. Remote compaction
+  requests for bound work, and capability-only requests, send
   `required_fold_capabilities`. Compactors released before the field reject the
-  request as an unknown field (`deny_unknown_fields`) instead of folding it.
-  The required set never shrinks.
+  request as an unknown field (`deny_unknown_fields`) instead of acting on it.
+  Compactions that fold bound work also record its capabilities. The required
+  set never shrinks.
 
 **Deployment and rollback.** Deploy compactors, and every binary that compacts
 in process, before the writers that bind new work. Writers keep the legacy
 behaviour until a capability-aware compactor has published the workspace's
-manifest. Once any bound work has been folded, rolling a compactor back to a
-build without the capability halts compaction for that workspace: it refuses
-the schema version or the required capability, and it never mis-folds. Upgrade
-it again to resume. Projection reads are unaffected.
+manifest. Once a writer has established the barrier, rolling a compactor back
+to a build without the capability halts compaction for that workspace,
+including ledger rebuilds. The rolled-back compactor refuses the schema version
+or the required capability, so it never folds bound work. Upgrade it again to
+resume. Projection reads are unaffected. A rollback before the barrier is
+established needs nothing special, because no bound work exists yet.
 
 **Adding a capability.** Define the constant and add it to
 `SUPPORTED_FOLD_CAPABILITIES`. Bind new work through the event envelope field.
-Gate the writer on `manifest_supports`. Version the fold change on the bound
-work, never on client input.
+Gate the writer on `manifest_supports`, and establish the barrier before it
+writes its first bound work. Version the fold change on the bound work, never
+on client input.
 
 ## Addendum (2026-11-30): verified-output dependency release
 
@@ -232,9 +249,15 @@ fold capability `dependency_release.verified_output.v1`:
 - Owner verification classifies its outcome. A definitively wrong claim, such
   as an invalid descriptor, a missing object, or a mismatched version, size,
   checksum or format, records `Failed`. Transient owner I/O or a timeout
-  records nothing. The output stays `Pending`, and the completion callback
+  records no verdict. The output stays `Pending`, and the completion callback
   returns a retryable error so the worker replays it and the same immutable
   claim is verified again.
+- A claim is bound to its attempt before any owner I/O. A completion binds it
+  in the completion event. A late publication, meaning a completion replay for
+  an attempt that succeeded without a claim, first records a `Pending`
+  visibility fact carrying the descriptor. After a transient failure the claim
+  therefore stays bound. A replay naming a different claim conflicts, and the
+  task output upload route sees the attempt's bound claim.
 - Runs without the binding fold exactly as before. That covers every run
   accepted before the rule existed, including one whose client-supplied labels
   happen to read `arco.dependency_release: verified-output-v1`, as well as runs

@@ -4634,6 +4634,56 @@ mod tests {
         Ok(())
     }
 
+    /// Without a pointer the compactor bootstraps from the legacy root, as in
+    /// the layout v0.1.0-alpha.1 wrote. An aged repair must keep what that
+    /// object references, or the next compaction cannot load its state.
+    #[tokio::test]
+    async fn aged_repair_keeps_the_state_a_pointerless_legacy_root_bootstraps_from() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let paths = write_events(&storage, make_history_run_events(0)).await?;
+        compactor.compact_events(paths).await?;
+
+        // Leave only the legacy root: copy the head there, then remove the
+        // pointer and the snapshot.
+        let head = load_current_manifest(&storage).await?;
+        assert!(!head.l0_deltas.is_empty(), "the head references L0 state");
+        storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&head).expect("serialize head manifest")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+        storage
+            .delete(&orchestration_manifest_snapshot_path(&head.manifest_id))
+            .await?;
+
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
+        report.checked_at -= chrono::Duration::hours(2);
+        let result = reconciler.repair(&report).await?;
+        assert_eq!(result.deleted_objects, 0, "{result:?}");
+
+        let paths = write_events(&storage, make_history_run_events(1)).await?;
+        compactor
+            .compact_events(paths)
+            .await
+            .unwrap_or_else(|error| panic!("compaction after an aged repair failed: {error}"));
+        let next = load_current_manifest(&storage).await?;
+        assert_eq!(next.previous_manifest_path, None);
+        assert_eq!(
+            parse_manifest_id(&next.manifest_id).expect("manifest id"),
+            parse_manifest_id(&head.manifest_id).expect("manifest id") + 1
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn persisted_mode_advances_committed_watermark_without_advancing_visible() {
         let mut manifest = OrchestrationManifest::new("01HQXYZ123REV");

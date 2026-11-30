@@ -7,8 +7,15 @@
 //! protects every snapshot it reaches and the base and L0 directories those
 //! snapshots reference; anything else under those prefixes is an orphan.
 //!
-//! The walk handles two shapes explicitly (#500):
+//! The walk handles these shapes explicitly (#500):
 //!
+//! - **Without a pointer, the retired legacy root manifest is the current
+//!   manifest.** The compactor bootstraps from
+//!   `state/orchestration/manifest.json`, so the walk protects what it
+//!   references, if it exists, and a legacy root that does not parse fails
+//!   the check and the repair. The first snapshot the compactor then
+//!   publishes has no predecessor, so the walk does not follow the legacy
+//!   root's own link.
 //! - **The retired legacy root manifest ends the chain.** Builds before
 //!   v0.1.5 recorded `state/orchestration/manifest.json` as the predecessor
 //!   of their first pointer-layout snapshot, and overwrote that object with
@@ -34,7 +41,6 @@ use std::fmt;
 use chrono::{DateTime, Duration, Utc};
 use metrics::counter;
 use serde::{Deserialize, Serialize};
-use ulid::Ulid;
 
 use arco_core::{FlowPaths, ScopedStorage};
 
@@ -540,16 +546,14 @@ impl OrchestrationReconciler {
     /// Walks the manifest chain; the module documentation describes the
     /// legacy root and cycle handling.
     async fn current_references(&self) -> Result<ProtectedReferences> {
-        let (current_manifest_path, manifest) = self.read_current_manifest().await?;
-        let mut protected = ProtectedReferences {
-            current_manifest_path: current_manifest_path.clone(),
-            ..ProtectedReferences::default()
-        };
-        Self::protect_manifest_artifacts(&manifest, &mut protected);
-        // Without a pointer the manifest is a fresh default with no chain.
-        let Some(current_manifest_path) = current_manifest_path else {
+        let mut protected = ProtectedReferences::default();
+        let Some((current_manifest_path, manifest)) = self.read_current_manifest().await? else {
+            // The compactor bootstraps from the legacy root without a pointer.
+            self.protect_legacy_root_manifest(&mut protected).await?;
             return Ok(protected);
         };
+        protected.current_manifest_path = Some(current_manifest_path.clone());
+        Self::protect_manifest_artifacts(&manifest, &mut protected);
         protected
             .manifest_paths
             .insert(current_manifest_path.clone());
@@ -586,8 +590,8 @@ impl OrchestrationReconciler {
         Ok(protected)
     }
 
-    /// Ends the walk at the retired legacy root manifest, protecting what it
-    /// currently references. An absent object references nothing.
+    /// Protects what the retired legacy root manifest currently references.
+    /// An absent object references nothing.
     async fn protect_legacy_root_manifest(
         &self,
         protected: &mut ProtectedReferences,
@@ -634,7 +638,9 @@ impl OrchestrationReconciler {
         })
     }
 
-    async fn read_current_manifest(&self) -> Result<(Option<String>, OrchestrationManifest)> {
+    /// Reads the snapshot the manifest pointer selects, or returns `None`
+    /// without a pointer.
+    async fn read_current_manifest(&self) -> Result<Option<(String, OrchestrationManifest)>> {
         let pointer_path = orchestration_manifest_pointer_path();
         match self.storage.get_raw(pointer_path).await {
             Ok(pointer_bytes) => {
@@ -653,13 +659,13 @@ impl OrchestrationReconciler {
                             })?;
                         manifest.manifest_id.clone_from(&pointer.manifest_id);
                         manifest.epoch = manifest.epoch.max(pointer.epoch);
-                        Ok((Some(pointer.manifest_path), manifest))
+                        Ok(Some((pointer.manifest_path, manifest)))
                     }
                     Err(error) => Err(error.into()),
                 }
             }
             Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                Ok((None, OrchestrationManifest::new(Ulid::new().to_string())))
+                Ok(None)
             }
             Err(error) => Err(error.into()),
         }
@@ -1755,6 +1761,115 @@ mod tests {
             )),
             "{message}"
         );
+
+        Ok(())
+    }
+
+    /// Without a pointer the compactor bootstraps from the legacy root, so the
+    /// check keeps what that object references, as for the layout
+    /// v0.1.0-alpha.1 wrote or a workspace that lost its pointer.
+    #[tokio::test]
+    async fn check_and_repair_keep_the_legacy_root_references_without_a_pointer() -> Result<()> {
+        let storage = create_storage().await?;
+        let (legacy_path, legacy_base_dir, legacy_l0_dir) = write_manifest_snapshot(
+            &storage,
+            "00000000000000000001",
+            None,
+            "base-legacy",
+            "delta-legacy",
+            "legacy",
+        )
+        .await?;
+        let legacy = storage.get_raw(&legacy_path).await?;
+        storage
+            .put_raw(
+                LEGACY_ROOT_MANIFEST_PATH,
+                legacy,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage.delete(&legacy_path).await?;
+        let orphan_base_dir = orchestration_base_snapshot_dir("base-orphan");
+        let orphan_l0_dir = orchestration_l0_dir("delta-orphan");
+        for orphan_dir in [&orphan_base_dir, &orphan_l0_dir] {
+            storage
+                .put_raw(
+                    &format!("{orphan_dir}/runs.old.parquet"),
+                    Bytes::from_static(b"orphan"),
+                    WritePrecondition::None,
+                )
+                .await?;
+        }
+
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.current_manifest_path, None);
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
+        assert_eq!(report.orphan_base_dirs, vec![orphan_base_dir.clone()]);
+        assert_eq!(report.orphan_l0_dirs, vec![orphan_l0_dir.clone()]);
+
+        report.checked_at -= Duration::hours(2);
+        let result = reconciler.repair(&report).await?;
+        assert_eq!(result.deleted_objects, 2, "{result:?}");
+        assert!(!storage.list_meta(&legacy_base_dir).await?.is_empty());
+        assert!(!storage.list_meta(&legacy_l0_dir).await?.is_empty());
+        assert!(storage.list_meta(&orphan_base_dir).await?.is_empty());
+        assert!(storage.list_meta(&orphan_l0_dir).await?.is_empty());
+        assert!(storage.head_raw(LEGACY_ROOT_MANIFEST_PATH).await?.is_some());
+
+        Ok(())
+    }
+
+    /// The walk cannot tell what a legacy root that does not parse references,
+    /// so the check and the repair fail closed, with or without a pointer.
+    #[tokio::test]
+    async fn check_and_repair_fail_closed_on_a_legacy_root_that_does_not_parse() -> Result<()> {
+        for with_pointer in [true, false] {
+            let storage = create_storage().await?;
+            if with_pointer {
+                seed_pre_v0_1_5_chain(&storage, None).await?;
+            }
+            storage
+                .put_raw(
+                    LEGACY_ROOT_MANIFEST_PATH,
+                    Bytes::from_static(b"{\"not\": \"a manifest\"}"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            let orphan_l0_dir = orchestration_l0_dir("delta-orphan");
+            storage
+                .put_raw(
+                    &format!("{orphan_l0_dir}/runs.old.parquet"),
+                    Bytes::from_static(b"orphan-l0"),
+                    WritePrecondition::None,
+                )
+                .await?;
+
+            let reconciler = OrchestrationReconciler::new(storage.clone());
+            let check = reconciler.check().await;
+            assert!(
+                matches!(
+                    &check,
+                    Err(error) if error.to_string().contains(&format!(
+                        "failed to parse manifest at {LEGACY_ROOT_MANIFEST_PATH}"
+                    ))
+                ),
+                "with_pointer={with_pointer}: {check:?}"
+            );
+
+            let report = OrchestrationReconciliationReport {
+                checked_at: Utc::now() - Duration::hours(2),
+                current_manifest_path: None,
+                missing_current_head_legacy_manifest_path: None,
+                current_head_legacy_manifest_issue: None,
+                orphan_manifest_snapshots: Vec::new(),
+                orphan_base_dirs: Vec::new(),
+                orphan_l0_dirs: vec![orphan_l0_dir.clone()],
+            };
+            let repair = reconciler.repair(&report).await;
+            assert!(repair.is_err(), "with_pointer={with_pointer}: {repair:?}");
+            assert!(!storage.list_meta(&orphan_l0_dir).await?.is_empty());
+        }
 
         Ok(())
     }

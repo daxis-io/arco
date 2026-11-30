@@ -32,7 +32,8 @@ use crate::types::commit::{
     UpdateRequirement,
 };
 use crate::types::{
-    CommitKey, MetadataLogEntry, SnapshotLogEntry, SnapshotRefMetadata, TableMetadata, TableUuid,
+    CommitKey, MetadataLogEntry, ObjectVersion, SnapshotLogEntry, SnapshotRefMetadata,
+    TableMetadata, TableUuid,
 };
 
 /// Validates update requirements against current table metadata.
@@ -139,12 +140,78 @@ fn validate_requirement(
 
 const IN_PROGRESS_TIMEOUT: Duration = Duration::minutes(10);
 const MAX_TAKEOVER_ATTEMPTS: usize = 3;
+/// Bound on the marker compare-and-swap retries that record a live commit as
+/// `Committed`. Each retry follows a concurrent write of the same marker: a
+/// stale takeover's marker CAS, then that takeover's own finalize. This is a
+/// separate concern from [`MAX_TAKEOVER_ATTEMPTS`], which bounds whole commit
+/// attempts.
+const MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS: usize = 4;
 const COMMIT_ENDPOINT: &str = "/v1/{prefix}/namespaces/{namespace}/tables/{table}";
 const COMMIT_METHOD: &str = "POST";
 
 enum PendingHandleAction {
     Retry,
     RetryAfter { seconds: u32 },
+}
+
+/// Inputs for taking over a stale in-progress idempotency marker.
+struct StaleTakeoverContext<'a> {
+    table_uuid: Uuid,
+    namespace: &'a str,
+    table: &'a str,
+    /// The pointer this attempt loaded, and its version.
+    pointer: &'a IcebergTablePointer,
+    pointer_version: &'a ObjectVersion,
+    base_metadata: &'a TableMetadata,
+    /// The stale marker being replaced, and the version it was read at.
+    existing_marker: &'a IdempotencyMarker,
+    existing_marker_version: &'a ObjectVersion,
+    idempotency_key_hash: &'a str,
+    source: UpdateSource,
+    tenant: &'a str,
+    workspace: &'a str,
+}
+
+/// How a stale-marker takeover ended.
+enum StaleTakeoverResult {
+    /// This attempt owns the marker and fenced the pointer. It commits with
+    /// this marker and against the fenced pointer version.
+    Acquired {
+        marker: Box<IdempotencyMarker>,
+        marker_version: ObjectVersion,
+        pointer_version: ObjectVersion,
+    },
+    /// The superseded attempt had already landed; the key now records it.
+    Reconciled(CommitTableResponse),
+    /// Another attempt won the marker first; start the commit over.
+    Retry,
+}
+
+/// Inputs for fencing the table pointer after winning a stale marker.
+struct TakeoverFenceContext<'a> {
+    table_uuid: Uuid,
+    namespace: &'a str,
+    table: &'a str,
+    /// The pointer the takeover loaded, and the version it fences at.
+    pointer: &'a IcebergTablePointer,
+    pointer_version: &'a ObjectVersion,
+    /// The marker the takeover replaced: the superseded attempt.
+    superseded_marker: &'a IdempotencyMarker,
+    /// The takeover's own marker, and the version its marker CAS returned.
+    takeover_marker: &'a IdempotencyMarker,
+    takeover_marker_version: &'a ObjectVersion,
+    source: UpdateSource,
+    tenant: &'a str,
+    workspace: &'a str,
+}
+
+/// What a stale takeover's pointer fence established.
+enum FenceOutcome {
+    /// The fence landed. Attempts holding the earlier pointer version can no
+    /// longer publish, and the takeover commits against this version.
+    Fenced(ObjectVersion),
+    /// The superseded attempt landed before the fence; the key now records it.
+    Reconciled(CommitTableResponse),
 }
 
 /// Error returned from commit operations that may carry cached failure state.
@@ -222,7 +289,7 @@ impl<S: StorageBackend> CommitService<S> {
         let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
 
         for _ in 0..MAX_TAKEOVER_ATTEMPTS {
-            let (pointer, pointer_version) = pointer_store
+            let (pointer, mut pointer_version) = pointer_store
                 .load(&table_uuid)
                 .await?
                 .ok_or_else(|| IcebergError::table_not_found(namespace, table))?;
@@ -328,37 +395,34 @@ impl<S: StorageBackend> CommitService<S> {
                             return Ok(response);
                         }
 
-                        if existing.is_stale(self.in_progress_timeout) {
-                            // Attempt takeover by CAS-updating the marker.
-                            let event_id = ulid::Ulid::new();
-                            let metadata_location = build_takeover_metadata_location(
-                                &base_metadata.location,
-                                base_metadata.last_sequence_number + 1,
-                                &idempotency_key_hash,
-                                &event_id,
-                            )?;
-                            marker = IdempotencyMarker {
-                                started_at: Utc::now(),
-                                event_id,
-                                base_metadata_location: pointer.current_metadata_location.clone(),
-                                metadata_location,
-                                ..existing
-                            };
-
-                            match idempotency_store.finalize(&marker, &marker_version).await? {
-                                FinalizeResult::Success { version } => {
-                                    marker_version = version;
-                                    // proceed with commit
-                                }
-                                FinalizeResult::Conflict { .. } => {
-                                    // Lost the race; retry from the start.
-                                    continue;
-                                }
+                        match self
+                            .take_over_stale_marker(StaleTakeoverContext {
+                                table_uuid,
+                                namespace,
+                                table,
+                                pointer: &pointer,
+                                pointer_version: &pointer_version,
+                                base_metadata: &base_metadata,
+                                existing_marker: &existing,
+                                existing_marker_version: &marker_version,
+                                idempotency_key_hash: &idempotency_key_hash,
+                                source: source.clone(),
+                                tenant,
+                                workspace,
+                            })
+                            .await?
+                        {
+                            StaleTakeoverResult::Acquired {
+                                marker: takeover_marker,
+                                marker_version: takeover_marker_version,
+                                pointer_version: fenced_pointer_version,
+                            } => {
+                                marker = *takeover_marker;
+                                marker_version = takeover_marker_version;
+                                pointer_version = fenced_pointer_version;
                             }
-                        } else {
-                            return Err(CommitError::RetryAfter {
-                                seconds: self.retry_after_seconds(),
-                            });
+                            StaleTakeoverResult::Reconciled(response) => return Ok(response),
+                            StaleTakeoverResult::Retry => continue,
                         }
                     }
                 }
@@ -511,7 +575,7 @@ impl<S: StorageBackend> CommitService<S> {
         pointer_store: &PointerStoreImpl<S>,
         table_uuid: &Uuid,
         pointer: &IcebergTablePointer,
-        pointer_version: &crate::types::ObjectVersion,
+        pointer_version: &ObjectVersion,
         tx_store: &TransactionStoreImpl<S>,
     ) -> Result<Option<PendingHandleAction>, CommitError> {
         let Some(pending) = &pointer.pending else {
@@ -718,7 +782,7 @@ impl<S: StorageBackend> CommitService<S> {
         &self,
         store: &IdempotencyStoreImpl<S>,
         marker: &IdempotencyMarker,
-        marker_version: &crate::types::ObjectVersion,
+        marker_version: &ObjectVersion,
         err: &IcebergError,
     ) -> Result<(), CommitError> {
         if !err.status_code().is_client_error() {
@@ -736,29 +800,213 @@ impl<S: StorageBackend> CommitService<S> {
         }
     }
 
+    /// Takes over a stale in-progress marker for this attempt (#360).
+    ///
+    /// The marker CAS comes before the pointer fence. An attempt the fence
+    /// shuts out has therefore already lost the marker, so it cannot cache a
+    /// failure with its stale marker version either.
+    async fn take_over_stale_marker(
+        &self,
+        context: StaleTakeoverContext<'_>,
+    ) -> Result<StaleTakeoverResult, CommitError> {
+        if !context.existing_marker.is_stale(self.in_progress_timeout) {
+            return Err(CommitError::RetryAfter {
+                seconds: self.retry_after_seconds(),
+            });
+        }
+
+        let event_id = ulid::Ulid::new();
+        let metadata_location = build_takeover_metadata_location(
+            &context.base_metadata.location,
+            context.base_metadata.last_sequence_number + 1,
+            context.idempotency_key_hash,
+            &event_id,
+        )?;
+        let marker = IdempotencyMarker {
+            started_at: Utc::now(),
+            event_id,
+            base_metadata_location: context.pointer.current_metadata_location.clone(),
+            metadata_location,
+            ..context.existing_marker.clone()
+        };
+        let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+        let marker_version = match idempotency_store
+            .finalize(&marker, context.existing_marker_version)
+            .await?
+        {
+            FinalizeResult::Success { version } => version,
+            // Another attempt won the marker; retry from the start.
+            FinalizeResult::Conflict { .. } => return Ok(StaleTakeoverResult::Retry),
+        };
+
+        let outcome = self
+            .fence_stale_takeover(TakeoverFenceContext {
+                table_uuid: context.table_uuid,
+                namespace: context.namespace,
+                table: context.table,
+                pointer: context.pointer,
+                pointer_version: context.pointer_version,
+                superseded_marker: context.existing_marker,
+                takeover_marker: &marker,
+                takeover_marker_version: &marker_version,
+                source: context.source,
+                tenant: context.tenant,
+                workspace: context.workspace,
+            })
+            .await?;
+        Ok(match outcome {
+            FenceOutcome::Fenced(pointer_version) => StaleTakeoverResult::Acquired {
+                marker: Box::new(marker),
+                marker_version,
+                pointer_version,
+            },
+            FenceOutcome::Reconciled(response) => StaleTakeoverResult::Reconciled(response),
+        })
+    }
+
+    /// Fences the table pointer for a takeover that just won the marker.
+    ///
+    /// The takeover rewrites the pointer it loaded, at the version it loaded,
+    /// changing only `updated_at`. Every attempt still holding that version,
+    /// the superseded one included, then loses its pointer CAS, and the
+    /// takeover commits against the fenced version. The rewrite must change
+    /// the stored bytes: where a store derives the version token from the
+    /// content, an identical rewrite would leave the old token valid and
+    /// fence nothing.
+    async fn fence_stale_takeover(
+        &self,
+        context: TakeoverFenceContext<'_>,
+    ) -> Result<FenceOutcome, CommitError> {
+        let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
+        let mut fenced_pointer = context.pointer.clone();
+        // Strictly later than the stored stamp, even if this clock is behind.
+        fenced_pointer.updated_at =
+            Utc::now().max(context.pointer.updated_at + Duration::nanoseconds(1));
+        match pointer_store
+            .compare_and_swap(
+                &context.table_uuid,
+                context.pointer_version,
+                &fenced_pointer,
+            )
+            .await?
+        {
+            CasResult::Success { new_version } => Ok(FenceOutcome::Fenced(new_version)),
+            CasResult::Conflict { .. } => {
+                metrics::record_cas_conflict(COMMIT_ENDPOINT, COMMIT_METHOD, "takeover_fence");
+                self.reconcile_fence_conflict(&pointer_store, context)
+                    .await
+                    .map(FenceOutcome::Reconciled)
+            }
+        }
+    }
+
+    /// Settles a takeover whose pointer fence lost to another write.
+    ///
+    /// If the pointer now names the superseded attempt's exact metadata
+    /// location, that attempt landed before the fence. The takeover then
+    /// records the key as `Committed` to it and returns its committed
+    /// response instead of a conflict. The location comes from the superseded
+    /// marker this takeover replaced, and the response is read from the
+    /// metadata file it names, so the proof is marker-owned provenance plus
+    /// readable metadata. Otherwise the pointer moved for an unrelated reason,
+    /// and the takeover caches the conflict its commit CAS would have hit.
+    async fn reconcile_fence_conflict(
+        &self,
+        pointer_store: &PointerStoreImpl<S>,
+        context: TakeoverFenceContext<'_>,
+    ) -> Result<CommitTableResponse, CommitError> {
+        let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
+        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
+        let (current_pointer, _) = pointer_store
+            .load(&context.table_uuid)
+            .await?
+            .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
+        let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
+        let superseded = context.superseded_marker;
+        if effective.metadata_location != superseded.metadata_location {
+            let err = IcebergError::commit_conflict("Table pointer was updated by another writer");
+            self.finalize_failed_marker(
+                &idempotency_store,
+                context.takeover_marker,
+                context.takeover_marker_version,
+                &err,
+            )
+            .await?;
+            return Err(err.into());
+        }
+
+        let response = self
+            .response_from_location(
+                &superseded.metadata_location,
+                context.tenant,
+                context.workspace,
+            )
+            .await?;
+        let finalized = superseded
+            .clone()
+            .finalize_committed(response.metadata_location.clone());
+        self.finalize_committed_marker(
+            &idempotency_store,
+            &finalized,
+            context.takeover_marker_version,
+        )
+        .await?;
+        tracing::warn!(
+            table_uuid = %context.table_uuid,
+            metadata_location = %response.metadata_location,
+            "Stale takeover found the superseded attempt's commit on the pointer; recorded it for the idempotency key"
+        );
+        let _ = self
+            .write_committed_receipt(
+                &finalized,
+                &response.metadata_location,
+                current_pointer.previous_metadata_location,
+                effective.snapshot_id,
+                context.source,
+            )
+            .await;
+        Ok(response)
+    }
+
+    /// Records `marker` as `Committed`, starting from `marker_version`.
+    ///
+    /// Call this only once the commit `marker` names is proven live: after
+    /// this attempt's own pointer CAS succeeded (step 11), or after a stale
+    /// takeover found the superseded attempt's location on the pointer. The
+    /// marker may have moved on since `marker_version` was read: a stale
+    /// takeover replaces it with its own in-progress attempt and may then
+    /// cache a failure. Neither verdict can stand for a request whose commit
+    /// landed, so a conflict reloads the marker and retries at its current
+    /// version (#360). A marker that is already `Committed` is kept, and one
+    /// that records a different request is left alone.
     async fn finalize_committed_marker(
         &self,
         store: &IdempotencyStoreImpl<S>,
         marker: &IdempotencyMarker,
-        marker_version: &crate::types::ObjectVersion,
+        marker_version: &ObjectVersion,
     ) -> Result<(), CommitError> {
-        match store.finalize(marker, marker_version).await? {
-            FinalizeResult::Success { .. } => Ok(()),
-            FinalizeResult::Conflict { .. } => {
-                // Re-load marker to see if it was finalized by another attempt.
-                let existing = store
-                    .load(&marker.table_uuid, &marker.idempotency_key_hash)
-                    .await?;
-                if let Some((existing, _)) = existing {
-                    if existing.status == IdempotencyStatus::Committed {
-                        return Ok(());
-                    }
-                }
-                Err(CommitError::RetryAfter {
-                    seconds: self.retry_after_seconds(),
-                })
+        let mut expected = marker_version.clone();
+        for _ in 0..MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS {
+            if let FinalizeResult::Success { .. } = store.finalize(marker, &expected).await? {
+                return Ok(());
             }
+            let Some((current, current_version)) = store
+                .load(&marker.table_uuid, &marker.idempotency_key_hash)
+                .await?
+            else {
+                break;
+            };
+            if current.status == IdempotencyStatus::Committed {
+                return Ok(());
+            }
+            if current.request_hash != marker.request_hash {
+                break;
+            }
+            expected = current_version;
         }
+        Err(CommitError::RetryAfter {
+            seconds: self.retry_after_seconds(),
+        })
     }
 }
 

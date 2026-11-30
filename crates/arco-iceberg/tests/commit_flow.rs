@@ -9,12 +9,16 @@
 #![allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
 
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor};
 use arco_core::ScopedStorage;
-use arco_core::storage::{StorageBackend, WritePrecondition};
+use arco_core::error::{Error as CoreError, Result as CoreResult};
+use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
 use arco_iceberg::governance::TableLocationGovernance;
 use arco_iceberg::idempotency::{
@@ -24,7 +28,7 @@ use arco_iceberg::idempotency::{
 use arco_iceberg::pointer::{IcebergTablePointer, PointerStore, PointerStoreImpl, UpdateSource};
 use arco_iceberg::state::{IcebergConfig, IcebergState, Tier1CompactorFactory};
 use arco_iceberg::types::commit::{
-    CommitTableRequest, SnapshotRefType, TableUpdate, UpdateRequirement,
+    CommitTableRequest, CommitTableResponse, SnapshotRefType, TableUpdate, UpdateRequirement,
 };
 use arco_iceberg::types::{
     CommitKey, PartitionSpec, Schema, SchemaField, Snapshot, SnapshotLogEntry, SnapshotRefMetadata,
@@ -35,6 +39,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode};
 use bytes::Bytes;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -681,6 +687,840 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
         marker.response_metadata_location.as_deref(),
         Some(response.metadata_location.as_str())
     );
+}
+
+// Stale-marker takeover races (#360).
+//
+// Two `CommitService` attempts share idempotency key K. The original attempt
+// claims K and stalls past the in-progress timeout (the backend backdates its
+// claim), so a retry with K takes the marker over. A `RaceMode` then releases
+// the remaining writes in one interleaving. Writes are classified by key and
+// by the metadata location a pointer publishes, so a layout change makes these
+// tests fail at a named wait instead of passing silently.
+
+/// Bound on every wait in the takeover race tests.
+const TAKEOVER_RACE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+/// Snapshot both racing attempts commit under K.
+const TAKEOVER_RACE_SNAPSHOT_ID: i64 = 707;
+/// Snapshot the unrelated writer commits under its own key.
+const UNRELATED_WRITER_SNAPSHOT_ID: i64 = 808;
+
+type CommitOutcome = Result<CommitTableResponse, CommitError>;
+
+/// The interleaving a [`TakeoverRaceBackend`] enforces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceMode {
+    /// The original attempt's pointer CAS lands while the takeover's first
+    /// pointer write, and any takeover metadata write, is held.
+    OriginalWinsBeforeFence,
+    /// The takeover's fence lands first. The takeover then waits at its
+    /// commit CAS until the original attempt's pointer CAS has run.
+    FenceLandsFirst,
+    /// An unrelated writer commits while the takeover's first pointer write is
+    /// held; the original attempt's pointer CAS runs after it.
+    UnrelatedWriterWinsBeforeFence,
+    /// The takeover's first write after it wins the marker fails with an
+    /// injected storage error; only then does the original attempt resume.
+    TakeoverFailsBeforeFence,
+}
+
+/// A metadata-file write, classified by its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataWrite {
+    /// The original attempt's deterministic `1-{key_hash}.metadata.json`.
+    Original,
+    /// A takeover attempt's `1-{key_hash}-{event_id}.metadata.json`.
+    Takeover,
+    /// Any other metadata file.
+    Other,
+}
+
+/// A pointer write, classified by the metadata location it publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerWrite {
+    /// Publishes the original attempt's metadata location.
+    Original,
+    /// Republishes the base location: the takeover's fence.
+    Fence,
+    /// Publishes a takeover attempt's metadata location.
+    Takeover,
+    /// Publishes any other location, such as an unrelated writer's commit.
+    Other,
+}
+
+/// How the backend answered a fence write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceWriteResult {
+    /// The version matched and the fence replaced the pointer.
+    Applied,
+    /// The version no longer matched.
+    Rejected,
+    /// The backend injected a storage error.
+    Failed,
+}
+
+/// One observed fence write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FenceAttempt {
+    /// `updated_at` moved strictly past the base pointer's, so the stored
+    /// bytes, and with them a content-derived version token, change.
+    timestamp_advanced: bool,
+    /// Every field other than `updated_at` equals the base pointer.
+    content_preserved: bool,
+    outcome: FenceWriteResult,
+}
+
+/// A one-shot signal. Waiting after it opened returns at once.
+#[derive(Debug, Default)]
+struct Latch {
+    opened: AtomicBool,
+    notify: Notify,
+}
+
+impl Latch {
+    fn open(&self) {
+        self.opened.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        loop {
+            // Register before checking, so an `open` in between still wakes
+            // this waiter.
+            let notified = self.notify.notified();
+            if self.opened.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Signals the backend raises as a race advances.
+#[derive(Debug, Default)]
+struct RaceLatches {
+    /// The original attempt claimed K.
+    claimed: Latch,
+    /// A takeover attempt won K's marker.
+    taken_over: Latch,
+    /// `OriginalWinsBeforeFence`: the original attempt's pointer CAS landed.
+    original_committed: Latch,
+    /// `FenceLandsFirst`: the takeover reached its commit CAS.
+    takeover_cas_entered: Latch,
+    /// `FenceLandsFirst`: the original attempt's pointer CAS ran.
+    original_attempted: Latch,
+    /// `UnrelatedWriterWinsBeforeFence`: the takeover reached its first
+    /// pointer write.
+    takeover_pointer_entered: Latch,
+    /// `UnrelatedWriterWinsBeforeFence`: the unrelated writer's pointer CAS
+    /// landed.
+    unrelated_landed: Latch,
+    /// `TakeoverFailsBeforeFence`: the takeover's injected failure fired.
+    takeover_failed: Latch,
+}
+
+/// What the backend does around one intercepted write.
+#[derive(Default)]
+struct Gate<'a> {
+    /// Opened before the write waits or runs.
+    announce: Option<&'a Latch>,
+    /// Waited on before the write runs.
+    wait_for: Option<&'a Latch>,
+    /// Opened, and then the write fails with an injected storage error.
+    fail_after_opening: Option<&'a Latch>,
+    /// Opened once the write has run, whatever its result.
+    on_attempt: Option<&'a Latch>,
+    /// Opened once the write has succeeded.
+    on_success: Option<&'a Latch>,
+}
+
+/// The keys and values a [`TakeoverRaceBackend`] recognizes.
+#[derive(Debug)]
+struct TakeoverRaceSetup {
+    mode: RaceMode,
+    /// Storage path of K's idempotency marker.
+    marker_path: String,
+    /// Storage path of the table pointer.
+    pointer_path: String,
+    /// Storage path of the original attempt's metadata file.
+    original_metadata_path: String,
+    /// Storage-path prefix of every takeover metadata file for K.
+    takeover_metadata_path_prefix: String,
+    /// Metadata location the original attempt publishes.
+    original_metadata_location: String,
+    /// Metadata-location prefix of every takeover attempt for K.
+    takeover_metadata_location_prefix: String,
+    /// The pointer the table starts from.
+    base_pointer: IcebergTablePointer,
+}
+
+/// A memory backend that holds, releases or fails the writes of a takeover
+/// race in the order its [`RaceMode`] prescribes, and records fence writes.
+#[derive(Debug, Clone)]
+struct TakeoverRaceBackend {
+    inner: TracingMemoryBackend,
+    setup: Arc<TakeoverRaceSetup>,
+    enabled: Arc<AtomicBool>,
+    latches: Arc<RaceLatches>,
+    fence_attempts: Arc<Mutex<Vec<FenceAttempt>>>,
+}
+
+impl TakeoverRaceBackend {
+    fn new(setup: TakeoverRaceSetup) -> Self {
+        Self {
+            inner: TracingMemoryBackend::new(),
+            setup: Arc::new(setup),
+            enabled: Arc::new(AtomicBool::new(false)),
+            latches: Arc::new(RaceLatches::default()),
+            fence_attempts: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Starts gating. Writes before this pass straight through.
+    fn enable(&self) {
+        self.enabled.store(true, Ordering::SeqCst);
+    }
+
+    fn fence_attempts(&self) -> Vec<FenceAttempt> {
+        self.fence_attempts
+            .lock()
+            .expect("fence attempt log")
+            .clone()
+    }
+
+    fn classify_metadata(&self, path: &str) -> Option<MetadataWrite> {
+        if !path.ends_with(".metadata.json") {
+            return None;
+        }
+        Some(if path.ends_with(&self.setup.original_metadata_path) {
+            MetadataWrite::Original
+        } else if path.contains(&self.setup.takeover_metadata_path_prefix) {
+            MetadataWrite::Takeover
+        } else {
+            MetadataWrite::Other
+        })
+    }
+
+    fn classify_pointer(&self, pointer: &IcebergTablePointer) -> PointerWrite {
+        let location = pointer.current_metadata_location.as_str();
+        if location == self.setup.original_metadata_location {
+            PointerWrite::Original
+        } else if location == self.setup.base_pointer.current_metadata_location {
+            PointerWrite::Fence
+        } else if location.starts_with(&self.setup.takeover_metadata_location_prefix) {
+            PointerWrite::Takeover
+        } else {
+            PointerWrite::Other
+        }
+    }
+
+    fn metadata_gate(&self, write: MetadataWrite) -> Gate<'_> {
+        let latches = &*self.latches;
+        match (self.setup.mode, write) {
+            (RaceMode::TakeoverFailsBeforeFence, MetadataWrite::Original) => Gate {
+                wait_for: Some(&latches.takeover_failed),
+                ..Gate::default()
+            },
+            (_, MetadataWrite::Original) => Gate {
+                wait_for: Some(&latches.taken_over),
+                ..Gate::default()
+            },
+            (RaceMode::OriginalWinsBeforeFence, MetadataWrite::Takeover) => Gate {
+                wait_for: Some(&latches.original_committed),
+                ..Gate::default()
+            },
+            (RaceMode::TakeoverFailsBeforeFence, MetadataWrite::Takeover) => Gate {
+                fail_after_opening: Some(&latches.takeover_failed),
+                ..Gate::default()
+            },
+            _ => Gate::default(),
+        }
+    }
+
+    fn pointer_gate(&self, write: PointerWrite) -> Gate<'_> {
+        let latches = &*self.latches;
+        match (self.setup.mode, write) {
+            (RaceMode::OriginalWinsBeforeFence, PointerWrite::Original) => Gate {
+                on_success: Some(&latches.original_committed),
+                ..Gate::default()
+            },
+            (RaceMode::OriginalWinsBeforeFence, PointerWrite::Fence | PointerWrite::Takeover) => {
+                Gate {
+                    wait_for: Some(&latches.original_committed),
+                    ..Gate::default()
+                }
+            }
+            (RaceMode::FenceLandsFirst, PointerWrite::Original) => Gate {
+                wait_for: Some(&latches.takeover_cas_entered),
+                on_attempt: Some(&latches.original_attempted),
+                ..Gate::default()
+            },
+            (RaceMode::FenceLandsFirst, PointerWrite::Takeover) => Gate {
+                announce: Some(&latches.takeover_cas_entered),
+                wait_for: Some(&latches.original_attempted),
+                ..Gate::default()
+            },
+            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Original) => Gate {
+                wait_for: Some(&latches.unrelated_landed),
+                ..Gate::default()
+            },
+            (
+                RaceMode::UnrelatedWriterWinsBeforeFence,
+                PointerWrite::Fence | PointerWrite::Takeover,
+            ) => Gate {
+                announce: Some(&latches.takeover_pointer_entered),
+                wait_for: Some(&latches.unrelated_landed),
+                ..Gate::default()
+            },
+            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Other) => Gate {
+                on_success: Some(&latches.unrelated_landed),
+                ..Gate::default()
+            },
+            (RaceMode::TakeoverFailsBeforeFence, PointerWrite::Fence) => Gate {
+                fail_after_opening: Some(&latches.takeover_failed),
+                ..Gate::default()
+            },
+            _ => Gate::default(),
+        }
+    }
+
+    async fn put_gated(
+        &self,
+        gate: Gate<'_>,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        if let Some(latch) = gate.announce {
+            latch.open();
+        }
+        if let Some(latch) = gate.wait_for {
+            latch.wait().await;
+        }
+        if let Some(latch) = gate.fail_after_opening {
+            latch.open();
+            return Err(CoreError::storage(format!(
+                "injected storage failure writing {path}"
+            )));
+        }
+        let result = self.inner.put(path, data, precondition).await;
+        if let Some(latch) = gate.on_attempt {
+            latch.open();
+        }
+        if let (Some(latch), Ok(WriteResult::Success { .. })) = (gate.on_success, &result) {
+            latch.open();
+        }
+        result
+    }
+
+    async fn put_marker(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        let mut marker: IdempotencyMarker =
+            serde_json::from_slice(&data).expect("decode intercepted marker");
+        let is_claim = matches!(precondition, WritePrecondition::DoesNotExist);
+        let is_takeover = matches!(precondition, WritePrecondition::MatchesVersion(_))
+            && marker.status == IdempotencyStatus::InProgress
+            && marker.metadata_location != self.setup.original_metadata_location;
+        let data = if is_claim {
+            // Backdate the claim so the next attempt finds it stale without
+            // waiting out the in-progress timeout.
+            marker.started_at = chrono::Utc::now() - chrono::Duration::minutes(20);
+            Bytes::from(serde_json::to_vec(&marker).expect("encode intercepted marker"))
+        } else {
+            data
+        };
+        let result = self.inner.put(path, data, precondition).await?;
+        if matches!(result, WriteResult::Success { .. }) {
+            if is_claim {
+                self.latches.claimed.open();
+            }
+            if is_takeover {
+                self.latches.taken_over.open();
+            }
+        }
+        Ok(result)
+    }
+
+    async fn put_pointer(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        let pointer: IcebergTablePointer =
+            serde_json::from_slice(&data).expect("decode intercepted pointer");
+        let write = self.classify_pointer(&pointer);
+        let result = self
+            .put_gated(self.pointer_gate(write), path, data, precondition)
+            .await;
+        if write == PointerWrite::Fence {
+            self.record_fence(&pointer, &result);
+        }
+        result
+    }
+
+    fn record_fence(&self, pointer: &IcebergTablePointer, result: &CoreResult<WriteResult>) {
+        let base = &self.setup.base_pointer;
+        let restamped = IcebergTablePointer {
+            updated_at: base.updated_at,
+            ..pointer.clone()
+        };
+        let outcome = match result {
+            Ok(WriteResult::Success { .. }) => FenceWriteResult::Applied,
+            Ok(WriteResult::PreconditionFailed { .. }) => FenceWriteResult::Rejected,
+            Err(_) => FenceWriteResult::Failed,
+        };
+        self.fence_attempts
+            .lock()
+            .expect("fence attempt log")
+            .push(FenceAttempt {
+                timestamp_advanced: pointer.updated_at > base.updated_at,
+                content_preserved: restamped == *base,
+                outcome,
+            });
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for TakeoverRaceBackend {
+    async fn get(&self, path: &str) -> CoreResult<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> CoreResult<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return self.inner.put(path, data, precondition).await;
+        }
+        if path.ends_with(&self.setup.marker_path) {
+            return self.put_marker(path, data, precondition).await;
+        }
+        if path.ends_with(&self.setup.pointer_path) {
+            return self.put_pointer(path, data, precondition).await;
+        }
+        if let Some(write) = self.classify_metadata(path) {
+            return self
+                .put_gated(self.metadata_gate(write), path, data, precondition)
+                .await;
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> CoreResult<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: StdDuration) -> CoreResult<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+/// A table at its base commit on a [`TakeoverRaceBackend`], and the request
+/// two attempts race to commit under K.
+struct TakeoverRaceFixture {
+    backend: Arc<TakeoverRaceBackend>,
+    storage: Arc<ScopedStorage>,
+    tenant: String,
+    workspace: String,
+    table: String,
+    table_uuid: Uuid,
+    idempotency_key: String,
+    key_hash: String,
+    original_metadata_location: String,
+    takeover_metadata_location_prefix: String,
+}
+
+impl TakeoverRaceFixture {
+    async fn new(mode: RaceMode) -> Self {
+        let tenant = "acme".to_string();
+        let workspace = "analytics".to_string();
+        let table = "takeover_race".to_string();
+        let table_uuid = Uuid::new_v4();
+        let idempotency_key = Uuid::now_v7().to_string();
+        let key_hash = IdempotencyMarker::hash_key(&idempotency_key);
+        let table_location = format!("tenant={tenant}/workspace={workspace}/warehouse/{table}");
+        let metadata_dir = format!("warehouse/{table}/metadata");
+        let base_pointer = IcebergTablePointer::new(
+            table_uuid,
+            format!("{table_location}/metadata/00000.metadata.json"),
+        );
+        let setup = TakeoverRaceSetup {
+            mode,
+            marker_path: IdempotencyMarker::storage_path(&table_uuid, &key_hash),
+            pointer_path: IcebergTablePointer::storage_path(&table_uuid),
+            original_metadata_path: format!("{metadata_dir}/1-{key_hash}.metadata.json"),
+            takeover_metadata_path_prefix: format!("{metadata_dir}/1-{key_hash}-"),
+            original_metadata_location: format!(
+                "{table_location}/metadata/1-{key_hash}.metadata.json"
+            ),
+            takeover_metadata_location_prefix: format!("{table_location}/metadata/1-{key_hash}-"),
+            base_pointer: base_pointer.clone(),
+        };
+        let pointer_path = setup.pointer_path.clone();
+        let original_metadata_location = setup.original_metadata_location.clone();
+        let takeover_metadata_location_prefix = setup.takeover_metadata_location_prefix.clone();
+        let backend = Arc::new(TakeoverRaceBackend::new(setup));
+        let storage_backend: Arc<dyn StorageBackend> = backend.clone();
+        let storage = Arc::new(
+            ScopedStorage::new(storage_backend, tenant.clone(), workspace.clone())
+                .expect("scoped storage"),
+        );
+
+        let metadata = base_metadata(table_uuid, table_location);
+        storage
+            .put(
+                &format!("{metadata_dir}/00000.metadata.json"),
+                Bytes::from(serde_json::to_vec(&metadata).expect("serialize base metadata")),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("put base metadata");
+        storage
+            .put(
+                &pointer_path,
+                Bytes::from(serde_json::to_vec(&base_pointer).expect("serialize base pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("put base pointer");
+        backend.enable();
+
+        Self {
+            backend,
+            storage,
+            tenant,
+            workspace,
+            table,
+            table_uuid,
+            idempotency_key,
+            key_hash,
+            original_metadata_location,
+            takeover_metadata_location_prefix,
+        }
+    }
+
+    /// Commits `snapshot_id` under `idempotency_key` in its own task.
+    fn spawn_commit(
+        &self,
+        client: &str,
+        idempotency_key: &str,
+        snapshot_id: i64,
+    ) -> JoinHandle<CommitOutcome> {
+        let service = CommitService::new(
+            Arc::clone(&self.storage),
+            TableLocationGovernance::new((*self.storage).clone(), &self.workspace),
+        );
+        let request = commit_request(snapshot_id);
+        let request_hash = canonical_request_hash(
+            &serde_json::to_value(&request).expect("serialize commit request"),
+        )
+        .expect("request hash");
+        let idempotency_key = idempotency_key.to_string();
+        let source = UpdateSource::IcebergRest {
+            client_info: Some(client.to_string()),
+            principal: None,
+        };
+        let table_uuid = self.table_uuid;
+        let table = self.table.clone();
+        let tenant = self.tenant.clone();
+        let workspace = self.workspace.clone();
+        tokio::spawn(async move {
+            service
+                .commit_table(
+                    table_uuid,
+                    "sales",
+                    &table,
+                    request,
+                    request_hash,
+                    idempotency_key,
+                    source,
+                    &tenant,
+                    &workspace,
+                )
+                .await
+        })
+    }
+
+    /// Commits the race request under K in its own task.
+    fn spawn_attempt(&self, client: &str) -> JoinHandle<CommitOutcome> {
+        self.spawn_commit(client, &self.idempotency_key, TAKEOVER_RACE_SNAPSHOT_ID)
+    }
+
+    /// Starts the original attempt, waits until it has claimed K, then starts
+    /// the takeover attempt. Returns `(original, takeover)`.
+    async fn start_race(&self) -> (JoinHandle<CommitOutcome>, JoinHandle<CommitOutcome>) {
+        let original = self.spawn_attempt("original-writer");
+        within(
+            "original attempt should claim the marker",
+            self.backend.latches.claimed.wait(),
+        )
+        .await;
+        let takeover = self.spawn_attempt("takeover-writer");
+        (original, takeover)
+    }
+
+    /// Replays K after the race has settled.
+    async fn replay(&self) -> CommitOutcome {
+        join(
+            "replay of the idempotency key",
+            self.spawn_attempt("replay"),
+        )
+        .await
+    }
+
+    async fn pointer(&self) -> IcebergTablePointer {
+        PointerStoreImpl::new(Arc::clone(&self.storage))
+            .load(&self.table_uuid)
+            .await
+            .expect("load pointer")
+            .expect("pointer exists")
+            .0
+    }
+
+    async fn marker(&self) -> IdempotencyMarker {
+        IdempotencyStoreImpl::new(Arc::clone(&self.storage))
+            .load(&self.table_uuid, &self.key_hash)
+            .await
+            .expect("load marker")
+            .expect("marker exists")
+            .0
+    }
+
+    /// Stored metadata files written by takeover attempts for K.
+    fn takeover_metadata_files(&self) -> Vec<String> {
+        self.backend
+            .inner
+            .paths()
+            .into_iter()
+            .filter(|path| path.contains(&self.backend.setup.takeover_metadata_path_prefix))
+            .collect()
+    }
+
+    /// Asserts that a replay of K, the table pointer and K's marker all name
+    /// the committed `location`.
+    async fn assert_committed_at(&self, location: &str) {
+        let replay = self
+            .replay()
+            .await
+            .expect("replay must return the committed response");
+        assert_eq!(replay.metadata_location, location);
+        assert_eq!(self.pointer().await.current_metadata_location, location);
+        let marker = self.marker().await;
+        assert_eq!(marker.status, IdempotencyStatus::Committed);
+        assert_eq!(marker.response_metadata_location.as_deref(), Some(location));
+    }
+}
+
+/// Awaits `future`, failing with `what` if it outlives
+/// [`TAKEOVER_RACE_TIMEOUT`].
+async fn within<F>(what: &str, future: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    tokio::time::timeout(TAKEOVER_RACE_TIMEOUT, future)
+        .await
+        .expect(what)
+}
+
+/// Joins a commit task within [`TAKEOVER_RACE_TIMEOUT`].
+async fn join(what: &str, task: JoinHandle<CommitOutcome>) -> CommitOutcome {
+    within(what, task).await.expect(what)
+}
+
+/// #360: the original attempt's pointer CAS lands after a takeover won K's
+/// marker but before the takeover fenced the pointer. The takeover must
+/// reconcile K to the landed commit instead of caching a 409.
+#[tokio::test]
+async fn test_stale_takeover_reconciles_original_writer_that_wins_pointer_race() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalWinsBeforeFence).await;
+    let (original, takeover) = fixture.start_race().await;
+    let takeover_result = join("takeover attempt", takeover).await;
+    let original_result = join("original attempt", original).await;
+
+    let takeover_response = takeover_result
+        .expect("takeover should reconcile the landed original commit instead of caching 409");
+    assert_eq!(
+        takeover_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    let original_response =
+        original_result.expect("original attempt should reconcile the marker the takeover rewrote");
+    assert_eq!(
+        original_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![FenceAttempt {
+            timestamp_advanced: true,
+            content_preserved: true,
+            outcome: FenceWriteResult::Rejected,
+        }],
+        "the takeover must try a byte-distinct fence that keeps the table state, \
+         and lose it to the landed commit"
+    );
+    assert_eq!(
+        fixture.takeover_metadata_files(),
+        Vec::<String>::new(),
+        "the takeover must reconcile before it writes its own metadata file"
+    );
+    fixture
+        .assert_committed_at(&fixture.original_metadata_location)
+        .await;
+}
+
+/// #360: once the takeover's fence lands, the original attempt's pointer CAS
+/// fails, it cannot cache a verdict with its stale marker version, and the
+/// takeover commits its own attempt.
+#[tokio::test]
+async fn test_stale_takeover_fence_blocks_superseded_writer_pointer_cas() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::FenceLandsFirst).await;
+    let (original, takeover) = fixture.start_race().await;
+    let takeover_result = join("takeover attempt", takeover).await;
+    let original_result = join("original attempt", original).await;
+
+    let takeover_response =
+        takeover_result.expect("takeover should commit after fencing the superseded attempt");
+    assert!(
+        takeover_response
+            .metadata_location
+            .starts_with(&fixture.takeover_metadata_location_prefix),
+        "takeover should publish its own attempt-unique location, got {}",
+        takeover_response.metadata_location
+    );
+    assert!(
+        matches!(original_result, Err(CommitError::RetryAfter { .. })),
+        "the fenced-out original attempt must not cache a verdict, got {original_result:?}"
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![FenceAttempt {
+            timestamp_advanced: true,
+            content_preserved: true,
+            outcome: FenceWriteResult::Applied,
+        }],
+        "the takeover must fence the pointer with a byte-distinct copy of the table state"
+    );
+    fixture
+        .assert_committed_at(&takeover_response.metadata_location)
+        .await;
+}
+
+/// #360 control: when an unrelated writer moves the pointer before the
+/// takeover fences it, the takeover keeps and caches the commit conflict, so
+/// reconciliation never reports a commit that did not land.
+#[tokio::test]
+async fn test_stale_takeover_keeps_conflict_when_unrelated_writer_wins_pointer() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::UnrelatedWriterWinsBeforeFence).await;
+    let (original, takeover) = fixture.start_race().await;
+    within(
+        "takeover attempt should reach its first pointer write",
+        fixture.backend.latches.takeover_pointer_entered.wait(),
+    )
+    .await;
+    let unrelated_key = Uuid::now_v7().to_string();
+    let unrelated_response = join(
+        "unrelated writer",
+        fixture.spawn_commit(
+            "unrelated-writer",
+            &unrelated_key,
+            UNRELATED_WRITER_SNAPSHOT_ID,
+        ),
+    )
+    .await
+    .expect("unrelated writer should commit");
+    let takeover_result = join("takeover attempt", takeover).await;
+    let original_result = join("original attempt", original).await;
+
+    assert!(
+        matches!(
+            takeover_result,
+            Err(CommitError::Iceberg(
+                arco_iceberg::error::IcebergError::Conflict { .. }
+            ))
+        ),
+        "the takeover must keep the commit conflict, got {takeover_result:?}"
+    );
+    assert!(
+        matches!(original_result, Err(CommitError::RetryAfter { .. })),
+        "the superseded original attempt must not cache a verdict, got {original_result:?}"
+    );
+    assert_eq!(
+        fixture.pointer().await.current_metadata_location,
+        unrelated_response.metadata_location
+    );
+    let marker = fixture.marker().await;
+    assert_eq!(marker.status, IdempotencyStatus::Failed);
+    assert_eq!(
+        marker.error_http_status,
+        Some(StatusCode::CONFLICT.as_u16())
+    );
+    let replay = fixture.replay().await;
+    assert!(
+        matches!(replay, Err(CommitError::CachedFailure { status: 409, .. })),
+        "a replay must return the cached conflict, got {replay:?}"
+    );
+}
+
+/// #360: a takeover that wins K's marker and then fails before it fences the
+/// pointer must not hide the original attempt's commit. The original attempt
+/// reconciles the marker once its own pointer CAS has landed.
+#[tokio::test]
+async fn test_stale_takeover_original_writer_reconciles_when_takeover_fails_before_fence() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::TakeoverFailsBeforeFence).await;
+    let (original, takeover) = fixture.start_race().await;
+    let takeover_result = join("takeover attempt", takeover).await;
+    let original_result = join("original attempt", original).await;
+
+    assert!(
+        matches!(
+            takeover_result,
+            Err(CommitError::Iceberg(
+                arco_iceberg::error::IcebergError::Internal { .. }
+            ))
+        ),
+        "the injected storage failure should surface as an internal error, \
+         got {takeover_result:?}"
+    );
+    let original_response = original_result
+        .expect("original attempt should reconcile the marker the failed takeover left behind");
+    assert_eq!(
+        original_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![FenceAttempt {
+            timestamp_advanced: true,
+            content_preserved: true,
+            outcome: FenceWriteResult::Failed,
+        }],
+        "the injected failure should hit the takeover's fence"
+    );
+    fixture
+        .assert_committed_at(&fixture.original_metadata_location)
+        .await;
 }
 
 #[tokio::test]

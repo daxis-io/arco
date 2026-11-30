@@ -109,6 +109,8 @@ that changes.
   fencing and publication verification still run.
 - The sweeper's clock cannot be injected from outside its crate, so case (d)
   waits about 30 seconds of real time for the durable retry deadline.
+  Its timing verdicts use authoritative action times (section 4), so a slow
+  runner cannot turn an early action into a pass.
 - State is read after the workflow quiesces, not continuously.
 - There are no process boundaries, provider queues, crash injection or
   multi-workspace routing. Those belong to later gates.
@@ -127,21 +129,26 @@ cargo test -p arco-api --all-features --test flow_engine_baseline_g0 -- --ignore
 
 ## 4. Results at `551f1c49`
 
-The target collects **17 test cases from 17 test functions**; none is
-parameterized. The default run gives **8 passed, 9 ignored**. The ignored run
-(`-- --ignored`) gives **9 failed**, each at the assertion its ignore reason
-names:
-- 4 known gaps;
+The target collects **18 test cases from 18 test functions**; none is
+parameterized. Seventeen are G0 cases. The eighteenth,
+`harness_self_check_retry_action_classification`, checks the harness's own
+retry-timing verdicts (case (d)) on synthetic inputs that a correct engine
+cannot produce.
+
+The default run gives **9 passed (8 G0 cases plus the self-check), 9
+ignored**. The ignored run (`-- --ignored`) gives **9 failed**, each at the
+assertion its ignore reason names:
+- 3 known gaps;
 - 2 entry-point limitations;
-- 3 proposed-requirement cases, covering 2 ids.
+- 4 proposed-requirement cases, covering 3 ids.
 
 When a gap is fixed, an interface is defined, or a requirement is accepted,
 remove that case's `#[ignore]` in the same change. A proposed requirement the
 owner rejects is deleted or inverted rather than fixed.
 
 The same file, applied unchanged on top of main at
-`7185fa02f484b26778a4c4806d44044245ecf7ab`, gave identical results: 8 passed,
-9 ignored, and the ignored run failed at the same assertions. That check
+`7185fa02f484b26778a4c4806d44044245ecf7ab`, gave identical results: 9 passed,
+9 ignored, and the ignored run failed the same 9 cases. That check
 confirms the harness merges cleanly. The pinned results below are from
 `551f1c49`.
 
@@ -149,20 +156,20 @@ confirms the harness merges cleanly. The pinned results below are from
 | --- | --- | --- | --- |
 | (a) | `g0_a_dependency_order_join_waits_for_both_sources` | PASS | The first dispatch held only the two sources. With `g0.src_a` succeeded and `g0.src_b` still running, a dispatch pass handed nothing to the queue. `g0.joined` dispatched only after both sources were acknowledged, and the aggregate only after the join, with key `region=s:ZWFzdA`. Run `SUCCEEDED`; all four outputs `VISIBLE` |
 | (b) | `g0_b_partition_runs_plan_one_aggregate_task_per_key` | PASS | The manual partitioned baseline has the representative shape: three aggregate tasks with exactly the three keys, one each, each over `g0.joined` and both sources. Each aggregate envelope carried its key; all runs `SUCCEEDED` |
-| (b) | `g0_b_one_run_selects_the_partition_set` | KNOWN-GAP `G0-PARTITION-SET` | A run cannot select a partition set. The request is only today's probe: the duplicate-dimension `partitions` list is the one multi-valued partition input the schema accepts. It returns `400 {"code":"BAD_REQUEST","message":"duplicate partition key: region"}`. The required interface is whatever supported set selector gets defined; the probe is replaced with it |
+| (b) | `g0_b_one_run_selects_the_partition_set` | PROPOSED `G0-PROPOSED-PARTITION-SET` | See section 6. The established requirement (three partitions, one task each) is met by the per-partition runs above |
 | (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` | See section 6 |
 | (c) | `g0_c_failing_source_leaves_downstream_not_run` | PASS | `g0.src_a` failed with a non-retryable error. Only the two sources were ever dispatched. API states: `g0.src_a` `FAILED`, `g0.src_b` `SUCCEEDED`, `g0.joined` `SKIPPED`, `g0.region_totals` `SKIPPED`, run `FAILED`. A sweeper activation afterwards created no repairs |
-| (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,977 ms in the final recorded run; the value varies by a few milliseconds per run). No activation that finished before the deadline dispatched or repaired anything; an activation is judged only if it finished before the deadline. Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
+| (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,977 ms in the final recorded run; the value varies by a few milliseconds per run). Timing is judged from authoritative action times, not from when a call returned: the harness clock at the queue handoff of attempt 2, and the server-minted event-id times of the engine's `DispatchRequested` and `DispatchEnqueued` facts for it. Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`; the sweeper activation after the deadline `ON-TIME` (`DispatchRequested` about 1.5 s after the deadline); dispatch and delivery `ON-TIME` (`DispatchEnqueued` and the queue handoff). Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
 | (e) | `g0_e_missing_publication_cannot_complete_run` | PASS | The aggregate reported success with no publication. Read after the workflow quiesced: run `RUNNING`, task `SUCCEEDED`, output visibility `PENDING`. This matches the publication contract (`docs/guide/src/reference/publication-contract-030.md`): required-output computation with no publication state remains pending in public run inspection |
 | (e) | `g0_e_forged_publication_cannot_complete_run` | PASS | The aggregate claimed a checksum that does not match its object. Read after quiescence: visibility `FAILED`, `publishError = "publication checksum mismatch"`, run `FAILED` |
 | (e) | `g0_e_forged_upstream_publication_holds_downstream` | PROPOSED `G0-PROPOSED-PUB-GATE` | See section 6 |
 | (e) | `g0_e_missing_upstream_publication_holds_downstream` | PROPOSED `G0-PROPOSED-PUB-GATE` | See section 6 |
-| (f) | `g0_f_schedule_tick_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks carry no partition selection. The first scheduled run's shape was `[(None, {"g0.region_totals": []})]`, against the baseline's three keyed aggregates over the full graph. Driven through the worker, it broke dependency order: `g0.joined` was dispatched before both sources succeeded, and `g0.region_totals` before `g0.joined`. The run still reached `SUCCEEDED` |
+| (f) | `g0_f_schedule_tick_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks carry no partition selection. The first scheduled run's shape was `[(None, {"g0.region_totals": []})]`, against the baseline's three keyed aggregates over the full graph. The worker's execution log shows one aggregate attempt with partition `None`, not one per key. Driven through the worker, it broke dependency order: `g0.joined` was dispatched before both sources succeeded, and `g0.region_totals` before `g0.joined`. The run still reached `SUCCEEDED` |
 | (f) | `g0_f_schedule_tick_plans_and_runs_the_representative_graph` | KNOWN-GAP `G0-AUTO-DEPS` | This case covers what a schedule can express, an asset selection over the four assets. The scheduled run's graph was `{"g0.joined": [], "g0.region_totals": [], "g0.src_a": [], "g0.src_b": []}`, while the baseline graph has the representative edges. Driven through the worker, it showed the same three order violations, and the run ended `SUCCEEDED` |
 | (f) | `g0_f_schedule_tick_run_binds_an_accepted_plan` | KNOWN-GAP `G0-AUTO-PLAN` | The scheduled run has no labels, so no accepted-plan binding exists, and its dispatch payloads carry no manifest identity |
-| (f) | `g0_f_backfill_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-BACKFILL-ASSETS` | A backfill over the four assets and three partitions is refused with `400 {"code":"BAD_REQUEST","message":"multi-asset backfills are not supported yet"}`. No runs are created, so the shape is empty |
+| (f) | `g0_f_backfill_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-BACKFILL-ASSETS` | A backfill over the four assets and three partitions is refused with `400 {"code":"BAD_REQUEST","message":"multi-asset backfills are not supported yet"}`. No runs are created, so the shape is empty and the worker executed no aggregate attempt |
 | (f) | `g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition` | KNOWN-GAP `G0-BACKFILL-PARTITIONS` | This case covers what a backfill can express: the aggregate alone over the three partitions, with the default chunk size. It produced one run, planned aggregate partitions `[None]`, and handed the worker one attempt with no partition. That run ended `SUCCEEDED` |
-| (f) | `g0_f_multi_asset_backfill_is_refused_or_fully_planned` | PASS | Invariant: a multi-asset backfill is either refused with nothing recorded, or every selected asset is planned. Today it is refused with `400`, and no backfill or run is recorded |
+| (f) | `g0_f_multi_asset_backfill_is_refused_or_fully_planned` | PASS | Invariant: a multi-asset backfill is either rejected without recording anything, or every selected asset is planned somewhere among the runs it creates. It does not check per-partition coverage; the backfill limitation case states that requirement. Today it is refused with `400`, and no backfill or run is recorded |
 | (g) | `g0_g_accepted_run_executes_definition_a_after_b_is_deployed` | PASS | See the scope below |
 
 **Scope of (g).** The run accepted under definition A was driven, after B was
@@ -202,6 +209,34 @@ ownership is **UNTESTED** here. The two policies use the same first delay
 (30 s), so a deadline alone cannot tell them apart; the binding evidence
 above can.
 
+**Retry timing, case (d).** "Nothing retries before the deadline" is judged
+from authoritative action times, never from when a harness call returned. A
+call that straddles the deadline therefore cannot hide an early action.
+
+The recorded actions for attempt 2 are:
+- the queue handoff, timed by the harness clock at the moment the engine
+  handed the attempt to the worker queue;
+- the engine's ledger facts for the attempt, `DispatchRequested` and
+  `DispatchEnqueued`, timed by their server-minted ULID event ids.
+
+The deadline is the projection's `retry_not_before`. Each activation window
+(early dispatch pass, early sweeper activation, early re-dispatch pass, the
+sweeper activation after the deadline, and the final dispatch and delivery)
+gets one verdict:
+- **EARLY:** an action inside the window is timed before the deadline.
+- **ON-TIME:** every action inside the window is timed at or after the
+  deadline.
+- **INCONCLUSIVE:** the window straddles the deadline and some action has no
+  authoritative time, for example a fact whose id is not a ULID.
+- **NO-RETRY-ACTION:** no action falls inside the window.
+
+The case fails only on a definitively early action, wherever it falls. An
+INCONCLUSIVE verdict is printed and does not fail the case. A correct engine
+cannot produce EARLY or INCONCLUSIVE, so
+`harness_self_check_retry_action_classification` pins those verdicts with
+synthetic inputs: a window straddling the deadline with an action 1 ms early
+gives EARLY, and an untimed action gives INCONCLUSIVE without failing.
+
 **Other inventory (not executed, so not results).**
 - Range and filter backfills are UNTESTED: the packaged resolver resolves no
   partitions.
@@ -218,7 +253,6 @@ above can.
 
 | Category | Id | Meaning | Case(s) |
 | --- | --- | --- | --- |
-| KNOWN-GAP | `G0-PARTITION-SET` | A manual run carries at most one partition key; no partition-set selection exists | `g0_b_one_run_selects_the_partition_set` |
 | KNOWN-GAP | `G0-AUTO-DEPS` | Automation-planned runs have no dependency edges and dispatch out of order | `g0_f_schedule_tick_plans_and_runs_the_representative_graph` |
 | KNOWN-GAP | `G0-AUTO-PLAN` | Automation-planned runs bind no accepted plan or manifest, and their dispatch payload is empty | `g0_f_schedule_tick_run_binds_an_accepted_plan` |
 | KNOWN-GAP | `G0-BACKFILL-PARTITIONS` | A backfill chunk with more than one partition plans and runs a single task with no partition key | `g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition` |
@@ -226,11 +260,12 @@ above can.
 | LIMITATION | `G0-LIMIT-BACKFILL-ASSETS` | A backfill selects one asset, so it cannot plan the aggregate with its upstreams | `g0_f_backfill_runs_the_representative_workflow` |
 | PROPOSED | `G0-PROPOSED-PUB-GATE` | Downstream dispatch waits for upstream output verification | `g0_e_forged_upstream_publication_holds_downstream`, `g0_e_missing_upstream_publication_holds_downstream` |
 | PROPOSED | `G0-PROPOSED-UPSTREAM-PARTITION` | Unpartitioned upstream tasks carry no selected partition | `g0_b_unpartitioned_upstreams_carry_no_partition_key` |
+| PROPOSED | `G0-PROPOSED-PARTITION-SET` | One run selects a partition set and plans one aggregate task per key under one join | `g0_b_one_run_selects_the_partition_set` |
 
 ## 6. Proposed requirements awaiting a contract decision
 
-Neither behaviour below is established by a current contract, so neither is
-recorded as a gap. Each case states the candidate requirement and reproduces
+None of the behaviours below is established by a current contract, so none
+is recorded as a gap. Each case states the candidate requirement and reproduces
 the observed behaviour. The owner decides whether to adopt, reject or amend
 it.
 
@@ -318,6 +353,48 @@ stored, but the planner and the fold never read it.
   recorded. Changing what is recorded changes what workers and the
   partition-status projection see.
 
+### `G0-PROPOSED-PARTITION-SET`: one run selects a partition set
+
+**Candidate requirement.** A single run can select the aggregate's three
+partitions. It plans one aggregate task per key under one join and one set
+of source tasks, all in one accepted plan.
+
+**Observed.** The run API has no partition-set selector. The case submits
+the set through the one multi-valued partition input the request schema
+accepts, a `partitions` list repeating the `region` dimension; that request
+is only today's probe. It returns
+`400 {"code":"BAD_REQUEST","message":"duplicate partition key: region"}`.
+Task keys are asset keys, so a run can hold only one task per asset.
+
+**Contract status.** The G0 acceptance contract requires exactly the three
+partition keys with one task each, and the harness's expected shape allows
+any split across runs. Per-partition manual runs meet that today
+(`g0_b_partition_runs_plan_one_aggregate_task_per_key`). The orchestration
+product contract
+(`docs/guide/src/reference/orchestration-product-contract.md`) does not
+define partition-set selection in one run.
+
+**For.**
+- One accepted plan and one run key cover the whole set, so a client
+  submits, tracks and cancels one unit.
+- Shared unpartitioned upstream work (`g0.src_a`, `g0.src_b`, `g0.joined`)
+  runs once instead of once per partition, and every partition reads the
+  same upstream materialization.
+- Backfill chunks already carry partition sets. An engine-level
+  representation of a set in one run would give
+  `G0-BACKFILL-PARTITIONS` a target that keeps every key.
+
+**Against.**
+- The established requirement is already met by per-partition runs.
+- A set in one run needs:
+  - a task-key scheme that allows several tasks per asset;
+  - an API selector;
+  - run-key fingerprint changes;
+  - partition-mapping semantics for the shared upstreams (see
+    `G0-PROPOSED-UPSTREAM-PARTITION`).
+- Per-partition runs isolate failures. In one run, one partition's terminal
+  failure makes the whole run `FAILED`, and reruns or retries act on the set.
+
 ## 7. Module ownership at `551f1c49`
 
 Paths are relative to `crates/arco-flow/src/orchestration/` unless they say
@@ -347,7 +424,7 @@ otherwise.
 | --- | --- | --- | --- |
 | Asset dependencies | Supported | Not planned | (a) PASS; `G0-AUTO-DEPS` |
 | One static partition per run | Supported | One-key backfill chunk only | (b) PASS |
-| Partition set | Not supported in one run | Schedules: none (`G0-LIMIT-SCHEDULE-PARTITIONS`). Backfills: a chunk with more than one key loses the key (`G0-BACKFILL-PARTITIONS`) | `G0-PARTITION-SET` |
+| Partition set in one run | Not supported | Schedules: none (`G0-LIMIT-SCHEDULE-PARTITIONS`). Backfills: a chunk with more than one key loses the key (`G0-BACKFILL-PARTITIONS`) | PROPOSED `G0-PROPOSED-PARTITION-SET` |
 | Representative workflow end to end | Supported as three per-partition runs | Schedule cannot select partitions; backfill cannot select upstreams | (b) PASS; two LIMITATION cases |
 | Unpartitioned upstream of a partitioned asset | Key stamped on upstream | Not planned | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` |
 | Multi-output asset | Not representable | Not representable | UNSUPPORTED |
@@ -388,7 +465,9 @@ otherwise.
 - A limitation case flips when its entry point gains the needed selector.
   The case's request may need to change to the new interface; its required
   outcome does not.
-- Proposed requirements need an owner decision first. If adopted, the id
+- Proposed requirements (`G0-PROPOSED-PUB-GATE`,
+  `G0-PROPOSED-UPSTREAM-PARTITION`, `G0-PROPOSED-PARTITION-SET`) need an
+  owner decision first. If adopted, the id
   becomes a known gap; if rejected, the case is deleted or inverted.
 - A replacement engine must keep every PASS case passing. The multi-asset
   backfill invariant must hold either way: refuse with nothing recorded, or

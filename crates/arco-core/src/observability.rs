@@ -47,6 +47,8 @@ pub enum LogFormat {
 /// Accepts the inner value on deserialization. Types that serialize must omit
 /// secret fields or expose them explicitly at an intended delivery boundary.
 ///
+/// `PartialEq` is not constant-time. Use `constant_time_eq` for authentication comparisons.
+///
 /// Use this wrapper for any data that should not appear in logs:
 /// - Signed URLs
 /// - API keys and tokens

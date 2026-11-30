@@ -25,7 +25,7 @@ use crate::routes::common::{
 };
 use crate::state::UnityCatalogState;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CreateStorageCredentialRequest {
     credential_id: String,
     name: String,
@@ -33,6 +33,31 @@ struct CreateStorageCredentialRequest {
     owner: String,
     secret_material_ref: Option<String>,
     encrypted_payload: Option<String>,
+}
+
+impl std::fmt::Debug for CreateStorageCredentialRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateStorageCredentialRequest")
+            .field("credential_id", &self.credential_id)
+            .field("name", &self.name)
+            .field("cloud", &self.cloud)
+            .field("owner", &self.owner)
+            .field(
+                "secret_material_ref",
+                &self
+                    .secret_material_ref
+                    .as_ref()
+                    .map(arco_core::Redacted::new),
+            )
+            .field(
+                "encrypted_payload",
+                &self
+                    .encrypted_payload
+                    .as_ref()
+                    .map(arco_core::Redacted::new),
+            )
+            .finish()
+    }
 }
 
 /// Storage credential route group.
@@ -193,4 +218,35 @@ async fn require_storage_governance_admin(
         "storage_governance_denied",
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_credential_request_debug_redacts_deserialized_secrets() {
+        let reference = "request-secret-reference-sentinel";
+        let payload = "request-encrypted-payload-sentinel";
+        let request: CreateStorageCredentialRequest = serde_json::from_value(json!({
+            "credential_id": "cred-1",
+            "name": "warehouse",
+            "cloud": "s3",
+            "owner": "owner",
+            "secret_material_ref": reference,
+            "encrypted_payload": payload,
+        }))
+        .expect("existing request JSON");
+        assert_eq!(request.secret_material_ref.as_deref(), Some(reference));
+        assert_eq!(request.encrypted_payload.as_deref(), Some(payload));
+        let debug = format!("{request:?}");
+        assert!(
+            !debug.contains(reference),
+            "secret_material_ref leaked in request Debug"
+        );
+        assert!(
+            !debug.contains(payload),
+            "encrypted_payload leaked in request Debug"
+        );
+    }
 }

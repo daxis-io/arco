@@ -1744,6 +1744,20 @@ fn build_router(
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::iter_on_single_items)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+
+    use super::*;
+    use arco_catalog::{CatalogDomainManifest, RootManifest};
+    use arco_core::error::Error as CoreError;
+    use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
+    use arco_core::{CatalogPaths, WritePrecondition};
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use tower::util::ServiceExt;
+
     #[test]
     fn compactor_cli_diagnostics_redact_credentials() {
         let metrics = "compactor-metrics-arg-sentinel";
@@ -1762,24 +1776,69 @@ mod tests {
         ])
         .expect("serve arguments");
         let debug = format!("{args:?}");
-        assert!(!debug.contains(metrics));
-        assert!(!debug.contains(identity));
-        assert!(!debug.contains(url_sentinel));
+        for (field, value) in [
+            ("metrics_secret", metrics),
+            ("compactor_id_token", identity),
+            ("compactor_url", url_sentinel),
+        ] {
+            assert!(
+                !debug.contains(value),
+                "{field} leaked in compactor CLI Debug"
+            );
+        }
     }
 
-    use std::collections::BTreeSet;
-    use std::ops::Range;
+    #[test]
+    fn compactor_help_hides_credential_environment_values() {
+        const CHILD: &str = "ARCO_COMPACTOR_HELP_REDACTION_TEST_CHILD";
+        const TEST: &str = "tests::compactor_help_hides_credential_environment_values";
+        const METRICS: &str = "compactor-help-metrics-secret-sentinel";
+        const TOKEN: &str = "compactor-help-id-token-sentinel";
+        const PASSWORD: &str = "compactor-help-url-password-sentinel";
 
-    use super::*;
-    use arco_catalog::{CatalogDomainManifest, RootManifest};
-    use arco_core::error::Error as CoreError;
-    use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
-    use arco_core::{CatalogPaths, WritePrecondition};
-    use async_trait::async_trait;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use bytes::Bytes;
-    use tower::util::ServiceExt;
+        if std::env::var_os(CHILD).is_some() {
+            for subcommand in ["serve", "anti-entropy"] {
+                let help = Args::try_parse_from(["arco-compactor", subcommand, "--help"])
+                    .expect_err("render compactor subcommand help");
+                assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+                let help = help.to_string();
+                assert!(help.contains("ARCO_COMPACTOR_ID_TOKEN"));
+                assert!(help.contains("ARCO_COMPACTOR_URL"));
+                if subcommand == "serve" {
+                    assert!(help.contains("ARCO_METRICS_SECRET"));
+                }
+                for (name, value) in [
+                    ("ARCO_METRICS_SECRET", METRICS),
+                    ("ARCO_COMPACTOR_ID_TOKEN", TOKEN),
+                    ("ARCO_COMPACTOR_URL", PASSWORD),
+                ] {
+                    assert!(
+                        !help.contains(value),
+                        "{name} value leaked in {subcommand} help"
+                    );
+                }
+            }
+            return;
+        }
+
+        // Run this parser in a child process with its own environment.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST])
+            .env(CHILD, "1")
+            .env("ARCO_METRICS_SECRET", METRICS)
+            .env("ARCO_COMPACTOR_ID_TOKEN", TOKEN)
+            .env(
+                "ARCO_COMPACTOR_URL",
+                format!("https://user:{PASSWORD}@compactor.example"),
+            )
+            .output()
+            .expect("run compactor help check in child");
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains(&format!("test {TEST} ... ok")),
+            "compactor help check child failed: {log}"
+        );
+    }
 
     fn test_state() -> Arc<ServiceState> {
         test_state_with_scope("acme", "analytics")

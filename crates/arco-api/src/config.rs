@@ -1196,6 +1196,10 @@ fn normalize_pem(pem: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use arco_catalog::CatalogAuthorityKind;
+
+    use super::*;
+
     #[test]
     fn api_secret_config_diagnostics_redact_secrets() {
         use crate::server::AppState;
@@ -1271,9 +1275,15 @@ mod tests {
             "orchestration-url-token-sentinel",
             "metadata-url-password-sentinel",
         ] {
-            assert!(!debug.contains(sentinel));
-            assert!(!state_debug.contains(sentinel));
-            assert!(!dump.contains(sentinel));
+            assert!(!debug.contains(sentinel), "Config Debug leaked {sentinel}");
+            assert!(
+                !state_debug.contains(sentinel),
+                "AppState Debug leaked {sentinel}"
+            );
+            assert!(
+                !dump.contains(sentinel),
+                "configuration JSON leaked {sentinel}"
+            );
         }
     }
 
@@ -1293,10 +1303,6 @@ mod tests {
             .expect_err("malformed key");
         assert!(!format!("{error:?} {error}").contains(sentinel));
     }
-
-    use arco_catalog::CatalogAuthorityKind;
-
-    use super::*;
 
     #[test]
     fn posture_rejects_invalid_environment() {

@@ -659,7 +659,10 @@ impl AntiEntropyJob {
             })?;
         if !status.is_success() {
             return Err(AntiEntropyError::EnqueueError {
-                message: format!("failed to fetch id token: {status}"),
+                message: format!(
+                    "failed to fetch id token: {status} ({} response bytes)",
+                    body.len()
+                ),
             });
         }
 
@@ -707,7 +710,7 @@ impl AntiEntropyJob {
                     message: format!("failed to call compactor notify: {}", e.without_url()),
                 })?;
             let status = response.status();
-            response
+            let body = response
                 .bytes()
                 .await
                 .map_err(|e| AntiEntropyError::EnqueueError {
@@ -715,7 +718,10 @@ impl AntiEntropyJob {
                 })?;
             if !status.is_success() {
                 return Err(AntiEntropyError::EnqueueError {
-                    message: format!("compactor notify failed with {status}"),
+                    message: format!(
+                        "compactor notify failed with {status} ({} response bytes)",
+                        body.len()
+                    ),
                 });
             }
         }
@@ -806,6 +812,15 @@ impl std::error::Error for AntiEntropyError {}
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use arco_catalog::Tier1Writer;
+    use arco_core::scoped_storage::ScopedStorage;
+    use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
+    use async_trait::async_trait;
+    use std::ops::Range;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     #[test]
     fn anti_entropy_config_diagnostics_redact_credentials() {
         let sentinel = "anti-entropy-id-token-sentinel";
@@ -822,19 +837,13 @@ mod tests {
         let debug = format!("{config:?}");
         let dump = serde_json::to_string(&config).expect("diagnostic JSON");
         for secret in [sentinel, password] {
-            assert!(!debug.contains(secret));
-            assert!(!dump.contains(secret));
+            assert!(
+                !debug.contains(secret),
+                "anti-entropy Debug leaked {secret}"
+            );
+            assert!(!dump.contains(secret), "anti-entropy JSON leaked {secret}");
         }
     }
-
-    use super::*;
-    use arco_catalog::Tier1Writer;
-    use arco_core::scoped_storage::ScopedStorage;
-    use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
-    use async_trait::async_trait;
-    use std::ops::Range;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug, Default)]
     struct PagedOnlyBackend {

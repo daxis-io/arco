@@ -2,41 +2,92 @@
 //!
 //! Signed URLs contain credentials in query parameters and MUST NOT be logged in full.
 
-/// Returns a copy of `url` with sensitive query parameter values replaced.
+/// Returns a copy of a URL with userinfo, fragments, and sensitive query values masked.
 ///
 /// This is intended for log output only.
 #[allow(dead_code)]
 pub fn redact_url(url: &str) -> String {
-    if let Ok(mut parsed) = reqwest::Url::parse(url) {
-        let mut changed = false;
-        let mut pairs = Vec::new();
+    redact_absolute_url(url).unwrap_or_else(|| redact_query_fallback(url))
+}
 
-        for (key, value) in parsed.query_pairs() {
-            let key = key.into_owned();
-            if is_sensitive_query_key(&key) {
-                pairs.push((key, "REDACTED".to_string()));
-                changed = true;
-            } else {
-                pairs.push((key, value.into_owned()));
+/// Masks URLs and credential headers embedded in free-form diagnostic messages.
+pub fn redact_diagnostic(message: &str) -> String {
+    let mut output = String::with_capacity(message.len());
+    for line in message.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        let header = [
+            "authorization:",
+            "authorization=",
+            "authorization\"",
+            "bearer ",
+            "basic ",
+            "x-metrics-secret",
+            "x-arco-dispatch-secret",
+            "cookie:",
+            "cookie=",
+        ]
+        .iter()
+        .filter_map(|marker| lower.find(marker))
+        .min();
+        let visible = header.map_or(line, |start| line.split_at(start).0);
+        for word in visible.split_inclusive(char::is_whitespace) {
+            let Some((before_scheme, _)) = word.split_once("://") else {
+                output.push_str(word);
+                continue;
+            };
+            let scheme = before_scheme
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+                .next()
+                .unwrap_or_default();
+            let (prefix, rest) = word.split_at(before_scheme.len() - scheme.len());
+            let url = rest.trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',')
+            });
+            output.push_str(prefix);
+            output.push_str(&redact_absolute_url(url).unwrap_or_else(|| "[REDACTED URL]".into()));
+            output.push_str(rest.split_at(url.len()).1);
+        }
+        if header.is_some() {
+            output.push_str("[REDACTED]");
+            if line.ends_with('\n') {
+                output.push('\n');
             }
         }
-
-        if !changed {
-            return url.to_string();
-        }
-
-        {
-            let mut query = parsed.query_pairs_mut();
-            query.clear();
-            for (key, value) in pairs {
-                query.append_pair(&key, &value);
-            }
-        }
-
-        return parsed.to_string();
     }
+    output
+}
 
-    redact_query_fallback(url)
+fn redact_absolute_url(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    let had_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    if had_userinfo {
+        parsed.set_password(None).ok()?;
+        parsed.set_username("").ok()?;
+    }
+    let had_fragment = parsed.fragment().is_some();
+    parsed.set_fragment(None);
+
+    let mut changed_query = false;
+    let pairs: Vec<_> = parsed
+        .query_pairs()
+        .map(|(key, value)| {
+            let value = if is_sensitive_query_key(&key) {
+                changed_query = true;
+                "REDACTED".to_string()
+            } else {
+                value.into_owned()
+            };
+            (key.into_owned(), value)
+        })
+        .collect();
+    if changed_query {
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    Some(if had_userinfo || had_fragment || changed_query {
+        parsed.to_string()
+    } else {
+        url.to_string()
+    })
 }
 
 fn redact_query_fallback(value: &str) -> String {
@@ -84,6 +135,11 @@ fn is_sensitive_query_key(key: &str) -> bool {
         "sig"
             | "signature"
             | "token"
+            | "access_token"
+            | "id_token"
+            | "api_key"
+            | "password"
+            | "secret"
             | "x-id-token"
             | "x-amz-signature"
             | "x-amz-security-token"
@@ -127,6 +183,24 @@ impl std::fmt::Debug for RedactedUrl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_redaction_preserves_context_and_masks_urls_and_headers() {
+        let diagnostic = concat!(
+            "GET url=\"https://user:password-sentinel@storage.example/file?sig=signature-sentinel&expires=5\" ",
+            "(s3://bucket/key?access_token=token-sentinel#fragment-sentinel) failed\n",
+            "Authorization: Bearer bearer-sentinel\n",
+            "x-arco-dispatch-secret: dispatch-sentinel\nretry in 5s"
+        );
+        let result = redact_diagnostic(diagnostic);
+        assert_eq!(
+            result,
+            concat!(
+                "GET url=\"https://storage.example/file?sig=REDACTED&expires=5\" ",
+                "(s3://bucket/key?access_token=REDACTED) failed\n[REDACTED]\n[REDACTED]\nretry in 5s"
+            )
+        );
+    }
 
     #[test]
     fn redact_url_redacts_sig_token_signature() {

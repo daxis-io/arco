@@ -4000,17 +4000,6 @@ pub fn merge_backfill_chunk_rows(rows: Vec<BackfillChunkRow>) -> Option<Backfill
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::cognitive_complexity, clippy::manual_let_else)]
 mod tests {
-    #[test]
-    fn fold_state_diagnostics_redact_tenant_key() {
-        let sentinel = b"fold-tenant-key-sentinel".to_vec();
-        let raw_debug = format!("{sentinel:?}");
-        let state = FoldState {
-            tenant_secret: sentinel.into(),
-            ..FoldState::default()
-        };
-        assert!(!format!("{state:?}").contains(&raw_debug));
-    }
-
     use super::*;
     use crate::orchestration::callbacks::{ErrorCategory, TaskError};
     use crate::orchestration::compactor::manifest::Watermarks;
@@ -4021,6 +4010,17 @@ mod tests {
     };
     use arco_worker_contract::{PublicationDescriptor, PublicationOwnerEvidence};
     use ulid::Ulid;
+
+    #[test]
+    fn fold_state_diagnostics_redact_tenant_key() {
+        let sentinel = b"fold-tenant-key-sentinel".to_vec();
+        let raw_debug = format!("{sentinel:?}");
+        let state = FoldState {
+            tenant_secret: sentinel.into(),
+            ..FoldState::default()
+        };
+        assert!(!format!("{state:?}").contains(&raw_debug));
+    }
 
     fn make_event(data: OrchestrationEventData) -> OrchestrationEvent {
         OrchestrationEvent::new("tenant-test", "workspace-test", data)

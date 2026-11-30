@@ -524,6 +524,9 @@ fn parse_env_opt_u64(key: &str) -> Result<Option<u64>, Error> {
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::iter_on_single_items, clippy::needless_pass_by_value)]
 mod tests {
+    use super::*;
+    use jsonwebtoken::{EncodingKey, Header};
+
     #[test]
     fn internal_oidc_diagnostics_redact_secret() {
         let sentinel = "internal-oidc-config-sentinel";
@@ -566,9 +569,6 @@ mod tests {
             .expect_err("unsupported URL scheme");
         assert!(!format!("{error:?} {error}").contains(sentinel));
     }
-
-    use super::*;
-    use jsonwebtoken::{EncodingKey, Header};
 
     fn configured_settings() -> InternalOidcSettings {
         InternalOidcSettings {

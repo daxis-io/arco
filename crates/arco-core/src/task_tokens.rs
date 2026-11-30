@@ -331,6 +331,8 @@ pub fn decode_task_token(config: &TaskTokenConfig, token: &str) -> Result<TaskTo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn task_token_config_diagnostics_redact_secret() {
         let sentinel = "task-token-config-sentinel";
@@ -347,8 +349,6 @@ mod tests {
                 .contains(sentinel)
         );
     }
-
-    use super::*;
 
     #[test]
     fn minted_token_diagnostics_redact_bearer() {

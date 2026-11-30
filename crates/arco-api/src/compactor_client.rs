@@ -110,7 +110,10 @@ impl CompactorClient {
         })?;
         if !status.is_success() {
             return Err(CatalogError::Storage {
-                message: format!("failed fetching GCP id token ({status})"),
+                message: format!(
+                    "failed fetching GCP id token ({status}, {} response bytes)",
+                    body.len()
+                ),
             });
         }
         let token = body.trim();

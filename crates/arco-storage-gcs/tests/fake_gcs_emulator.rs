@@ -12,10 +12,14 @@
 //! metadata, and unbounded listing of seeded objects. It also pins both known
 //! gaps by their exact failure: the emulator's `400 invalid uploadType` for
 //! uploads, and the adapter's non-exclusive-page validation error for
-//! listing. Any other outcome fails the test. In particular, if fake-gcs-server
-//! closes either gap, re-probe it (see the storage emulator fidelity reference
-//! in the guide) and switch the GCS lane to the full `live_conformance` suite
-//! instead of relaxing these assertions.
+//! listing. Any other outcome fails the test.
+//!
+//! If either gap closes, re-probe fake-gcs-server (see the storage emulator
+//! fidelity reference in the guide) instead of relaxing these assertions.
+//! Switch the GCS lane to the full `live_conformance` suite only after both
+//! gaps have closed, because that suite asserts conditional writes and
+//! bounded listing together. While only one gap is closed, run the matching
+//! shared assertion for it and keep pinning the other.
 //!
 //! Run it with `ARCO_GCS_USE_ENV_CONFIG=true` and an emulator
 //! `GOOGLE_SERVICE_ACCOUNT_KEY`; see CONTRIBUTING.md.
@@ -98,8 +102,8 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
         Err(error) => error_chain(error),
         Ok(result) => panic!(
             "fake-gcs-server accepted an XML API upload ({result:?}); re-probe its \
-             x-goog-if-generation-match handling and, if faithful, run live_conformance in the \
-             GCS emulator lane"
+             x-goog-if-generation-match handling. Run live_conformance in the GCS emulator lane \
+             only after the start-after gap below has closed too"
         ),
     };
     assert!(
@@ -125,8 +129,8 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
         Err(error) => error_chain(error),
         Ok(page) => panic!(
             "fake-gcs-server returned an exclusive page after the cursor ({page:?}); re-probe its \
-             start-after handling and, if faithful, run the bounded-list suite in the GCS \
-             emulator lane"
+             start-after handling. Run live_conformance in the GCS emulator lane only after the \
+             upload gap above has closed too"
         ),
     };
     let expected = format!("returned non-exclusive path '{SEED_PATH}' after '{SEED_PATH}'");

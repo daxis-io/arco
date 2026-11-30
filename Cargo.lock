@@ -494,12 +494,12 @@ dependencies = [
  "arco-storage-object-store",
  "async-trait",
  "bytes",
- "http",
  "object_store",
  "serde_json",
  "tempfile",
  "tokio",
  "ulid",
+ "url",
 ]
 
 [[package]]

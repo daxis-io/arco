@@ -70,6 +70,13 @@ take precedence over the emulator settings below:
 The commands below therefore start from `env -i`, which keeps only `HOME`
 and `PATH`.
 
+Keeping `HOME` matters for GCS. The GCS client reads
+`$HOME/.config/gcloud/application_default_credentials.json` whenever that file
+exists, even for the emulator, and a malformed file there fails the
+fake-gcs-server command. `CLOUDSDK_CONFIG` does not redirect it. The GCS
+command therefore runs with a temporary `HOME` and passes the cargo and rustup
+locations through explicitly.
+
 S3 (MinIO-compatible server):
 
 ```bash
@@ -100,11 +107,13 @@ GCS (fake-gcs-server). It cannot run the conditional-write suite through the
 adapter, so this lane runs the read-path subset and checks the known gaps.
 The GCS adapter reads `GOOGLE_*` variables only with
 `ARCO_GCS_USE_ENV_CONFIG=true`. It accepts the emulator key's
-`disable_oauth` only because `gcs_base_url` names a non-production host.
+`disable_oauth` only because `gcs_base_url` names a host outside
+`googleapis.com`.
 
 ```bash
 docker compose up -d --wait fake-gcs
-env -i HOME="$HOME" PATH="$PATH" \
+env -i PATH="$PATH" HOME="$(mktemp -d)" \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
   ARCO_TEST_GCS_BUCKET=arco-conformance ARCO_GCS_USE_ENV_CONFIG=true \
   GOOGLE_SERVICE_ACCOUNT_KEY='{"gcs_base_url":"http://localhost:4443","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}' \
   cargo test -p arco-storage-gcs --test fake_gcs_emulator -- --ignored --nocapture

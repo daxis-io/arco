@@ -3,8 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,30 +31,42 @@ impl GcsStorageBackend {
     /// `GOOGLE_*` variable. Setting [`ENV_CONFIG_OPT_IN`] to `true` opts in
     /// to the `GOOGLE_*` configuration the upstream builder understands, for
     /// example `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`,
-    /// `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. With the opt-in,
-    /// the unprefixed `SERVICE_ACCOUNT` alias is still ignored, and the bucket
-    /// argument always takes precedence over `GOOGLE_BUCKET`.
+    /// `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. The opt-in is
+    /// read first; without it no other variable is read. With the opt-in, the
+    /// unprefixed `SERVICE_ACCOUNT` alias is still ignored, the bucket
+    /// argument always takes precedence over `GOOGLE_BUCKET`, and a `GOOGLE_*`
+    /// name or value that is not valid UTF-8 is refused.
+    ///
+    /// A service-account key, inline or in a file, must be a JSON object, and
+    /// at most one key source may be set. A key file is read once, and every
+    /// internal client receives the same bytes.
     ///
     /// Unauthenticated access (`disable_oauth`), invalid certificates, and
-    /// plain HTTP are accepted only together with an explicit non-default
-    /// endpoint: a `gcs_base_url` in the service-account key that names a
-    /// host other than `storage.googleapis.com`, such as a storage emulator.
+    /// plain HTTP are accepted only together with an explicit non-production
+    /// endpoint: a `gcs_base_url` in the service-account key whose host is
+    /// outside `googleapis.com`, such as a storage emulator.
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty bucket, an invalid opt-in value, an
-    /// insecure setting without an endpoint override, or an invalid GCS
+    /// Returns an error for an empty bucket, an invalid opt-in value, a
+    /// malformed or ambiguous service-account key, an invalid `gcs_base_url`,
+    /// an insecure setting without an endpoint override, or an invalid GCS
     /// configuration.
     pub fn new(bucket: &str) -> Result<Self> {
-        Self::from_env_vars(bucket, std::env::vars_os())
+        Self::from_env(
+            bucket,
+            std::env::var_os(ENV_CONFIG_OPT_IN).as_deref(),
+            std::env::vars_os,
+        )
     }
 
-    fn from_env_vars<I>(bucket: &str, vars: I) -> Result<Self>
+    fn from_env<F, I>(bucket: &str, opt_in: Option<&OsStr>, vars: F) -> Result<Self>
     where
+        F: FnOnce() -> I,
         I: IntoIterator<Item = (OsString, OsString)>,
     {
         let bucket = normalize_bucket(bucket)?;
-        let builder = configured_gcs_builder(&bucket, vars)?;
+        let builder = gcs_builder_from_env(&bucket, opt_in, vars)?;
         let gcs = Arc::new(builder.clone().build().map_err(|error| {
             Error::storage_with_source(format!("failed to configure GCS bucket '{bucket}'"), error)
         })?);
@@ -87,97 +98,266 @@ impl GcsStorageBackend {
 /// configuration. Accepted values are `true` and `false`; unset means `false`.
 pub const ENV_CONFIG_OPT_IN: &str = "ARCO_GCS_USE_ENV_CONFIG";
 
-/// Host of the production endpoint the upstream builder uses by default.
-const DEFAULT_GCS_HOST: &str = "storage.googleapis.com";
+/// Domain of Google's production storage endpoints. It covers the upstream
+/// default `storage.googleapis.com` and the Private Google Access hosts
+/// `private.googleapis.com` and `restricted.googleapis.com`.
+const PRODUCTION_DOMAIN: &str = "googleapis.com";
+
+/// One `GOOGLE_*` variable the upstream builder understands.
+#[derive(Debug)]
+struct GoogleSetting {
+    name: String,
+    key: GoogleConfigKey,
+    value: String,
+}
 
 /// Builds the GCS client configuration.
 ///
-/// Without the [`ENV_CONFIG_OPT_IN`] opt-in this is exactly the upstream
-/// default builder, so ambient credentials such as an `external_account`
+/// The opt-in is decided before `vars` is called. Without it no other
+/// variable is read and the result is exactly the upstream default builder,
+/// so ambient credentials such as an `external_account`
 /// `GOOGLE_APPLICATION_CREDENTIALS` file keep their previous (ignored)
-/// precedence. With the opt-in it mirrors `GoogleCloudStorageBuilder::from_env`
-/// but reads from the supplied variables, so tests never mutate the process
-/// environment, and it skips the unprefixed `SERVICE_ACCOUNT` alias, which is
-/// too generic a name to treat as a credential path. Unknown `GOOGLE_*`
+/// precedence.
+fn gcs_builder_from_env<F, I>(
+    bucket: &str,
+    opt_in: Option<&OsStr>,
+    vars: F,
+) -> Result<GoogleCloudStorageBuilder>
+where
+    F: FnOnce() -> I,
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    if !env_config_enabled(opt_in)? {
+        return Ok(GoogleCloudStorageBuilder::new().with_bucket_name(bucket));
+    }
+    configured_gcs_builder(bucket, &google_settings(vars())?)
+}
+
+fn env_config_enabled(opt_in: Option<&OsStr>) -> Result<bool> {
+    let Some(raw) = opt_in else {
+        return Ok(false);
+    };
+    let value = raw.to_str().map(str::trim).ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "{ENV_CONFIG_OPT_IN} must be 'true' or 'false', got a value that is not valid UTF-8"
+        ))
+    })?;
+    if value.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if value.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(Error::InvalidInput(format!(
+            "{ENV_CONFIG_OPT_IN} must be 'true' or 'false', got '{value}'"
+        )))
+    }
+}
+
+/// Collects the `GOOGLE_*` settings the upstream builder understands.
+///
+/// This mirrors `GoogleCloudStorageBuilder::from_env` but reads from the
+/// supplied variables, so tests never mutate the process environment. It
+/// refuses `GOOGLE_*` names and values that are not valid UTF-8 instead of
+/// skipping them, and it skips the unprefixed `SERVICE_ACCOUNT` alias, which
+/// is too generic a name to treat as a credential path. Unknown `GOOGLE_*`
 /// names, such as `GOOGLE_CLOUD_PROJECT`, are ignored as they are upstream.
-fn configured_gcs_builder<I>(bucket: &str, vars: I) -> Result<GoogleCloudStorageBuilder>
+fn google_settings<I>(vars: I) -> Result<Vec<GoogleSetting>>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
 {
-    let vars = vars
-        .into_iter()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect::<BTreeMap<_, _>>();
-    if !env_config_enabled(&vars)? {
-        return Ok(GoogleCloudStorageBuilder::new().with_bucket_name(bucket));
+    let mut settings = Vec::new();
+    for (name, value) in vars {
+        if !name.as_encoded_bytes().starts_with(b"GOOGLE_") {
+            continue;
+        }
+        let name = name.into_string().map_err(|name| {
+            Error::InvalidInput(format!(
+                "GCS environment variable name '{}' is not valid UTF-8",
+                name.to_string_lossy()
+            ))
+        })?;
+        let value = value.into_string().map_err(|_| {
+            Error::InvalidInput(format!(
+                "GCS environment variable {name} is not valid UTF-8"
+            ))
+        })?;
+        if let Ok(key) = name.to_ascii_lowercase().parse::<GoogleConfigKey>() {
+            settings.push(GoogleSetting { name, key, value });
+        }
     }
-    let settings = vars
-        .iter()
-        .filter(|(key, _)| key.starts_with("GOOGLE_"))
-        .filter_map(|(key, value)| {
-            let config_key = key.to_ascii_lowercase().parse::<GoogleConfigKey>().ok()?;
-            Some((config_key, value.as_str()))
-        })
-        .collect::<Vec<_>>();
-    let builder = settings
-        .iter()
-        .fold(GoogleCloudStorageBuilder::new(), |builder, (key, value)| {
-            builder.with_config(*key, *value)
-        })
-        .with_bucket_name(bucket);
-    reject_insecure_settings_without_endpoint(&builder, &settings)?;
-    Ok(builder)
+    settings.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(settings)
 }
 
-fn env_config_enabled(vars: &BTreeMap<String, String>) -> Result<bool> {
-    match vars
-        .get(ENV_CONFIG_OPT_IN)
-        .map(String::as_str)
-        .map(str::trim)
-    {
-        None => Ok(false),
-        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-        Some(value) => Err(Error::InvalidInput(format!(
-            "{ENV_CONFIG_OPT_IN} must be 'true' or 'false', got '{value}'"
+fn configured_gcs_builder(
+    bucket: &str,
+    settings: &[GoogleSetting],
+) -> Result<GoogleCloudStorageBuilder> {
+    let key = service_account_key(settings)?;
+    let inspection = key
+        .as_deref()
+        .map(inspect_service_account_key)
+        .transpose()?
+        .unwrap_or_default();
+    reject_insecure_settings_without_endpoint(&inspection, settings)?;
+    let builder = settings
+        .iter()
+        .filter(|setting| {
+            !matches!(
+                setting.key,
+                GoogleConfigKey::ServiceAccount | GoogleConfigKey::ServiceAccountKey
+            )
+        })
+        .fold(GoogleCloudStorageBuilder::new(), |builder, setting| {
+            builder.with_config(setting.key, setting.value.as_str())
+        });
+    let builder = match key {
+        Some(key) => builder.with_service_account_key(key),
+        None => builder,
+    };
+    Ok(builder.with_bucket_name(bucket))
+}
+
+/// Resolves the one service-account key every client will use.
+///
+/// The upstream builder takes a key or a key-file path, and it reopens the
+/// path on every build. Arco reads the file once here and hands the same
+/// bytes to the guard and to every client, so a key rotated between builds
+/// cannot slip past the guard.
+fn service_account_key(settings: &[GoogleSetting]) -> Result<Option<String>> {
+    let source = |wanted: GoogleConfigKey| -> Result<Option<&GoogleSetting>> {
+        let mut matching = settings.iter().filter(|setting| setting.key == wanted);
+        let Some(first) = matching.next() else {
+            return Ok(None);
+        };
+        if let Some(other) = matching.find(|setting| setting.value != first.value) {
+            return Err(Error::InvalidInput(format!(
+                "GCS {} and {} name different service-account sources; set only one",
+                first.name, other.name
+            )));
+        }
+        Ok(Some(first))
+    };
+    match (
+        source(GoogleConfigKey::ServiceAccountKey)?,
+        source(GoogleConfigKey::ServiceAccount)?,
+    ) {
+        (Some(key), Some(path)) => Err(Error::InvalidInput(format!(
+            "GCS {} and {} are both set; set only one service-account source",
+            key.name, path.name
         ))),
+        (Some(key), None) => Ok(Some(key.value.clone())),
+        (None, Some(path)) => std::fs::read_to_string(&path.value)
+            .map(Some)
+            .map_err(|error| {
+                Error::storage_with_source(
+                    format!(
+                        "failed to read the GCS service account file named by {}",
+                        path.name
+                    ),
+                    error,
+                )
+            }),
+        (None, None) => Ok(None),
     }
+}
+
+/// The service-account key fields that decide whether insecure settings are
+/// allowed.
+#[derive(Debug, Default)]
+struct KeyInspection {
+    disable_oauth: bool,
+    endpoint: Option<GcsEndpoint>,
+}
+
+/// Reads `disable_oauth` and `gcs_base_url` as the vendored typed
+/// deserializer will.
+///
+/// That deserializer also accepts a positional JSON array, which can set
+/// `disable_oauth` without naming any field, so only a JSON object is
+/// accepted. A guard field of the wrong type is refused rather than skipped.
+/// A repeated field makes the typed deserializer fail, so construction fails
+/// whichever occurrence this inspection sees.
+fn inspect_service_account_key(key: &str) -> Result<KeyInspection> {
+    let invalid = |reason: &str| Error::InvalidInput(format!("GCS service-account key {reason}"));
+    let value = serde_json::from_str::<serde_json::Value>(key)
+        .map_err(|error| invalid(&format!("is not valid JSON: {error}")))?;
+    let serde_json::Value::Object(fields) = value else {
+        return Err(invalid("must be a JSON object"));
+    };
+    let disable_oauth = match fields.get("disable_oauth") {
+        None => false,
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid("field disable_oauth must be a boolean")),
+    };
+    let endpoint = match fields.get("gcs_base_url") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(base_url)) => Some(classify_endpoint(base_url)?),
+        Some(_) => return Err(invalid("field gcs_base_url must be a string")),
+    };
+    Ok(KeyInspection {
+        disable_oauth,
+        endpoint,
+    })
 }
 
 /// Where a `gcs_base_url` from a service-account key points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GcsEndpoint {
-    /// The production host over HTTPS.
-    Default,
-    /// The production host over plain HTTP.
-    DefaultOverHttp,
+    /// A production host over HTTPS.
+    Production,
+    /// A production host over plain HTTP.
+    ProductionOverHttp,
     /// Any other host, such as a storage emulator.
     Override,
 }
 
+/// Classifies `gcs_base_url` with the URL parser the HTTP client uses.
+///
+/// `url` lowercases, percent-decodes, and IDNA-maps the host, and it rejects
+/// out-of-range ports, so the host checked here is the host connected to.
+/// One trailing root dot is removed before the comparison, because
+/// `storage.googleapis.com.` resolves to the same production host.
 fn classify_endpoint(base_url: &str) -> Result<GcsEndpoint> {
-    let invalid = || {
+    let invalid = |reason: &dyn std::fmt::Display| {
         Error::InvalidInput(format!(
-            "GCS gcs_base_url '{base_url}' must be an absolute http or https URL"
+            "GCS gcs_base_url is not a valid http or https endpoint: {reason}"
         ))
     };
-    let uri = base_url.parse::<http::Uri>().map_err(|_| invalid())?;
-    let scheme = uri.scheme_str().ok_or_else(invalid)?;
-    let host = uri
-        .host()
-        .filter(|host| !host.is_empty())
-        .ok_or_else(invalid)?;
-    let plain_http = match scheme {
+    let url = url::Url::parse(base_url).map_err(|error| invalid(&error))?;
+    let plain_http = match url.scheme() {
         "https" => false,
         "http" => true,
-        _ => return Err(invalid()),
+        scheme => return Err(invalid(&format_args!("unsupported scheme '{scheme}'"))),
     };
-    Ok(
-        match (host.eq_ignore_ascii_case(DEFAULT_GCS_HOST), plain_http) {
-            (false, _) => GcsEndpoint::Override,
-            (true, false) => GcsEndpoint::Default,
-            (true, true) => GcsEndpoint::DefaultOverHttp,
-        },
+    let production = match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            is_production_domain(domain).ok_or_else(|| invalid(&"empty label in host"))?
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => false,
+        None => return Err(invalid(&"missing host")),
+    };
+    Ok(match (production, plain_http) {
+        (false, _) => GcsEndpoint::Override,
+        (true, false) => GcsEndpoint::Production,
+        (true, true) => GcsEndpoint::ProductionOverHttp,
+    })
+}
+
+/// Returns whether a parsed URL host is in [`PRODUCTION_DOMAIN`], after
+/// removing one trailing root dot. Returns `None` for a host with an empty
+/// label, such as `storage.googleapis.com..`.
+fn is_production_domain(domain: &str) -> Option<bool> {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.split('.').any(str::is_empty) {
+        return None;
+    }
+    let domain = domain.to_ascii_lowercase();
+    Some(
+        domain == PRODUCTION_DOMAIN
+            || domain
+                .strip_suffix(PRODUCTION_DOMAIN)
+                .is_some_and(|prefix| prefix.ends_with('.')),
     )
 }
 
@@ -189,60 +369,32 @@ fn is_truthy(value: &str) -> bool {
 }
 
 /// Refuses unauthenticated, invalid-certificate, and plain-HTTP settings
-/// unless the service-account key names an explicit non-default endpoint.
+/// unless the service-account key names an explicit non-production endpoint.
 ///
 /// The upstream builder honours `disable_oauth` even without `gcs_base_url`,
 /// which would send empty credentials to production, so the key is inspected
-/// here before the builder sees it.
+/// before the builder sees it.
 fn reject_insecure_settings_without_endpoint(
-    builder: &GoogleCloudStorageBuilder,
-    settings: &[(GoogleConfigKey, &str)],
+    key: &KeyInspection,
+    settings: &[GoogleSetting],
 ) -> Result<()> {
-    let key = match (
-        builder.get_config_value(&GoogleConfigKey::ServiceAccountKey),
-        builder.get_config_value(&GoogleConfigKey::ServiceAccount),
-    ) {
-        (Some(key), _) => Some(key),
-        (None, Some(path)) => Some(std::fs::read_to_string(&path).map_err(|error| {
-            Error::storage_with_source(
-                format!("failed to read GCS service account file '{path}'"),
-                error,
-            )
-        })?),
-        (None, None) => None,
-    };
-    // A key that is not JSON fails later in the upstream builder.
-    let key = key
-        .as_deref()
-        .and_then(|key| serde_json::from_str::<serde_json::Value>(key).ok());
-    let disable_oauth = key
-        .as_ref()
-        .and_then(|key| key.get("disable_oauth"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let endpoint = key
-        .as_ref()
-        .and_then(|key| key.get("gcs_base_url"))
-        .and_then(serde_json::Value::as_str)
-        .map(classify_endpoint)
-        .transpose()?;
-    if endpoint == Some(GcsEndpoint::Override) {
+    if key.endpoint == Some(GcsEndpoint::Override) {
         return Ok(());
     }
     let explicitly_enabled = |wanted: ClientConfigKey| {
-        settings
-            .iter()
-            .any(|(key, value)| *key == GoogleConfigKey::Client(wanted) && is_truthy(value))
+        settings.iter().any(|setting| {
+            setting.key == GoogleConfigKey::Client(wanted) && is_truthy(&setting.value)
+        })
     };
     let mut refused = Vec::new();
-    if disable_oauth {
+    if key.disable_oauth {
         refused.push("disable_oauth (unauthenticated access)");
     }
     if explicitly_enabled(ClientConfigKey::AllowInvalidCertificates) {
         refused.push("GOOGLE_ALLOW_INVALID_CERTIFICATES");
     }
     if explicitly_enabled(ClientConfigKey::AllowHttp)
-        || endpoint == Some(GcsEndpoint::DefaultOverHttp)
+        || key.endpoint == Some(GcsEndpoint::ProductionOverHttp)
     {
         refused.push("plain HTTP");
     }
@@ -250,8 +402,8 @@ fn reject_insecure_settings_without_endpoint(
         return Ok(());
     }
     Err(Error::InvalidInput(format!(
-        "GCS {} requires an explicit non-default endpoint: set gcs_base_url in the \
-         service-account key to a host other than {DEFAULT_GCS_HOST}, such as an emulator",
+        "GCS {} requires an explicit non-production endpoint: set gcs_base_url in the \
+         service-account key to a host outside {PRODUCTION_DOMAIN}, such as an emulator",
         refused.join(", ")
     )))
 }
@@ -333,11 +485,16 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
-    use super::{ENV_CONFIG_OPT_IN, GcsStorageBackend, configured_gcs_builder, normalize_bucket};
+    use super::{
+        ENV_CONFIG_OPT_IN, GcsEndpoint, GcsStorageBackend, classify_endpoint, gcs_builder_from_env,
+        normalize_bucket,
+    };
+
+    type Vars = Vec<(OsString, OsString)>;
 
     fn assert_storage_backend<T: StorageBackend>() {}
 
-    fn env(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    fn env(pairs: &[(&str, &str)]) -> Vars {
         pairs
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
@@ -345,15 +502,32 @@ mod tests {
     }
 
     /// Environment with the `GOOGLE_*` opt-in enabled.
-    fn opted_in(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    fn opted_in(pairs: &[(&str, &str)]) -> Vars {
         let mut vars = env(pairs);
         vars.push((ENV_CONFIG_OPT_IN.into(), "true".into()));
         vars
     }
 
+    /// Takes the opt-in from `vars` the way `new` takes it from the process.
+    fn opt_in_of(vars: &Vars) -> Option<OsString> {
+        vars.iter()
+            .find(|(key, _)| key == ENV_CONFIG_OPT_IN)
+            .map(|(_, value)| value.clone())
+    }
+
+    fn backend(bucket: &str, vars: Vars) -> arco_core::Result<GcsStorageBackend> {
+        let opt_in = opt_in_of(&vars);
+        GcsStorageBackend::from_env(bucket, opt_in.as_deref(), move || vars)
+    }
+
+    fn builder(vars: Vars) -> arco_core::Result<GoogleCloudStorageBuilder> {
+        let opt_in = opt_in_of(&vars);
+        gcs_builder_from_env("authority", opt_in.as_deref(), move || vars)
+    }
+
     fn rejection(pairs: &[(&str, &str)]) -> String {
-        GcsStorageBackend::from_env_vars("authority", opted_in(pairs))
-            .expect_err("insecure setting without an endpoint override must be rejected")
+        backend("authority", opted_in(pairs))
+            .expect_err("the configuration must be rejected")
             .to_string()
     }
 
@@ -366,6 +540,11 @@ mod tests {
     /// A workload-identity-federation credential, as `google-github-actions/auth`
     /// exports it. The vendored client cannot parse this credential type.
     const EXTERNAL_ACCOUNT: &str = r#"{"type":"external_account","audience":"//iam.googleapis.com/projects/0/locations/global/workloadIdentityPools/pool/providers/provider","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/dev/null"}}"#;
+
+    /// Positional form of `{"private_key":"","private_key_id":"",
+    /// "client_email":"","gcs_base_url":null,"disable_oauth":true}`, which the
+    /// vendored typed deserializer accepts.
+    const POSITIONAL_DISABLE_OAUTH_KEY: &str = r#"["","","",null,true]"#;
 
     fn emulator_service_account_key(base_url: &str) -> String {
         format!(
@@ -422,7 +601,7 @@ mod tests {
 
     #[test]
     fn empty_environment_keeps_upstream_defaults() {
-        let configured = configured_gcs_builder("authority", Vec::new()).unwrap();
+        let configured = builder(Vec::new()).unwrap();
         let upstream = GoogleCloudStorageBuilder::new().with_bucket_name("authority");
         for key in CONFIG_KEYS {
             assert_eq!(
@@ -434,21 +613,31 @@ mod tests {
     }
 
     #[test]
+    fn environment_is_not_read_without_opt_in() {
+        for opt_in in [None, Some(OsString::from("false"))] {
+            let result = GcsStorageBackend::from_env("authority", opt_in.as_deref(), || -> Vars {
+                panic!("the environment must not be read without the opt-in")
+            });
+            let base = GoogleCloudStorageBuilder::new()
+                .with_bucket_name("authority")
+                .build();
+            assert_eq!(result.is_ok(), base.is_ok(), "{opt_in:?}: {result:?}");
+        }
+    }
+
+    #[test]
     fn maps_google_variables_and_ignores_unrelated_names() {
         let key = emulator_service_account_key("http://localhost:4443");
-        let configured = configured_gcs_builder(
-            "authority",
-            opted_in(&[
-                ("GOOGLE_SERVICE_ACCOUNT_KEY", &key),
-                ("GOOGLE_APPLICATION_CREDENTIALS", "/etc/arco/adc.json"),
-                ("GOOGLE_PROXY_URL", "http://proxy.internal:3128"),
-                ("GOOGLE_TIMEOUT", "45s"),
-                ("GOOGLE_BUCKET", "environment-bucket"),
-                ("GOOGLE_CLOUD_PROJECT", "unrelated-project"),
-                ("SERVICE_ACCOUNT", "/unprefixed/alias.json"),
-                ("AWS_ENDPOINT", "http://127.0.0.1:9000"),
-            ]),
-        )
+        let configured = builder(opted_in(&[
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", &key),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/etc/arco/adc.json"),
+            ("GOOGLE_PROXY_URL", "http://proxy.internal:3128"),
+            ("GOOGLE_TIMEOUT", "45s"),
+            ("GOOGLE_BUCKET", "environment-bucket"),
+            ("GOOGLE_CLOUD_PROJECT", "unrelated-project"),
+            ("SERVICE_ACCOUNT", "/unprefixed/alias.json"),
+            ("AWS_ENDPOINT", "http://127.0.0.1:9000"),
+        ]))
         .unwrap();
         let value = |key: GoogleConfigKey| configured.get_config_value(&key);
         assert_eq!(value(GoogleConfigKey::ServiceAccountKey), Some(key));
@@ -477,17 +666,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_conflicting_service_account_sources() {
+    fn rejects_ambiguous_service_account_sources() {
         let key = emulator_service_account_key("http://localhost:4443");
-        let error = GcsStorageBackend::from_env_vars(
-            "authority",
-            opted_in(&[
-                ("GOOGLE_SERVICE_ACCOUNT_KEY", &key),
-                ("GOOGLE_SERVICE_ACCOUNT", "/etc/arco/service-account.json"),
-            ]),
-        )
-        .expect_err("a key and a key path must not both be accepted");
-        assert!(error.to_string().contains("failed to configure GCS bucket"));
+        let message = rejection(&[
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", &key),
+            ("GOOGLE_SERVICE_ACCOUNT", "/etc/arco/service-account.json"),
+        ]);
+        assert!(message.contains("set only one"), "{message}");
+        let message = rejection(&[
+            ("GOOGLE_SERVICE_ACCOUNT", "/etc/arco/first.json"),
+            ("GOOGLE_SERVICE_ACCOUNT_PATH", "/etc/arco/second.json"),
+        ]);
+        assert!(
+            message.contains("different service-account sources"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn service_account_file_is_read_once_into_the_key() {
+        let contents = emulator_service_account_key("http://localhost:4443");
+        let file = json_file(&contents);
+        let configured = builder(opted_in(&[(
+            "GOOGLE_SERVICE_ACCOUNT",
+            file.path().to_str().unwrap(),
+        )]))
+        .unwrap();
+        assert_eq!(
+            configured.get_config_value(&GoogleConfigKey::ServiceAccount),
+            None,
+            "the builder must not keep the path, or each build reopens the file"
+        );
+        assert_eq!(
+            configured.get_config_value(&GoogleConfigKey::ServiceAccountKey),
+            Some(contents)
+        );
+        // Both clients build from the bytes read once, even after the file is gone.
+        drop(file);
+        assert!(configured.clone().build().is_ok());
+        assert!(configured.build().is_ok());
     }
 
     #[test]
@@ -503,7 +720,7 @@ mod tests {
                 ("GOOGLE_PROXY_URL", "http://proxy.internal:3128"),
             ];
             pairs.extend(opt_in.map(|value| (ENV_CONFIG_OPT_IN, value)));
-            let configured = configured_gcs_builder("authority", env(&pairs)).unwrap();
+            let configured = builder(env(&pairs)).unwrap();
             let upstream = GoogleCloudStorageBuilder::new().with_bucket_name("authority");
             for config_key in CONFIG_KEYS.into_iter().chain([GoogleConfigKey::Client(
                 ClientConfigKey::AllowInvalidCertificates,
@@ -519,7 +736,7 @@ mod tests {
             let base = GoogleCloudStorageBuilder::new()
                 .with_bucket_name("authority")
                 .build();
-            let current = GcsStorageBackend::from_env_vars("authority", env(&pairs));
+            let current = backend("authority", env(&pairs));
             assert_eq!(
                 current.is_ok(),
                 base.is_ok(),
@@ -531,7 +748,7 @@ mod tests {
     #[test]
     fn opt_in_forwards_application_credentials() {
         let credentials = json_file(EXTERNAL_ACCOUNT);
-        let error = GcsStorageBackend::from_env_vars(
+        let error = backend(
             "authority",
             opted_in(&[(
                 "GOOGLE_APPLICATION_CREDENTIALS",
@@ -545,10 +762,209 @@ mod tests {
     #[test]
     fn opt_in_value_must_be_true_or_false() {
         for value in ["yes", "1", ""] {
-            let error =
-                GcsStorageBackend::from_env_vars("authority", env(&[(ENV_CONFIG_OPT_IN, value)]))
-                    .expect_err("an ambiguous opt-in value must be rejected");
+            let error = backend("authority", env(&[(ENV_CONFIG_OPT_IN, value)]))
+                .expect_err("an ambiguous opt-in value must be rejected");
             assert!(error.to_string().contains(ENV_CONFIG_OPT_IN), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_non_utf8_opt_in_and_google_variables() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let not_utf8 = || OsString::from_vec(vec![0x74, 0xff]);
+        let opt_in = not_utf8();
+        let error = GcsStorageBackend::from_env("authority", Some(opt_in.as_os_str()), Vec::new)
+            .expect_err("a non-UTF-8 opt-in must be refused, not treated as unset");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+
+        for vars in [
+            vec![(OsString::from("GOOGLE_PROXY_URL"), not_utf8())],
+            vec![(
+                OsString::from_vec(b"GOOGLE_\xffPROXY_URL".to_vec()),
+                OsString::from("http://proxy.internal:3128"),
+            )],
+        ] {
+            let error = GcsStorageBackend::from_env("authority", Some("true".as_ref()), || vars)
+                .expect_err("a non-UTF-8 GOOGLE_* variable must be refused");
+            assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+        }
+
+        let unrelated = vec![(OsString::from("UNRELATED"), not_utf8())];
+        let configured = gcs_builder_from_env("authority", Some("true".as_ref()), || unrelated);
+        assert!(configured.is_ok(), "{configured:?}");
+    }
+
+    #[test]
+    fn classifies_endpoint_hosts_after_url_normalization() {
+        for (base_url, expected) in [
+            ("https://storage.googleapis.com", GcsEndpoint::Production),
+            ("https://storage.googleapis.com.", GcsEndpoint::Production),
+            ("https://STORAGE.GoogleAPIs.COM", GcsEndpoint::Production),
+            (
+                "https://storage.googleapis.com:443",
+                GcsEndpoint::Production,
+            ),
+            (
+                "https://storage.googleapis.com:8443/",
+                GcsEndpoint::Production,
+            ),
+            ("https://storage%2Egoogleapis.com", GcsEndpoint::Production),
+            (
+                "https://storage\u{ff0e}googleapis\u{ff0e}com",
+                GcsEndpoint::Production,
+            ),
+            ("https://restricted.googleapis.com", GcsEndpoint::Production),
+            ("https://googleapis.com", GcsEndpoint::Production),
+            (
+                "http://storage.googleapis.com.",
+                GcsEndpoint::ProductionOverHttp,
+            ),
+            ("https://storage.googleapis.com.evil", GcsEndpoint::Override),
+            ("https://evilgoogleapis.com", GcsEndpoint::Override),
+            (
+                "https://storage.googleapis.com@emulator.internal",
+                GcsEndpoint::Override,
+            ),
+            ("http://localhost:4443", GcsEndpoint::Override),
+            ("http://127.0.0.1:4443", GcsEndpoint::Override),
+            ("http://[::1]:4443", GcsEndpoint::Override),
+        ] {
+            assert_eq!(classify_endpoint(base_url).unwrap(), expected, "{base_url}");
+        }
+    }
+
+    #[test]
+    fn refuses_insecure_settings_for_production_host_spellings() {
+        for base_url in [
+            "https://storage.googleapis.com",
+            "https://storage.googleapis.com.",
+            "https://STORAGE.GOOGLEAPIS.COM",
+            "https://storage.googleapis.com:8443",
+            "https://restricted.googleapis.com",
+        ] {
+            let message = rejection(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(base_url),
+            )]);
+            assert!(message.contains("disable_oauth"), "{base_url}: {message}");
+            assert!(
+                message.contains("explicit non-production endpoint"),
+                "{base_url}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_emulator_host_literals() {
+        for base_url in [
+            "http://127.0.0.1:4443",
+            "http://[::1]:4443",
+            "http://storage.googleapis.com.evil:4443",
+        ] {
+            let result = backend(
+                "authority",
+                opted_in(&[(
+                    "GOOGLE_SERVICE_ACCOUNT_KEY",
+                    &emulator_service_account_key(base_url),
+                )]),
+            );
+            assert!(result.is_ok(), "{base_url}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_endpoint_ports_at_construction() {
+        for base_url in [
+            "http://localhost:65536",
+            "http://localhost:99999",
+            "http://[::1]:70000",
+            "http://localhost:44x3",
+        ] {
+            let message = rejection(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(base_url),
+            )]);
+            assert!(
+                message.contains("not a valid http or https endpoint"),
+                "{base_url}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_endpoint_override() {
+        for base_url in [
+            "localhost:4443",
+            "ftp://localhost:4443",
+            "/storage",
+            "http://",
+            "http://storage.googleapis.com..",
+        ] {
+            let message = rejection(&[(
+                "GOOGLE_SERVICE_ACCOUNT_KEY",
+                &emulator_service_account_key(base_url),
+            )]);
+            assert!(
+                message.contains("not a valid http or https endpoint"),
+                "{base_url}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_positional_array_key_that_upstream_accepts() {
+        // The bypass: the vendored builder accepts the array and disables OAuth
+        // without any gcs_base_url, so it would talk to production unauthenticated.
+        assert!(
+            GoogleCloudStorageBuilder::new()
+                .with_service_account_key(POSITIONAL_DISABLE_OAUTH_KEY)
+                .with_bucket_name("authority")
+                .build()
+                .is_ok()
+        );
+        let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", POSITIONAL_DISABLE_OAUTH_KEY)]);
+        assert!(message.contains("must be a JSON object"), "{message}");
+        let file = json_file(POSITIONAL_DISABLE_OAUTH_KEY);
+        let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT", file.path().to_str().unwrap())]);
+        assert!(message.contains("must be a JSON object"), "{message}");
+    }
+
+    #[test]
+    fn rejects_non_object_and_invalid_json_keys() {
+        for key in ["true", "null", "42", r#""key""#, "{"] {
+            let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]);
+            assert!(
+                message.contains("must be a JSON object") || message.contains("not valid JSON"),
+                "{key}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_mistyped_guard_fields() {
+        for key in [
+            r#"{"disable_oauth":"true","client_email":"","private_key":"","private_key_id":""}"#,
+            r#"{"disable_oauth":null,"client_email":"","private_key":"","private_key_id":""}"#,
+            r#"{"gcs_base_url":42,"client_email":"","private_key":"","private_key_id":""}"#,
+        ] {
+            let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]);
+            assert!(message.contains("must be a"), "{key}: {message}");
+        }
+    }
+
+    #[test]
+    fn repeated_guard_fields_never_construct() {
+        for key in [
+            r#"{"disable_oauth":false,"disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}"#,
+            r#"{"disable_oauth":true,"disable_oauth":false,"client_email":"","private_key":"","private_key_id":""}"#,
+        ] {
+            let result = backend(
+                "authority",
+                opted_in(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]),
+            );
+            assert!(result.is_err(), "{key}: {result:?}");
         }
     }
 
@@ -559,18 +975,9 @@ mod tests {
         let message = rejection(&[("GOOGLE_SERVICE_ACCOUNT_KEY", key)]);
         assert!(message.contains("disable_oauth"), "{message}");
         assert!(
-            message.contains("explicit non-default endpoint"),
+            message.contains("explicit non-production endpoint"),
             "{message}"
         );
-    }
-
-    #[test]
-    fn rejects_disable_oauth_with_default_endpoint() {
-        let message = rejection(&[(
-            "GOOGLE_SERVICE_ACCOUNT_KEY",
-            &emulator_service_account_key("https://storage.googleapis.com"),
-        )]);
-        assert!(message.contains("disable_oauth"), "{message}");
     }
 
     #[test]
@@ -590,7 +997,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("explicit non-default endpoint"),
+            message.contains("explicit non-production endpoint"),
             "{message}"
         );
     }
@@ -605,20 +1012,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_endpoint_override() {
-        for base_url in ["localhost:4443", "ftp://localhost:4443", "/storage"] {
-            let message = rejection(&[(
-                "GOOGLE_SERVICE_ACCOUNT_KEY",
-                &emulator_service_account_key(base_url),
-            )]);
-            assert!(message.contains("absolute http or https URL"), "{message}");
-        }
-    }
-
-    #[test]
     fn accepts_insecure_settings_with_explicit_endpoint() {
         let key = emulator_service_account_key("http://localhost:4443");
-        let backend = GcsStorageBackend::from_env_vars(
+        let result = backend(
             "authority",
             opted_in(&[
                 ("GOOGLE_SERVICE_ACCOUNT_KEY", &key),
@@ -626,7 +1022,7 @@ mod tests {
                 ("GOOGLE_ALLOW_HTTP", "true"),
             ]),
         );
-        assert!(backend.is_ok(), "{backend:?}");
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -647,7 +1043,7 @@ mod tests {
             requests
         });
 
-        let backend = GcsStorageBackend::from_env_vars(
+        let backend = backend(
             "gs://emulated/prefix",
             opted_in(&[(
                 "GOOGLE_SERVICE_ACCOUNT_KEY",

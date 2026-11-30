@@ -20,9 +20,9 @@ arco-core = { path = "../arco-core", default-features = false }
 arco-storage-object-store = { path = "../arco-storage-object-store" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
-http = { workspace = true }
 object_store = { workspace = true, features = ["gcp"] }
 serde_json = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

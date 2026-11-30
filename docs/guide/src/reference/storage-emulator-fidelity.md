@@ -105,9 +105,16 @@ real bucket use the same code path:
   `ARCO_GCS_USE_ENV_CONFIG=true`. Without that opt-in, the adapter reads no
   `GOOGLE_*` variable and keeps the upstream defaults, so production
   credential precedence is unchanged. With it, the adapter reads `GOOGLE_*`
-  variables as the upstream builder does. It also refuses unauthenticated
-  access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`, and plain
-  HTTP unless `gcs_base_url` names a host other than `storage.googleapis.com`.
+  variables as the upstream builder does, with these restrictions:
+  - The key must be a JSON object. A key file is read once, and its bytes go
+    to every client.
+  - Unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`,
+    and plain HTTP are refused unless `gcs_base_url` names a host outside
+    `googleapis.com`.
+  - `gcs_base_url` is parsed with the HTTP client's URL parser. The host is
+    lowercased and IDNA-mapped, and one trailing root dot is ignored. An
+    invalid port fails construction.
+
   The unit tests in `crates/arco-storage-gcs/src/lib.rs` cover the default,
   the opt-in mapping, and each rejection.
 
@@ -124,7 +131,10 @@ real bucket use the same code path:
    gap by its exact failure. The upload must fail with `400 invalid
    uploadType`, and the listing must fail with the adapter's non-exclusive-path
    error. If it fails because a gap closed, or because the failure changed,
-   re-probe fake-gcs-server for semantics 1 to 8. If the emulator is now
-   faithful, run `gcs_backend_satisfies_storage_conformance` in the GCS lane
-   in place of the pin, and update this page. Do not loosen the pin to match
-   a new failure without that re-probe.
+   re-probe fake-gcs-server for semantics 1 to 8. Run
+   `gcs_backend_satisfies_storage_conformance` in the GCS lane in place of the
+   pin only after both gaps have closed, because that test asserts conditional
+   writes and bounded listing together. While only one gap is closed, run the
+   matching shared assertion for it and keep pinning the other. Update this
+   page either way. Do not loosen the pin to match a new failure without that
+   re-probe.

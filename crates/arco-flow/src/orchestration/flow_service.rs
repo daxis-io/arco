@@ -1,4 +1,4 @@
-//! Helpers for Cloud Run flow controller services.
+//! Helpers for flow controller services.
 //!
 //! Flow controller services (dispatcher, sweeper, automation) operate by:
 //! 1. Reading Parquet projections (via [`crate::orchestration::compactor::MicroCompactor::load_state`])

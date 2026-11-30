@@ -23,7 +23,8 @@ resolve the published orchestration manifest or use the run/task REST API. The
 client runtime owns SQL planning, execution, and engine-specific tests.
 
 The API is required to operate the catalog; the operator chooses its deployment
-topology. The repository's Cloud Run split is one deployment recipe.
+topology and infrastructure. [Deploying Arco](../operations/deploying.md) lists
+the deployable binaries and their requirements.
 
 The current signed-URL route serves allowlisted published files on legacy
 catalog roots. It rejects catalog roots bound to `control/v1` until the

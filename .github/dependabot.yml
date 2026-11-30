@@ -91,16 +91,3 @@ updates:
           - "version-update:semver-major"
     commit-message:
       prefix: "deps(python)"
-
-  - package-ecosystem: "terraform"
-    directory: "/infra/terraform"
-    schedule:
-      interval: "monthly"
-      time: "11:00"
-      timezone: "America/Indiana/Indianapolis"
-    open-pull-requests-limit: 1
-    rebase-strategy: "disabled"
-    cooldown:
-      default-days: 14
-    commit-message:
-      prefix: "deps(terraform)"

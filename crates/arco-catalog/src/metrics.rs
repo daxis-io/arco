@@ -103,7 +103,7 @@ pub const AUTHZ_INDEX_CANDIDATE_ROWS: &str = "arco_authz_index_candidate_rows";
 // reason) and by the projection outbox worker
 // (state_store/projection_outbox_acks.rs: drain_at_incarnation for publishes,
 // backlog for watermark lag and age, trim_acked for trimmed outbox records).
-// Alert rules in infra/monitoring/alerts.yaml reference these code-owned names.
+// Alert rules in monitoring/alerts.yaml reference these code-owned names.
 
 /// Control-store pointer CAS publish attempts counter (label: domain).
 pub const STATE_STORE_CAS_PUBLISH: &str = "arco_state_store_cas_publish_total";

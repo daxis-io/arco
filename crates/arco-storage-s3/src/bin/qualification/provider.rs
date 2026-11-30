@@ -800,7 +800,7 @@ mod tests {
             supervisor: artifact(),
             executable_sha256: String::new(),
             scenarios: inventory(),
-            account: "012832591253".into(),
+            account: "123456789012".into(),
             role: "arco-gate7-test".into(),
             instance_id: "i-test".into(),
             region: "us-east-2".into(),

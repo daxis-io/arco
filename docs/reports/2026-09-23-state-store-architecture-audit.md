@@ -184,7 +184,7 @@ triggered by the implementation as written.
 
 ### P1-7. Monitoring exists on paper only
 
-`infra/monitoring/alerts.yaml:397-554` defines seven control-store and
+`monitoring/alerts.yaml:397-554` defines seven control-store and
 projection alerts against `arco_state_store_*` series; `metrics.rs:94-100`
 says none has a production emitter, and no `counter!/gauge!/histogram!` call
 uses them. There is no metric for `MaintenanceBackpressure`,

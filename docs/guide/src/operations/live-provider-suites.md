@@ -1,0 +1,160 @@
+# Running the live provider suites with your own credentials
+
+Each storage adapter ships a live conformance suite that runs against a real
+bucket or container you provide. The suites are ordinary Rust integration tests
+marked `#[ignore]`, so a plain `cargo test` skips them. Each test reads its
+configuration from environment variables and fails as soon as a required
+variable is missing. No bucket names, accounts or credentials are checked in.
+
+Ordinary CI runs only the deterministic checks that need no credentials. Run
+these suites yourself to qualify a provider, a bucket configuration or an
+adapter change on your own account.
+
+## Before you start
+
+- Use a dedicated, disposable bucket or container. The suites create,
+  overwrite and delete objects under `conformance/<provider>/`.
+- Use credentials scoped to that bucket alone, never application or production
+  credentials. The suites need object read, write, list and delete there.
+- Run one suite per bucket at a time.
+- The bucket must support the conditional writes every Arco deployment needs;
+  see [Deploying Arco](deploying.md#object-storage-requirements).
+
+Run each test by exact name, so a renamed or missing test fails loudly instead
+of passing with zero tests run:
+
+```bash
+cargo test --locked -p <package> --test live_conformance -- --ignored --list
+cargo test --locked -p <package> --test live_conformance <test_name> -- --ignored --exact --nocapture
+```
+
+## What the shared suite checks
+
+The S3, GCS and Azure suites share
+`crates/arco-storage-object-store/tests/support/live_conformance.rs`, which
+checks:
+
+- create-if-absent, including rejection of a duplicate create with the current
+  version;
+- compare-and-swap with a matching version, rejection of stale versions, and
+  the HEAD-reported version after each write;
+- delete followed by recreation with a fresh version, plus full and range reads
+  of the recreated object;
+- a compare-and-swap against a missing object fails with no current version;
+- exactly one winner among concurrent compare-and-swap attempts;
+- bounded, ordered pagination with an exclusive cursor (S3 and GCS; on Azure
+  the suite requires ordered listing to fail closed as unsupported).
+
+## Amazon S3 and S3-compatible stores
+
+| Variable | Meaning |
+|---|---|
+| `ARCO_TEST_S3_BUCKET` | Dedicated test bucket |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credentials scoped to that bucket |
+| `AWS_REGION` | The bucket's region |
+| `AWS_ENDPOINT` | Optional endpoint for an S3-compatible store; set `AWS_ALLOW_HTTP=true` only for a local plain-HTTP endpoint |
+
+The adapter reads the standard `AWS_*` variables through the upstream
+`object_store` builder.
+
+```bash
+cargo test --locked -p arco-storage-s3 --test live_conformance \
+  s3_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+## Google Cloud Storage
+
+| Variable | Meaning |
+|---|---|
+| `ARCO_TEST_GCS_BUCKET` | Dedicated test bucket |
+
+The adapter authenticates with Google application default credentials (the
+well-known `application_default_credentials.json` file) or, on Google Cloud
+compute, the instance metadata server. Grant that identity object access on the
+test bucket only.
+
+```bash
+cargo test --locked -p arco-storage-gcs --test live_conformance \
+  gcs_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+## Azure Blob Storage
+
+| Variable | Meaning |
+|---|---|
+| `ARCO_TEST_AZURE_CONTAINER` | Dedicated test container |
+| `AZURE_STORAGE_ACCOUNT_NAME` | Storage account that hosts the container |
+| `AZURE_STORAGE_ACCESS_KEY` | Access key for that account |
+
+The adapter reads the standard `AZURE_*` variables through the upstream
+`object_store` builder.
+
+```bash
+cargo test --locked -p arco-storage-azure --test live_conformance \
+  azure_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+## Cloudflare R2
+
+The R2 tests use the S3 adapter with R2-specific configuration. They reject
+inherited `AWS_PROFILE`, `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`,
+`AWS_ENDPOINT_URL_S3` and `AWS_DEFAULT_REGION` before any traffic.
+
+| Variable | Meaning |
+|---|---|
+| `ARCO_TEST_R2_ACCOUNT_ID` | Account ID, 32 lowercase hexadecimal characters |
+| `ARCO_TEST_R2_BUCKET` | Dedicated lowercase DNS-style bucket name |
+| `AWS_ENDPOINT` | Exactly `https://<ARCO_TEST_R2_ACCOUNT_ID>.r2.cloudflarestorage.com` |
+| `AWS_REGION` | `auto` |
+| `AWS_EC2_METADATA_DISABLED` | `true` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Token scoped to the test bucket |
+| `ARCO_TEST_R2_DENIED_BUCKET` | Credential-scope test only: a distinct private bucket the token must not read |
+| `ARCO_TEST_R2_SCOPE_ATTESTATION` | Credential-scope test only: a fresh owner-side receipt for the denied bucket's marker; never an S3 credential |
+
+Run the storage conformance suite first:
+
+```bash
+cargo test --locked -p arco-storage-s3 --test live_conformance \
+  r2_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+The native owner tests need the `qualification` feature:
+
+```bash
+cargo test --locked -p arco-storage-s3 --features qualification --test live_conformance \
+  r2_credentials_are_scoped_to_dedicated_bucket -- --ignored --exact --nocapture
+cargo test --locked -p arco-storage-s3 --features qualification --test live_conformance \
+  r2_owner_recovers_accepted_writes_and_retained_reads -- --ignored --exact --nocapture
+```
+
+`r2_credentials_are_scoped_to_dedicated_bucket` expects a private
+`scope-probe.txt` marker in the denied bucket. Its content must match the size
+and SHA-256 pinned in the test's `validate_scope_attestation`. Before the run,
+read the marker with credentials independent of the S3 token (the receipt's
+`source` field names a Wrangler OAuth remote read) and store the receipt, at
+most 24 hours old, as `ARCO_TEST_R2_SCOPE_ATTESTATION`. The test then requires
+the S3 token's HEAD of the same marker to fail with a typed `PermissionDenied`
+before any owner writes. A generic 403 without that receipt does not prove
+scope. `r2_owner_recovers_accepted_writes_and_retained_reads` enforces its own
+limit of 512 logical storage calls and 32 MiB of submitted bytes before I/O.
+
+The independent API/Flow process proof also has an R2 mode. It builds on the
+native packaged profile and runs catalog, task-authentication, frozen-intent,
+publication and recovery cases against the R2 bucket:
+
+```bash
+python3 crates/arco-flow/tests/independent_process_proof.py --validate-r2
+python3 crates/arco-flow/tests/independent_process_proof.py <target-dir>/debug <new-receipt-dir> --r2
+```
+
+Build the binaries it starts first; see
+[0.3.0 Integration Profile](../reference/integration-profile-030.md).
+
+## After a run
+
+- Keep each run's log. A green run is evidence to review, not a qualification
+  verdict.
+- Inspect `conformance/<provider>/` afterwards. Keep unexpected leftovers and
+  the objects of failed runs for diagnosis; delete only objects that belong to
+  a completed run.
+- Repeat the run for each candidate revision and after dependency changes.

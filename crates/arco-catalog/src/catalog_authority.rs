@@ -709,7 +709,7 @@ struct CatalogAuditRecordV1 {
     authority_manifest_id: String,
     logical_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    decision_audit: Option<arco_core::audit::DecisionAuditRecord>,
+    decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -745,7 +745,7 @@ struct FrozenMutation {
     occurred_at_ms: i64,
     receipt_key: Vec<u8>,
     request_id: Option<String>,
-    decision_audit: Option<arco_core::audit::DecisionAuditRecord>,
+    decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
     command: FrozenCommand,
 }
 

@@ -2433,6 +2433,87 @@ mod durable_tests {
     }
 
     #[tokio::test]
+    async fn redelivery_in_separate_batches_deduplicates_by_record_id() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone()).enable_class_b_for_release2();
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: super::DecisionAuditScope::new(&test_scope()),
+                request_id: "request".into(),
+                principal: "alice".into(),
+                securable: "table:orders".into(),
+                privilege: "MODIFY".into(),
+                reason: "grant".into(),
+                allow_via: None,
+                watermark: "42".into(),
+                identity_cut: None,
+                operation: "write".into(),
+            },
+        );
+        assert_eq!(
+            sink.submit(DecisionAuditClass::B, &record).await.unwrap(),
+            DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(
+            sink.submit(DecisionAuditClass::B, &record).await.unwrap(),
+            DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(
+            storage
+                .list("decision-audit/v1/records/")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            sink.read_records(&test_scope()).await.unwrap(),
+            vec![record]
+        );
+    }
+
+    #[test]
+    fn class_b_crash_before_acknowledgement_has_no_effect() {
+        use super::DecisionAuditClass;
+        let backend = Arc::new(LostAcknowledgement(MemoryBackend::new(), true));
+        let sink = DurableAuditSink::new(backend.clone()).enable_class_b_for_release2();
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: super::DecisionAuditScope::new(&test_scope()),
+                request_id: "request".into(),
+                principal: "alice".into(),
+                securable: "table:orders".into(),
+                privilege: "MODIFY".into(),
+                reason: "grant".into(),
+                allow_via: None,
+                watermark: "42".into(),
+                identity_cut: None,
+                operation: "write".into(),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut submission = Box::pin(sink.submit(DecisionAuditClass::B, &record));
+            assert!(futures::poll!(submission.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(submission.as_mut()).is_pending());
+        });
+        drop(runtime);
+        let restarted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(restarted.block_on(backend.list("")).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn class_b_lost_ack_fails_allow_but_returns_and_counts_deny() {
         use super::{DecisionAuditClass, DecisionAuditSubmission};
         let sink =

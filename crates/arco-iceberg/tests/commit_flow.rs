@@ -772,8 +772,8 @@ enum RaceMode {
     OtherRequestReclaimsKey,
     /// The original attempt's pointer CAS lands, and the attempt is then held
     /// before it records its commit until the test ends it, as if it died.
-    /// The test commits an unrelated write on top before a retry with K
-    /// starts.
+    /// Most tests commit an unrelated write on top before a retry with K
+    /// starts; without one, the pointer still names the original commit.
     OriginalCoveredBeforeRetry,
     /// As `OriginalCoveredBeforeRetry`, but the retry starts before the
     /// unrelated write. It loads the pointer, which names the original
@@ -782,7 +782,13 @@ enum RaceMode {
     OriginalCoveredWhileRetryLoads,
     /// As `OriginalCoveredBeforeRetry`, and a write that settles K's marker as
     /// `Committed` is held until the test releases it.
-    OriginalCoveredKeyReclaimed,
+    OriginalLandsRecordHeld,
+    /// The original attempt is held at its pointer CAS until the test releases
+    /// it, and after its pointer CAS lands it is held before it records its
+    /// commit until the test ends it. A retry with K that starts while the
+    /// original attempt is held at its pointer CAS loads the pointer and is
+    /// held reading the base metadata until the test releases it.
+    OriginalLandsWhileRetryLoads,
     /// The original attempt is held at its pointer CAS until the test ends
     /// it, so its commit never lands.
     OriginalDiesBeforePointerCas,
@@ -874,6 +880,10 @@ impl Latch {
         self.notify.notify_waiters();
     }
 
+    fn is_open(&self) -> bool {
+        self.opened.load(Ordering::SeqCst)
+    }
+
     async fn wait(&self) {
         loop {
             // Register before checking, so an `open` in between still wakes
@@ -919,18 +929,17 @@ struct RaceLatches {
     /// Opened by the test: the original attempt may run its pointer CAS, in
     /// the modes that hold it there.
     original_cas_released: Latch,
-    /// `OriginalHoldsNewerVersion` and `OriginalCoveredWhileRetryLoads`: the
-    /// takeover attempt is held reading its base metadata, after it loaded the
-    /// pointer.
+    /// In the modes that hold the takeover attempt's base-metadata read (see
+    /// [`TakeoverRaceBackend::held_base_read`]): that read is held, after the
+    /// attempt loaded the pointer.
     takeover_load_held: Latch,
-    /// `OriginalHoldsNewerVersion` and `OriginalCoveredWhileRetryLoads`:
-    /// opened by the test: the takeover attempt may finish reading its base
-    /// metadata.
+    /// In the modes that hold the takeover attempt's base-metadata read:
+    /// opened by the test: the takeover attempt may finish that read.
     takeover_load_released: Latch,
-    /// `OriginalCoveredKeyReclaimed`: a write that settles K's marker as
+    /// `OriginalLandsRecordHeld`: a write that settles K's marker as
     /// `Committed` is held.
     record_entered: Latch,
-    /// `OriginalCoveredKeyReclaimed`: opened by the test: that write may run.
+    /// `OriginalLandsRecordHeld`: opened by the test: that write may run.
     record_released: Latch,
     /// `UnrelatedWriterWinsBeforeFence`: the takeover reached its first
     /// pointer write.
@@ -1117,7 +1126,8 @@ impl TakeoverRaceBackend {
                 | RaceMode::OtherRequestReclaimsKey
                 | RaceMode::OriginalCoveredBeforeRetry
                 | RaceMode::OriginalCoveredWhileRetryLoads
-                | RaceMode::OriginalCoveredKeyReclaimed
+                | RaceMode::OriginalLandsRecordHeld
+                | RaceMode::OriginalLandsWhileRetryLoads
                 | RaceMode::OriginalDiesBeforePointerCas,
                 MetadataWrite::Original,
             ) => Gate::default(),
@@ -1154,9 +1164,15 @@ impl TakeoverRaceBackend {
                 | RaceMode::OriginalLandsMidChain
                 | RaceMode::OriginalCoveredBeforeRetry
                 | RaceMode::OriginalCoveredWhileRetryLoads
-                | RaceMode::OriginalCoveredKeyReclaimed,
+                | RaceMode::OriginalLandsRecordHeld,
                 PointerWrite::Original,
             ) => Gate {
+                on_success: Some(&latches.original_committed),
+                ..Gate::default()
+            },
+            (RaceMode::OriginalLandsWhileRetryLoads, PointerWrite::Original) => Gate {
+                announce: Some(&latches.original_cas_entered),
+                wait_for: Some(&latches.original_cas_released),
                 on_success: Some(&latches.original_committed),
                 ..Gate::default()
             },
@@ -1256,7 +1272,8 @@ impl TakeoverRaceBackend {
             | RaceMode::OriginalHoldsNewerVersion
             | RaceMode::OriginalCoveredBeforeRetry
             | RaceMode::OriginalCoveredWhileRetryLoads
-            | RaceMode::OriginalCoveredKeyReclaimed => Gate {
+            | RaceMode::OriginalLandsRecordHeld
+            | RaceMode::OriginalLandsWhileRetryLoads => Gate {
                 wait_for: Some(&self.latches.original_released),
                 ..Gate::default()
             },
@@ -1331,7 +1348,7 @@ impl TakeoverRaceBackend {
         } else {
             data
         };
-        if self.setup.mode == RaceMode::OriginalCoveredKeyReclaimed
+        if self.setup.mode == RaceMode::OriginalLandsRecordHeld
             && marker.status == IdempotencyStatus::Committed
         {
             self.latches.record_entered.open();
@@ -1417,18 +1434,27 @@ impl TakeoverRaceBackend {
         self.record_stored_pointer(version.expect("an unconditional write succeeds"), restamped);
     }
 
-    /// The metadata file whose first read once gating starts is the takeover
-    /// attempt's base-metadata read, in the modes that hold that read:
+    /// In the modes that hold the takeover attempt's base-metadata read, the
+    /// metadata file whose next read is that read. Only the first read that
+    /// matches once gating starts is held:
     /// - `OriginalHoldsNewerVersion`: the base metadata. The takeover attempt
     ///   starts first.
     /// - `OriginalCoveredWhileRetryLoads`: the original attempt's metadata
     ///   file. Its own attempt only writes it, and the retry reads it before
     ///   the unrelated writer that builds on it starts.
+    /// - `OriginalLandsWhileRetryLoads`: the base metadata, once the original
+    ///   attempt has reached its pointer CAS. The original attempt reads it
+    ///   too, but earlier, before it claims K.
     fn held_base_read(&self) -> Option<&str> {
         match self.setup.mode {
             RaceMode::OriginalHoldsNewerVersion => Some(self.setup.base_metadata_path.as_str()),
             RaceMode::OriginalCoveredWhileRetryLoads => {
                 Some(self.setup.original_metadata_path.as_str())
+            }
+            RaceMode::OriginalLandsWhileRetryLoads
+                if self.latches.original_cas_entered.is_open() =>
+            {
+                Some(self.setup.base_metadata_path.as_str())
             }
             _ => None,
         }
@@ -1799,13 +1825,8 @@ impl TakeoverRaceFixture {
         serde_json::from_slice(&bytes).expect("decode the committed receipt")
     }
 
-    /// Removes K's marker, as idempotency GC does after its grace period, and
-    /// lets a different request claim and settle K. Returns the settled
-    /// marker and its version.
-    async fn reclaim_key_for_another_request(
-        &self,
-        claimed: &IdempotencyMarker,
-    ) -> (IdempotencyMarker, ObjectVersion) {
+    /// Removes K's marker, as idempotency GC does after its grace period.
+    async fn remove_marker(&self) {
         self.storage
             .delete(&IdempotencyMarker::storage_path(
                 &self.table_uuid,
@@ -1813,6 +1834,43 @@ impl TakeoverRaceFixture {
             ))
             .await
             .expect("remove K's marker");
+    }
+
+    /// Rewrites K's in-progress marker with a `started_at` of now and returns
+    /// it, so a retry finds it within the in-progress timeout, as when a
+    /// client retries within seconds. The backend backdates every claim.
+    async fn refresh_claim(&self) -> IdempotencyMarker {
+        let (claimed, version) = self.marker_with_version().await;
+        assert_eq!(claimed.status, IdempotencyStatus::InProgress);
+        let refreshed = IdempotencyMarker {
+            started_at: chrono::Utc::now(),
+            ..claimed
+        };
+        assert!(
+            matches!(
+                IdempotencyStoreImpl::new(Arc::clone(&self.storage))
+                    .finalize(&refreshed, &version)
+                    .await
+                    .expect("refresh K's marker"),
+                FinalizeResult::Success { .. }
+            ),
+            "the refreshed marker should replace the original attempt's claim"
+        );
+        assert!(
+            !refreshed.is_stale(chrono::Duration::minutes(10)),
+            "a retry must find the refreshed marker within the in-progress timeout"
+        );
+        refreshed
+    }
+
+    /// Removes K's marker, as idempotency GC does after its grace period, and
+    /// lets a different request claim and settle K. Returns the settled
+    /// marker and its version.
+    async fn reclaim_key_for_another_request(
+        &self,
+        claimed: &IdempotencyMarker,
+    ) -> (IdempotencyMarker, ObjectVersion) {
+        self.remove_marker().await;
         let store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let other = IdempotencyMarker::new_in_progress(
             self.idempotency_key.clone(),
@@ -2659,15 +2717,15 @@ async fn end_attempt(what: &str, attempt: JoinHandle<CommitOutcome>) {
 
 impl TakeoverRaceFixture {
     /// Asserts that K records the original attempt's commit, which `claimed`
-    /// describes, while the pointer names the `unrelated` commit on top of it,
-    /// and that no attempt fenced the pointer, took K over or wrote a
-    /// metadata file of its own. A replay of `request` then returns the
-    /// original commit.
-    async fn assert_records_covered_original(
+    /// describes, and that no attempt fenced the pointer, took K over or
+    /// wrote a metadata file of its own. The pointer names the `covering`
+    /// commit on top of the original one, or the original commit when there
+    /// is none. A replay of `request` then returns the original commit.
+    async fn assert_records_original(
         &self,
         request: &CommitTableRequest,
         claimed: &IdempotencyMarker,
-        unrelated: &CommitTableResponse,
+        covering: Option<&CommitTableResponse>,
     ) {
         assert_eq!(
             self.backend.fence_attempts(),
@@ -2682,8 +2740,8 @@ impl TakeoverRaceFixture {
         let mut expected_files = vec![
             self.base_metadata_location.clone(),
             self.original_metadata_location.clone(),
-            unrelated.metadata_location.clone(),
         ];
+        expected_files.extend(covering.map(|commit| commit.metadata_location.clone()));
         expected_files.sort();
         assert_eq!(
             self.metadata_files(),
@@ -2692,7 +2750,9 @@ impl TakeoverRaceFixture {
         );
         assert_eq!(
             self.pointer().await.current_metadata_location,
-            unrelated.metadata_location
+            covering.map_or(self.original_metadata_location.as_str(), |commit| {
+                commit.metadata_location.as_str()
+            })
         );
         let marker = self.marker().await;
         assert_eq!(marker.status, IdempotencyStatus::Committed);
@@ -2724,6 +2784,63 @@ impl TakeoverRaceFixture {
     }
 }
 
+/// The original attempt's commit lands and the attempt dies before it records
+/// it, and no commit lands on top, so the pointer still names the original
+/// commit when a retry with K finds the original attempt's marker. With
+/// `fresh_claim`, the retry finds the marker within the in-progress timeout.
+/// The retry must record the original commit for K and return it, without
+/// taking the marker over, fencing the pointer or applying the request again.
+async fn assert_retry_records_original_commit_on_the_pointer(fresh_claim: bool) {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredBeforeRetry).await;
+    let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
+    let original =
+        fixture.spawn_request(ORIGINAL_CLIENT, &fixture.idempotency_key, request.clone());
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let claimed = if fresh_claim {
+        fixture.refresh_claim().await
+    } else {
+        fixture.marker().await
+    };
+
+    let response = join(
+        "retry",
+        fixture.spawn_request("retry-writer", &fixture.idempotency_key, request.clone()),
+    )
+    .await
+    .expect("the retry should return the original commit");
+    assert_eq!(
+        response.metadata_location, fixture.original_metadata_location,
+        "the retry must return the original commit instead of applying the request again"
+    );
+    assert_eq!(response.metadata, fixture.stored_original_metadata().await);
+    fixture
+        .assert_records_original(&request, &claimed, None)
+        .await;
+    end_attempt("original attempt", original).await;
+}
+
+/// #526: the most common crash and retry. The original attempt's commit lands
+/// and the attempt dies before it records it, and a retry with K finds the
+/// original attempt's marker stale while the pointer still names the original
+/// commit.
+#[tokio::test]
+async fn test_retry_records_original_commit_still_on_the_pointer() {
+    assert_retry_records_original_commit_on_the_pointer(false).await;
+}
+
+/// #526: as above, but the retry arrives within the in-progress timeout, as a
+/// client that retries within seconds does. The retry checks the pointer
+/// before it checks whether the marker is stale, so it records the commit
+/// instead of answering 503.
+#[tokio::test]
+async fn test_retry_records_original_commit_on_the_pointer_before_the_marker_is_stale() {
+    assert_retry_records_original_commit_on_the_pointer(true).await;
+}
+
 /// #526: the original attempt's commit lands and the attempt dies before it
 /// records it, an unrelated commit lands on top, and only then does a retry
 /// with K find the original attempt's marker stale. The pointer names the
@@ -2750,7 +2867,7 @@ async fn test_retry_records_original_commit_covered_by_a_later_commit() {
     );
     assert_eq!(response.metadata, fixture.stored_original_metadata().await);
     fixture
-        .assert_records_covered_original(&request, &claimed, &unrelated)
+        .assert_records_original(&request, &claimed, Some(&unrelated))
         .await;
     end_attempt("original attempt", original).await;
 }
@@ -2777,7 +2894,34 @@ async fn test_retry_returns_covered_original_commit_when_requirements_no_longer_
         fixture.original_metadata_location
     );
     fixture
-        .assert_records_covered_original(&request, &claimed, &unrelated)
+        .assert_records_original(&request, &claimed, Some(&unrelated))
+        .await;
+    end_attempt("original attempt", original).await;
+}
+
+/// #526: as `test_retry_records_original_commit_covered_by_a_later_commit`,
+/// but the retry arrives within the in-progress timeout. The retry checks the
+/// metadata log before it checks whether the marker is stale, so it records
+/// the covered commit instead of answering 503.
+#[tokio::test]
+async fn test_retry_records_covered_original_commit_before_the_marker_is_stale() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredBeforeRetry).await;
+    let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
+    let (original, unrelated) = fixture.cover_original_commit(&request).await;
+    let claimed = fixture.refresh_claim().await;
+
+    let response = join(
+        "retry",
+        fixture.spawn_request("retry-writer", &fixture.idempotency_key, request.clone()),
+    )
+    .await
+    .expect("the retry should return the covered original commit instead of answering 503");
+    assert_eq!(
+        response.metadata_location,
+        fixture.original_metadata_location
+    );
+    fixture
+        .assert_records_original(&request, &claimed, Some(&unrelated))
         .await;
     end_attempt("original attempt", original).await;
 }
@@ -2785,8 +2929,11 @@ async fn test_retry_returns_covered_original_commit_when_requirements_no_longer_
 /// #526: the retry loads the pointer while it still names the original
 /// commit, and the unrelated commit lands before the retry claims K. The
 /// retry must check the metadata log of the metadata file the pointer it
-/// reloads names, not the file it loaded first, and record the original
-/// commit.
+/// reloads names, not reuse the file it loaded first, whose log does not list
+/// the original location, and record the original commit. (A retry that
+/// skipped the reload would find the original commit on the pointer it
+/// loaded; `test_retry_reloads_the_pointer_after_claiming_the_key` covers the
+/// reload.)
 #[tokio::test]
 async fn test_retry_checks_the_reloaded_pointers_metadata_log() {
     let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredWhileRetryLoads).await;
@@ -2816,7 +2963,52 @@ async fn test_retry_checks_the_reloaded_pointers_metadata_log() {
         fixture.original_metadata_location
     );
     fixture
-        .assert_records_covered_original(&request, &claimed, &unrelated)
+        .assert_records_original(&request, &claimed, Some(&unrelated))
+        .await;
+    end_attempt("original attempt", original).await;
+}
+
+/// #526: the retry loads the pointer while the original attempt is held at
+/// its pointer CAS, so the pointer it loaded shows no trace of the original
+/// commit, and the original commit lands before the retry claims K. The retry
+/// must check the pointer it reloads after its claim and record the original
+/// commit there, instead of taking K over and finding the commit only when
+/// its fence loses.
+#[tokio::test]
+async fn test_retry_reloads_the_pointer_after_claiming_the_key() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsWhileRetryLoads).await;
+    let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
+    let original =
+        fixture.spawn_request(ORIGINAL_CLIENT, &fixture.idempotency_key, request.clone());
+    within(
+        "original attempt should reach its pointer CAS",
+        fixture.backend.latches.original_cas_entered.wait(),
+    )
+    .await;
+    let claimed = fixture.marker().await;
+    let retry = fixture.spawn_request("retry-writer", &fixture.idempotency_key, request.clone());
+    within(
+        "retry should load the pointer and hold reading its base metadata",
+        fixture.backend.latches.takeover_load_held.wait(),
+    )
+    .await;
+    fixture.backend.latches.original_cas_released.open();
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    fixture.backend.latches.takeover_load_released.open();
+
+    let response = join("retry", retry)
+        .await
+        .expect("the retry should return the original commit");
+    assert_eq!(
+        response.metadata_location,
+        fixture.original_metadata_location
+    );
+    fixture
+        .assert_records_original(&request, &claimed, None)
         .await;
     end_attempt("original attempt", original).await;
 }
@@ -2935,7 +3127,7 @@ async fn test_retry_records_nothing_when_covered_original_metadata_is_unreadable
 /// and leaves that marker alone.
 #[tokio::test]
 async fn test_retry_leaves_another_requests_marker_alone_when_recording_a_covered_commit() {
-    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalCoveredKeyReclaimed).await;
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsRecordHeld).await;
     let request = commit_request(TAKEOVER_RACE_SNAPSHOT_ID);
     let (original, unrelated) = fixture.cover_original_commit(&request).await;
     let claimed = fixture.marker().await;

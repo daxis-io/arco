@@ -315,12 +315,7 @@ async fn vend_path_credentials(
     // that window cannot be answered with an allow from pre-revocation state.
     authorization.revalidate(state, ctx).await?;
 
-    audit::emit_credentials_allow(
-        state,
-        ctx,
-        &requested_path,
-        &authorization.decision.reason_code,
-    );
+    audit::emit_credentials_decision(state, ctx, &requested_path, &authorization.decision);
 
     let decision = authorization.decision;
 
@@ -493,7 +488,7 @@ pub(crate) async fn authorize_path_access(
         .map_err(map_catalog_error)?;
 
     if decision.decision == CredentialDecision::Deny {
-        audit::emit_credentials_deny(state, ctx, requested_path, &decision.reason_code);
+        audit::emit_credentials_decision(state, ctx, requested_path, &decision);
         return Err(credential_scope_denied(
             &decision.reason_code,
             Some(&decision.audit_event_id),

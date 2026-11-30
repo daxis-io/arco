@@ -57,6 +57,9 @@ mod tenant_identity_delta;
 #[path = "support/usage.rs"]
 mod usage;
 
+#[path = "support/uc_decision_audit.rs"]
+mod uc_decision_audit;
+
 #[cfg(feature = "aws")]
 #[path = "support/managed_delta_placement.rs"]
 mod managed_delta_placement;

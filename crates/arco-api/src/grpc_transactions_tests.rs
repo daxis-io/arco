@@ -665,6 +665,78 @@ async fn grpc_commit_root_transaction_and_lookup_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
+async fn grpc_commit_rpcs_reject_reserved_root_child_idempotency_keys() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let (mut client, handle) = spawn_grpc_client(backend.clone()).await?;
+    let catalog_child_key = "root:idem-grpc-squat-01:catalog";
+    let orchestration_child_key = "root:idem-grpc-squat-01:orchestration";
+    let nested_root_key = "root:idem-grpc-squat-01";
+
+    let error = client
+        .apply_catalog_ddl(attach_transport_metadata(
+            catalog_request(catalog_child_key, "req-grpc-squat-01", "grpc-squat"),
+            TENANT,
+            WORKSPACE,
+            catalog_child_key,
+            "req-grpc-squat-01",
+        ))
+        .await
+        .expect_err("a reserved root child key must be rejected on ApplyCatalogDdl");
+    assert_eq!(error.code(), Code::InvalidArgument);
+
+    let error = client
+        .commit_orchestration_batch(attach_transport_metadata(
+            orchestration_request(
+                orchestration_child_key,
+                "req-grpc-squat-02",
+                "run-grpc-squat-01",
+            ),
+            TENANT,
+            WORKSPACE,
+            orchestration_child_key,
+            "req-grpc-squat-02",
+        ))
+        .await
+        .expect_err("a reserved root child key must be rejected on CommitOrchestrationBatch");
+    assert_eq!(error.code(), Code::InvalidArgument);
+
+    let error = client
+        .commit_root_transaction(attach_transport_metadata(
+            root_request(
+                nested_root_key,
+                "req-grpc-squat-03",
+                "grpc-squat-root",
+                "run-grpc-squat-02",
+            ),
+            TENANT,
+            WORKSPACE,
+            nested_root_key,
+            "req-grpc-squat-03",
+        ))
+        .await
+        .expect_err("a reserved root child key must be rejected on CommitRootTransaction");
+    assert_eq!(error.code(), Code::InvalidArgument);
+
+    let storage = scoped_storage(backend);
+    for (domain, key) in [
+        (ControlPlaneTxDomain::Catalog, catalog_child_key),
+        (ControlPlaneTxDomain::Orchestration, orchestration_child_key),
+        (ControlPlaneTxDomain::Root, nested_root_key),
+    ] {
+        assert!(
+            storage
+                .head_raw(&ControlPlaneTxPaths::idempotency(domain, key))
+                .await?
+                .is_none(),
+            "a rejected caller key must not claim {key}"
+        );
+    }
+
+    handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn grpc_applies_rate_limits_and_returns_request_metadata() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let config = crate::config::Config {

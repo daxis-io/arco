@@ -6,9 +6,11 @@ Arco tests its object-storage adapters in two tiers, the way delta-rs does:
   (`.github/workflows/storage-emulators.yml`) runs on pull requests against
   emulators started from the root `docker-compose.yml`. It needs no cloud
   account, credential, or secret.
-- **Live-provider gates.** `s3-conformance.yml`, `azure-conformance.yml`,
-  `adr-034-gcs-conformance.yml`, and `r2-provider-qualification.yml` run the
-  same suites against real, disposable buckets.
+- **Live provider suites.** The ignored `live_conformance` tests of the storage
+  crates run the same suites against real, disposable buckets with credentials
+  the operator supplies; see `docs/guide/src/operations/live-provider-suites.md`.
+  Arco's own credentialed qualification runs are maintained in private
+  operations tooling.
 
 An emulator lane is regression coverage, not provider qualification. A
 provider counts as qualified only when its live gate passes. An emulator lane
@@ -78,13 +80,13 @@ re-runs those tests on every relevant pull request.
 
 ### What no emulator lane covers
 
-- **GCS conditional writes and bounded listing.** Only `adr-034-gcs-conformance.yml`
+- **GCS conditional writes and bounded listing.** Only the live GCS suite
   against a real bucket covers them.
 - **GCS signed URLs.** The emulator key disables OAuth, so there is no
   signing identity.
 - **Provider identity and authorization.** This includes IAM, bucket
   policies, credential scoping, and R2 specifics, which belong to the live
-  gates and to `r2-provider-qualification.yml`.
+  provider suites, including the R2 tests.
 - **Lost responses after an accepted conditional write.** Loopback unit tests
   in the provider crates cover this, for example
   `safe_get_retries_but_ambiguous_conditional_put_is_attempted_once`.

@@ -146,8 +146,8 @@ cargo test -p arco-compactor -- --nocapture
 cargo test -p arco-flow --features test-utils -- --nocapture
 cargo test -p arco-api --test control_plane_transactions_api -- --nocapture
 cargo test -p arco-api grpc_transactions -- --nocapture
-promtool check rules infra/monitoring/alerts.yaml
-promtool test rules infra/monitoring/tests/control_plane_repair_alerts.test.yaml
+promtool check rules monitoring/alerts.yaml
+promtool test rules monitoring/tests/control_plane_repair_alerts.test.yaml
 ```
 
 Observed results:
@@ -159,8 +159,8 @@ Observed results:
 - `cargo test -p arco-flow --features test-utils -- --nocapture` exited `0`
 - `cargo test -p arco-api --test control_plane_transactions_api -- --nocapture` exited `0`
 - `cargo test -p arco-api grpc_transactions -- --nocapture` exited `0`
-- `promtool check rules infra/monitoring/alerts.yaml` reported `SUCCESS: 22 rules found`
-- `promtool test rules infra/monitoring/tests/control_plane_repair_alerts.test.yaml` reported
+- `promtool check rules monitoring/alerts.yaml` reported `SUCCESS: 22 rules found`
+- `promtool test rules monitoring/tests/control_plane_repair_alerts.test.yaml` reported
   `SUCCESS`
 
 Targeted regression checks added for PI-3:

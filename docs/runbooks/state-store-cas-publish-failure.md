@@ -21,7 +21,7 @@ cleanup; caller retries on new head."
 ## Detection
 
 - Alert: `ArcoControlStoreCasPublishFailureRateHigh`
-  (`infra/monitoring/alerts.yaml`, group `arco.state_store`).
+  (`monitoring/alerts.yaml`, group `arco.state_store`).
 - Secondary: `ArcoCasRetryRateHigh` (legacy `cas_retry_total`) if the same
   contention affects the current Tier-1 path.
 
@@ -47,11 +47,11 @@ is:
 Steps:
 
 1. Inspect the current head and compare its `logical_sequence` with the
-   failing writer's base:
+   failing writer's base. Read this key in the catalog bucket with your
+   storage provider's object reader and pipe it through `jq`:
 
-   ```bash
-   gcloud storage cat \
-     "gs://${BUCKET}/tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}/head/current.json" | jq
+   ```
+   tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}/head/current.json
    ```
 
 2. Occasional CAS losses under concurrency are expected behavior: the losing
@@ -59,9 +59,9 @@ Steps:
    replays the new base (internally `load_current_base_state`).
 3. A sustained failure rate means a competing writer is publishing against the
    same domain. Verify the sole-writer assumption: only the API service account
-   holds write authority under `control/`
-   (`infra/terraform/iam_conditions.tf`, binding `api_write_state_store`,
-   conditioned on the `control/` prefix as of 2026-09-23), so a second writer
+   holds write authority under `control/` (the deployment's storage access
+   policy conditions that grant on the `control/` prefix,
+   `arco_core::storage_keys::CONTROL_STATE_OBJECT_PREFIX`), so a second writer
    is either a second API deployment/revision targeting the same
    tenant/workspace/domain or an operator using API credentials. The scheduled
    `arco-control-store-worker` job runs under the same service account and

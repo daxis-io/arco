@@ -112,7 +112,7 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
 - `arco_flow_orch_compactor_stale_fencing_rejects_total`
 - `arco_flow_orch_compactor_request_contract_rejections_total`
 
-Related active alerts in `infra/monitoring/alerts.yaml`:
+Related active alerts in `monitoring/alerts.yaml`:
 
 - `ArcoControlPlaneRepairIssuesDetected`
 - `ArcoControlPlaneReconcilerRepairFailures`
@@ -172,10 +172,10 @@ new work after legacy mirror and catalog commit-record removal.
 
 Every operation that can mutate retention-visible state — catalog GC, reconciler repair, workspace
 snapshot/export publication, and workspace restore — takes the workspace retention lock and then
-claims one durable exclusion record:
+claims one durable exclusion record, at this key in the catalog bucket:
 
 ```
-gs://$BUCKET/tenant=$TENANT/workspace=$WORKSPACE/retention/coordination/mutation-epoch.json
+tenant=$TENANT/workspace=$WORKSPACE/retention/coordination/mutation-epoch.json
 ```
 
 The record is claimed `IN_FLIGHT` and settled to `IDLE` when the operation returns. This is the
@@ -198,15 +198,15 @@ pass, GC deletes nothing, and no snapshot, export, or restore can be published.
 
 ### Diagnosis
 
-```bash
-gsutil cat "gs://$BUCKET/tenant=$TENANT/workspace=$WORKSPACE/retention/coordination/mutation-epoch.json" | jq
-```
+Read the epoch record (the key above) with your storage provider's object reader and
+pretty-print it with `jq`.
 
 A wedged workspace shows `"state": "IN_FLIGHT"` with an `operation_kind`, `operation_id`,
-`holder_id`, and a `started_at` that no longer advances. Cross-check the lease:
+`holder_id`, and a `started_at` that no longer advances. Cross-check the lease, read the same
+way from:
 
-```bash
-gsutil cat "gs://$BUCKET/tenant=$TENANT/workspace=$WORKSPACE/locks/workspace-retention-gc.lock.json" | jq
+```
+tenant=$TENANT/workspace=$WORKSPACE/locks/workspace-retention-gc.lock.json
 ```
 
 An expired or absent lease means the recorded holder no longer owns coordination. It does not

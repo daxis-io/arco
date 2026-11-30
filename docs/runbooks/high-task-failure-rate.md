@@ -89,60 +89,32 @@ LIMIT 50;
 
 ### 2. Check for Resource Issues
 
-```bash
-# Check worker memory usage
-kubectl top pods -l app=arco-worker
-
-# Check for OOM kills
-kubectl get events --field-selector=reason=OOMKilled
-
-# Check node resource pressure
-kubectl describe nodes | grep -A5 "Conditions:"
-```
+- Compare each worker instance's memory usage with its limit.
+- Look for out-of-memory kills in the process supervisor's or orchestrator's events.
+- Check the hosts for resource pressure (memory, disk, CPU).
 
 ### 3. Check Worker Logs
 
-```bash
-# Get error logs from workers
-kubectl logs -l app=arco-worker --since=30m | grep -i "error\|exception\|panic" | head -100
-
-# Filter by specific task
-kubectl logs -l app=arco-worker --since=30m | grep <task_id>
-```
+- Search the worker instances' logs from the last 30 minutes for `error`,
+  `exception` and `panic`.
+- Filter the same logs by `<task_id>` for a specific task.
 
 ### 4. Check Upstream Data Source
 
-```bash
-# If failures correlate with a specific asset, check its source
-# Example: Check BigQuery source table
-bq show --schema project:dataset.source_table
-
-# Check recent data in source
-bq query --max_rows=10 "SELECT * FROM project:dataset.source_table ORDER BY _PARTITIONTIME DESC LIMIT 10"
-```
+If failures correlate with a specific asset, check its source with that
+system's own tools: confirm the source schema still matches what the asset
+expects, and that recent data has arrived.
 
 ### 5. Check Recent Deployments
 
-```bash
-# List recent deployments
-kubectl rollout history deployment/arco-worker
-
-# Compare with failure spike timing
-kubectl get events --sort-by='.lastTimestamp' | grep -i "deployment\|rollout"
-```
+List the recent worker deployments and compare their timing with the failure
+spike.
 
 ### 6. Check Credentials and Permissions
 
-```bash
-# Verify service account
-kubectl get serviceaccount arco-worker -o yaml
-
-# Test BigQuery access
-kubectl exec -it arco-worker-0 -- bq ls
-
-# Test GCS access
-kubectl exec -it arco-worker-0 -- gsutil ls gs://arco-data/
-```
+- Verify the identity the workers run as.
+- From a worker instance, confirm that identity can still reach each upstream
+  source and list the object-storage prefixes the failing tasks read.
 
 ## Resolution Steps
 
@@ -162,20 +134,13 @@ WHERE tenant_id = 'affected_tenant'
 
 #### 2. Rollback Recent Deployment
 
-If failure correlates with a deployment:
-
-```bash
-kubectl rollout undo deployment/arco-worker
-kubectl rollout status deployment/arco-worker
-```
+If failure correlates with a deployment, roll the workers back to the previous
+release with your deployment tooling and wait until the rollback completes.
 
 #### 3. Increase Resource Limits
 
-If OOM is the cause:
-
-```bash
-kubectl patch deployment arco-worker -p '{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"limits":{"memory":"4Gi"}}}]}}}}'
-```
+If OOM is the cause, raise the workers' memory limit (for example to 4 GiB) in
+their deployment configuration.
 
 ### Root Cause Fixes
 
@@ -188,13 +153,8 @@ kubectl patch deployment arco-worker -p '{"spec":{"template":{"spec":{"container
 #### Credential Expiry
 
 1. Rotate credentials
-2. Update Kubernetes secrets
-3. Restart affected pods
-
-```bash
-kubectl create secret generic arco-credentials --from-file=key.json --dry-run=client -o yaml | kubectl apply -f -
-kubectl rollout restart deployment/arco-worker
-```
+2. Update the secret the workers read them from
+3. Restart the affected worker instances so they load the new credentials
 
 #### Resource Limits
 
@@ -235,11 +195,8 @@ circuit_breaker:
 
 ### 2. Canary Deployments
 
-Deploy to a subset of workers first:
-
-```bash
-kubectl patch deployment arco-worker -p '{"spec":{"strategy":{"rollingUpdate":{"maxUnavailable":"25%","maxSurge":"25%"}}}}'
-```
+Deploy to a subset of workers first, for example by limiting a rolling update
+to a quarter of the worker instances at a time.
 
 ### 3. Pre-flight Checks
 

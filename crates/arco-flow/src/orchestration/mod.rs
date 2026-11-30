@@ -41,7 +41,7 @@ pub mod controllers;
 pub mod dispatcher_service;
 pub mod event_log;
 pub mod events;
-/// Helpers for Cloud Run flow controller services.
+/// Helpers for flow controller services.
 pub mod flow_service;
 pub mod ids;
 pub mod ledger;

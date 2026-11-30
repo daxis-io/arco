@@ -8,8 +8,8 @@ name: Storage Emulators
 # emulator setting.
 #
 # This lane does NOT certify a provider. Certification still requires the
-# live-cloud workflows (s3-conformance.yml, azure-conformance.yml,
-# adr-034-gcs-conformance.yml, r2-provider-qualification.yml) to pass against
+# live provider suites (the ignored live_conformance tests of the storage
+# crates, run with operator-supplied buckets and credentials) to pass against
 # real buckets. What each emulator does and does not cover, with evidence, is
 # in docs/guide/src/reference/storage-emulator-fidelity.md. In particular,
 # fake-gcs-server cannot run the GCS conditional-write or bounded-list

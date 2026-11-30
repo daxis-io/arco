@@ -11,7 +11,7 @@
 | `arco-api` | Alpha | Service | HTTP/gRPC composition layer for API, query, UC facade mounting, and internal routes |
 | `arco-proto` | Alpha | Library | Generated protobuf types for Arco control-plane contracts |
 | `arco-worker-contract` | Alpha | Library | Versioned worker dispatch and callback protocol types |
-| `arco-compactor` | Alpha | Service | Catalog compactor binary deployed as a Cloud Run service |
+| `arco-compactor` | Alpha | Service | Catalog compactor service binary |
 | `arco-cli` | Alpha | CLI | Command-line interface for local and operational workflows |
 | `arco-iceberg` | Alpha | Library | Iceberg REST Catalog integration and CAS-based commit support |
 | `arco-uc` | Alpha | Library | Unity Catalog OSS API facade and compatibility support registry |
@@ -20,10 +20,11 @@
 
 ## Deployment Notes
 
-- `arco-compactor` is deployed by Terraform as
-  `google_cloud_run_v2_service.compactor`.
-- Flow control-plane binaries from `arco-flow` are deployed as separate Cloud
-  Run services when their images and tenant/workspace configuration are set.
+- Every service binary, including `arco-compactor` and the flow control-plane
+  binaries from `arco-flow`, can run as its own service on any platform that
+  runs containers; the operator supplies the infrastructure.
+- `docs/guide/src/operations/deploying.md` lists the deployable binaries and
+  their requirements.
 
 ## Boundary Rules
 

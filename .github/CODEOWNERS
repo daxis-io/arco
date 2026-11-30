@@ -18,8 +18,8 @@
 /.github/workflows/ @ethan-tyler
 /deny.toml @ethan-tyler
 
-# Infrastructure
-/infra/ @ethan-tyler
+# Monitoring assets (Prometheus rules, Grafana dashboard, collector config)
+/monitoring/ @ethan-tyler
 
 # Documentation
 /docs/ @ethan-tyler

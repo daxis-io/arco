@@ -2055,7 +2055,7 @@
         },
         {
           "file": "crates/arco-delta/src/coordinator.rs",
-          "item": "fn write_idempotency_record",
+          "item": "fn put_idempotency_record",
           "shows": [
             "create"
           ]

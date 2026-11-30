@@ -2079,7 +2079,7 @@ fn delta_families() -> Vec<Family> {
                 does(
                     Create,
                     DELTA_COORDINATOR,
-                    Item::Fn("write_idempotency_record"),
+                    Item::Fn("put_idempotency_record"),
                     ".put_raw(&path, Bytes::from(json), WritePrecondition::DoesNotExist)",
                 ),
                 does(

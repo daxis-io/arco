@@ -22,6 +22,7 @@ on:
       - 'NOTICE'
       - 'scripts/container_image_smoke.sh'
       - 'scripts/release_image.sh'
+      - 'scripts/tests/release_image_publish.sh'
       - '.github/workflows/release-sbom.yml'
       - 'scripts/run_local_pipeline_uat*.sh'
       - 'Cargo.toml'
@@ -42,6 +43,7 @@ on:
       - 'NOTICE'
       - 'scripts/container_image_smoke.sh'
       - 'scripts/release_image.sh'
+      - 'scripts/tests/release_image_publish.sh'
       - '.github/workflows/release-sbom.yml'
       - 'scripts/run_local_pipeline_uat*.sh'
       - 'Cargo.toml'
@@ -210,11 +212,9 @@ jobs:
 
   # The release's registry steps against a local registry: a build pushed by
   # digest with the release's BuildKit settings, platform resolution, the
-  # source revision check, publishing the index under a tag, an idempotent
-  # rerun, the refusal to move an existing tag, a tag moved by another writer
-  # between the script's resolve and inspect, and the refusal of a rebuild of
-  # an already-published tag. Signing, attestation and GHCR itself run only in
-  # release-sbom.yml.
+  # source revision check, and every publish-index scenario
+  # (scripts/tests/release_image_publish.sh). Signing, attestation and GHCR
+  # itself run only in release-sbom.yml.
   release-registry:
     name: Release registry steps (local registry)
     needs: image
@@ -292,7 +292,6 @@ jobs:
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
           OTHER_DIGEST: ${{ steps.other.outputs.digest }}
-          REBUILD_DIGEST: ${{ steps.rebuild.outputs.digest }}
         run: |
           commit="$(git rev-parse HEAD)"
           echo "build ${BUILD_DIGEST}, other ${OTHER_DIGEST}, commit ${commit}"
@@ -309,91 +308,49 @@ jobs:
             exit 1
           fi
 
-          first="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
-          again="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
-          test "${first}" = "${again}"
-          echo "published ${REPO}:${TAG} at ${first}; the rerun reused it"
-
-          if bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${OTHER_DIGEST}"; then
-            echo "publish-index moved an existing tag" >&2
-            exit 1
-          fi
-          test "$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${REPO}:${TAG}" | jq -r .digest)" = "${first}"
-          echo "publishing a different index under ${TAG} was refused; the tag still points to ${first}"
-
+          # publish-index builds the index bytes itself. Docker and buildx must
+          # read them as an ordinary multi-platform index with its provenance.
+          index="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
+          docker buildx imagetools inspect "${REPO}@${index}"
+          test "$(bash scripts/release_image.sh platform-digest "${REPO}" "${index}" amd64)" = "${image_digest}"
+          bash scripts/release_image.sh verify-revision "${REPO}" "${index}" amd64 "${commit}"
+          docker pull "${REPO}@${index}"
           docker pull "${REPO}@${image_digest}"
-          docker pull "${REPO}@${first}"
 
-      # publish-index resolves the tag once and then inspects, compares and
-      # prints only that digest. The test hook re-points the tag right after
-      # each resolve, as another registry writer could. Whatever the script
-      # prints is what the release would sign, so it must always be a digest
-      # whose index lists exactly the expected manifests.
-      - name: A tag moved between resolve and inspect never yields an unchecked digest
+      # Create, idempotent re-run, refusal to move; another writer moving the
+      # tag right after the script reads it, and between its push and its
+      # check; an index with the same children but swapped platforms; and a
+      # rebuild of a published tag. The digest publish-index prints is what
+      # the release signs, so each scenario requires exactly the computed
+      # index or nothing at all.
+      - name: publish-index scenarios
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
           OTHER_DIGEST: ${{ steps.other.outputs.digest }}
-        run: |
-          manifests() { docker buildx imagetools inspect --raw "${REPO}@$1" | jq -r '.manifests[].digest' | sort -u; }
-          tag_digest() { docker buildx imagetools inspect --format '{{json .Manifest}}' "${REPO}:$1" | jq -r .digest; }
-          expected="$(manifests "${BUILD_DIGEST}")"
-          other_index="$(bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-other "${OTHER_DIGEST}")"
+          REBUILD_DIGEST: ${{ steps.rebuild.outputs.digest }}
+        run: bash scripts/tests/release_image_publish.sh "${REPO}" "${BUILD_DIGEST}" "${OTHER_DIGEST}" "${REBUILD_DIGEST}"
 
-          # 1. Reuse: the tag names the right index when resolved, then moves to
-          # another one. The script must print the index it checked.
-          checked="$(bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-race-a "${BUILD_DIGEST}")"
-          printed="$(RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE="${other_index}" \
-            bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-race-a "${BUILD_DIGEST}")"
-          test "${printed}" = "${checked}"
-          test "$(manifests "${printed}")" = "${expected}"
-          test "$(manifests "$(tag_digest v0.0.0-race-a)")" = "$(manifests "${other_index}")"
-          echo "reuse: printed the checked ${printed}, although the tag had moved to ${other_index}"
-
-          # 2. Refusal: the tag names another index when resolved, then moves
-          # to the right one. The script must fail and print nothing.
-          bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-race-b "${OTHER_DIGEST}" >/dev/null
-          status=0
-          printed="$(RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE="${checked}" \
-            bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-race-b "${BUILD_DIGEST}")" || status=$?
-          test "${status}" -ne 0
-          test -z "${printed}"
-          echo "refusal: exit ${status} with nothing printed, although the tag had moved to the right index"
-
-          # 3. Create: the new tag moves right after the script resolves it.
-          # The script must print the index it created and checked.
-          printed="$(RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE="${other_index}" \
-            bash scripts/release_image.sh publish-index "${REPO}" v0.0.0-race-c "${BUILD_DIGEST}")"
-          test "$(manifests "${printed}")" = "${expected}"
-          test "${printed}" != "${other_index}"
-          echo "create: printed the checked ${printed}, not ${other_index}"
-
-          # The hook is refused, before any registry call, outside localhost.
-          if RELEASE_IMAGE_TEST_RETAG_AFTER_RESOLVE="${other_index}" \
-            bash scripts/release_image.sh publish-index ghcr.io/daxis-io/arco v0.0.0-never "${BUILD_DIGEST}" 2>hook-scope.err; then
-            echo "publish-index accepted the test hook for ghcr.io" >&2
-            exit 1
-          fi
-          grep -F "honoured only for a localhost registry" hook-scope.err
-
-      # Recovery after a partial publish is a re-run of only the failed jobs of
-      # the original run, which reuses its build digests (the idempotent rerun
-      # above). A full rebuild of an already-published tag fails closed.
-      - name: A rebuild of an already-published tag is refused
+      # Why a full rebuild of a published tag fails closed: the rebuilt image
+      # is identical, but BuildKit records new provenance, so the attestation
+      # manifest, and with it the index, differs. Recovery is a re-run of only
+      # the failed jobs of the original run (RELEASE.md).
+      - name: A rebuild differs only in its attestation
         env:
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}
           REBUILD_DIGEST: ${{ steps.rebuild.outputs.digest }}
         run: |
-          manifests() { docker buildx imagetools inspect --raw "${REPO}@$1" | jq -r '.manifests[] | "\(.digest) \(.platform.os)/\(.platform.architecture)"' | sort; }
-          echo "original build ${BUILD_DIGEST}:"; manifests "${BUILD_DIGEST}"
-          echo "rebuild ${REBUILD_DIGEST}:"; manifests "${REBUILD_DIGEST}"
-          test "${REBUILD_DIGEST}" != "${BUILD_DIGEST}"
-          before="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${REPO}:${TAG}" | jq -r .digest)"
-          status=0
-          printed="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${REBUILD_DIGEST}")" || status=$?
-          test "${status}" -ne 0
-          test -z "${printed}"
-          test "$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${REPO}:${TAG}" | jq -r .digest)" = "${before}"
-          echo "a rebuild of the published ${TAG} was refused; the tag still names ${before}"
+          attestation() {
+            docker buildx imagetools inspect --raw "${REPO}@$1" |
+              jq -r '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest'
+          }
+          build_image="$(bash scripts/release_image.sh platform-digest "${REPO}" "${BUILD_DIGEST}" amd64)"
+          rebuild_image="$(bash scripts/release_image.sh platform-digest "${REPO}" "${REBUILD_DIGEST}" amd64)"
+          echo "image: build ${build_image}, rebuild ${rebuild_image}"
+          echo "attestation: build $(attestation "${BUILD_DIGEST}"), rebuild $(attestation "${REBUILD_DIGEST}")"
+          test "${build_image}" = "${rebuild_image}"
+          test -n "$(attestation "${BUILD_DIGEST}")"
+          test "$(attestation "${BUILD_DIGEST}")" != "$(attestation "${REBUILD_DIGEST}")"
+          test "${BUILD_DIGEST}" != "${REBUILD_DIGEST}"
 
   local-uat:
     name: Local UAT image (non-root)

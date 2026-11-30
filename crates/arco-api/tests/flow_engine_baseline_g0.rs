@@ -993,8 +993,9 @@ impl Harness {
                     && handoff.task_key == task_key
                     && handoff.attempt == attempt
             })
-            .map(|handoff| Action {
-                what: "queue handoff".to_string(),
+            .enumerate()
+            .map(|(index, handoff)| Action {
+                what: format!("queue handoff #{index}"),
                 at: Some(handoff.at),
             })
             .collect();
@@ -1032,6 +1033,35 @@ impl Harness {
             });
         }
         actions
+    }
+
+    /// Closes one activation window: the actions for the attempt that first
+    /// became visible since the previous snapshot are attributed to it. The
+    /// attribution uses the harness's before/after observation, never the
+    /// actions' own times, so an action with no reliable time still lands in
+    /// the window that produced it.
+    async fn close_window(
+        &self,
+        name: &str,
+        start: DateTime<Utc>,
+        attempt: (&str, &str, u32),
+        seen: &mut Vec<Action>,
+    ) -> ActivationWindow {
+        let end = Utc::now();
+        let (run_id, task_key, attempt) = attempt;
+        let current = self.attempt_actions(run_id, task_key, attempt).await;
+        let actions = current
+            .iter()
+            .filter(|action| !seen.iter().any(|known| known.what == action.what))
+            .cloned()
+            .collect();
+        *seen = current;
+        ActivationWindow {
+            name: name.to_string(),
+            start,
+            end,
+            actions,
+        }
     }
 
     /// Reads back the verified output the worker published for a task, and
@@ -1092,47 +1122,93 @@ fn ulid_time(event_id: &str) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_millis(i64::try_from(ulid.timestamp_ms()).ok()?)
 }
 
-/// Classifies each activation window by the retry actions whose
-/// authoritative time falls inside it.
-///
-/// Returns one line per window and the actions that are definitively early.
-fn classify_retry_activations(
-    windows: &[(&str, DateTime<Utc>, DateTime<Utc>)],
-    actions: &[Action],
-    deadline: DateTime<Utc>,
-) -> (Vec<String>, Vec<Action>) {
-    let early: Vec<_> = actions
+/// One harness activation and the retry actions attributed to it.
+#[derive(Debug, Clone)]
+struct ActivationWindow {
+    name: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    actions: Vec<Action>,
+}
+
+/// Retry-timing verdict for one activation window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// An action in the window is reliably timed before the deadline.
+    Early,
+    /// No action is reliably early, but some action has no reliable time.
+    Inconclusive,
+    /// Every action in the window is reliably timed at or after the deadline.
+    OnTime,
+    /// No retry action appeared while the window ran.
+    NoRetryAction,
+}
+
+/// Verdict for one window. EARLY wins over everything; any action without a
+/// reliable time makes the window INCONCLUSIVE, whatever the other actions
+/// show.
+fn window_verdict(window: &ActivationWindow, deadline: DateTime<Utc>) -> Verdict {
+    let actions = &window.actions;
+    if actions
         .iter()
-        .filter(|action| action.at.is_some_and(|at| at < deadline))
-        .cloned()
-        .collect();
-    let untimed = actions.iter().any(|action| action.at.is_none());
-    let lines = windows
-        .iter()
-        .map(|(name, start, end)| {
-            // ULID times are truncated to the millisecond.
-            let from = *start - chrono::Duration::milliseconds(1);
-            let inside: Vec<_> = actions
-                .iter()
-                .filter(|action| action.at.is_some_and(|at| at >= from && at <= *end))
-                .collect();
-            let verdict = if inside
-                .iter()
-                .any(|action| action.at.is_some_and(|at| at < deadline))
-            {
-                "EARLY"
-            } else if !inside.is_empty() {
-                "ON-TIME"
-            } else if untimed && *start < deadline && *end >= deadline {
-                "INCONCLUSIVE"
-            } else {
-                "NO-RETRY-ACTION"
-            };
-            let named: Vec<_> = inside.iter().map(|action| action.what.as_str()).collect();
-            format!("{name}: {verdict} {named:?}")
-        })
-        .collect();
-    (lines, early)
+        .any(|action| action.at.is_some_and(|at| at < deadline))
+    {
+        Verdict::Early
+    } else if actions.iter().any(|action| action.at.is_none()) {
+        Verdict::Inconclusive
+    } else if actions.is_empty() {
+        Verdict::NoRetryAction
+    } else {
+        Verdict::OnTime
+    }
+}
+
+/// Retry-timing outcome across all activation windows of one run.
+#[derive(Debug)]
+struct RetryTiming {
+    verdicts: Vec<(String, Verdict, Vec<String>)>,
+}
+
+impl RetryTiming {
+    fn classify(windows: &[ActivationWindow], deadline: DateTime<Utc>) -> Self {
+        let verdicts = windows
+            .iter()
+            .map(|window| {
+                (
+                    format!(
+                        "{} [{} .. {}]",
+                        window.name,
+                        window.start.format("%H:%M:%S%.3f"),
+                        window.end.format("%H:%M:%S%.3f")
+                    ),
+                    window_verdict(window, deadline),
+                    window
+                        .actions
+                        .iter()
+                        .map(|action| action.what.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        Self { verdicts }
+    }
+
+    fn any(&self, verdict: Verdict) -> bool {
+        self.verdicts.iter().any(|(_, found, _)| *found == verdict)
+    }
+
+    /// INCONCLUSIVE is never proof that nothing was early. The case passes
+    /// only when no window is EARLY and at least one window shows the retry
+    /// definitively on time. A NO-RETRY-ACTION window is definitive, but it
+    /// does not show that the retry happened.
+    fn passes(&self) -> bool {
+        !self.any(Verdict::Early) && self.any(Verdict::OnTime)
+    }
+
+    /// Whether the run proves the requirement for every window.
+    fn conclusive(&self) -> bool {
+        !self.any(Verdict::Inconclusive)
+    }
 }
 
 async fn post_run(router: axum::Router) -> Value {
@@ -1560,11 +1636,13 @@ async fn g0_c_failing_source_leaves_downstream_not_run() {
 /// sweeper's anti-entropy pass creates the next attempt once the durable
 /// deadline passes. Update the ownership assertions when ownership moves.
 ///
-/// "Not before the deadline" is judged from authoritative action times: the
-/// harness clock at the queue handoff of attempt 2, and the server-minted
-/// event-id times of the engine's `DispatchRequested` and `DispatchEnqueued`
-/// facts for it. A fact with no authoritative time is reported INCONCLUSIVE
-/// and does not fail the case; only a definitively early action does.
+/// "Not before the deadline" is judged from reliable action times: the
+/// harness clock at the queue handoff of attempt 2, and the event-id times of
+/// the engine's `DispatchRequested` and `DispatchEnqueued` facts for it.
+/// Actions are attributed to activations by before/after snapshots. Any
+/// EARLY window fails the case. A window holding an action with no reliable
+/// time is INCONCLUSIVE and never counts as proof. The case passes only when
+/// no window is EARLY and at least one window is definitively ON-TIME.
 #[tokio::test]
 async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     let h = Harness::new();
@@ -1615,27 +1693,53 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     .expect("accepted plan");
     assert_eq!(plan.version, 1, "legacy accepted-plan descriptor");
 
-    // Nothing retries before the durable deadline. Each activation's window
-    // is recorded, but the verdict comes from authoritative action times
-    // (queue handoff and server-minted ledger event ids), never from when a
-    // call returned, so a call that straddles the deadline cannot hide an
-    // early action.
+    // Nothing retries before the durable deadline. Retry actions are
+    // attributed to the activation that produced them by before/after
+    // snapshots, and judged by their reliable times (queue handoff and
+    // server-minted ledger event ids), never by when a call returned.
+    let attempt = (run_id.as_str(), SRC_B, 2);
+    let mut seen = h.attempt_actions(&run_id, SRC_B, 2).await;
     let mut windows = Vec::new();
+    if !seen.is_empty() {
+        windows.push(ActivationWindow {
+            name: "before the first activation".to_string(),
+            start: failure_acknowledged_at,
+            end: Utc::now(),
+            actions: seen.clone(),
+        });
+    }
     let start = Utc::now();
     h.dispatch_pass().await;
-    windows.push(("early dispatch pass", start, Utc::now()));
+    windows.push(
+        h.close_window("early dispatch pass", start, attempt, &mut seen)
+            .await,
+    );
     let start = Utc::now();
     let early_sweep = h.sweeper_activation().await;
-    windows.push(("early sweeper activation", start, Utc::now()));
+    windows.push(
+        h.close_window("early sweeper activation", start, attempt, &mut seen)
+            .await,
+    );
     let start = Utc::now();
     h.dispatch_pass().await;
-    windows.push(("early re-dispatch pass", start, Utc::now()));
+    windows.push(
+        h.close_window("early re-dispatch pass", start, attempt, &mut seen)
+            .await,
+    );
 
     let wait = (deadline - Utc::now()).to_std().unwrap_or_default();
     tokio::time::sleep(wait + std::time::Duration::from_millis(1500)).await;
     let start = Utc::now();
     let due = h.sweeper_activation().await;
-    windows.push(("sweeper activation after the deadline", start, Utc::now()));
+    windows.push(
+        h.close_window(
+            "sweeper activation after the deadline",
+            start,
+            attempt,
+            &mut seen,
+        )
+        .await,
+    );
     let repairs = early_sweep["repairs_created"].as_u64().expect("repairs")
         + due["repairs_created"].as_u64().expect("repairs");
     assert_eq!(
@@ -1644,26 +1748,35 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     );
     let start = Utc::now();
     h.drive().await;
-    windows.push((
-        "dispatch and delivery after the deadline",
-        start,
-        Utc::now(),
-    ));
+    windows.push(
+        h.close_window(
+            "dispatch and delivery after the deadline",
+            start,
+            attempt,
+            &mut seen,
+        )
+        .await,
+    );
 
-    let actions = h.attempt_actions(&run_id, SRC_B, 2).await;
-    let (verdicts, early) = classify_retry_activations(&windows, &actions, deadline);
+    let timing = RetryTiming::classify(&windows, deadline);
     println!(
-        "observed: retry deadline {deadline}; retry actions {actions:?}; verdicts {verdicts:?}"
+        "observed: retry deadline {deadline}; windows {windows:?}; verdicts {:?}; result {}",
+        timing.verdicts,
+        if timing.conclusive() {
+            "CONCLUSIVE"
+        } else {
+            "INCONCLUSIVE"
+        }
     );
     assert!(
-        early.is_empty(),
-        "definitive early retry action(s) {early:?}; verdicts {verdicts:?}"
+        timing.passes(),
+        "retry timing not proven: verdicts {:?}; windows {windows:?}",
+        timing.verdicts
     );
     assert!(
-        actions
-            .iter()
-            .any(|action| action.what == "queue handoff" && action.at.is_some()),
-        "attempt 2 reached the queue: {actions:?}"
+        seen.iter()
+            .any(|action| action.what.starts_with("queue handoff") && action.at.is_some()),
+        "attempt 2 reached the queue: {seen:?}"
     );
 
     let mut observed: Vec<_> = h
@@ -1690,41 +1803,86 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     assert_eq!(src_b["retryAttribution"]["retries"], 1, "{src_b}");
 }
 
-/// Harness self-check for the retry timing verdicts, which a correct engine
-/// cannot exercise: an activation that straddles the deadline is EARLY when
-/// an action inside it is authoritatively timed before the deadline, and
-/// INCONCLUSIVE (not failing) when an action has no authoritative time.
+/// Harness self-check for the retry-timing verdicts, which a correct engine
+/// cannot exercise. Cases:
+///
+/// 1. timed early action in a straddling window: EARLY, fails;
+/// 2. timed action exactly at the deadline: ON-TIME, passes;
+/// 3. only an untimed action: INCONCLUSIVE, and no proof, so it fails;
+/// 4. no actions: NO-RETRY-ACTION;
+/// 5. (a) timed on-time action plus untimed action in one window:
+///    INCONCLUSIVE;
+/// 6. (b) untimed action in a wholly early window: INCONCLUSIVE;
+/// 7. (c) timed early action plus untimed action: EARLY;
+/// 8. an INCONCLUSIVE early window next to an ON-TIME window passes but is
+///    not conclusive.
 #[test]
 fn harness_self_check_retry_action_classification() {
     let deadline = DateTime::<Utc>::from_timestamp_millis(1_800_000_000_000).expect("time");
     let ms = chrono::Duration::milliseconds;
-    let straddling = [(
-        "straddling activation",
-        deadline - ms(10),
-        deadline + ms(10),
-    )];
-    let action = |at| Action {
-        what: "DispatchRequested".to_string(),
-        at,
+    let timed = |at| Action {
+        what: "DispatchRequested 01TIMED".to_string(),
+        at: Some(at),
     };
+    let untimed = || Action {
+        what: "DispatchRequested not-a-ulid".to_string(),
+        at: None,
+    };
+    let window = |start, end, actions: Vec<Action>| ActivationWindow {
+        name: "activation".to_string(),
+        start,
+        end,
+        actions,
+    };
+    let straddling = |actions| window(deadline - ms(10), deadline + ms(10), actions);
+    let wholly_early = |actions| window(deadline - ms(20), deadline - ms(10), actions);
+    let after = |actions| window(deadline + ms(10), deadline + ms(20), actions);
 
-    let (verdicts, early) =
-        classify_retry_activations(&straddling, &[action(Some(deadline - ms(1)))], deadline);
-    assert_eq!(early.len(), 1);
-    assert!(verdicts[0].contains("EARLY"), "{verdicts:?}");
+    // 1. Timed early action.
+    let case = [straddling(vec![timed(deadline - ms(1))])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::Early);
+    assert!(!RetryTiming::classify(&case, deadline).passes());
 
-    let (verdicts, early) =
-        classify_retry_activations(&straddling, &[action(Some(deadline))], deadline);
-    assert!(early.is_empty());
-    assert!(verdicts[0].contains("ON-TIME"), "{verdicts:?}");
+    // 2. Timed action exactly at the deadline.
+    let case = [straddling(vec![timed(deadline)])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::OnTime);
+    let timing = RetryTiming::classify(&case, deadline);
+    assert!(timing.passes() && timing.conclusive());
 
-    let (verdicts, early) = classify_retry_activations(&straddling, &[action(None)], deadline);
-    assert!(early.is_empty(), "an untimed action never fails the case");
-    assert!(verdicts[0].contains("INCONCLUSIVE"), "{verdicts:?}");
+    // 3. Only an untimed action: inconclusive is not proof.
+    let case = [straddling(vec![untimed()])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::Inconclusive);
+    let timing = RetryTiming::classify(&case, deadline);
+    assert!(!timing.passes() && !timing.conclusive());
 
-    let (verdicts, early) = classify_retry_activations(&straddling, &[], deadline);
-    assert!(early.is_empty());
-    assert!(verdicts[0].contains("NO-RETRY-ACTION"), "{verdicts:?}");
+    // 4. No actions.
+    let case = [straddling(Vec::new())];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::NoRetryAction);
+    assert!(!RetryTiming::classify(&case, deadline).passes());
+
+    // 5. (a) Timed on-time plus untimed in the same window.
+    let case = [straddling(vec![timed(deadline + ms(1)), untimed()])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::Inconclusive);
+    assert!(!RetryTiming::classify(&case, deadline).passes());
+
+    // 6. (b) Untimed action in a wholly early window.
+    let case = [wholly_early(vec![untimed()])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::Inconclusive);
+    assert!(!RetryTiming::classify(&case, deadline).passes());
+
+    // 7. (c) Timed early plus untimed.
+    let case = [straddling(vec![timed(deadline - ms(1)), untimed()])];
+    assert_eq!(window_verdict(&case[0], deadline), Verdict::Early);
+    assert!(!RetryTiming::classify(&case, deadline).passes());
+
+    // 8. Inconclusive early window next to a definitive on-time window.
+    let case = [
+        wholly_early(vec![untimed()]),
+        after(vec![timed(deadline + ms(15))]),
+    ];
+    let timing = RetryTiming::classify(&case, deadline);
+    assert!(timing.passes(), "{timing:?}");
+    assert!(!timing.conclusive(), "{timing:?}");
 }
 
 // ============================================================================

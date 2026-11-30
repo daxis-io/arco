@@ -109,8 +109,8 @@ that changes.
   fencing and publication verification still run.
 - The sweeper's clock cannot be injected from outside its crate, so case (d)
   waits about 30 seconds of real time for the durable retry deadline.
-  Its timing verdicts use authoritative action times (section 4), so a slow
-  runner cannot turn an early action into a pass.
+  Its timing verdicts use reliable action times (section 4), so a slow runner
+  cannot turn an early action into a pass.
 - State is read after the workflow quiesces, not continuously.
 - There are no process boundaries, provider queues, crash injection or
   multi-workspace routing. Those belong to later gates.
@@ -210,32 +210,76 @@ ownership is **UNTESTED** here. The two policies use the same first delay
 above can.
 
 **Retry timing, case (d).** "Nothing retries before the deadline" is judged
-from authoritative action times, never from when a harness call returned. A
-call that straddles the deadline therefore cannot hide an early action.
+from reliable action times, never from when a harness call returned. A call
+that straddles the deadline therefore cannot hide an early action.
 
 The recorded actions for attempt 2 are:
 - the queue handoff, timed by the harness clock at the moment the engine
   handed the attempt to the worker queue;
 - the engine's ledger facts for the attempt, `DispatchRequested` and
-  `DispatchEnqueued`, timed by their server-minted ULID event ids.
+  `DispatchEnqueued`, timed by their ULID event ids.
 
-The deadline is the projection's `retry_not_before`. Each activation window
-(early dispatch pass, early sweeper activation, early re-dispatch pass, the
-sweeper activation after the deadline, and the final dispatch and delivery)
-gets one verdict:
-- **EARLY:** an action inside the window is timed before the deadline.
-- **ON-TIME:** every action inside the window is timed at or after the
-  deadline.
-- **INCONCLUSIVE:** the window straddles the deadline and some action has no
-  authoritative time, for example a fact whose id is not a ULID.
-- **NO-RETRY-ACTION:** no action falls inside the window.
+Each action is attributed to the activation that produced it by the
+harness's before/after snapshots of these actions. Attribution never uses an
+action's own time, so an action with no reliable time still lands in the
+window that produced it. The windows are: the early dispatch pass, the early
+sweeper activation, the early re-dispatch pass, the sweeper activation after
+the deadline, and the final dispatch and delivery. Actions already present
+before the first activation form their own window.
 
-The case fails only on a definitively early action, wherever it falls. An
-INCONCLUSIVE verdict is printed and does not fail the case. A correct engine
-cannot produce EARLY or INCONCLUSIVE, so
-`harness_self_check_retry_action_classification` pins those verdicts with
-synthetic inputs: a window straddling the deadline with an action 1 ms early
-gives EARLY, and an untimed action gives INCONCLUSIVE without failing.
+The deadline is the projection's `retry_not_before`. Each window gets one
+verdict, checked in this order:
+1. **EARLY:** some action in the window is reliably timed before the
+   deadline. EARLY wins over everything else.
+2. **INCONCLUSIVE:** some action in the window has no reliable time, for
+   example a ledger fact whose id is not a ULID. This holds regardless of the
+   window's other, timed actions, and regardless of whether the window lies
+   before, across or after the deadline.
+3. **ON-TIME:** the window has actions, all reliably timed at or after the
+   deadline.
+4. **NO-RETRY-ACTION:** no retry action appeared while the window ran.
+
+The case fails if any window is EARLY. INCONCLUSIVE never counts as proof
+that nothing was early. The case passes only when no window is EARLY and at
+least one window is definitively ON-TIME, that is, a reliably timed retry
+action at or after the deadline. A NO-RETRY-ACTION window is definitive, but
+on its own it does not show the retry happened. The case prints the per-window
+verdicts and a run result: CONCLUSIVE when no window is INCONCLUSIVE,
+otherwise INCONCLUSIVE. A run that passes with an INCONCLUSIVE window has not
+proven the requirement for that window, and this report must say so for any
+recorded run.
+
+A correct engine cannot produce EARLY or INCONCLUSIVE, so
+`harness_self_check_retry_action_classification` pins the verdicts with
+synthetic windows:
+1. a timed action 1 ms before the deadline in a straddling window: EARLY,
+   fails;
+2. a timed action exactly at the deadline: ON-TIME, passes, conclusive;
+3. only an untimed action: INCONCLUSIVE, fails (no definitive window);
+4. no actions: NO-RETRY-ACTION, fails (the retry is not shown);
+5. a timed on-time action plus an untimed action in one window:
+   INCONCLUSIVE;
+6. an untimed action in a wholly early window: INCONCLUSIVE;
+7. a timed early action plus an untimed action: EARLY;
+8. an INCONCLUSIVE early window next to an ON-TIME window: passes, but not
+   conclusive.
+
+**Limits of the ULID-time evidence.** An engine event id is minted by a
+process-global ULID generator (`next_event_id` in
+`crates/arco-flow/src/orchestration/events/mod.rs`) when the event value is
+constructed. Its time component:
+- has millisecond wall-clock resolution;
+- is not a monotonic clock reading. The generator is monotonic in id order,
+  so if the wall clock steps back it can keep an earlier millisecond;
+- is comparable to the deadline and the harness clock only because this
+  harness runs in one process on one host. It is not proof of ordering across
+  distributed hosts;
+- marks when the event was constructed, which follows the controller's
+  decision. It is not a timestamp of the repair decision itself, nor of the
+  event's durable append.
+
+The queue-handoff time is the harness's own clock reading in the same
+process.
 
 **Other inventory (not executed, so not results).**
 - Range and filter backfills are UNTESTED: the packaged resolver resolves no

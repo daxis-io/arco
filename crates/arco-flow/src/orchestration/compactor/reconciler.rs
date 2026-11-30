@@ -237,7 +237,10 @@ impl std::error::Error for OrchestrationManifestChainLegacyRootLink {}
 /// Every publish creates the pointer right after its snapshot, so a snapshot
 /// that has outlived the delete quarantine without a pointer means that the
 /// pointer was lost, or that a first publish stopped before its pointer. The
-/// module documentation describes why the reconciler fails closed then.
+/// module documentation describes why the reconciler fails closed then. A
+/// repair with an aged report also fails with it over a younger snapshot,
+/// which can be a first publish in flight; that repair succeeds once the
+/// pointer lands.
 /// [`OrchestrationReconciler`] checks and repairs fail with a storage error
 /// whose source is this value; [`Self::from_error`] recovers it. The message
 /// starts with `orchestration manifest pointer <path> is missing while
@@ -3066,6 +3069,46 @@ mod tests {
         assert_eq!(result.deleted_objects, 1, "{result:?}");
         assert!(storage.list_meta(&orphan_l0_dir).await?.is_empty());
         assert!(storage.head_raw(&first.0).await?.is_some());
+        assert!(!storage.list_meta(&first.2).await?.is_empty());
+
+        Ok(())
+    }
+
+    /// The report counts too: a snapshot the report lists that storage no
+    /// longer lists, for example one moved out after the check, still fails an
+    /// aged repair without a pointer closed, and its directories are kept.
+    #[tokio::test]
+    async fn aged_repair_without_a_pointer_fails_closed_on_a_reported_snapshot_storage_lost()
+    -> Result<()> {
+        let storage = create_storage().await?;
+        let first = write_manifest_snapshot(
+            &storage,
+            "00000000000000000001",
+            None,
+            "base-1",
+            "delta-1",
+            "one",
+        )
+        .await?;
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.orphan_manifest_snapshots, vec![first.0.clone()]);
+        assert_eq!(report.orphan_l0_dirs, vec![first.2.clone()]);
+
+        storage.delete(&first.0).await?;
+        assert!(storage.head_raw(&first.0).await?.is_none());
+        report.checked_at -= Duration::hours(2);
+        let repair_error = reconciler
+            .repair(&report)
+            .await
+            .expect_err("an aged repair without a pointer must not delete what a report lists");
+        assert_eq!(
+            OrchestrationManifestPointerMissing::from_error(&repair_error)
+                .map(|missing| missing.snapshot_paths.clone()),
+            Some(vec![first.0.clone()]),
+            "{repair_error}"
+        );
+        assert!(!storage.list_meta(&first.1).await?.is_empty());
         assert!(!storage.list_meta(&first.2).await?.is_empty());
 
         Ok(())

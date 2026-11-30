@@ -243,33 +243,58 @@ impl Component {
         }
     }
 
-    /// The code that starts the component.
+    /// The code that starts the component. In the service binaries `main`
+    /// arms the shutdown lifecycle and delegates startup to the function
+    /// named here: it reads the storage configuration and builds the
+    /// service (`serve` in `arco-api`, `run_job` in the control-store
+    /// worker, `start` in the Flow controllers, `worker_router` in the Flow
+    /// worker). The compactor dispatches its subcommands in `main`.
     const fn entry(self) -> Anchor {
-        let (file, needle) = match self {
-            Self::Api => (API_MAIN, "Server::with_storage_backend(config, storage)"),
+        let (file, item, needle) = match self {
+            Self::Api => (
+                API_MAIN,
+                "serve",
+                "Server::with_storage_backend(config, storage)",
+            ),
             Self::ControlStoreWorker => (
                 CONTROL_STORE_WORKER,
+                "run_job",
                 r#"required_env("ARCO_CATALOG_CONTROL_V1_TENANT_ID")"#,
             ),
-            Self::Compactor => (COMPACTOR_MAIN, "Commands::Serve {"),
-            Self::AntiEntropy => (COMPACTOR_MAIN, "Commands::AntiEntropy {"),
+            Self::Compactor => (COMPACTOR_MAIN, "main", "Commands::Serve {"),
+            Self::AntiEntropy => (COMPACTOR_MAIN, "main", "Commands::AntiEntropy {"),
             Self::FlowCompactor => (
                 FLOW_COMPACTOR_MAIN,
+                "start",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
-            Self::FlowDispatcher => (FLOW_DISPATCHER, r#"required_env("ARCO_STORAGE_BUCKET")"#),
-            Self::FlowSweeper => (FLOW_SWEEPER, r#"required_env("ARCO_STORAGE_BUCKET")"#),
+            Self::FlowDispatcher => (
+                FLOW_DISPATCHER,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
+            Self::FlowSweeper => (
+                FLOW_SWEEPER,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
             Self::FlowAutomationReconciler => (
                 FLOW_AUTOMATION_RECONCILER,
+                "start",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
-            Self::FlowTimerIngest => (FLOW_TIMER_INGEST, r#"required_env("ARCO_STORAGE_BUCKET")"#),
+            Self::FlowTimerIngest => (
+                FLOW_TIMER_INGEST,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
             Self::FlowWorker => (
                 FLOW_WORKER,
+                "worker_router",
                 r#".route("/dispatch", post(dispatch_handler))"#,
             ),
         };
-        caller(file, Item::Fn("main"), needle)
+        caller(file, Item::Fn(item), needle)
     }
 }
 
@@ -857,7 +882,7 @@ fn ledger_families() -> Vec<Family> {
             access: vec![
                 always(Api, &[Read, Create]),
                 always(FlowDispatcher, &[Read, Create]),
-                always(FlowSweeper, &[Read, Create, List]),
+                always(FlowSweeper, &[Read, Create]),
                 always(FlowAutomationReconciler, &[Read, Create]),
                 always(FlowTimerIngest, &[Read, Create]),
                 always(FlowCompactor, &[Read]),
@@ -884,25 +909,8 @@ fn ledger_families() -> Vec<Family> {
                     Item::Fn("append"),
                     "let existing = self.storage.get_raw(&path).await?;",
                 ),
-                does(
-                    List,
-                    FLOW_SERVICE,
-                    Item::Fn("orchestration_ledger_freshness"),
-                    "storage.list(FlowPaths::ORCHESTRATION_LEDGER_PREFIX)",
-                ),
-                does(
-                    List,
-                    FLOW_SERVICE,
-                    Item::Fn("orchestration_ledger_freshness"),
-                    "let Ok(objects) = storage.list(&prefix).await else {",
-                ),
-                caller(
-                    FLOW_SWEEPER_SERVICE,
-                    Item::Fn("run_handler"),
-                    "orchestration_ledger_freshness(&state.storage, &manifest.watermarks, now)",
-                ),
             ],
-            note: "every orchestration append creates its event and reads it back on a conflict; the sweeper lists the ledger to prove an idle workspace is fresh, and treats a failed listing as a stale ledger",
+            note: "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
         },
         Family {
             id: "metastore-ledger-events",
@@ -1243,8 +1251,24 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
+                    Item::Fn("orchestration_compaction_lock"),
+                    "DistributedLock::new(storage.backend().clone(), lock_path)",
+                ),
+                caller(
+                    FLOW_SERVICE,
                     Item::Fn("append_events_and_compact"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                does(
+                    Read,
+                    FLOW_SERVICE,
+                    Item::Fn("ledger_freshness_witness"),
+                    "let record = match lock.read_lock_info().await {",
+                ),
+                caller(
+                    FLOW_SWEEPER_SERVICE,
+                    Item::Fn("run_handler"),
+                    "orchestration_ledger_freshness(&state.storage, &manifest)",
                 ),
                 caller(
                     API_ORCHESTRATION_COMPACTION,
@@ -1263,7 +1287,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
         },
         Family {
             id: "control-plane-root-lock",
@@ -4818,9 +4842,8 @@ fn ownership_follows_the_longest_prefix_for_each_component() {
 }
 
 /// List call sites that the contract must keep modeling: the API manifests
-/// route, the control-store maintenance inventory and the flow sweeper's ledger
-/// freshness probe.
-const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 4] = [
+/// route and the control-store maintenance inventory.
+const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 3] = [
     (
         Component::Api,
         "orchestration-deploy-manifests",
@@ -4839,13 +4862,12 @@ const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 4] = [
         MARKING,
         Item::Fn("capture_snapshot"),
     ),
-    (
-        Component::FlowSweeper,
-        "orchestration-ledger-events",
-        FLOW_SERVICE,
-        Item::Fn("orchestration_ledger_freshness"),
-    ),
 ];
+
+/// Components whose protocols are built to need no listing, so a deployment
+/// can omit list permission for them. The flow sweeper proves ledger freshness
+/// from one exact-key read of the orchestration compaction lock (#337).
+const NON_LISTING_COMPONENTS: [Component; 1] = [Component::FlowSweeper];
 
 #[test]
 fn listing_is_tied_to_code_that_lists() {
@@ -4898,6 +4920,28 @@ fn listing_is_tied_to_code_that_lists() {
         problems.is_empty(),
         "listing problems:\n{}",
         problems.join("\n")
+    );
+}
+
+#[test]
+fn non_listing_components_list_nothing() {
+    let listed: Vec<String> = registry()
+        .iter()
+        .flat_map(|family| {
+            family
+                .access
+                .iter()
+                .filter(|access| {
+                    NON_LISTING_COMPONENTS.contains(&access.component)
+                        && access.ops.contains(&Op::List)
+                })
+                .map(move |access| format!("{:?} lists {}", access.component, family.id))
+        })
+        .collect();
+    assert!(
+        listed.is_empty(),
+        "these components must keep working without list permission:\n{}",
+        listed.join("\n")
     );
 }
 

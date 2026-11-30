@@ -55,13 +55,14 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   The 30-second clock-skew budget is one-sided: it limits how far the reaper
   clock may be ahead of the heartbeat receiver. Deploy all compactor readers
   before enabling the manifest feature marker and before upgrading heartbeat
-  writers. New heartbeat events use version 2 and fold timestamps monotonically;
-  version 1 retains its original overwrite behavior on replay. Dispatch creations and expiry
+  writers. Once the selected manifest advertises `lease_expiry.v1`, heartbeat
+  events use server heartbeat version 2 and fold timestamps monotonically;
+  events without the marker retain their original overwrite behavior on replay. Dispatch creations and expiry
   proposals now default to at most 100 per activation; operators can adjust
   `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
   Once enabled, new task-related deltas merge in selected-chain order; older
   deltas keep their original row-version ordering. The marker is sticky, so
-  do not roll back to a compactor that does not understand it.
+  an older compactor fails closed until a capable version is restored.
 - Retry timers wait until the task's persisted retry deadline before emitting
   a dispatch request. Late timer requests cannot shorten an expiry retry.
 

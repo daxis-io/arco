@@ -29,11 +29,12 @@ proposal timestamp and add replay-stable jitter. A later heartbeat or completion
 for that attempt is stale. The fold predicate uses state alone, not the
 compactor clock.
 
-Heartbeat event version 1 retains its original overwrite behavior on replay,
-including when a later event carries an earlier timestamp. Upgraded writers emit
-version 2; its fold keeps the maximum of the previous and new timestamps. The
+Heartbeat events without a server fold marker retain their original overwrite behavior on replay,
+including when a later event carries an earlier timestamp. Once the selected
+manifest advertises `lease_expiry.v1`, upgraded writers set `server_heartbeat_version`
+to 2; its fold
+keeps the maximum of the previous and new timestamps. The server-authored
 version is in the durable event envelope, so full replay selects the same rule.
-Deploy readers that understand version 2 before upgrading heartbeat writers.
 
 New deltas produced after the reader rollout preserve task, run, dependency,
 partition-status, and task-index changes in manifest order even if their event IDs sort before
@@ -68,3 +69,17 @@ Deploy readers before emitters and retain the guarded legacy path until the
 manifest declares support. Raw ledger order is not a substitute for the selected
 acceptance chain; retained publication history and orphan cleanup are separate
 work.
+
+## Fold capability barrier
+
+The selected manifest publishes a sorted `fold_capabilities` set. Writers use
+`manifest_supports` against that manifest before emitting dependent facts; an
+unavailable or unsupported manifest cannot enable the new behavior. The first
+capability publication upgrades the manifest schema to the required-understanding
+version and retains the prior schema's worker-pull and deletion semantics in the
+capability envelope. Existing compactors reject that newer schema before folding.
+After enablement, rolling back to one of those compactors therefore halts folding
+until a capable reader is restored. Deploy capable readers first, then enable
+advertisement and confirm the selected manifest before enabling dependent writers.
+Future fold changes add their own versioned capability name and reader support;
+unknown capabilities fail closed, and existing names are not repurposed.

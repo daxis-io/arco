@@ -65,16 +65,17 @@ payloads and envelopes that predate these members.
 ## Rollback
 
 For lease-expiry rollout, deploy all compactor readers before enabling expiry
-emitters and before upgrading heartbeat writers to emit version 2 events.
-Version 1 heartbeat events retain their original timestamp overwrite behavior
-on replay; version 2 events fold the maximum timestamp. Then set
+emitters and before upgrading heartbeat writers to emit server heartbeat version 2 events.
+Heartbeat events without a server fold marker retain their original timestamp overwrite behavior
+on replay; version 2 events fold the maximum timestamp. Writers emit version 2
+only when the visible manifest advertises `lease_expiry.v1`. Then set
 `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every compactor
 including any in-process compactor in the API or a controller, and on the
 sweeper and automation reconciler. An activation publishes the
 marker by fenced empty compaction when needed; confirm the selected workspace
-manifest declares support. A missing marker
-keeps the guarded legacy reap. Do not roll a compactor back to a reader that
-does not understand expiry while emitters can publish it. Monitor unknown-event
+manifest advertises the capability. A missing capability keeps legacy writes
+and the guarded legacy reap. The capability schema causes older compactors to
+halt on rollback; restore a capable compactor before resuming folding. Monitor unknown-event
 folds, failed expiry preconditions, and the per-activation reap limit. A
 precondition failure can mean a heartbeat or completion won the race; a later
 activation checks the current row again. An old watermark by itself does not

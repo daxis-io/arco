@@ -64,7 +64,11 @@ async fn refresh_lease_expiry_support_if_enabled(
     manifest: &OrchestrationManifest,
     enabled: bool,
 ) -> Result<bool> {
-    if manifest.lease_expiry_fold_supported || !enabled {
+    if crate::orchestration::compactor::manifest_supports(
+        manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    ) || !enabled
+    {
         return Ok(false);
     }
     let lock_path = orchestration_compaction_lock_path();
@@ -785,7 +789,10 @@ mod tests {
             .await
             .expect("initial manifest");
         let before = load_manifest(&storage).await;
-        assert!(!before.lease_expiry_fold_supported);
+        assert!(!crate::orchestration::compactor::manifest_supports(
+            &before,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
         assert!(
             !refresh_lease_expiry_support_if_enabled(&storage, None, &before, false)
                 .await
@@ -797,7 +804,10 @@ mod tests {
                 .unwrap()
         );
         let after = load_manifest(&storage).await;
-        assert!(after.lease_expiry_fold_supported);
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &after,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
         assert_eq!(
             before.watermarks.last_processed_at,
             after.watermarks.last_processed_at

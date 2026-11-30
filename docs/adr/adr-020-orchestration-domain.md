@@ -153,9 +153,10 @@ completion accepted first wins; once expiry is accepted, the old attempt is
 stale and a retry can overlap it. Watermark age is not the safety check for
 this proposal. The heartbeat deadline starts at attempt start and uses the
 later of that time and the last heartbeat, plus timeout and grace.
-Heartbeat event version 1 retains its original overwrite semantics on replay;
-version 2 folds timestamps monotonically. Upgrade readers before writers emit
-version 2, as described in ADR-046.
+Heartbeat events without a server fold marker retain their original overwrite semantics on replay;
+server heartbeat version 2 folds timestamps monotonically. Writers emit it only after the
+selected manifest advertises `lease_expiry.v1`. The shared capability barrier
+and its fail-closed rollback procedure are described in ADR-046.
 
 ## Related ADRs
 

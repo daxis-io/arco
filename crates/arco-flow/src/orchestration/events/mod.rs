@@ -62,6 +62,10 @@ pub struct OrchestrationEvent {
     /// Schema version for forward compatibility.
     pub event_version: u32,
 
+    /// Server-authored heartbeat fold version; absent on historical events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_heartbeat_version: Option<u32>,
+
     /// When the event was created.
     pub timestamp: DateTime<Utc>,
 
@@ -139,7 +143,8 @@ impl OrchestrationEvent {
         Self {
             event_id,
             event_type,
-            event_version: data.current_event_version(),
+            event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -169,7 +174,8 @@ impl OrchestrationEvent {
         Self {
             event_id,
             event_type,
-            event_version: data.current_event_version(),
+            event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -203,7 +209,8 @@ impl OrchestrationEvent {
         Self {
             event_id: event_id.into(),
             event_type,
-            event_version: data.current_event_version(),
+            event_version: 1,
+            server_heartbeat_version: None,
             timestamp: Utc::now(),
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -722,14 +729,6 @@ pub enum OrchestrationEventData {
 }
 
 impl OrchestrationEventData {
-    fn current_event_version(&self) -> u32 {
-        if matches!(self, Self::TaskHeartbeat { .. }) {
-            2
-        } else {
-            1
-        }
-    }
-
     /// Returns the event type name.
     #[must_use]
     pub fn event_type(&self) -> &'static str {

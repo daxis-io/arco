@@ -709,11 +709,12 @@ impl MicroCompactor {
             }
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
-            let task_acceptance_ordered =
-                manifest.lease_expiry_fold_supported || self.lease_expiry_fold_supported;
+            let has_lease_expiry =
+                super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
+            let task_acceptance_ordered = has_lease_expiry || self.lease_expiry_fold_supported;
 
             if pull.is_none()
-                && manifest.lease_expiry_fold_supported == task_acceptance_ordered
+                && has_lease_expiry == task_acceptance_ordered
                 && event_paths.is_empty()
             {
                 let mut visibility_status = CompactionVisibility::Visible;
@@ -1024,19 +1025,16 @@ impl MicroCompactor {
             // legacy version until those deltas merge away, so the declaration
             // is never a lie a later reader has to fail closed on.
             if self.tombstone_mode.emits() && manifest.delete_channel_markers_complete() {
-                manifest.schema_version = manifest
-                    .schema_version
-                    .max(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
+                manifest.promote_base_schema(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
             }
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
-            let feature_changed = manifest.lease_expiry_fold_supported != task_acceptance_ordered;
-            manifest.lease_expiry_fold_supported = task_acceptance_ordered;
+            let feature_changed = !has_lease_expiry && task_acceptance_ordered;
             let manifest_changed =
                 storage_changed || watermark_changed || pull.is_some() || feature_changed;
             if let Some(update) = pull {
-                manifest.schema_version = super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+                manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
                 let mut authority = update.state.clone();
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
@@ -1053,6 +1051,9 @@ impl MicroCompactor {
                     OrchestrationPublicationWitness::for_events(&witnessed_events)
                         .map_err(|message| Error::Serialization { message })?,
                 );
+            }
+            if task_acceptance_ordered {
+                manifest.enable_fold_capability(super::manifest::LEASE_EXPIRY_V1);
             }
 
             let mut visibility_status = CompactionVisibility::Visible;
@@ -1378,6 +1379,9 @@ impl MicroCompactor {
 
     /// Loads current fold state from base snapshot + L0 deltas.
     async fn load_current_state(&self, manifest: &OrchestrationManifest) -> Result<FoldState> {
+        manifest
+            .validate_delete_channel()
+            .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
         let mut state = if let Some(ref snapshot_id) = manifest.base_snapshot.snapshot_id {
             self.load_snapshot_state(snapshot_id, &manifest.base_snapshot.tables)
                 .await?
@@ -2911,6 +2915,15 @@ mod tests {
         Ok((compactor, storage))
     }
 
+    #[tokio::test]
+    async fn unsupported_fold_capability_cannot_be_loaded_for_controller_decisions() -> Result<()> {
+        let (compactor, _) = create_test_compactor().await?;
+        let mut manifest = OrchestrationManifest::new("revision");
+        manifest.enable_fold_capability("dependency_release.verified_output.v1");
+        assert!(compactor.load_current_state(&manifest).await.is_err());
+        Ok(())
+    }
+
     #[test]
     fn accepted_expiry_survives_projection_merge_with_an_older_event_id() {
         for terminal in [false, true] {
@@ -3158,16 +3171,25 @@ mod tests {
         let (mut compactor, storage) = create_test_compactor().await?;
         compactor.lease_expiry_fold_supported = false;
         compactor.compact_events(vec![]).await?;
-        assert!(!compactor.load_state().await?.0.lease_expiry_fold_supported);
+        assert!(!super::super::manifest::manifest_supports(
+            &compactor.load_state().await?.0,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
         compactor.lease_expiry_fold_supported = true;
         compactor.compact_events(vec![]).await?;
-        assert!(compactor.load_state().await?.0.lease_expiry_fold_supported);
+        assert!(super::super::manifest::manifest_supports(
+            &compactor.load_state().await?.0,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
         compactor.lease_expiry_fold_supported = false;
         compactor
             .compact_events(write_events(&storage, vec![make_run_triggered_event()]).await?)
             .await?;
         let (manifest, _) = compactor.load_state().await?;
-        assert!(manifest.lease_expiry_fold_supported);
+        assert!(super::super::manifest::manifest_supports(
+            &manifest,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
         assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
         Ok(())
     }

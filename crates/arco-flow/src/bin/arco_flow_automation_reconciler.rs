@@ -179,7 +179,10 @@ async fn run_handler(
     let timer_events = process_fired_timers(
         &fold_state,
         &manifest.watermarks,
-        manifest.lease_expiry_fold_supported,
+        arco_flow::orchestration::compactor::manifest_supports(
+            &manifest,
+            arco_flow::orchestration::compactor::LEASE_EXPIRY_V1,
+        ),
         state.max_reaps,
         &state.tenant_id,
         &state.workspace_id,

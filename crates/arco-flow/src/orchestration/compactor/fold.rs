@@ -1367,14 +1367,8 @@ impl FoldState {
             } => {
                 // heartbeat_at is optional; use event timestamp as fallback
                 let ts = heartbeat_at.unwrap_or(event.timestamp);
-                let changed = self.fold_task_heartbeat(
-                    run_id,
-                    task_key,
-                    *attempt,
-                    attempt_id,
-                    ts,
-                    event,
-                );
+                let changed =
+                    self.fold_task_heartbeat(run_id, task_key, *attempt, attempt_id, ts, event);
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -2216,13 +2210,13 @@ impl FoldState {
             }
             // Only update if attempt_id matches (concurrency guard per ADR-022)
             if task.attempt_id.as_deref() == Some(attempt_id) && task.attempt == attempt {
-                task.last_heartbeat_at = Some(if event.event_version >= 2 {
+                task.last_heartbeat_at = Some(if event.server_heartbeat_version == Some(2) {
                     task.last_heartbeat_at
                         .map_or(heartbeat_at, |previous| previous.max(heartbeat_at))
                 } else {
                     heartbeat_at
                 });
-                task.row_version = event.event_id.clone();
+                task.row_version.clone_from(&event.event_id);
                 return true;
             }
         }
@@ -4328,6 +4322,16 @@ mod tests {
     #[test]
     fn heartbeat_timestamps_do_not_move_backwards() {
         let newer = Utc::now();
+        let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", newer);
+        let mut second = task_heartbeat_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            newer - chrono::Duration::seconds(10),
+        );
+        first.server_heartbeat_version = Some(2);
+        second.server_heartbeat_version = Some(2);
         let events = vec![
             run_triggered_event("run1"),
             plan_created_event(
@@ -4343,19 +4347,15 @@ mod tests {
                 }],
             ),
             task_started_event("run1", "extract", 1, "attempt1"),
-            task_heartbeat_event("run1", "extract", 1, "attempt1", newer),
-            task_heartbeat_event(
-                "run1",
-                "extract",
-                1,
-                "attempt1",
-                newer - chrono::Duration::seconds(10),
-            ),
+            first,
+            second,
         ];
-        assert!(events
-            .iter()
-            .filter(|event| matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }))
-            .all(|event| event.event_version == 2));
+        assert!(
+            events
+                .iter()
+                .filter(|event| matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }))
+                .all(|event| event.server_heartbeat_version == Some(2))
+        );
         let stored = serde_json::to_string(&events).unwrap();
         let replayed: Vec<OrchestrationEvent> = serde_json::from_str(&stored).unwrap();
         let mut state = FoldState::new();
@@ -4595,12 +4595,16 @@ mod tests {
     fn existing_shape_task_history_replays_identically() {
         let heartbeat = Utc::now();
         let older = heartbeat - chrono::Duration::seconds(10);
+        let mut triggered = run_triggered_event("run1");
+        if let OrchestrationEventData::RunTriggered { labels, .. } = &mut triggered.data {
+            labels.insert("fold_capabilities".into(), "lease_expiry.v1".into());
+        }
         let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", heartbeat);
         let mut second = task_heartbeat_event("run1", "extract", 1, "attempt1", older);
         first.event_version = 1;
-        second.event_version = 1;
+        second.event_version = 2; // Historical clients could set the envelope version.
         let events = vec![
-            run_triggered_event("run1"),
+            triggered,
             plan_created_event(
                 "run1",
                 vec![TaskDef {

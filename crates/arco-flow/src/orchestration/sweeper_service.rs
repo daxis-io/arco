@@ -253,13 +253,17 @@ async fn run_handler(
     // compaction lock after `load_state`, so an acquisition that starts
     // between the two reads shows as a newer sequence and reports Stale.
     let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
+    let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
+        &manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    );
     let repairs = sweeper.scan_with_lease_expiry(
         &manifest.watermarks,
         ledger_freshness,
         &tasks,
         &outbox,
         now,
-        manifest.lease_expiry_fold_supported,
+        lease_expiry_supported,
     );
 
     let mut events = Vec::new();
@@ -434,7 +438,7 @@ async fn run_handler(
                 events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
-                    if manifest.lease_expiry_fold_supported {
+                    if lease_expiry_supported {
                         OrchestrationEventData::TaskLeaseExpired {
                             run_id,
                             task_key,
@@ -1117,7 +1121,10 @@ mod tests {
             .await
             .expect("publish reader marker");
         let (manifest, running) = state.compactor.load_state().await.expect("load state");
-        assert!(manifest.lease_expiry_fold_supported);
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
         assert!(task_row(&running, TASK_KEY).last_heartbeat_at.is_none());
         let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
         let (status, summary) = post_run_summary(at(&state, now)).await;
@@ -1142,7 +1149,10 @@ mod tests {
             .await
             .expect("publish reader marker");
         let (manifest, folded) = state.compactor.load_state().await.expect("load state");
-        assert!(manifest.lease_expiry_fold_supported);
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
         let task = task_row(&folded, TASK_KEY);
         let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
         let (reached, release) = backend.pause_next_lock_read();

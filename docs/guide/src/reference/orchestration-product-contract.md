@@ -64,6 +64,7 @@ worker-written object path.
 | Task becomes dispatchable | Control plane | `DispatchRequested`; `dispatch_outbox` |
 | Queue accepts dispatch | Dispatch adapter | `DispatchEnqueued`; `dispatch_outbox` |
 | Worker reports callback facts | Worker callback API | `TaskStarted`, optional `TaskHeartbeat`, and `TaskFinished`; `tasks` |
+| Owner verifies a published output | Worker callback API and storage owner | `TaskOutputVisibilityChanged`; `tasks`, and under the verified-output rule `dep_satisfaction` and `partition_status` |
 | Retry wait or timeout is scheduled | Timer controller | `TimerRequested`, `TimerEnqueued`, `TimerFired`; `timers` |
 | Schedule tick is evaluated | Schedule controller | `ScheduleTicked`; `schedule_ticks` and `schedule_state` |
 | Sensor is evaluated | Sensor controller | `SensorEvaluated`; `sensor_state` and `sensor_evals` |
@@ -79,13 +80,53 @@ published projection evidence, OpenAPI/proto contracts, or a runnable test.
 
 A workspace manifest deployer may declare an asset with
 `publishes_output=False`. Manual runs and reruns freeze this choice in their
-accepted plans and may complete it without a verified output. Dependencies are
-released on computation success for every upstream task, including tasks that
-publish output; downstream execution does not wait for publication verification.
-Computation-only partitions update `last_materialization_*` and appear
-materialized even though no verified data version is created.
-Scheduled, sensor, and backfill runs still require verified output until
-automation plans use the manifest. Assets publish output by default.
+accepted plans and may complete it without a verified output. A
+computation-only upstream releases its dependents as soon as its computation
+succeeds. An upstream that publishes output releases them only once that output
+is verified; see [Dependency release](#dependency-release).
+Computation-only partitions update `last_materialization_*` on computation
+success and appear materialized even though no verified data version is
+created. Scheduled, sensor, and backfill runs still require verified output
+until automation plans use the manifest. Assets publish output by default.
+
+## Dependency release
+
+Manual runs and reruns accepted by the API bind the verified-output
+dependency-release rule when their plan is frozen. The frozen run event carries
+the server-owned label `arco.dependency_release` with the value
+`verified-output-v1`, and clients cannot supply that label. Under this rule:
+
+- A downstream task becomes `READY` only when every upstream that requires a
+  visible output has `SUCCEEDED` and its output is owner-verified (`Visible`),
+  and every computation-only upstream has `SUCCEEDED`.
+- An output that is verified later releases its dependents in the fold that
+  records the verification. This covers a completion replay that binds the
+  attempt's publication after the computation succeeded.
+- An upstream output that fails verification (`Failed`), whether it is forged,
+  missing from storage or corrupt, is treated as an upstream failure. Its
+  dependents are `SKIPPED` with an error message that starts with
+  `upstream_output_unverified`, and the run ends `FAILED`. The failed
+  verification is final for that attempt.
+- While a required verification is pending, dependents wait and the run stays
+  `RUNNING`.
+- Only a `Visible` output records `last_materialization_*` and its data version
+  in `partition_status`, timed by its publication. A computation-only task
+  keeps the behaviour described above.
+
+In the worker-pull pilot, native Delta publication records the output as
+`Visible` together with the completion, so it releases dependents in the same
+fold.
+
+Runs accepted before this rule existed keep releasing dependencies on
+computation success, so their histories fold unchanged. So do runs planned by
+schedules, sensors and backfills, which have no accepted plan yet, and plans an
+operator freezes without the binding. `AcceptedRunPlan::with_verified_output_release`
+binds the rule for operator-built plans.
+
+Known gap (backlog): there is no publication deadline yet. A required output
+that is never published stays `Pending`, so its dependents wait and the run
+stays `RUNNING` until it is cancelled. Projection retention expires only
+terminal runs, so such a run is also retained until it is cancelled.
 
 ## Run Code Version
 

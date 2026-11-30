@@ -144,6 +144,48 @@ runtime wiring is owned by the orchestration service layer.
   Rows written before the deadline field existed are treated as due immediately
   so an upgrade cannot preserve a stranded `RETRY_WAIT` task.
 
+## Addendum (2026-11-30): versioned dependency release
+
+**Context.** The fold released a downstream dependency as soon as the upstream
+computation succeeded, before owner verification of the upstream's published
+output. The G0 acceptance harness showed downstream work dispatching on
+pending and forged upstream outputs. The owner decided that a downstream task
+must wait for owner-verified upstream output.
+
+**Decision.** Readiness becomes a versioned rule bound to the accepted plan,
+not an unversioned fold change:
+
+- When the API freezes a manual run or rerun plan, it records the server-owned
+  run label `arco.dependency_release` with the value `verified-output-v1` on the
+  frozen `RunTriggered` event. The label is part of the accepted plan's
+  canonical bytes, so it is covered by `arco.accepted_plan_sha256`. Clients
+  cannot supply it.
+- For a run that carries this exact binding, an upstream task with
+  `requires_visible_output = true` satisfies its downstream edges only when its
+  output becomes `Visible`. This happens either in the completion that records
+  it as `Visible`, or in a later `TaskOutputVisibilityChanged` fold. A
+  computation-only upstream still satisfies them on computation success.
+- A `Failed` verification of such an output propagates like an upstream
+  failure: edges resolve `FAILED`, dependents become `SKIPPED` with an
+  `upstream_output_unverified` error message, and the public run state is
+  `FAILED`. A later visibility event for that attempt is ignored.
+- The required output records `last_materialization_*` in `partition_status`
+  when it becomes `Visible`, not on computation success.
+- Runs without the binding, including every run accepted before the rule
+  existed, runs created by automation, and runs carrying any other label value,
+  fold exactly as before. Accepted-plan reads do not reject the label, so a
+  historical client-supplied value cannot block recovery or dispatch. Under the
+  ADR-020 version-skew rule, readers and compactors that understand the binding
+  must be deployed before any writer records it. An older compactor folds a
+  bound run under the previous rule.
+
+**Consequences.** Existing histories keep their meaning. A replay test pins an
+old-shape plan and history to the projection the fold produced before the rule
+was added. New runs carry no projection schema change, because the binding
+lives in the persisted run labels. There is no publication deadline yet, so a
+required output that is never published leaves its run `RUNNING` until it is
+cancelled.
+
 ## Related ADRs
 
 - ADR-018: Tier-1 Write Path Architecture (sole writer pattern)

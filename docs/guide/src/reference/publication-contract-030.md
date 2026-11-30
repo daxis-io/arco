@@ -33,12 +33,24 @@ An asset definition may declare `publishes_output=False` in the Python SDK
 (`publishesOutput: false` in the manifest). The workspace-scoped manifest
 deployer chooses this declaration. It defaults to true when absent. For manual
 runs and reruns, the accepted plan freezes the declaration: a successful
-computation-only task completes without a verified publication. Dependencies are
-released on computation success for every upstream task, including tasks that
-publish output; they do not wait for publication verification. Computation-only
-partitions update `last_materialization_*` and appear materialized even though no
-verified data version is created. A native publication destination conflicts
-with a computation-only declaration and is rejected.
+computation-only task completes without a verified publication and releases its
+dependents on computation success. Computation-only partitions update
+`last_materialization_*` and appear materialized even though no verified data
+version is created. A native publication destination conflicts with a
+computation-only declaration and is rejected.
+
+For runs whose accepted plan binds the verified-output dependency-release rule,
+which the API binds for every new manual run and rerun, an upstream that
+requires a readable output releases its dependents only once verification marks
+that output `Visible`. A completion replay that verifies the output later
+releases them at that point. A `Failed` verification skips the dependents with
+an `upstream_output_unverified` reason and fails the run, and it is final for
+the attempt. A pending verification holds them, and no publication deadline
+exists yet. Only a `Visible` output records `last_materialization_*` for its
+partition. Runs accepted before this rule existed release dependencies on
+computation success. The
+[orchestration product contract](./orchestration-product-contract.md#dependency-release)
+defines the rule.
 
 Scheduled, sensor, and backfill runs still require verified output, even for
 assets that opt out, until automation runs are planned from the manifest.

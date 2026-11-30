@@ -10,7 +10,11 @@ Before reserving the key, Arco writes canonical immutable metadata at
 events, a SHA-256 reference to the deployed manifest, and each task's exact
 asset declaration. Its SHA-256 is the plan fingerprint. The reservation stores
 `acceptedPlanSha256`; the run projection carries the server-owned
-`arco.accepted_plan_sha256` label. Clients cannot supply that label.
+`arco.accepted_plan_sha256` label. Clients cannot supply that label. The frozen
+run event of a new manual run or rerun also carries the server-owned
+`arco.dependency_release` label, which binds the verified-output
+[dependency-release rule](./orchestration-product-contract.md#dependency-release).
+Clients cannot supply it either.
 
 The dispatcher and sweeper load this identity and place the accepted declaration
 in the canonical worker envelope's existing `payload` field:

@@ -14,6 +14,11 @@
 - [Catalog](./concepts/catalog.md)
 - [Orchestration](./concepts/orchestration.md)
 
+# Operations
+
+- [Deploying Arco](./operations/deploying.md)
+- [Running the Live Provider Suites](./operations/live-provider-suites.md)
+
 # Reference
 
 - [Documentation Map](./reference/documentation-map.md)

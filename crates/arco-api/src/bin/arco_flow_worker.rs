@@ -1,4 +1,4 @@
-//! Minimal Cloud Run worker used by the live pipeline smoke path.
+//! Minimal HTTP worker used by the live pipeline smoke path.
 //!
 //! Service mode drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose
 //! `/metrics` on the internal `ARCO_METRICS_ADDR` listener.

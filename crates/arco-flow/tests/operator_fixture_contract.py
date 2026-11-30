@@ -163,8 +163,8 @@ class FixtureContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'receipt'
             env = dict(os.environ,
-                       ARCO_TEST_R2_ACCOUNT_ID='76d83deea87d32b454071fc35e125818',
-                       ARCO_TEST_R2_BUCKET='arco-030-qualification-20261010',
+                       ARCO_TEST_R2_ACCOUNT_ID='0123456789abcdef0123456789abcdef',
+                       ARCO_TEST_R2_BUCKET='example-r2-qualification-bucket',
                        AWS_ACCESS_KEY_ID='test-key', AWS_SECRET_ACCESS_KEY='test-secret',
                        AWS_PROFILE='ambient-profile')
             result = subprocess.run(
@@ -177,10 +177,10 @@ class FixtureContract(unittest.TestCase):
             self.assertFalse(root.exists())
 
     def test_r2_configuration_validator_accepts_only_the_exact_fixture_profile(self):
-        account = '76d83deea87d32b454071fc35e125818'
+        account = '0123456789abcdef0123456789abcdef'
         base = {
             'ARCO_TEST_R2_ACCOUNT_ID': account,
-            'ARCO_TEST_R2_BUCKET': 'arco-030-qualification-20261010',
+            'ARCO_TEST_R2_BUCKET': 'example-r2-qualification-bucket',
             'AWS_ACCESS_KEY_ID': 'test-key', 'AWS_SECRET_ACCESS_KEY': 'test-secret',
             'AWS_ENDPOINT': f'https://{account}.r2.cloudflarestorage.com',
             'AWS_REGION': 'auto', 'AWS_EC2_METADATA_DISABLED': 'true',
@@ -197,10 +197,10 @@ class FixtureContract(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_r2_configuration_validator_rejects_empty_ambient_and_invalid_exact_values(self):
-        account = '76d83deea87d32b454071fc35e125818'
+        account = '0123456789abcdef0123456789abcdef'
         base = {
             'ARCO_TEST_R2_ACCOUNT_ID': account,
-            'ARCO_TEST_R2_BUCKET': 'arco-030-qualification-20261010',
+            'ARCO_TEST_R2_BUCKET': 'example-r2-qualification-bucket',
             'AWS_ACCESS_KEY_ID': 'test-key', 'AWS_SECRET_ACCESS_KEY': 'test-secret',
             'AWS_ENDPOINT': f'https://{account}.r2.cloudflarestorage.com',
             'AWS_REGION': 'auto', 'AWS_EC2_METADATA_DISABLED': 'true',

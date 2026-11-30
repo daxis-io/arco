@@ -19,11 +19,15 @@ receivers:
       http:
 
 exporters:
-  googlecloud:
-    project: ${env:GCP_PROJECT_ID}
+  # Forwards metrics to any OTLP gRPC receiver: a managed observability
+  # backend, another collector, or a local stack. OTLP_EXPORT_ENDPOINT is the
+  # receiver's host:port. TLS is on by default; add `tls` or `headers` settings
+  # for your backend in a copy of this file.
+  otlp:
+    endpoint: ${env:OTLP_EXPORT_ENDPOINT}
 
 service:
   pipelines:
     metrics:
       receivers: [prometheus, otlp]
-      exporters: [googlecloud]
+      exporters: [otlp]

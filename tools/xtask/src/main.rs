@@ -718,6 +718,15 @@ fn run_repo_hygiene_check() -> Result<()> {
         dangling_warnings = dangling;
     }
 
+    for path in &tracked {
+        if is_tracked_infrastructure_file(path) {
+            errors.push(format!(
+                "{path}: tracked infrastructure file; infrastructure-as-code belongs in the \
+                 private operations repository, not in this cloud-neutral tree"
+            ));
+        }
+    }
+
     let forbidden_paths = forbidden_path_markers();
     for path in &tracked {
         let bytes = match std::fs::read(path) {
@@ -748,6 +757,10 @@ fn run_repo_hygiene_check() -> Result<()> {
                     ));
                 }
             }
+        }
+
+        if is_workflow_file(path) {
+            errors.extend(scan_workflow_credential_wiring(path, &text));
         }
 
         for hit in scan_proto_denylist(path, &text) {
@@ -1165,6 +1178,134 @@ fn proto_denylist_cross_scope() -> [&'static str; 3] {
 
 fn proto_denylist_proto_only() -> [&'static str; 2] {
     ["FlowRun", "FlowTask"]
+}
+
+/// Reports infrastructure-as-code files. The public tree is cloud-neutral:
+/// Terraform, its variables, state and lock files, Cloud Build definitions and
+/// anything under `infra/` live in the private operations repository.
+fn is_tracked_infrastructure_file(path: &str) -> bool {
+    if path == "infra" || path.starts_with("infra/") {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.ends_with(".tf")
+        || name.ends_with(".tfvars")
+        || name.ends_with(".tfvars.example")
+        || name.ends_with(".tfvars.json")
+        || name.ends_with(".tfstate")
+        || name.ends_with(".tfstate.backup")
+        || name == ".terraform.lock.hcl"
+        || (name.starts_with("cloudbuild") && (name.ends_with(".yaml") || name.ends_with(".yml")))
+}
+
+fn is_workflow_file(path: &str) -> bool {
+    path.starts_with(".github/workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml"))
+}
+
+/// Reports credentialed environment wiring in a public workflow: cloud OIDC
+/// tokens, deployment environments, repository variables and secrets other
+/// than the repository's own token. That wiring lives in the private
+/// operations repository. Each allowance below is scoped to one workflow.
+fn scan_workflow_credential_wiring(path: &str, text: &str) -> Vec<String> {
+    let workflow = path.rsplit('/').next().unwrap_or(path);
+    // Release SBOM attestations need an OIDC token from GitHub, not a cloud.
+    let id_token_allowed = workflow == "release-sbom.yml";
+    // The scheduled audit assigns its alert issue to a configured maintainer.
+    let allowed_vars: &[&str] = if workflow == "security-audit.yml" {
+        &["SECURITY_AUDIT_ASSIGNEE"]
+    } else {
+        &[]
+    };
+
+    let mut findings = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let code = strip_yaml_comment(line);
+        let trimmed = code.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        let dense: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if (compact.contains("id-token: write") && !id_token_allowed)
+            || compact.contains("permissions: write-all")
+        {
+            findings.push(format!("{path}:{number}: requests id-token: write"));
+        }
+        if trimmed.starts_with("environment:") {
+            findings.push(format!(
+                "{path}:{number}: declares a deployment environment"
+            ));
+        }
+        for name in context_references(code, "vars.") {
+            if !allowed_vars.contains(&name.as_str()) {
+                findings.push(format!(
+                    "{path}:{number}: reads repository variable `vars.{name}`"
+                ));
+            }
+        }
+        for name in context_references(code, "secrets.") {
+            if !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
+                findings.push(format!("{path}:{number}: reads secret `secrets.{name}`"));
+            }
+        }
+        if dense.contains("secrets[") || dense.contains("toJSON(secrets)") {
+            findings.push(format!("{path}:{number}: reads the secrets context"));
+        }
+        if let Some(value) = trimmed.strip_prefix("secrets:") {
+            if value.trim() == "inherit" {
+                findings.push(format!(
+                    "{path}:{number}: passes secrets to another workflow"
+                ));
+            }
+        }
+    }
+    findings
+}
+
+/// Returns the identifiers that follow `prefix` (for example `vars.`) where the
+/// prefix starts a context reference rather than the tail of a longer name.
+fn context_references(code: &str, prefix: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut search = 0;
+    while let Some(offset) = code[search..].find(prefix) {
+        let start = search + offset;
+        let preceded_by_name = code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        let rest = &code[start + prefix.len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !preceded_by_name && !name.is_empty() {
+            names.push(name);
+        }
+        search = start + prefix.len();
+    }
+    names
+}
+
+/// Drops a YAML comment: a `#` outside quotes that starts the line or follows
+/// whitespace.
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+    for (index, c) in line.char_indices() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' && previous.is_none_or(char::is_whitespace) => {
+                return &line[..index];
+            }
+            None => {}
+        }
+        previous = Some(c);
+    }
+    line
 }
 
 fn scan_proto_denylist(path: &str, text: &str) -> Vec<String> {

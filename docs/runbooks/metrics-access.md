@@ -16,14 +16,14 @@ It focuses on how `/metrics` is exposed (or intentionally not exposed) in differ
 - Every service binary can serve `/metrics`, `/health` and `/ready` on a separate internal operations listener (`ARCO_METRICS_ADDR`, off by default). In `Posture::Public` this is the scrape path for API metrics. See [Internal operations listener](#internal-operations-listener-arco_metrics_addr).
 - Compactor `/metrics` is mounted with an optional auth gate in code, and is protected via infrastructure controls:
   - Internal-only ingress
-  - Cloud Run IAM (restrict which principals can invoke the service)
+  - Invoker access control on the hosting platform (restrict which principals can invoke the service)
 
 Implementation references:
 
 - API `/metrics` gating: `crates/arco-api/src/server.rs`
 - API metrics exporter and `/metrics` handler: `crates/arco-api/src/metrics.rs`
 - Compactor `/metrics` route: `crates/arco-compactor/src/main.rs`
-- Cloud Run ingress and deployment wiring: `infra/terraform/cloud_run.tf`
+- Deployment requirements: `docs/guide/src/operations/deploying.md`
 
 ## API: `/metrics` Behavior By Posture
 
@@ -48,8 +48,8 @@ The compactor supports two layers of `/metrics` protection:
 
 ### Layer 1: Infrastructure Controls (Primary)
 
-- On GCP Cloud Run, the compactor service is configured with internal-only ingress (`infra/terraform/cloud_run.tf`).
-- Cloud Run IAM is used to restrict who can invoke the service (for example, scheduled triggers use OIDC tokens; see `infra/terraform/cloud_run.tf`).
+- Deploy the compactor with internal-only ingress, so only trusted networks can reach it.
+- Use the hosting platform's invoker access control to restrict who can invoke the service (for example, scheduled triggers present OIDC tokens).
 
 ### Layer 2: Code-Level Secret Gate (Defense-in-Depth)
 
@@ -110,12 +110,12 @@ curl -H "X-Metrics-Secret: your-shared-secret" http://compactor:8081/metrics
 
 Operational implication:
 
-- For Cloud Run deployments: rely primarily on infrastructure controls (internal ingress + IAM)
-- For non-Cloud-Run or defense-in-depth: set `ARCO_METRICS_SECRET` and configure collectors accordingly
+- Where the platform provides internal-only ingress and invoker access control: rely primarily on those infrastructure controls
+- Where it does not, or for defense-in-depth: set `ARCO_METRICS_SECRET` and configure collectors accordingly
 
-## Residual Risk: Non-Cloud-Run Deployments
+## Residual Risk: Deployments Without Ingress Controls
 
-If the compactor is deployed outside Cloud Run (or without equivalent controls), `/metrics` may become reachable without authentication.
+If the compactor is deployed without internal-only ingress and invoker access control (or equivalent controls), `/metrics` may become reachable without authentication.
 
 Residual risks include:
 
@@ -123,7 +123,7 @@ Residual risks include:
 - Increased attack surface for resource exhaustion (scrape amplification)
 - Information disclosure via metric names/labels
 
-Required mitigations in non-Cloud-Run environments:
+Required mitigations in those environments:
 
 - Ensure the compactor listener is only reachable from a trusted network segment.
 - Prefer an internal load balancer / ingress that enforces authentication and rate limits.
@@ -179,11 +179,11 @@ For deployments that must run the API in `Posture::Public`, treat metrics collec
 
 Collector reference:
 
-- Baseline collector config: `infra/monitoring/otel-collector.yaml`
+- Baseline collector config: `monitoring/otel-collector.yaml`
 
 Important reality check:
 
-- The checked-in `infra/monitoring/otel-collector.yaml` configures both a Prometheus receiver and an OTLP receiver; the metrics pipeline accepts either.
+- The checked-in `monitoring/otel-collector.yaml` configures both a Prometheus receiver and an OTLP receiver; the metrics pipeline accepts either.
 - The API currently exports Prometheus metrics only (`crates/arco-api/src/metrics.rs`) and does not provide an OTLP metrics exporter.
 
 As a result, collecting API metrics in `Posture::Public` requires one of the following operational approaches:
@@ -198,7 +198,7 @@ This is the intended model for public deployments:
 
 1. Run an OpenTelemetry Collector reachable only from trusted networks.
 2. Configure services to export metrics via OTLP to that collector.
-3. Export from the collector to the destination backend (for example, Google Cloud Monitoring).
+3. Export from the collector to the destination backend (any OTLP-compatible backend).
 
 A minimal collector adjustment (example only) looks like:
 
@@ -213,17 +213,17 @@ service:
   pipelines:
     metrics:
       receivers: [otlp]
-      exporters: [googlecloud]
+      exporters: [otlp]
 ```
 
-Use `infra/monitoring/otel-collector.yaml` as the baseline and extend it with an OTLP receiver and an OTLP-based metrics pipeline appropriate for your environment.
+Use `monitoring/otel-collector.yaml` as the baseline and extend it with an OTLP receiver and an OTLP-based metrics pipeline appropriate for your environment.
 
 ### Internal scraping for compactor
 
 Even in public API deployments, you can typically keep scraping compactor metrics internally if:
 
-- The compactor remains internal-only (`infra/terraform/cloud_run.tf`), and
-- Only trusted principals can invoke it (Cloud Run IAM), and
+- The compactor remains internal-only, and
+- Only trusted principals can invoke it (the platform's invoker access control), and
 - Your collector runs in the same private network context.
 
 ## Troubleshooting
@@ -233,4 +233,4 @@ Even in public API deployments, you can typically keep scraping compactor metric
 - Internal operations listener unreachable:
   - Check that `ARCO_METRICS_ADDR` names an address the collector can route to. A loopback address is reachable only from the same host or pod. The startup log line `internal operations listener enabled` confirms the bind.
 - Compactor metrics unexpectedly reachable from the internet:
-  - Treat as a security incident. Verify ingress settings and IAM restrictions in `infra/terraform/cloud_run.tf` and any external load balancers.
+  - Treat as a security incident. Verify the deployment's ingress settings, invoker access control and any external load balancers.

@@ -113,9 +113,10 @@ Required env:
 - `ARCO_FLOW_TASK_TOKEN_AUDIENCE`
 - `ARCO_FLOW_TASK_TOKEN_TTL_SECS`
 - `ARCO_FLOW_TASK_TIMEOUT_SECS` (default `1800`; token TTL must be >= timeout + 300s callback grace)
-- `ARCO_GCP_PROJECT_ID`
-- `ARCO_GCP_LOCATION`
-- `ARCO_FLOW_QUEUE` (default `arco-flow-dispatch`)
+- Cloud Tasks mode: `ARCO_GCP_PROJECT_ID`, `ARCO_GCP_LOCATION`, and optional
+  `ARCO_FLOW_QUEUE` (default `arco-flow-dispatch`)
+- HTTP mode: `ARCO_FLOW_WORKER_TRANSPORT=http`, `ARCO_FLOW_HTTP_INGRESS_URL`,
+  `ARCO_FLOW_HTTP_INGRESS_TOKEN` (no GCP settings)
 
 HTTP:
 - `GET /health`

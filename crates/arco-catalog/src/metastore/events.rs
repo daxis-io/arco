@@ -300,6 +300,16 @@ pub enum MetastoreMutation {
     ManagedRootUpserted(ManagedRootRecord),
     /// Upsert a workspace binding by stable ID.
     WorkspaceBindingUpserted(WorkspaceBindingRecord),
+    /// Occupy the slot of an append that failed or was abandoned before its
+    /// event landed.
+    ///
+    /// Ledger settlement writes this no-op create-if-absent at the abandoned
+    /// append's own event key, after the pending watermark covers the slot,
+    /// so the original event can never land afterwards. It replays as a
+    /// no-op. Binaries that predate this variant cannot replay a ledger that
+    /// holds one and fail closed, so a ledger that contains one can be rolled
+    /// forward but not back.
+    AppendAborted,
 }
 
 /// Native metastore event envelope.

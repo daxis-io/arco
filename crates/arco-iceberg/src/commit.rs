@@ -536,13 +536,15 @@ impl<S: StorageBackend> CommitService<S> {
                 }
             }
 
-            // Step 10: Write committed receipt (best effort)
+            // Step 10: Write committed receipt (best effort). Its previous
+            // location is the one this pointer CAS replaced, as in the
+            // receipts the reconciles write for a landed commit.
             let metadata_location = marker.metadata_location.clone();
             let _ = self
                 .write_committed_receipt(
                     &marker,
                     &metadata_location,
-                    pointer.previous_metadata_location.clone(),
+                    new_pointer.previous_metadata_location.clone(),
                     new_metadata.current_snapshot_id,
                     source.clone(),
                 )

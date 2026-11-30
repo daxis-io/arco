@@ -266,6 +266,70 @@ async fn test_commit_table_success_persists_state() {
     );
 }
 
+/// Each commit's committed receipt names the metadata location that the
+/// commit's pointer CAS replaced as its previous location, as the receipts
+/// that the reconciles and the receipt backfill write do.
+#[tokio::test]
+async fn test_committed_receipts_link_each_commit_to_the_location_it_replaced() {
+    let fixture = Fixture::new().await;
+    let service = CommitService::new(
+        Arc::clone(&fixture.storage),
+        TableLocationGovernance::new((*fixture.storage).clone(), &fixture.workspace),
+    );
+
+    let mut replaced = fixture.metadata_location.clone();
+    for snapshot_id in [101, 102] {
+        let request = commit_request(snapshot_id);
+        let request_hash =
+            canonical_request_hash(&serde_json::to_value(&request).expect("serialize request"))
+                .expect("request hash");
+        let response = service
+            .commit_table(
+                fixture.table_uuid,
+                "sales",
+                &fixture.table,
+                request,
+                request_hash,
+                Uuid::now_v7().to_string(),
+                UpdateSource::IcebergRest {
+                    client_info: Some("test-suite".to_string()),
+                    principal: None,
+                },
+                &fixture.tenant,
+                &fixture.workspace,
+            )
+            .await
+            .expect("commit");
+
+        let suffix = format!(
+            "iceberg/committed/{}.json",
+            CommitKey::from_metadata_location(&response.metadata_location)
+        );
+        let path = fixture
+            .backend
+            .paths()
+            .into_iter()
+            .find(|path| path.ends_with(&suffix))
+            .expect("a committed receipt for the commit should be stored");
+        let receipt: CommittedReceipt = serde_json::from_slice(
+            &fixture
+                .backend
+                .get(&path)
+                .await
+                .expect("read the committed receipt"),
+        )
+        .expect("decode the committed receipt");
+        assert_eq!(receipt.metadata_location, response.metadata_location);
+        assert_eq!(
+            receipt.previous_metadata_location.as_deref(),
+            Some(replaced.as_str()),
+            "the receipt must name the location the commit replaced"
+        );
+        assert_eq!(receipt.snapshot_id, Some(snapshot_id));
+        replaced = response.metadata_location;
+    }
+}
+
 #[tokio::test]
 async fn test_commit_table_rejects_set_snapshot_ref_to_unknown_snapshot() {
     let fixture = Fixture::new().await;

@@ -2058,6 +2058,81 @@ mod orchestration {
     }
 
     #[tokio::test]
+    async fn manual_computation_only_completion_and_default_output_requirement() -> Result<()> {
+        for publishes_output in [false, true] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let router = ServerBuilder::new()
+                .debug(true)
+                .storage_backend(backend.clone())
+                .build()
+                .test_router();
+            let mut manifest = serde_json::json!({
+                "manifestVersion": "1.0", "codeVersionId": "abc123",
+                "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "asset1"}]
+            });
+            if !publishes_output {
+                manifest["assets"][0]["publishesOutput"] = serde_json::json!(false);
+            }
+            let (status, _): (_, serde_json::Value) = helpers::post_json(
+                router.clone(),
+                "/api/v1/workspaces/test-workspace/manifests",
+                manifest,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, trigger): (_, TriggerRunResponse) = helpers::post_json(
+                router.clone(),
+                "/api/v1/workspaces/test-workspace/runs",
+                serde_json::json!({"selection": ["analytics.users"]}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED);
+            let run_path = format!("/api/v1/workspaces/test-workspace/runs/{}", trigger.run_id);
+            let (_, run): (_, RunResponse) = helpers::get_json(router.clone(), &run_path).await?;
+            let task_key = &run.tasks.first().context("expected task")?.task_key;
+            let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+            let ledger = LedgerWriter::new(storage.clone());
+            let compactor = MicroCompactor::new(storage);
+            let (manifest, state) = compactor.load_state().await?;
+            let events: Vec<_> = ReadyDispatchController::with_defaults()
+                .reconcile(&manifest, &state)
+                .into_iter()
+                .filter_map(
+                    arco_flow::orchestration::controllers::ReadyDispatchAction::into_event_data,
+                )
+                .map(|data| OrchestrationEvent::new("test-tenant", "test-workspace", data))
+                .collect();
+            let (attempt, attempt_id) = events
+                .iter()
+                .find_map(|event| match &event.data {
+                    OrchestrationEventData::DispatchRequested {
+                        attempt,
+                        attempt_id,
+                        ..
+                    } => Some((*attempt, attempt_id.clone())),
+                    _ => None,
+                })
+                .context("expected dispatch")?;
+            let paths: Vec<_> = events.iter().map(LedgerWriter::event_path).collect();
+            ledger.append_all(events).await?;
+            compactor.compact_events(paths).await?;
+            let (status, _): (_, TaskCallbackResponse) = helpers::post_json_with_headers(router.clone(), &format!("/api/v1/tasks/{task_key}/started"), serde_json::json!({"attempt": attempt, "attemptId": attempt_id, "workerId": "worker-1", "startedAt": Utc::now().to_rfc3339()}), &[("Authorization", "Bearer test-token")]).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _): (_, TaskCallbackResponse) = helpers::post_json_with_headers(router.clone(), &format!("/api/v1/tasks/{task_key}/completed"), serde_json::json!({"attempt": attempt, "attemptId": attempt_id, "workerId": "worker-1", "outcome": "SUCCEEDED", "completedAt": Utc::now().to_rfc3339()}), &[("Authorization", "Bearer test-token")]).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (_, run): (_, serde_json::Value) = helpers::get_json(router, &run_path).await?;
+            if publishes_output {
+                assert_ne!(run["state"], "SUCCEEDED");
+                assert_eq!(run["tasks"][0]["outputVisibilityState"], "PENDING");
+            } else {
+                assert_eq!(run["state"], "SUCCEEDED");
+                assert_eq!(run["tasks"][0]["state"], "SUCCEEDED");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_arco_flow_deploy_run_callbacks_and_logs() -> Result<()> {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
         let router = ServerBuilder::new()

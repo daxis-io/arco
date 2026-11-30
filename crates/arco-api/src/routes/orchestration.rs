@@ -1555,12 +1555,16 @@ fn build_manifest_context(stored: &StoredManifest) -> Result<ManifestContext, Ap
         })?;
 
         known_assets.insert(key.clone());
-        manifest_assets.push((key.clone(), asset.dependencies.as_slice()));
+        manifest_assets.push((
+            key.clone(),
+            asset.dependencies.as_slice(),
+            asset.publishes_output,
+        ));
         partitioning_specs.insert(key, PartitioningSpec::from_value(&asset.partitioning));
     }
 
     let mut graph = arco_flow::orchestration::AssetGraph::new();
-    for (asset_key, deps) in manifest_assets {
+    for (asset_key, deps, publishes_output) in manifest_assets {
         let mut upstream = Vec::new();
         for dep in deps {
             let upstream_key = arco_flow::orchestration::canonicalize_asset_key(&format!(
@@ -1584,6 +1588,9 @@ fn build_manifest_context(stored: &StoredManifest) -> Result<ManifestContext, Ap
                     "dropping dependency edge to unknown upstream"
                 );
             }
+        }
+        if !publishes_output {
+            graph.set_computation_only(asset_key.clone());
         }
         graph.insert_asset(asset_key, upstream);
     }
@@ -4607,11 +4614,16 @@ pub(crate) async fn trigger_run(
                     asset.get("io").unwrap_or(&serde_json::Value::Null),
                     pull.native_delta_table_id,
                 )?;
+                if output.is_some() && !task.requires_visible_output {
+                    return Err(ApiError::bad_request(
+                        "publishesOutput=false conflicts with a native publication destination",
+                    ));
+                }
                 native_table = output.or(native_table);
                 crate::worker_pull_pilot::ExecutionLimits::parse(
                     asset.get("execution").unwrap_or(&serde_json::Value::Null),
                 )?
-                .apply(task, output.is_some());
+                .apply(task);
             }
             Ok((task.key.clone(), payload))
         })
@@ -7116,6 +7128,7 @@ mod tests {
                 execution: serde_json::Value::Null,
                 resources: serde_json::Value::Null,
                 io: serde_json::Value::Null,
+                publishes_output: true,
                 transform_fingerprint: String::new(),
             }],
             schedules: vec![],
@@ -8896,6 +8909,7 @@ mod tests {
                     execution: serde_json::Value::Null,
                     resources: serde_json::Value::Null,
                     io: serde_json::Value::Null,
+                    publishes_output: true,
                     transform_fingerprint: String::new(),
                 },
                 AssetEntry {
@@ -8921,6 +8935,7 @@ mod tests {
                     execution: serde_json::Value::Null,
                     resources: serde_json::Value::Null,
                     io: serde_json::Value::Null,
+                    publishes_output: true,
                     transform_fingerprint: String::new(),
                 },
             ],
@@ -8996,6 +9011,66 @@ mod tests {
             labels: HashMap::new(),
         };
         Ok((backend, state, ctx, storage, request))
+    }
+
+    #[tokio::test]
+    async fn computation_only_manifest_freezes_task_requirement() -> Result<()> {
+        let (backend, state, ctx, storage, request) = frozen_trigger_fixture().await?;
+        let index: LatestManifestIndex =
+            serde_json::from_slice(&storage.get_raw(MANIFEST_LATEST_INDEX_PATH).await?)?;
+        let path = crate::paths::manifest_path(&index.latest_manifest_id);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(&path).await?)?;
+        manifest["assets"][0]["publishesOutput"] = json!(false);
+        storage
+            .put_raw(
+                &path,
+                Bytes::from(serde_json::to_vec(&manifest)?),
+                WritePrecondition::None,
+            )
+            .await?;
+        backend.set_fail_ledger_puts(true);
+        assert!(
+            trigger_run(
+                State(state.clone()),
+                ctx.clone(),
+                Path(ctx.workspace.clone()),
+                Json(request.clone())
+            )
+            .await
+            .is_err()
+        );
+        backend.set_fail_ledger_puts(false);
+        let reservation = get_reservation(&storage, "frozen-intent")
+            .await?
+            .expect("reservation");
+        let plan = load_reserved_plan(&storage, &reservation)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let OrchestrationEventData::PlanCreated { tasks, .. } = &plan.events[1].data else {
+            panic!("missing plan")
+        };
+        assert!(!tasks[0].requires_visible_output);
+        seed_latest_manifest_code_version(&storage, &ctx, "manifest-b").await?;
+        trigger_run(
+            State(state),
+            ctx.clone(),
+            Path(ctx.workspace.clone()),
+            Json(request),
+        )
+        .await
+        .map_err(|e| anyhow!("{e:?}"))?;
+        let (_, folded) = MicroCompactor::new(storage).load_state().await?;
+        let task = folded
+            .tasks
+            .get(&(reservation.run_id, "analytics.daily".into()))
+            .expect("recovered task");
+        assert!(!task.requires_visible_output);
+        let by_key = HashMap::from([("analytics.daily".to_string(), task.clone())]);
+        let selected = BTreeSet::from(["analytics.daily".to_string()]);
+        let rerun = task_defs_for_rerun(&by_key, &selected, &HashMap::new());
+        assert!(!rerun[0].requires_visible_output);
+        Ok(())
     }
 
     #[tokio::test]
@@ -9261,6 +9336,7 @@ mod tests {
                 execution: serde_json::Value::Null,
                 resources: serde_json::Value::Null,
                 io: serde_json::Value::Null,
+                publishes_output: true,
                 transform_fingerprint: String::new(),
             }],
             schedules: vec![],
@@ -9779,6 +9855,7 @@ mod tests {
                 execution: serde_json::Value::Null,
                 resources: serde_json::Value::Null,
                 io: serde_json::Value::Null,
+                publishes_output: true,
                 transform_fingerprint: String::new(),
             }],
             schedules: vec![],

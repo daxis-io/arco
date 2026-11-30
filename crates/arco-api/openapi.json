@@ -5398,6 +5398,10 @@
           "partitioning": {
             "description": "Partitioning configuration."
           },
+          "publishesOutput": {
+            "type": "boolean",
+            "description": "Whether task completion requires an Arco-verified output."
+          },
           "resources": {
             "description": "Resource requirements."
           },

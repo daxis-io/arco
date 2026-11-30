@@ -166,14 +166,13 @@ impl ExecutionLimits {
         Ok(limits)
     }
 
-    pub(crate) fn apply(self, task: &mut TaskDef, requires_visible_output: bool) {
+    pub(crate) fn apply(self, task: &mut TaskDef) {
         if let Some(max_attempts) = self.max_attempts {
             task.max_attempts = max_attempts;
         }
         if let Some(timeout) = self.heartbeat_timeout_sec {
             task.heartbeat_timeout_sec = timeout;
         }
-        task.requires_visible_output = requires_visible_output;
     }
 }
 

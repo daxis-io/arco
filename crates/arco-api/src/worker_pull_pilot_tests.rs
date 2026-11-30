@@ -152,6 +152,7 @@ fn manifest() -> Value {
         "assets": [{
             "key": {"namespace": "proof", "name": "alpha"},
             "id": "00000000-0000-4000-8000-000000000001",
+            "publishesOutput": false,
             "execution": {"maxAttempts": 2, "heartbeatTimeoutSec": 60}
         }],
     })

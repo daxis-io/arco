@@ -125,9 +125,21 @@ pub struct AssetEntry {
     /// I/O configuration.
     #[serde(default)]
     pub io: serde_json::Value,
+    /// Whether task completion requires an Arco-verified output.
+    #[serde(default = "default_publishes_output", skip_serializing_if = "is_true")]
+    pub publishes_output: bool,
     /// Transform fingerprint for change detection.
     #[serde(default)]
     pub transform_fingerprint: String,
+}
+
+fn default_publishes_output() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes a reference.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Asset key (namespace + name).
@@ -282,6 +294,7 @@ fn ensure_workspace(ctx: &RequestContext, workspace_id: &str) -> Result<(), ApiE
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_manifest(request: &DeployManifestRequest) -> Result<(), ApiError> {
     if request.manifest_version.trim().is_empty() {
         return Err(ApiError::bad_request("manifestVersion is required"));
@@ -304,6 +317,14 @@ fn validate_manifest(request: &DeployManifestRequest) -> Result<(), ApiError> {
         }
         if asset.id.trim().is_empty() {
             return Err(ApiError::bad_request("asset id is required"));
+        }
+        if !asset.publishes_output
+            && asset.io.get("tableId").is_some()
+            && asset.io.get("format").and_then(serde_json::Value::as_str) == Some("delta")
+        {
+            return Err(ApiError::bad_request(
+                "publishesOutput=false conflicts with a native publication destination",
+            ));
         }
 
         let canonical = arco_flow::orchestration::canonicalize_asset_key(&format!(
@@ -936,6 +957,31 @@ mod tests {
         assert_eq!(request.assets.len(), 1);
         assert_eq!(request.assets[0].key.namespace, "analytics");
         assert_eq!(request.assets[0].key.name, "users");
+        assert!(request.assets[0].publishes_output);
+        assert_eq!(
+            serde_json::to_string(&request.assets[0]).unwrap(),
+            r#"{"key":{"namespace":"analytics","name":"users"},"id":"01HQXYZ123","description":"User analytics asset","owners":[],"tags":null,"partitioning":null,"dependencies":[],"code":null,"checks":[],"execution":null,"resources":null,"io":null,"transformFingerprint":""}"#
+        );
+        assert!(
+            serde_json::to_value(&request.assets[0])
+                .unwrap()
+                .get("publishesOutput")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn computation_only_rejects_native_destination() {
+        let request: DeployManifestRequest = serde_json::from_value(serde_json::json!({
+            "manifestVersion": "1.0", "codeVersionId": "v1", "assets": [{
+                "key": {"namespace": "analytics", "name": "users"}, "id": "asset1",
+                "publishesOutput": false,
+                "io": {"format": "delta", "tableId": "00000000-0000-4000-8000-000000000001"}
+            }]
+        }))
+        .unwrap();
+        let err = validate_manifest(&request).expect_err("conflicting output");
+        assert!(err.message().contains("publishesOutput=false"));
     }
 
     #[test]

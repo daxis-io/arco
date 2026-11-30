@@ -29,6 +29,18 @@ a separate `Visible` or `Failed` event. Missing descriptors for tasks that
 require readable output remain `Pending`; legacy tasks that do not require a
 readable output retain their existing computation-only completion behavior.
 
+An asset definition may declare `publishes_output=False` in the Python SDK
+(`publishesOutput: false` in the manifest). The workspace-scoped manifest
+deployer chooses this declaration. It defaults to true when absent. For manual
+runs and reruns, the accepted plan freezes the declaration: a successful
+computation-only task completes without a verified publication. A downstream
+task may rely on successful computation, but must not infer a visible data
+version from that success. A native publication destination conflicts with a
+computation-only declaration and is rejected.
+
+Scheduled, sensor, and backfill runs still require verified output, even for
+assets that opt out, until automation runs are planned from the manifest.
+
 A callback replay for the same successful attempt may finish publication
 verification without rerunning computation. Once an attempt has a descriptor,
 the replay must present the same immutable descriptor identity. A changed path,

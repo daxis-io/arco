@@ -43,7 +43,7 @@ use crate::grpc_transactions;
 use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
 use arco_core::Result;
-use arco_core::audit::AuditEmitter;
+use arco_core::audit::{AuditEmitter, DurableAuditSink};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
@@ -146,6 +146,8 @@ pub struct AppState {
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     /// Audit event emitter for security decision logging.
     audit: Arc<AuditEmitter>,
+    /// Durable decision-audit sink for future authorization consumers.
+    durable_audit: Arc<DurableAuditSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
@@ -165,6 +167,7 @@ impl std::fmt::Debug for AppState {
             .field("sync_compactor", &self.sync_compactor.is_some())
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit", &self.audit)
+            .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
             .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
             .finish()
@@ -215,6 +218,7 @@ impl AppState {
             client
         });
         let audit = audit_emitter.unwrap_or_else(|| Arc::new(AuditEmitter::with_tracing()));
+        let durable_audit = Arc::new(DurableAuditSink::new(Arc::clone(&storage)));
         Self {
             config,
             catalog_permissions: Arc::new(MetastorePermissionSource::new(Arc::clone(&storage))),
@@ -224,6 +228,7 @@ impl AppState {
             sync_compactor,
             sensor_evaluator,
             audit,
+            durable_audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             worker_pull_pilot: None,
         }
@@ -283,6 +288,12 @@ impl AppState {
     #[must_use]
     pub fn audit(&self) -> &AuditEmitter {
         &self.audit
+    }
+
+    /// Returns the durable decision-audit sink.
+    #[must_use]
+    pub fn durable_audit(&self) -> &DurableAuditSink {
+        &self.durable_audit
     }
 
     /// Returns the validated exact-root catalog authority registry.
@@ -1639,6 +1650,18 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::Posture;
+
+    #[tokio::test]
+    async fn durable_audit_is_wired_to_server_storage() -> Result<()> {
+        let storage = Arc::new(arco_core::storage::MemoryBackend::new());
+        let state = AppState::new(Config::default(), storage.clone());
+        state.durable_audit().probe().await?;
+        let objects =
+            arco_core::storage::StorageBackend::list(&*storage, "decision-audit/v1/probes/")
+                .await?;
+        assert_eq!(objects.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn test_posture_allows_debug_in_dev() -> Result<()> {

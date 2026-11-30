@@ -496,8 +496,12 @@ dependencies = [
  "async-trait",
  "bytes",
  "object_store",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "ulid",
+ "url",
 ]
 
 [[package]]

@@ -35,5 +35,6 @@
 - [Metastore Scope Architecture](./reference/metastore-scope-architecture.md)
 - [Object-Native Catalog Architecture](./reference/object-native-catalog-architecture.md)
 - [Configuration](./reference/configuration.md)
+- [Storage Emulator Fidelity](./reference/storage-emulator-fidelity.md)
 - [API](./reference/api.md)
 - [Evidence Policy](./reference/evidence-policy.md)

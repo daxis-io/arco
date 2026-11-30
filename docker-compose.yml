@@ -1,0 +1,138 @@
+# Local storage emulators for Arco's provider conformance suites.
+#
+# The same file backs the `storage-emulators.yml` CI workflow, so a local run
+# reproduces the CI lane. Every image is pinned by digest. Ports bind to
+# loopback only, and all credentials below are fixed, public emulator values,
+# not secrets.
+#
+#   docker compose up -d --wait minio-init      # S3 lane (starts minio)
+#   docker compose up -d --wait azurite-init    # Azure lane (starts azurite)
+#   docker compose up -d --wait fake-gcs        # GCS lane
+#   docker compose down -v
+#
+# What each emulator does and does not faithfully implement is recorded in
+# docs/guide/src/reference/storage-emulator-fidelity.md. Read it before adding
+# a test to an emulator lane.
+
+name: arco-storage-emulators
+
+services:
+  # S3: Silo, the community-maintained MinIO server fork (pgsty/minio).
+  # Upstream MinIO no longer publishes community images, and the last frozen
+  # third-party build of an upstream release (2025-07-23) accepts If-Match
+  # writes to missing keys, which the conformance suite rejects. See the
+  # fidelity reference for the comparison.
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: ["server", "/data", "--address", ":9000"]
+    environment:
+      MINIO_ROOT_USER: arco-emulator
+      MINIO_ROOT_PASSWORD: arco-emulator-password
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Creates the conformance bucket, then stays up so that
+  # `docker compose up --wait minio-init` returns only once it exists. Its
+  # health check lists the bucket on the live server, so it stays accurate if
+  # minio is recreated.
+  minio-init:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: arco-emulator
+      MINIO_ROOT_PASSWORD: arco-emulator-password
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        mc alias set emulator http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing emulator/arco-conformance
+        trap 'exit 0' TERM INT
+        while :; do sleep 3600 & wait $$!; done
+    healthcheck:
+      test: ["CMD", "mc", "ls", "emulator/arco-conformance"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  # Azure Blob Storage: Azurite blob service, in memory.
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+    command:
+      - azurite-blob
+      - --blobHost
+      - 0.0.0.0
+      - --blobPort
+      - "10000"
+      - --inMemoryPersistence
+    ports:
+      - "127.0.0.1:10000:10000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          require('net').connect(10000, '127.0.0.1')
+          .on('connect', () => process.exit(0))
+          .on('error', () => process.exit(1))
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  # Azurite does not create containers on demand, so this service creates the
+  # conformance container and then stays up so that
+  # `docker compose up --wait azurite-init` returns only once it exists. Its
+  # health check asks the live Azurite whether the container exists. Azurite
+  # keeps data in memory, so after Azurite restarts this service reports
+  # unhealthy; run `docker compose down -v` and start the lane again.
+  azurite-init:
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+    depends_on:
+      azurite:
+        condition: service_healthy
+    environment:
+      AZURITE_BLOB_ENDPOINT: http://azurite:10000/devstoreaccount1
+      ARCO_EMULATOR_CONTAINER: arco-conformance
+    volumes:
+      - ./scripts/storage-emulators:/arco-storage-emulators:ro
+    entrypoint:
+      - node
+      - /arco-storage-emulators/azurite-create-container.mjs
+    healthcheck:
+      test: ["CMD", "node", "/arco-storage-emulators/azurite-create-container.mjs", "--check"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  # GCS: fake-gcs-server. Buckets and seed objects load from the mounted data
+  # directory (one top-level directory per bucket). The public host must match
+  # the Host header clients send for the XML API routes, so connect to
+  # http://localhost:4443 rather than 127.0.0.1.
+  fake-gcs:
+    image: fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
+    command:
+      - -scheme
+      - http
+      - -port
+      - "4443"
+      - -public-host
+      - localhost:4443
+      - -backend
+      - memory
+    volumes:
+      - ./scripts/storage-emulators/fake-gcs-data:/data:ro
+    ports:
+      - "127.0.0.1:4443:4443"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4443/_internal/healthcheck"]
+      interval: 2s
+      timeout: 2s
+      retries: 30

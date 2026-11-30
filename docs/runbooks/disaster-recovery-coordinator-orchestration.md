@@ -14,17 +14,21 @@ export ARCO_STORAGE_BUCKET="<bucket>"
 export ARCO_API_URL="https://<arco-api>"
 export ARCO_ORCH_COMPACTOR_URL="https://<arco-flow-compactor>"
 export ARCO_INTERNAL_TOKEN="<internal-oidc-or-service-token>"
+export WORKSPACE_ROOT="tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}"
 ```
+
+Object keys below are relative to the catalog bucket `${ARCO_STORAGE_BUCKET}`. Read, list and
+upload them with your storage provider's object tools.
 
 ## 1) Delta Commit Coordinator Recovery
 
 ### 1.1 Inspect current coordinator state
 ```bash
 TABLE_ID="<uuid-v7-table-id>"
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/delta/coordinator/${TABLE_ID}.json" \
-  | jq
+COORDINATOR_KEY="${WORKSPACE_ROOT}/delta/coordinator/${TABLE_ID}.json"
 ```
+Read `${COORDINATOR_KEY}` and pretty-print it with `jq`.
+
 Expected:
 - `inflight` is present when recovering a stuck commit.
 - `latest_version` may lag committed delta log version if crash occurred before finalize.
@@ -56,13 +60,10 @@ KEY_HASH=$(printf '%s' "${IDEMPOTENCY_KEY}" | shasum -a 256 | awk '{print $1}')
 PREFIX=${KEY_HASH:0:2}
 
 IDEMP_PATH="delta/idempotency/${TABLE_ID}/${PREFIX}/${KEY_HASH}.json"
-gcloud storage ls \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${IDEMP_PATH}"
-
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/delta/coordinator/${TABLE_ID}.json" \
-  | jq '{latest_version, inflight}'
 ```
+Confirm that `${WORKSPACE_ROOT}/${IDEMP_PATH}` exists, then read `${COORDINATOR_KEY}` and check it
+with `jq '{latest_version, inflight}'`.
+
 Expected:
 - Idempotency marker object exists.
 - `inflight` is `null`.
@@ -82,9 +83,9 @@ cat > /tmp/orch-rebuild-manifest.json <<JSON
 JSON
 
 REBUILD_KEY="state/orchestration/rebuilds/$(date +%Y%m%d-%H%M%S).json"
-gcloud storage cp /tmp/orch-rebuild-manifest.json \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${REBUILD_KEY}"
 ```
+Upload `/tmp/orch-rebuild-manifest.json` to `${WORKSPACE_ROOT}/${REBUILD_KEY}`.
+
 Expected:
 - Rebuild manifest uploaded under `state/orchestration/rebuilds/`.
 
@@ -103,15 +104,12 @@ Expected:
   - `visibility_status` (`"visible"` or `"persisted_not_visible"`)
 
 ### 2.3 Verify manifest watermark advanced
+Read `${WORKSPACE_ROOT}/state/orchestration/manifest.pointer.json` into `POINTER`, then:
 ```bash
-POINTER=$(gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/state/orchestration/manifest.pointer.json")
 MANIFEST_PATH=$(printf '%s' "$POINTER" | jq -r '.manifest_path')
-
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${MANIFEST_PATH}" \
-  | jq '.watermarks'
 ```
+Read `${WORKSPACE_ROOT}/${MANIFEST_PATH}` and check it with `jq '.watermarks'`.
+
 Expected:
 - `last_visible_event_id` advances to the newest replayed event visible to readers.
 - `last_processed_at` updates to current recovery run time.

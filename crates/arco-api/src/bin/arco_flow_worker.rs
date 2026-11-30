@@ -1,4 +1,4 @@
-//! Minimal Cloud Run worker used by the live pipeline smoke path.
+//! Minimal HTTP worker used by the live pipeline smoke path.
 
 use std::net::SocketAddr;
 use std::{io::Write as _, sync::Arc};

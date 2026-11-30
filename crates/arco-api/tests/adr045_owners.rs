@@ -32,10 +32,16 @@ const UC: &str = "/api/2.1/unity-catalog";
 const ICEBERG: &str = "/iceberg/v1/arco";
 
 fn router(backend: &Arc<dyn StorageBackend>) -> Router {
-    let mut config = Config {
-        debug: true,
-        ..Config::default()
-    };
+    router_with(
+        backend,
+        Config {
+            debug: true,
+            ..Config::default()
+        },
+    )
+}
+
+fn router_with(backend: &Arc<dyn StorageBackend>, mut config: Config) -> Router {
     config.unity_catalog.enabled = true;
     config.iceberg.enabled = true;
     config.iceberg.allow_write = true;
@@ -208,6 +214,12 @@ async fn create_on_every_protocol(
         (
             "uc schema",
             schema_owner(&reader, "uc_cat", "uc_schema").await,
+        ),
+        // The Iceberg namespace create bootstraps the implicit `default`
+        // catalog on this fresh scope.
+        (
+            "implicit default catalog",
+            catalog_owner(&reader, "default").await,
         ),
         (
             "iceberg namespace",
@@ -388,4 +400,153 @@ async fn recording_owners_changes_no_allow_or_deny_decision() {
     );
     assert_eq!(statuses(true, Some("alice")).await, baseline);
     assert_eq!(statuses(false, None).await, statuses(true, None).await);
+}
+
+/// Blocker 3: on a fresh scope, the native namespace create bootstraps the
+/// implicit `default` catalog for the caller. After the marker that catalog
+/// is owned by the caller, inside its single create event, with the
+/// principal as the event source; an anonymous bootstrap stays unowned.
+#[tokio::test]
+async fn a_fresh_scope_bootstraps_the_default_catalog_for_its_caller() {
+    for (principal, expected) in [(Some("alice"), Some("alice")), (None, None)] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        publish_marker(&backend).await;
+        let router = router(&backend);
+        let (status, body) = post(
+            &router,
+            "/api/v1/namespaces",
+            principal,
+            None,
+            json!({"name": "fresh"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let reader = CatalogReader::new(storage(&backend));
+        assert_eq!(
+            catalog_owner(&reader, "default").await.as_deref(),
+            expected,
+            "{principal:?}"
+        );
+        assert_eq!(
+            schema_owner(&reader, "default", "fresh").await.as_deref(),
+            expected,
+            "{principal:?}"
+        );
+
+        let scope = storage(&backend);
+        let mut default_events = Vec::new();
+        for path in scope.list("ledger/catalog/").await.expect("list") {
+            let event: Value =
+                serde_json::from_slice(&scope.get_raw(path.as_str()).await.expect("event"))
+                    .expect("event json");
+            if event["payload"]["catalog"]["name"] == "default" {
+                default_events.push(event);
+            }
+        }
+        assert_eq!(default_events.len(), 1, "{principal:?}");
+        let event = &default_events[0];
+        assert_eq!(
+            event["payload"]["catalog"]["owner_principal_id"].as_str(),
+            expected,
+            "{principal:?}"
+        );
+        if let Some(principal) = principal {
+            assert_eq!(event["source"], principal);
+        }
+    }
+}
+
+/// Posts `body` as alice, then replays it as alice, as bob and anonymously.
+/// Alice's replay succeeds; every other replay gets the same response as a
+/// reused key with a different body.
+async fn assert_replay_is_bound(router: &Router, uri: &str, key: &str, body: Value, other: Value) {
+    let (status, created) = post(router, uri, Some("alice"), Some(key), body.clone()).await;
+    assert!(status.is_success(), "{uri}: {status} {created}");
+    let (replay, replayed) = post(router, uri, Some("alice"), Some(key), body.clone()).await;
+    assert_eq!(replay, status, "{uri}: {replayed}");
+    let (different, body_conflict) = post(router, uri, Some("alice"), Some(key), other).await;
+    assert!(different.is_client_error(), "{uri}: {different}");
+    for principal in [Some("bob"), None] {
+        let (status, conflict) = post(router, uri, principal, Some(key), body.clone()).await;
+        assert_eq!(status, different, "{uri} as {principal:?}: {conflict}");
+        assert_eq!(
+            without_request_ids(&conflict),
+            without_request_ids(&body_conflict),
+            "{uri} as {principal:?}"
+        );
+    }
+}
+
+/// An error body without its per-request correlation fields.
+fn without_request_ids(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    !key.to_ascii_lowercase()
+                        .replace('_', "")
+                        .contains("requestid")
+                })
+                .map(|(key, value)| (key.clone(), without_request_ids(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_request_ids).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Contract item 4 across the applicable receipt stores reached over HTTP:
+/// the legacy writer's idempotency marker (UC create, Iceberg namespace
+/// create) and the `control/v1` receipt (native create on the pilot root).
+/// The native adapter claim, the transaction claim and the Delta replay
+/// index have their own route tests; the Iceberg multi-table record is
+/// covered in `arco-iceberg/tests/commit_flow.rs`; Iceberg single-table
+/// commits have no caller-bound replay (ADR-045 section 7.2).
+#[tokio::test]
+async fn every_applicable_receipt_store_binds_replays_to_their_principal() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    publish_marker(&backend).await;
+    let router = router(&backend);
+    assert_replay_is_bound(
+        &router,
+        &format!("{UC}/catalogs"),
+        "01941234-5678-7def-8abc-1234567890c1",
+        json!({"name": "uc_bound"}),
+        json!({"name": "uc_other"}),
+    )
+    .await;
+    assert_replay_is_bound(
+        &router,
+        &format!("{ICEBERG}/namespaces"),
+        "01941234-5678-7def-8abc-1234567890c2",
+        json!({"namespace": ["ice_bound"], "properties": {}}),
+        json!({"namespace": ["ice_other"], "properties": {}}),
+    )
+    .await;
+
+    // The `control/v1` pilot root.
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    publish_marker(&backend).await;
+    let pilot = router_with(
+        &backend,
+        Config {
+            debug: true,
+            catalog_control_v1_root: Some(arco_api::config::ControlV1CatalogRootConfig {
+                tenant_id: TENANT.to_string(),
+                workspace_id: WORKSPACE.to_string(),
+            }),
+            catalog_control_v1_cursor_key: Some(arco_api::config::ControlV1CursorKeyConfig::new(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )),
+            ..Config::default()
+        },
+    );
+    assert_replay_is_bound(
+        &pilot,
+        "/api/v1/catalogs",
+        "01941234-5678-7def-8abc-1234567890c3",
+        json!({"name": "control_bound"}),
+        json!({"name": "control_other"}),
+    )
+    .await;
 }

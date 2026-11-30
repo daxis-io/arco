@@ -7,16 +7,26 @@
 //!
 //! The replay index answers a keyed Delta commit replay from the catalog
 //! scope alone: it is keyed by scope, table ID and idempotency key, and holds
-//! the committed version and the caller binding, never a path. A replay that
+//! the caller binding and the committed version, never a path. A replay that
 //! matches the binding learns the committed status, without paths. Any
 //! mismatch is an idempotency conflict and discloses nothing.
 //!
+//! **The binding is durable before the commit.** A writer first *reserves* the
+//! key: it writes a pending entry, bound to its caller, with `DoesNotExist`.
+//! Only then does it commit, and afterwards it *completes* the entry with the
+//! committed version under the entry's object version. So a crash, a failed
+//! completion or a concurrent request never leaves a committed result that
+//! another principal can replay: the pending entry already binds the key. A
+//! pending entry never reports a completion; only a completed entry carries a
+//! committed version.
+//!
 //! Entries are written only after the scope's format-capability marker
-//! (ADR-045 section 14.3). This module decodes them.
+//! (ADR-045 section 14.3).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{AuthorityScope, ReplayBinding, ReplayBindingMismatch, ScopedStorage};
 
 use crate::error::{CatalogError, Result};
@@ -51,16 +61,21 @@ pub fn delta_replay_index_path(table_id: &str, idempotency_key: &str) -> String 
 pub struct DeltaReplayIndexEntryV1 {
     /// Always [`DELTA_REPLAY_INDEX_VERSION`].
     pub version: u32,
-    /// The caller binding of the committed request.
+    /// The caller binding of the request that reserved the key.
     pub binding: ReplayBinding,
     /// The catalog table ID.
     pub table_id: String,
     /// Lowercase hex SHA-256 of the idempotency key.
     pub idempotency_key_hash: String,
-    /// The committed Delta version.
-    pub committed_version: i64,
-    /// When the commit was recorded (milliseconds since the epoch).
-    pub committed_at_ms: i64,
+    /// When the key was reserved, before the commit ran (milliseconds since
+    /// the epoch).
+    pub reserved_at_ms: i64,
+    /// The committed Delta version; absent while the commit is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_version: Option<i64>,
+    /// When the commit was recorded; present exactly with the version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at_ms: Option<i64>,
 }
 
 /// What a matching replay learns: the committed status, without paths.
@@ -71,30 +86,62 @@ pub struct DeltaReplayStatus {
 }
 
 impl DeltaReplayIndexEntryV1 {
-    /// Creates an entry for a committed request.
+    /// A pending entry: the key is bound to `binding` before the commit runs.
     ///
     /// # Errors
     ///
-    /// Returns a validation error for an invalid binding, a binding of another
-    /// operation family, or a negative version.
-    pub fn new(
+    /// Returns a validation error for an invalid binding or a binding of
+    /// another operation family.
+    pub fn reserve(
         binding: ReplayBinding,
         table_id: impl Into<String>,
         idempotency_key: &str,
-        committed_version: i64,
-        committed_at_ms: i64,
+        reserved_at_ms: i64,
     ) -> Result<Self> {
         let entry = Self {
             version: DELTA_REPLAY_INDEX_VERSION,
             binding,
             table_id: table_id.into(),
             idempotency_key_hash: key_hash(idempotency_key),
-            committed_version,
-            committed_at_ms,
+            reserved_at_ms,
+            committed_version: None,
+            committed_at_ms: None,
         };
         let scope = entry.binding.scope.authority_scope()?;
         entry.validate(&scope, &entry.table_id.clone(), idempotency_key)?;
         Ok(entry)
+    }
+
+    /// This entry, completed with the committed version.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error for a negative version, or when the entry
+    /// is already completed with another version.
+    pub fn completed(&self, committed_version: i64, committed_at_ms: i64) -> Result<Self> {
+        if committed_version < 0 {
+            return Err(CatalogError::Validation {
+                message: "invalid Delta replay index entry: negative version".into(),
+            });
+        }
+        if self
+            .committed_version
+            .is_some_and(|version| version != committed_version)
+        {
+            return Err(CatalogError::InvariantViolation {
+                message: "Delta replay index entry is completed with another version".into(),
+            });
+        }
+        let mut entry = self.clone();
+        entry.committed_version = Some(committed_version);
+        entry.committed_at_ms = Some(self.committed_at_ms.unwrap_or(committed_at_ms));
+        Ok(entry)
+    }
+
+    /// Whether the commit was recorded as completed.
+    #[must_use]
+    pub const fn is_completed(&self) -> bool {
+        self.committed_version.is_some()
     }
 
     /// Decodes the entry read for `(scope, table_id, idempotency_key)`.
@@ -120,6 +167,10 @@ impl DeltaReplayIndexEntryV1 {
     /// Replay admission (ADR-045 section 7.1). `request` is the binding the
     /// replaying request would write, or `None` when it has no principal.
     ///
+    /// A matching request learns the committed status of a completed entry,
+    /// and nothing of a pending one: a pending entry never reports a
+    /// completion.
+    ///
     /// # Errors
     ///
     /// Returns the binding mismatch, which callers report as
@@ -127,11 +178,11 @@ impl DeltaReplayIndexEntryV1 {
     pub fn admit_replay(
         &self,
         request: Option<&ReplayBinding>,
-    ) -> std::result::Result<DeltaReplayStatus, ReplayBindingMismatch> {
+    ) -> std::result::Result<Option<DeltaReplayStatus>, ReplayBindingMismatch> {
         self.binding.admits(request)?;
-        Ok(DeltaReplayStatus {
-            committed_version: self.committed_version,
-        })
+        Ok(self
+            .committed_version
+            .map(|committed_version| DeltaReplayStatus { committed_version }))
     }
 
     fn validate(
@@ -161,11 +212,32 @@ impl DeltaReplayIndexEntryV1 {
         if self.idempotency_key_hash != key_hash(idempotency_key) {
             return invalid("idempotency key mismatch");
         }
-        if self.committed_version < 0 {
-            return invalid("negative version");
+        match (self.committed_version, self.committed_at_ms) {
+            (None, None) => Ok(()),
+            (Some(version), Some(_)) if version >= 0 => Ok(()),
+            _ => invalid("committed version and time must be present together"),
         }
-        Ok(())
     }
+}
+
+/// An entry read together with its object version, for a conditional
+/// completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedDeltaReplayEntry {
+    /// The entry.
+    pub entry: DeltaReplayIndexEntryV1,
+    /// The object version the entry was read at.
+    pub object_version: String,
+}
+
+/// The outcome of [`reserve_delta_replay_index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeltaReplayReservation {
+    /// The key is bound to the request: newly reserved, or reserved earlier by
+    /// the same binding (pending or completed).
+    Reserved(VersionedDeltaReplayEntry),
+    /// The key is bound to another request.
+    Mismatch(ReplayBindingMismatch),
 }
 
 /// Reads the entry for `(table_id, idempotency_key)` in the storage's scope.
@@ -181,6 +253,16 @@ pub async fn load_delta_replay_index(
     table_id: &str,
     idempotency_key: &str,
 ) -> Result<Option<DeltaReplayIndexEntryV1>> {
+    Ok(load_versioned(storage, table_id, idempotency_key)
+        .await?
+        .map(|versioned| versioned.entry))
+}
+
+async fn load_versioned(
+    storage: &ScopedStorage,
+    table_id: &str,
+    idempotency_key: &str,
+) -> Result<Option<VersionedDeltaReplayEntry>> {
     let path = delta_replay_index_path(table_id, idempotency_key);
     let Some(meta) = storage.head_raw(&path).await? else {
         return Ok(None);
@@ -194,51 +276,119 @@ pub async fn load_delta_replay_index(
         });
     }
     let bytes = storage.get_raw(&path).await?;
-    DeltaReplayIndexEntryV1::decode(&bytes, storage.scope(), table_id, idempotency_key).map(Some)
+    let entry =
+        DeltaReplayIndexEntryV1::decode(&bytes, storage.scope(), table_id, idempotency_key)?;
+    Ok(Some(VersionedDeltaReplayEntry {
+        entry,
+        object_version: meta.version,
+    }))
 }
 
-/// Records a committed request's entry with `DoesNotExist`.
+fn encode(entry: &DeltaReplayIndexEntryV1) -> Result<bytes::Bytes> {
+    serde_json::to_vec(entry)
+        .map(bytes::Bytes::from)
+        .map_err(|error| CatalogError::Serialization {
+            message: format!("failed to encode Delta replay index entry: {error}"),
+        })
+}
+
+/// Binds the key to `pending`'s caller before the commit runs.
 ///
-/// Only a write whose scope has an active format-capability marker and whose
-/// request has a principal records an entry. Recording the identical entry
-/// again is idempotent; an existing entry with another binding is never
-/// replaced.
+/// Writes the pending entry with `DoesNotExist`. When an entry already
+/// exists, the existing binding decides: the same binding is
+/// [`DeltaReplayReservation::Reserved`] (a retry of the same request), and
+/// any other binding is a mismatch. Of two concurrent requests with one key,
+/// exactly one reserves it.
 ///
 /// # Errors
 ///
-/// Returns a validation error when the entry belongs to another scope or a
-/// different entry exists, and a storage error when the write fails.
-pub async fn record_delta_replay_index(
+/// Returns a validation error when the entry is completed, belongs to
+/// another scope or is invalid, and a storage error when the write fails:
+/// the caller must then fail the request before committing.
+pub async fn reserve_delta_replay_index(
     storage: &ScopedStorage,
-    entry: &DeltaReplayIndexEntryV1,
+    pending: &DeltaReplayIndexEntryV1,
     idempotency_key: &str,
+) -> Result<DeltaReplayReservation> {
+    if pending.is_completed() {
+        return Err(CatalogError::InvariantViolation {
+            message: "a Delta replay index reservation must be pending".into(),
+        });
+    }
+    pending.validate(storage.scope(), &pending.table_id, idempotency_key)?;
+    let path = delta_replay_index_path(&pending.table_id, idempotency_key);
+    match storage
+        .put_raw(&path, encode(pending)?, WritePrecondition::DoesNotExist)
+        .await?
+    {
+        WriteResult::Success { version } => Ok(DeltaReplayReservation::Reserved(
+            VersionedDeltaReplayEntry {
+                entry: pending.clone(),
+                object_version: version,
+            },
+        )),
+        WriteResult::PreconditionFailed { .. } => {
+            let existing = load_versioned(storage, &pending.table_id, idempotency_key)
+                .await?
+                .ok_or_else(|| CatalogError::InvariantViolation {
+                    message: "Delta replay index entry disappeared after a reservation conflict"
+                        .into(),
+                })?;
+            Ok(
+                match existing.entry.binding.admits(Some(&pending.binding)) {
+                    Ok(()) => DeltaReplayReservation::Reserved(existing),
+                    Err(mismatch) => DeltaReplayReservation::Mismatch(mismatch),
+                },
+            )
+        }
+    }
+}
+
+/// Completes a reserved entry with the committed version, conditionally on
+/// the object version the reservation read.
+///
+/// Completing an entry that is already completed with the same version is
+/// idempotent.
+///
+/// # Errors
+///
+/// Returns a precondition error when the entry changed since the
+/// reservation, and a storage error when the write fails. The commit is
+/// durable either way, and the pending entry keeps the key bound, so the
+/// caller fails the request and a retry by the same principal completes it.
+pub async fn complete_delta_replay_index(
+    storage: &ScopedStorage,
+    reserved: &VersionedDeltaReplayEntry,
+    idempotency_key: &str,
+    committed_version: i64,
+    committed_at_ms: i64,
 ) -> Result<()> {
-    entry.validate(storage.scope(), &entry.table_id, idempotency_key)?;
-    let path = delta_replay_index_path(&entry.table_id, idempotency_key);
-    let bytes = serde_json::to_vec(entry).map_err(|error| CatalogError::Serialization {
-        message: format!("failed to encode Delta replay index entry: {error}"),
-    })?;
+    let completed = reserved
+        .entry
+        .completed(committed_version, committed_at_ms)?;
+    if completed == reserved.entry {
+        return Ok(());
+    }
+    let path = delta_replay_index_path(&completed.table_id, idempotency_key);
     match storage
         .put_raw(
             &path,
-            bytes.into(),
-            arco_core::storage::WritePrecondition::DoesNotExist,
+            encode(&completed)?,
+            WritePrecondition::MatchesVersion(reserved.object_version.clone()),
         )
         .await?
     {
-        arco_core::storage::WriteResult::Success { .. } => Ok(()),
-        arco_core::storage::WriteResult::PreconditionFailed { .. } => {
-            let existing =
-                load_delta_replay_index(storage, &entry.table_id, idempotency_key).await?;
-            match existing {
-                Some(existing)
-                    if existing.binding == entry.binding
-                        && existing.committed_version == entry.committed_version =>
+        WriteResult::Success { .. } => Ok(()),
+        WriteResult::PreconditionFailed { .. } => {
+            match load_delta_replay_index(storage, &completed.table_id, idempotency_key).await? {
+                Some(current)
+                    if current.binding == completed.binding
+                        && current.committed_version == Some(committed_version) =>
                 {
                     Ok(())
                 }
                 _ => Err(CatalogError::PreconditionFailed {
-                    message: "a different Delta replay index entry already exists".into(),
+                    message: "Delta replay index entry changed after its reservation".into(),
                 }),
             }
         }
@@ -249,7 +399,7 @@ pub async fn record_delta_replay_index(
 mod tests {
     use std::sync::Arc;
 
-    use arco_core::storage::{MemoryBackend, WritePrecondition};
+    use arco_core::storage::MemoryBackend;
 
     use super::*;
 
@@ -265,6 +415,14 @@ mod tests {
             .expect("binding")
     }
 
+    fn pending(principal: &str) -> DeltaReplayIndexEntryV1 {
+        DeltaReplayIndexEntryV1::reserve(binding(principal), TABLE, KEY, 1).expect("entry")
+    }
+
+    fn storage() -> ScopedStorage {
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics").expect("storage")
+    }
+
     #[test]
     fn the_path_is_keyed_by_table_and_key_only() {
         let path = delta_replay_index_path(TABLE, KEY);
@@ -274,29 +432,44 @@ mod tests {
     }
 
     #[test]
-    fn a_matching_replay_learns_status_and_every_mismatch_is_a_conflict() {
-        let entry =
-            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 4, 1).expect("entry");
+    fn a_pending_entry_never_reports_a_completion() {
+        let entry = pending("alice");
+        assert!(!entry.is_completed());
+        assert_eq!(entry.admit_replay(Some(&binding("alice"))), Ok(None));
+        let completed = entry.completed(4, 2).expect("complete");
         assert_eq!(
-            entry.admit_replay(Some(&binding("alice"))),
-            Ok(DeltaReplayStatus {
+            completed.admit_replay(Some(&binding("alice"))),
+            Ok(Some(DeltaReplayStatus {
                 committed_version: 4
-            })
+            }))
         );
-        assert_eq!(
-            entry.admit_replay(Some(&binding("bob"))),
-            Err(ReplayBindingMismatch::Principal)
+        assert!(
+            completed.completed(5, 3).is_err(),
+            "a version never changes"
         );
-        assert_eq!(
-            entry.admit_replay(None),
-            Err(ReplayBindingMismatch::Principal)
-        );
+        assert_eq!(completed.completed(4, 9).expect("same"), completed);
+    }
+
+    #[test]
+    fn every_mismatch_is_a_conflict_pending_or_completed() {
+        for entry in [
+            pending("alice"),
+            pending("alice").completed(4, 2).expect("complete"),
+        ] {
+            assert_eq!(
+                entry.admit_replay(Some(&binding("bob"))),
+                Err(ReplayBindingMismatch::Principal)
+            );
+            assert_eq!(
+                entry.admit_replay(None),
+                Err(ReplayBindingMismatch::Principal)
+            );
+        }
     }
 
     #[test]
     fn entries_bind_scope_table_key_and_family() {
-        let entry =
-            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 4, 1).expect("entry");
+        let entry = pending("alice").completed(4, 2).expect("complete");
         let bytes = serde_json::to_vec(&entry).expect("encode");
         assert_eq!(
             DeltaReplayIndexEntryV1::decode(&bytes, &scope(), TABLE, KEY).expect("decode"),
@@ -309,8 +482,8 @@ mod tests {
 
         let wrong_family =
             ReplayBinding::new(&scope(), "alice", "create_table", "digest").expect("binding");
-        assert!(DeltaReplayIndexEntryV1::new(wrong_family, TABLE, KEY, 4, 1).is_err());
-        assert!(DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, -1, 1).is_err());
+        assert!(DeltaReplayIndexEntryV1::reserve(wrong_family, TABLE, KEY, 1).is_err());
+        assert!(pending("alice").completed(-1, 1).is_err());
 
         let mut value = serde_json::to_value(&entry).expect("encode");
         value["location"] = "s3://bucket/table".into();
@@ -324,69 +497,137 @@ mod tests {
             .is_err(),
             "an entry never carries a path"
         );
+        let mut half = serde_json::to_value(&entry).expect("encode");
+        half.as_object_mut()
+            .expect("object")
+            .remove("committedAtMs");
+        assert!(
+            DeltaReplayIndexEntryV1::decode(
+                &serde_json::to_vec(&half).expect("bytes"),
+                &scope(),
+                TABLE,
+                KEY
+            )
+            .is_err()
+        );
     }
 
+    /// The same binding re-reserves a key, another binding gets a mismatch,
+    /// and a completion is conditional and never changes the version.
     #[tokio::test]
-    async fn entries_record_once_and_never_change_their_binding() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "acme", "analytics").expect("storage");
-        let entry =
-            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 2, 1).expect("entry");
-        record_delta_replay_index(&storage, &entry, KEY)
+    async fn reservations_bind_the_key_before_the_commit() {
+        let storage = storage();
+        let DeltaReplayReservation::Reserved(reserved) =
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+                .await
+                .expect("reserve")
+        else {
+            panic!("first reservation must win");
+        };
+        assert_eq!(
+            reserve_delta_replay_index(&storage, &pending("bob"), KEY)
+                .await
+                .expect("reserve"),
+            DeltaReplayReservation::Mismatch(ReplayBindingMismatch::Principal)
+        );
+        let DeltaReplayReservation::Reserved(again) =
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+                .await
+                .expect("reserve")
+        else {
+            panic!("the same binding re-reserves");
+        };
+        assert_eq!(again.entry, reserved.entry);
+
+        complete_delta_replay_index(&storage, &again, KEY, 3, 10)
             .await
-            .expect("record");
-        record_delta_replay_index(&storage, &entry, KEY)
-            .await
-            .expect("identical record is idempotent");
-        let other = DeltaReplayIndexEntryV1::new(binding("bob"), TABLE, KEY, 2, 1).expect("entry");
+            .expect("complete");
         assert!(
-            record_delta_replay_index(&storage, &other, KEY)
+            complete_delta_replay_index(&storage, &again, KEY, 4, 12)
+                .await
+                .is_err(),
+            "a completed version never changes"
+        );
+        let DeltaReplayReservation::Reserved(completed) =
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+                .await
+                .expect("reserve")
+        else {
+            panic!("the same binding re-reserves a completed entry");
+        };
+        assert_eq!(completed.entry.committed_version, Some(3));
+        complete_delta_replay_index(&storage, &completed, KEY, 3, 11)
+            .await
+            .expect("completion is idempotent");
+        assert_eq!(
+            reserve_delta_replay_index(&storage, &pending("bob"), KEY)
+                .await
+                .expect("reserve"),
+            DeltaReplayReservation::Mismatch(ReplayBindingMismatch::Principal)
+        );
+    }
+
+    /// A completion whose reservation is stale fails instead of overwriting.
+    #[tokio::test]
+    async fn a_stale_completion_fails_the_request() {
+        let storage = storage();
+        let DeltaReplayReservation::Reserved(reserved) =
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+                .await
+                .expect("reserve")
+        else {
+            panic!("reserve");
+        };
+        let mut stale = reserved.clone();
+        stale.object_version = "stale".into();
+        assert!(
+            complete_delta_replay_index(&storage, &stale, KEY, 1, 1)
                 .await
                 .is_err()
         );
         assert_eq!(
             load_delta_replay_index(&storage, TABLE, KEY)
                 .await
-                .expect("load"),
-            Some(entry)
-        );
-        let foreign =
-            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "other").expect("storage");
-        let foreign_entry =
-            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 2, 1).expect("entry");
-        assert!(
-            record_delta_replay_index(&foreign, &foreign_entry, KEY)
-                .await
-                .is_err(),
-            "an entry is recorded only in its own scope"
+                .expect("load")
+                .and_then(|entry| entry.committed_version),
+            None,
+            "the entry stays pending and keeps the key bound"
         );
     }
 
     #[tokio::test]
-    async fn lookups_read_only_catalog_scope_storage() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "acme", "analytics").expect("storage");
-        assert_eq!(
-            load_delta_replay_index(&storage, TABLE, KEY)
-                .await
-                .expect("absent"),
-            None
+    async fn concurrent_reservations_admit_exactly_one_binding() {
+        let storage = storage();
+        let alice = pending("alice");
+        let bob = pending("bob");
+        let (first, second) = tokio::join!(
+            reserve_delta_replay_index(&storage, &alice, KEY),
+            reserve_delta_replay_index(&storage, &bob, KEY),
         );
-        let entry =
-            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 9, 1).expect("entry");
-        storage
-            .put_raw(
-                &delta_replay_index_path(TABLE, KEY),
-                serde_json::to_vec(&entry).expect("encode").into(),
-                WritePrecondition::DoesNotExist,
-            )
-            .await
-            .expect("put");
+        let outcomes = [first.expect("alice"), second.expect("bob")];
         assert_eq!(
-            load_delta_replay_index(&storage, TABLE, KEY)
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, DeltaReplayReservation::Reserved(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn reservations_stay_in_their_scope_and_are_pending() {
+        let foreign =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "other").expect("storage");
+        assert!(
+            reserve_delta_replay_index(&foreign, &pending("alice"), KEY)
                 .await
-                .expect("present"),
-            Some(entry)
+                .is_err()
+        );
+        let completed = pending("alice").completed(1, 1).expect("complete");
+        assert!(
+            reserve_delta_replay_index(&storage(), &completed, KEY)
+                .await
+                .is_err()
         );
     }
 }

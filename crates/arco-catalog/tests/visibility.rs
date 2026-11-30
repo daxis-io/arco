@@ -1541,6 +1541,41 @@ fn kinds(decision: &AuthorizationDecision) -> Vec<RecordKind> {
         .collect()
 }
 
+/// ADR-045 P2 (writer commit review): the writer commit records owners, and
+/// that changes no release 1 decision. The full basis counts ownership, so
+/// the new evaluator would let the owner read its table. The Transition
+/// grant-service basis (A1) excludes ownership, and the legacy arm does not
+/// know owners. So the owner of a table it holds no grant on is still denied
+/// on the release 1 decision path, before and after the binding step, and
+/// the full basis is only recorded as `would_allow`.
+#[test]
+fn ownership_alone_grants_no_access_on_the_release_1_decision_path() {
+    let owned = chain([None, None, None, Some("alice")]);
+    let world = World::new()
+        .typed_grant("alice", &catalog_ref(), "USE_CATALOG")
+        .typed_grant("alice", &schema_ref(), "USE_SCHEMA");
+    let request = load_table_request(&owned).with_legacy_check(&today);
+    for binding_step_passed in [false, true] {
+        let decision =
+            transition(&world, &owned, binding_step_passed).authorize(&caller("alice"), &request);
+        assert!(
+            !decision.is_allowed(),
+            "binding step passed: {binding_step_passed}"
+        );
+        assert!(matches!(decision.verdict(), Verdict::LegacyDeny));
+        assert!(
+            kinds(&decision).contains(&RecordKind::WouldAllow),
+            "the full basis, which counts ownership, is recorded as would_allow"
+        );
+    }
+    // The same owner on the release 2 path (Enforce) is allowed through
+    // ownership: the denial above comes from the release 1 bases alone.
+    let enforced = CatalogAuthorizer::new(world.view(&[&owned]), DecisionMode::Enforce, false)
+        .with_identity_configuration(binding())
+        .authorize(&caller("alice"), &request);
+    assert!(enforced.is_allowed());
+}
+
 #[test]
 fn a1_counts_only_typed_grant_service_rows_after_the_binding_step() {
     let table = table();

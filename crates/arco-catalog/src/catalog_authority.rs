@@ -3360,9 +3360,15 @@ impl CatalogAuthority {
         match self {
             Self::Legacy { writer, reader } => {
                 if reader.get_catalog("default").await?.is_none() {
+                    // The implicit `default` catalog is created for the
+                    // request's caller: it is owned by the caller after the
+                    // marker, and an anonymous bootstrap records `would_deny`
+                    // (ADR-045 section 4.1).
                     let bootstrap_options = WriteOptions {
                         actor: opts.actor.clone(),
                         request_id: opts.request_id.clone(),
+                        caller: opts.caller.clone(),
+                        decision_sink: opts.decision_sink.clone(),
                         ..WriteOptions::default()
                     };
                     match writer

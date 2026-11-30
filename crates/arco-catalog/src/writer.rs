@@ -2961,7 +2961,12 @@ impl CatalogWriter {
         payload: &T,
         opts: &WriteOptions,
     ) -> Result<EventId> {
-        let source = opts.actor.as_deref().unwrap_or("api");
+        // The admitted principal replaces the service actor (ADR-045 section
+        // 4.4).
+        let source = opts.caller.as_ref().map_or_else(
+            || opts.actor.as_deref().unwrap_or("api"),
+            |caller| caller.principal_id(),
+        );
         if let Some(identity) = &opts.transaction_identity {
             if opts.validated_transaction_request_hash.as_deref()
                 != Some(identity.request_hash.as_str())
@@ -3222,6 +3227,9 @@ impl CatalogWriter {
             });
         }
 
+        // The implicit `default` catalog is created for, and owned by, the
+        // request's caller after the marker (ADR-045 section 4.1).
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let now = Utc::now().timestamp_millis();
         let default = Catalog {
             id: Uuid::now_v7().to_string(),
@@ -3231,7 +3239,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let event = CatalogDdlEventV2::CatalogCreated {
@@ -3244,7 +3252,7 @@ impl CatalogWriter {
                 guard,
                 CatalogDomain::Catalog,
                 &event,
-                opts.actor.as_deref().unwrap_or("api"),
+                &identity.actor(opts.actor.as_deref()),
             )
             .await?;
 
@@ -3256,6 +3264,16 @@ impl CatalogWriter {
         );
 
         let response = compactor.sync_compact(request).await?;
+        if identity.principal().is_none() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_catalog",
+                &format!("CATALOG:{}", default.id),
+            )
+            .await;
+        }
 
         Ok(DefaultCatalogOutcome {
             catalog: CatalogRecord::try_from(&default)?,
@@ -3527,6 +3545,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -3549,7 +3570,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let compactor = self.sync_compactor()?;
@@ -3596,12 +3617,24 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await;
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_catalog",
+                &format!("CATALOG:{}", catalog.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates catalog metadata.
@@ -4209,6 +4242,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if catalog == "default" {
             return self
                 .create_namespace_transaction(schema, description, opts)
@@ -4286,7 +4322,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4302,12 +4338,24 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await;
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_schema",
+                &format!("SCHEMA:{}", namespace.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Creates a new namespace.
@@ -4441,6 +4489,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -4508,7 +4559,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4525,16 +4576,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_schema",
+                &format!("SCHEMA:{}", namespace.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates a schema's description within a catalog.
@@ -5309,6 +5372,9 @@ impl CatalogWriter {
                 columns: req.columns.clone(),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -5403,7 +5469,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5435,16 +5501,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "register_table",
+                &format!("TABLE:{}", table.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Registers a new table under a UC-like catalog + schema.
@@ -5872,6 +5950,9 @@ impl CatalogWriter {
                 columns: req.columns.clone(),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -6006,7 +6087,7 @@ impl CatalogWriter {
             properties: req.properties.clone(),
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let columns: Vec<ColumnRecord> = req
             .columns
@@ -6037,16 +6118,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "register_table_in_schema",
+                &format!("TABLE:{}", table.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates a table.

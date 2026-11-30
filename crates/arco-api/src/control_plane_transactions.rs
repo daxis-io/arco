@@ -2145,7 +2145,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let mut options = WriteOptions::default()
             .with_actor(actor)
             .with_request_id(meta.request_id.as_str())
-            .with_idempotency_key(meta.idempotency_key.as_str());
+            .with_idempotency_key(meta.idempotency_key.as_str())
+            .with_decision_sink(self.state.catalog_decision_sink());
+        // The server-derived caller (ADR-045 phase P2): after the scope's
+        // format-capability marker the transaction's create event records the
+        // principal as owner, and its event source is the principal. An
+        // anonymous create records `would_deny`.
+        if let Some(caller) = self.ctx.catalog_caller() {
+            options = options.with_caller(caller);
+        }
         if let Some(identity) = transaction_identity {
             options = options.with_transaction_identity(identity.clone());
         }

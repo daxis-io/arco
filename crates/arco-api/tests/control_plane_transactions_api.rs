@@ -3601,3 +3601,163 @@ async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker(
     }
     Ok(())
 }
+
+/// ADR-045 P2 (writer commit review, blocker 1): legacy transaction creates
+/// carry the request's caller. After the marker the catalog, schema and table
+/// a principal creates through `ApplyCatalogDdl` are owned by it, the owner
+/// rides inside each transaction's create event, and the event source is the
+/// principal. An anonymous transaction create stays unowned under the service
+/// actor, and before the marker nothing is owned.
+#[tokio::test]
+async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> Result<()> {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+
+    const PATH: &str = "/api/v1/transactions/applyCatalogDdl";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(Arc::clone(&backend));
+    let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    let apply = |request: ApplyCatalogDdlRequest,
+                 key: &'static str,
+                 principal: Option<&'static str>| {
+        let router = router.clone();
+        async move {
+            let mut http = support::protobuf_request(PATH, &request, key, &format!("req-{key}"))?;
+            if let Some(principal) = principal {
+                http.headers_mut()
+                    .insert("X-User-Id", principal.parse().context("principal header")?);
+            }
+            let response = router.oneshot(http).await.map_err(|err| match err {})?;
+            anyhow::Ok(response.status())
+        }
+    };
+    // Every catalog ledger event's record name, owner and source.
+    let events = || {
+        let storage = storage.clone();
+        async move {
+            let mut out = Vec::new();
+            for path in storage.list("ledger/catalog/").await? {
+                let event: serde_json::Value =
+                    serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
+                let payload = &event["payload"];
+                let Some(record) = payload
+                    .get("catalog")
+                    .or_else(|| payload.get("namespace"))
+                    .or_else(|| payload.get("table"))
+                else {
+                    continue;
+                };
+                out.push((
+                    record["name"].as_str().unwrap_or_default().to_string(),
+                    record["owner_principal_id"].as_str().map(str::to_string),
+                    event["source"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+            anyhow::Ok(out)
+        }
+    };
+
+    // Before the marker: unowned, but the principal is the actor.
+    assert_eq!(
+        apply(
+            catalog_create_catalog_request("idem-pre-cat", "req", "pre_cat"),
+            "idem-pre-cat",
+            Some("alice"),
+        )
+        .await?,
+        StatusCode::OK
+    );
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )?;
+    publish_format_marker(&storage, &marker).await?;
+
+    for (request, key) in [
+        (
+            catalog_create_catalog_request("idem-own-cat", "req", "owned_cat"),
+            "idem-own-cat",
+        ),
+        (
+            catalog_create_schema_request("idem-own-sch", "req", "owned_cat", "owned_schema"),
+            "idem-own-sch",
+        ),
+        (
+            catalog_register_table_in_schema_request(
+                "idem-own-tbl",
+                "req",
+                "owned_cat",
+                "owned_schema",
+                "owned_table",
+            ),
+            "idem-own-tbl",
+        ),
+    ] {
+        assert_eq!(
+            apply(request, key, Some("alice")).await?,
+            StatusCode::OK,
+            "{key}"
+        );
+    }
+    assert_eq!(
+        apply(
+            catalog_create_catalog_request("idem-anon-cat", "req", "anon_cat"),
+            "idem-anon-cat",
+            None,
+        )
+        .await?,
+        StatusCode::OK
+    );
+
+    let reader = CatalogReader::new(storage.clone());
+    let owner_of = |catalog: &'static str| {
+        let reader = &reader;
+        async move {
+            anyhow::Ok(
+                reader
+                    .get_catalog(catalog)
+                    .await?
+                    .context("catalog")?
+                    .owner_principal_id,
+            )
+        }
+    };
+    assert_eq!(owner_of("owned_cat").await?.as_deref(), Some("alice"));
+    assert_eq!(owner_of("anon_cat").await?, None);
+    assert_eq!(owner_of("pre_cat").await?, None);
+    assert_eq!(
+        reader
+            .get_table_in_schema("owned_cat", "owned_schema", "owned_table")
+            .await?
+            .context("table")?
+            .owner_principal_id
+            .as_deref(),
+        Some("alice")
+    );
+
+    let events = events().await?;
+    let event = |name: &str| {
+        events
+            .iter()
+            .find(|(record, ..)| record == name)
+            .cloned()
+            .with_context(|| format!("event for {name}"))
+    };
+    for name in ["owned_cat", "owned_schema", "owned_table"] {
+        let (_, owner, source) = event(name)?;
+        assert_eq!(owner.as_deref(), Some("alice"), "{name}");
+        assert_eq!(source, "alice", "{name}");
+    }
+    let (_, owner, source) = event("anon_cat")?;
+    assert_eq!(owner, None);
+    assert_eq!(source, format!("api:{TENANT}"));
+    let (_, owner, source) = event("pre_cat")?;
+    assert_eq!(owner, None);
+    assert_eq!(source, "alice");
+    Ok(())
+}

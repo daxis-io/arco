@@ -308,3 +308,136 @@ async fn a_legacy_create_without_a_principal_stays_unowned_and_records_would_den
         format!("CATALOG:{}", catalog.id)
     );
 }
+
+async fn would_denies(sink: &DurableAuditSink) -> Vec<(String, String)> {
+    sink.flush_best_effort().await;
+    sink.read_records(&AuthorityScope::workspace(TENANT, WORKSPACE).expect("scope"))
+        .await
+        .expect("decisions")
+        .into_iter()
+        .filter(|record| record.kind() == &DecisionAuditKind::WouldDeny)
+        .map(|record| {
+            (
+                record.fields().operation.clone(),
+                record.fields().securable.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Writer commit review, blocker 1: legacy transaction creates record the
+/// caller's ownership after the marker, and an anonymous transaction create
+/// stays unowned and records `would_deny`.
+#[tokio::test]
+async fn transaction_creates_record_owners_and_anonymous_would_deny() {
+    let Fixture {
+        backend,
+        storage,
+        writer,
+    } = fixture().await;
+    publish_marker(&storage).await;
+    let sink = Arc::new(DurableAuditSink::new(backend));
+
+    writer
+        .create_catalog_transaction("owned_tx", None, as_("alice", KEY_A))
+        .await
+        .expect("owned transaction create");
+    writer
+        .create_catalog_transaction(
+            "anon_tx",
+            None,
+            WriteOptions::default()
+                .with_actor("api:acme")
+                .with_decision_sink(DecisionSink::new(sink.clone())),
+        )
+        .await
+        .expect("anonymous transaction create");
+
+    let reader = CatalogReader::new(storage.clone());
+    let owned = reader
+        .get_catalog("owned_tx")
+        .await
+        .expect("read")
+        .expect("catalog");
+    assert_eq!(owned.owner_principal_id.as_deref(), Some("alice"));
+    let anonymous = reader
+        .get_catalog("anon_tx")
+        .await
+        .expect("read")
+        .expect("catalog");
+    assert_eq!(anonymous.owner_principal_id, None);
+    assert_eq!(
+        would_denies(&sink).await,
+        [(
+            "create_catalog".to_string(),
+            format!("CATALOG:{}", anonymous.id)
+        )]
+    );
+    let sources: Vec<_> = catalog_events(&storage)
+        .await
+        .into_iter()
+        .filter_map(|event| {
+            Some((
+                event["payload"]["catalog"]["name"].as_str()?.to_string(),
+                event["source"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    assert!(sources.contains(&("owned_tx".to_string(), "alice".to_string())));
+    assert!(sources.contains(&("anon_tx".to_string(), "api:acme".to_string())));
+}
+
+/// Writer commit review, blocker 3: the implicit `default` catalog of a fresh
+/// scope is created for the caller of the native namespace create: owned by
+/// it after the marker, and recorded as `would_deny` when anonymous.
+#[tokio::test]
+async fn the_implicit_default_catalog_is_bootstrapped_for_the_caller() {
+    for principal in [Some("alice"), None] {
+        let Fixture {
+            backend, storage, ..
+        } = fixture().await;
+        publish_marker(&storage).await;
+        let sink = Arc::new(DurableAuditSink::new(backend));
+        let authority = arco_catalog::CatalogAuthority::legacy(
+            storage.clone(),
+            Arc::new(Tier1Compactor::new(storage.clone())),
+        )
+        .await
+        .expect("authority");
+        let options =
+            principal.map_or_else(WriteOptions::default, |principal| as_(principal, KEY_B));
+        authority
+            .create_native_namespace(
+                "fresh",
+                None,
+                options.with_decision_sink(DecisionSink::new(sink.clone())),
+            )
+            .await
+            .expect("namespace");
+        let reader = CatalogReader::new(storage.clone());
+        let default = reader
+            .get_catalog("default")
+            .await
+            .expect("read")
+            .expect("default");
+        assert_eq!(default.owner_principal_id.as_deref(), principal);
+        let decisions = would_denies(&sink).await;
+        if principal.is_some() {
+            assert!(decisions.is_empty(), "{decisions:?}");
+        } else {
+            assert!(
+                decisions.contains(&(
+                    "create_catalog".to_string(),
+                    format!("CATALOG:{}", default.id)
+                )),
+                "{decisions:?}"
+            );
+            assert!(
+                decisions
+                    .iter()
+                    .any(|(operation, _)| operation == "create_schema"),
+                "{decisions:?}"
+            );
+        }
+    }
+}

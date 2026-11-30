@@ -406,24 +406,24 @@ async fn create_table(
         }
     };
 
-    let pointer_version = match pointer_write_result {
-        arco_core::storage::WriteResult::Success { version } => version,
-        arco_core::storage::WriteResult::PreconditionFailed { .. } => {
-            if let Err(rollback_err) = storage.delete(&metadata_storage_path).await {
-                tracing::warn!(error = %rollback_err, path = %metadata_storage_path, "Failed to rollback metadata file after pointer conflict");
-            }
-            if let Err(rollback_err) = catalog
-                .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
-                .await
-            {
-                tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer conflict");
-            }
-            return Err(IcebergError::Conflict {
-                message: "Table pointer already exists".to_string(),
-                error_type: "AlreadyExistsException",
-            });
+    if matches!(
+        pointer_write_result,
+        arco_core::storage::WriteResult::PreconditionFailed { .. }
+    ) {
+        if let Err(rollback_err) = storage.delete(&metadata_storage_path).await {
+            tracing::warn!(error = %rollback_err, path = %metadata_storage_path, "Failed to rollback metadata file after pointer conflict");
         }
-    };
+        if let Err(rollback_err) = catalog
+            .drop_native_table(&namespace_name, &req.name, WriteOptions::default())
+            .await
+        {
+            tracing::warn!(error = %rollback_err, "Failed to rollback catalog entry after pointer conflict");
+        }
+        return Err(IcebergError::Conflict {
+            message: "Table pointer already exists".to_string(),
+            error_type: "AlreadyExistsException",
+        });
+    }
 
     let storage_credentials = if let Some((delegation, authorization)) = credential_authorization {
         Some(
@@ -444,6 +444,14 @@ async fn create_table(
         None
     };
 
+    let cache_header = if storage_credentials.is_some() {
+        (CACHE_CONTROL, HeaderValue::from_static("no-store"))
+    } else {
+        (
+            ETAG,
+            load_table_etag(&ctx, &table_uuid, &metadata_location, SnapshotsFilter::All)?,
+        )
+    };
     let response = LoadTableResponse {
         metadata_location,
         metadata,
@@ -451,11 +459,7 @@ async fn create_table(
         storage_credentials,
     };
 
-    let mut resp = Json(response).into_response();
-    if let Ok(value) = HeaderValue::from_str(&pointer_version) {
-        resp.headers_mut().insert("ETag", value);
-    }
-    Ok(resp)
+    Ok(([cache_header], Json(response)).into_response())
 }
 
 /// Load table.
@@ -468,7 +472,7 @@ async fn create_table(
         ("table" = String, Path, description = "Table name"),
         ("If-None-Match" = Option<String>, Header, description = "ETag for conditional table load"),
         LoadTableQuery,
-        ("X-Iceberg-Access-Delegation" = Option<String>, Header, description = "Credential vending hint. Requests with this header bypass conditional responses.")
+        ("X-Iceberg-Access-Delegation" = Option<String>, Header, description = "Credential vending hint. Requests for vended credentials bypass conditional responses.")
     ),
     responses(
         (status = 200, description = "Table loaded", body = LoadTableResponse),
@@ -543,17 +547,17 @@ async fn load_table(
     let metadata_path =
         resolve_metadata_path(&effective.metadata_location, &ctx.tenant, &ctx.workspace)?;
     let snapshots = query.snapshots.unwrap_or_default();
-    let delegation_header = headers.get("X-Iceberg-Access-Delegation");
+    let delegation = access_delegation(headers.get("X-Iceberg-Access-Delegation"));
     let mut cache_headers = HeaderMap::new();
     cache_headers.insert(
         VARY,
         HeaderValue::from_static("X-Iceberg-Access-Delegation"),
     );
-    if delegation_header.is_some() {
+    if delegation.is_some() {
         // Credentials can expire independently of the metadata.
         cache_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     } else {
-        let etag = load_table_etag(&ctx, &effective.metadata_location, snapshots)?;
+        let etag = load_table_etag(&ctx, &table_uuid, &effective.metadata_location, snapshots)?;
         let not_modified = etag_matches(&headers, &etag);
         cache_headers.insert(ETAG, etag);
         cache_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
@@ -583,7 +587,7 @@ async fn load_table(
             .retain(|s| referenced_ids.contains(&s.snapshot_id));
     }
 
-    let storage_credentials = if let Some(delegation) = access_delegation(delegation_header) {
+    let storage_credentials = if let Some(delegation) = delegation {
         Some(
             vended_credentials(
                 &state,
@@ -1358,10 +1362,12 @@ fn ensure_table_crud_enabled(config: &crate::state::IcebergConfig) -> IcebergRes
 
 fn load_table_etag(
     ctx: &IcebergRequestContext,
+    table_uuid: &uuid::Uuid,
     metadata_location: &str,
     snapshots: SnapshotsFilter,
 ) -> IcebergResult<HeaderValue> {
     let mut hash = Sha256::new();
+    hash.update(table_uuid.as_bytes());
     for field in [&ctx.tenant, &ctx.workspace, metadata_location] {
         hash.update((field.len() as u64).to_be_bytes());
         hash.update(field);
@@ -1370,6 +1376,7 @@ fn load_table_etag(
         SnapshotsFilter::All => "all",
         SnapshotsFilter::Refs => "refs",
     };
+    // Bump arco-load-v1 when the non-delegated response body changes for the same metadata.
     // JSON map ordering can differ across serializations of the same metadata.
     HeaderValue::from_str(&format!("W/\"arco-load-v1-{mode}-{:x}\"", hash.finalize())).map_err(
         |err| IcebergError::Internal {
@@ -1909,6 +1916,10 @@ mod tests {
         let state = build_state();
         let orders_id = seed_table(&state, "sales", "orders").await;
         let customers_id = seed_table(&state, "marketing", "customers").await;
+        let router = app(state.clone());
+        let initial = load_response(&router, "", None).await;
+        assert_eq!(initial.status(), StatusCode::OK);
+        let old_tag = initial.headers()[ETAG].clone();
         let storage = Arc::new(
             ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics").expect("storage"),
         );
@@ -1973,11 +1984,11 @@ mod tests {
             .expect("peek pointer")
             .expect("pointer");
 
-        let router = app(state);
-        let before = load_response(&router, "", None).await;
-        let old_tag = before.headers()["ETag"].clone();
+        let preparing = load_response(&router, "", None).await;
+        assert_eq!(preparing.status(), StatusCode::OK);
+        assert_eq!(preparing.headers()[ETAG], old_tag);
         assert!(
-            table_payload(before)
+            table_payload(preparing)
                 .await
                 .metadata_location
                 .ends_with(OLD_METADATA_PATH)
@@ -2129,6 +2140,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_table_etag_changes_when_a_new_table_reuses_the_metadata_location() {
+        let state = build_state_with_table_crud_enabled();
+        let previous_id = seed_table(&state, "sales", "orders").await;
+        let router = app(state.clone());
+        let initial = load_response(&router, "", None).await;
+        let old_tag = initial.headers()[ETAG].clone();
+        let mut payload = table_payload(initial).await;
+
+        let dropped = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(LOAD_TABLE_URI)
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("drop table response");
+        assert_eq!(dropped.status(), StatusCode::NO_CONTENT);
+
+        let new_id = register_table_with_format(&state, "sales", "orders", "iceberg").await;
+        assert_ne!(new_id, previous_id);
+        let new_uuid = new_id.parse().expect("table UUID");
+        let storage = ScopedStorage::new(state.storage, "acme", "analytics").expect("storage");
+        payload
+            .metadata
+            .properties
+            .insert("revision".into(), "replacement".into());
+        storage
+            .put_raw(
+                OLD_METADATA_PATH,
+                Bytes::from(serde_json::to_vec(&payload.metadata).expect("replacement metadata")),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("external writer replaces metadata");
+        let pointer = IcebergTablePointer::new(new_uuid, payload.metadata_location.clone());
+        storage
+            .put_raw(
+                &IcebergTablePointer::storage_path(&new_uuid),
+                Bytes::from(serde_json::to_vec(&pointer).expect("new pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("put new pointer");
+
+        let replacement = load_response(&router, "", Some(&old_tag)).await;
+        assert_eq!(replacement.status(), StatusCode::OK);
+        assert_ne!(replacement.headers()[ETAG], old_tag);
+        let new_payload = table_payload(replacement).await;
+        assert_eq!(new_payload.metadata_location, payload.metadata_location);
+        assert_eq!(new_payload.metadata.properties["revision"], "replacement");
+    }
+
+    #[tokio::test]
     async fn test_load_table_returns_metadata_location_and_etag() {
         let state = build_state();
         seed_table(&state, "sales", "orders").await;
@@ -2258,28 +2327,28 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecordingProvider(Mutex<Vec<CredentialRequest>>);
+
+    #[async_trait]
+    impl crate::CredentialProvider for RecordingProvider {
+        async fn vended_credentials(
+            &self,
+            request: CredentialRequest,
+        ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
+            let mut calls = self.0.lock().expect("provider log");
+            calls.push(request);
+            Ok(vec![crate::types::StorageCredential::gcs(
+                "gs://test/table",
+                format!("fixture-token-{}", calls.len()),
+                "1234567890000",
+            )])
+        }
+    }
+
     #[tokio::test]
     async fn credential_refresh_and_load_require_select_before_vending() {
         use arco_catalog::authz::decision::DecisionOutcome;
-
-        #[derive(Default)]
-        struct RecordingProvider(Mutex<Vec<CredentialRequest>>);
-
-        #[async_trait]
-        impl crate::CredentialProvider for RecordingProvider {
-            async fn vended_credentials(
-                &self,
-                request: CredentialRequest,
-            ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
-                let mut calls = self.0.lock().expect("provider log");
-                calls.push(request);
-                Ok(vec![crate::types::StorageCredential::gcs(
-                    "gs://test/table",
-                    format!("fixture-token-{}", calls.len()),
-                    "1234567890000",
-                )])
-            }
-        }
 
         let provider = Arc::new(RecordingProvider::default());
         let state = build_state().with_credentials(provider.clone());
@@ -2288,21 +2357,40 @@ mod tests {
         assert_eq!(ordinary.status(), StatusCode::OK);
         let tag = ordinary.headers()["ETag"].clone();
         let router = crate::iceberg_router(state);
-        let request = |suffix, tag: &HeaderValue| {
+        let request = |suffix, mode, tag: &HeaderValue| {
             Request::builder()
                 .uri(format!("/v1/arco/namespaces/sales/tables/orders{suffix}"))
                 .header("X-Tenant-Id", "acme")
                 .header("X-Workspace-Id", "analytics")
-                .header("X-Iceberg-Access-Delegation", "vended-credentials")
+                .header("X-Iceberg-Access-Delegation", mode)
                 .header("If-None-Match", tag)
                 .body(Body::empty())
                 .expect("request")
         };
         for suffix in ["", "/credentials"] {
-            let denied =
-                crate::test_authz::call_with_grants(router.clone(), request(suffix, &tag), &[])
-                    .await;
+            let denied = crate::test_authz::call_with_grants(
+                router.clone(),
+                request(suffix, "vended-credentials", &tag),
+                &[],
+            )
+            .await;
             assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            assert!(provider.0.lock().expect("provider log").is_empty());
+        }
+        for (mode, status) in [
+            ("unknown", StatusCode::NOT_MODIFIED),
+            ("remote-signing", StatusCode::BAD_REQUEST),
+        ] {
+            let response = crate::test_authz::call_with_grants(
+                router.clone(),
+                request("", mode, &tag),
+                &[crate::test_authz::owned(&table_id, "TABLE")],
+            )
+            .await;
+            assert_eq!(response.status(), status, "{mode}");
+            if status == StatusCode::NOT_MODIFIED {
+                assert_eq!(response.headers()[ETAG], tag);
+            }
             assert!(provider.0.lock().expect("provider log").is_empty());
         }
         for (suffix, conditional) in [
@@ -2312,7 +2400,7 @@ mod tests {
         ] {
             let allowed = crate::test_authz::call_with_grants(
                 router.clone(),
-                request(suffix, conditional),
+                request(suffix, "unknown, vended-credentials", conditional),
                 &[crate::test_authz::owned(&table_id, "TABLE")],
             )
             .await;
@@ -2414,6 +2502,25 @@ mod tests {
             .await
             .expect("body");
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_load_table_without_pointer_returns_not_found() {
+        let state = build_state();
+        seed_namespace_only(&state, "sales").await;
+        register_table_with_format(&state, "sales", "orders", "iceberg").await;
+        let router = app(state);
+
+        for tag in [None, Some(&HeaderValue::from_static("*"))] {
+            let response = load_response(&router, "", tag).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(ETAG));
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .expect("body");
+            let error: serde_json::Value = serde_json::from_slice(&body).expect("error");
+            assert_eq!(error["error"]["type"], "NoSuchTableException");
+        }
     }
 
     #[tokio::test]
@@ -2694,7 +2801,9 @@ mod tests {
             }
         });
 
-        let create_resp = app(state.clone())
+        let router = app(state);
+        let create_resp = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -2710,20 +2819,18 @@ mod tests {
 
         assert_eq!(create_resp.status(), StatusCode::OK);
 
-        let load_resp = app(state)
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/arco/namespaces/sales/tables/orders")
-                    .header("X-Tenant-Id", "acme")
-                    .header("X-Workspace-Id", "analytics")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
+        let created_tag = &create_resp.headers()[ETAG];
+        assert!(
+            created_tag
+                .to_str()
+                .expect("ETag")
+                .starts_with("W/\"arco-load-v1-all-")
+        );
+        let load_resp = load_response(&router, "", None).await;
         assert_eq!(load_resp.status(), StatusCode::OK);
+        assert_eq!(load_resp.headers()[ETAG], created_tag);
+        let conditional = load_response(&router, "", Some(created_tag)).await;
+        assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
         let body = axum::body::to_bytes(load_resp.into_body(), 65536)
             .await
             .expect("body");
@@ -3369,6 +3476,43 @@ mod tests {
             error_message.contains("Invalid table location"),
             "Error should mention invalid location: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn create_table_with_vended_credentials_is_not_cacheable() {
+        let provider = Arc::new(RecordingProvider::default());
+        let state = build_state_with_table_crud_enabled().with_credentials(provider.clone());
+        seed_namespace_only(&state, "sales").await;
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/sales/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "vended-credentials")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "orders",
+                            "schema": {"type": "struct", "schema-id": 0, "fields": []}
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(ETAG));
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let credentials = table_payload(response)
+            .await
+            .storage_credentials
+            .expect("credentials");
+        assert_eq!(credentials[0].config["gcs.oauth2.token"], "fixture-token-1");
+        assert_eq!(provider.0.lock().expect("provider log").len(), 1);
     }
 
     #[tokio::test]

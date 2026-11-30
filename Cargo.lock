@@ -591,6 +591,7 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
+ "futures",
  "gcp_auth",
  "hex",
  "http",

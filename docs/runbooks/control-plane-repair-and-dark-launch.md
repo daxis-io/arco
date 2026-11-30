@@ -223,8 +223,9 @@ it wrote the pointer. Meanwhile compactions normally fail with `immutable manife
 exists`, because the snapshot they would publish next exists. The legacy root can predate every
 snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
 snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
-orphan instead, and while the pointer is still missing, a repair whose report has aged past the
-quarantine and lists a snapshot fails the same way without deleting anything.
+orphan instead. While the pointer is still missing, a repair whose report has aged past the
+quarantine fails the same way, without deleting anything, when the report lists a snapshot or
+storage lists one older than the quarantine.
 
 Restore the pointer instead of running a repair:
 

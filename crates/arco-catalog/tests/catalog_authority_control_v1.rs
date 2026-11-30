@@ -4398,12 +4398,12 @@ async fn enabled_atomic_path_without_allow_has_no_durable_effect() {
     let authority = ControlCatalogAuthority::new(storage, scope())
         .unwrap()
         .enable_class_b_for_release2();
-    assert!(
+    assert!(matches!(
         authority
             .create_catalog("denied", None, WriteOptions::default())
-            .await
-            .is_err()
-    );
+            .await,
+        Err(CatalogError::InvariantViolation { .. })
+    ));
     assert!(backend.list("").await.unwrap().is_empty());
 }
 
@@ -4432,7 +4432,7 @@ async fn atomic_decision_is_disabled_by_default_without_side_effects() {
             operation: "create_catalog".into(),
         },
     );
-    assert!(
+    assert!(matches!(
         authority
             .create_catalog(
                 "disabled",
@@ -4441,9 +4441,9 @@ async fn atomic_decision_is_disabled_by_default_without_side_effects() {
                     .with_actor("alice")
                     .with_decision_audit(decision)
             )
-            .await
-            .is_err()
-    );
+            .await,
+        Err(CatalogError::InvariantViolation { .. })
+    ));
     assert!(backend.list("").await.unwrap().is_empty());
 }
 

@@ -7543,7 +7543,7 @@ mod tests {
                     WriteOptions::default().with_decision_audit(decision)
                 )
                 .await,
-            Err(CatalogError::AuditUnavailable)
+            Err(CatalogError::InvariantViolation { .. })
         ));
         assert!(writer.storage().list("").await.unwrap().is_empty());
     }

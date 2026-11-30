@@ -102,7 +102,9 @@ pub struct WriteOptions {
 impl WriteOptions {
     pub(crate) fn reject_legacy_decision(&self) -> crate::Result<()> {
         if self.decision_audit.is_some() {
-            return Err(crate::CatalogError::AuditUnavailable);
+            return Err(crate::CatalogError::InvariantViolation {
+                message: "legacy catalog writer cannot accept a decision audit".into(),
+            });
         }
         Ok(())
     }

@@ -2210,6 +2210,9 @@ impl ControlCatalogAuthority {
     }
 
     /// Enables atomic decision auditing for release-2 control mutations.
+    ///
+    /// Deploy readers that support version-2 decision payloads before enabling
+    /// any writer; older readers cannot process those payloads safely.
     #[must_use]
     pub fn enable_class_b_for_release2(mut self) -> Self {
         self.class_b_enabled = true;
@@ -5159,7 +5162,10 @@ impl ControlCatalogAuthority {
                     && decision_operation_matches(frozen.family, &record.fields().operation) => {}
             (false, None) => {}
             _ => {
-                return Err(CatalogError::AuditUnavailable);
+                return Err(CatalogError::InvariantViolation {
+                    message: "decision audit is disabled, missing, or does not match the mutation"
+                        .into(),
+                });
             }
         }
         if frozen.decision_audit.is_some() && self.projection_notifier_v2.is_some() {

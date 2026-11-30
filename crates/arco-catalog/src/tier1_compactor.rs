@@ -462,6 +462,13 @@ impl Tier1Compactor {
                 next_version,
                 &snapshot_attempt_token(&manifest_id, &next_commit.commit_ulid, &attempt_nonce),
             );
+            // ADR-045 section 14.3: owned rows are new-format state, published
+            // only after the scope's format-capability marker.
+            if state.has_owned_rows() {
+                crate::authz::formats::require_new_format_writes(&self.storage)
+                    .await
+                    .map_err(map_processing_error)?;
+            }
             let mut snapshot = tier1_snapshot::write_catalog_snapshot_in_dir(
                 &self.storage,
                 next_version,
@@ -2198,6 +2205,112 @@ mod tests {
             crate::parquet_util::read_search_postings(&postings_bytes).expect("read postings");
         assert!(!postings.is_empty());
 
+        guard.release().await.expect("release");
+    }
+
+    /// ADR-045 P2 review (blocker 2): a snapshot with owned rows is new-format
+    /// state. Without the scope's marker the compactor refuses to publish it;
+    /// with an active marker this binary meets, the owner column is written.
+    #[tokio::test]
+    async fn owned_rows_are_published_only_after_the_format_marker() {
+        use crate::authz::formats::{
+            FORMAT_MARKER_PATH, FormatCapabilities, FormatCapabilityMarkerV1, MarkerAttestation,
+            publish_format_marker,
+        };
+
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "acme", "prod").expect("storage");
+        let writer = Tier1Writer::new(storage.clone());
+        writer.initialize().await.expect("initialize");
+        let mut marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = FormatCapabilities::new(1, 0);
+        publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+
+        let guard = writer
+            .acquire_lock(Duration::from_secs(30), 1)
+            .await
+            .expect("lock");
+        let now = Utc::now().timestamp_millis();
+        let event = CatalogDdlEvent::NamespaceCreated {
+            namespace: NamespaceRecord {
+                id: "ns-owned".to_string(),
+                catalog_id: None,
+                name: "owned".to_string(),
+                description: None,
+                storage_root: None,
+                properties_json: None,
+                created_at: now,
+                updated_at: now,
+                owner_principal_id: Some("alice".to_string()),
+            },
+        };
+        let event_id = writer
+            .append_ledger_event(&guard, CatalogDomain::Catalog, &event, "test")
+            .await
+            .expect("an owned event is appended while the marker is active");
+        let paths = vec![CatalogPaths::ledger_event(
+            CatalogDomain::Catalog,
+            &event_id.to_string(),
+        )];
+
+        // The marker disappears before compaction: the owned state must not
+        // be published.
+        storage
+            .delete(FORMAT_MARKER_PATH)
+            .await
+            .expect("delete marker");
+        let compactor = Tier1Compactor::new(storage.clone());
+        let refused = compactor
+            .sync_compact("catalog", paths.clone(), guard.fencing_token().sequence())
+            .await
+            .expect_err("owned rows without a marker");
+        assert!(
+            refused
+                .to_string()
+                .contains("new-format catalog state requires the scope's format-capability marker"),
+            "{refused}"
+        );
+        assert_eq!(
+            writer
+                .read_manifest()
+                .await
+                .expect("manifest")
+                .catalog
+                .snapshot_version,
+            0
+        );
+
+        publish_format_marker(&storage, &marker)
+            .await
+            .expect("republish");
+        let result = compactor
+            .sync_compact("catalog", paths, guard.fencing_token().sequence())
+            .await
+            .expect("owned rows with the marker");
+        assert_eq!(result.snapshot_version, 1);
+        let manifest = writer.read_manifest().await.expect("manifest");
+        let namespaces = storage
+            .get_raw(
+                StateKey::snapshot_file_in_dir(
+                    &manifest.catalog.snapshot_path,
+                    "namespaces.parquet",
+                )
+                .as_ref(),
+            )
+            .await
+            .expect("namespaces");
+        let rows = crate::parquet_util::read_namespaces(&namespaces).expect("read");
+        assert_eq!(rows[0].owner_principal_id.as_deref(), Some("alice"));
         guard.release().await.expect("release");
     }
 

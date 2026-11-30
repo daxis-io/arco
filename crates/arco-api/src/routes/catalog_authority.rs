@@ -2,13 +2,31 @@
 
 use std::sync::Arc;
 
+use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::server::AppState;
 
+/// Resolves the request's catalog authority for a write.
+///
+/// The production activation check (ADR-045 section 14.3) runs first: a scope
+/// whose format-capability marker is invalid, bound to another scope, or
+/// above this binary's reader or writer level is refused.
 pub(super) async fn resolve(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<CatalogAuthority, ApiError> {
+    let authority = resolve_unchecked(state, ctx).await?;
+    authority
+        .format_gate(FormatAccess::Write)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(authority)
+}
+
+async fn resolve_unchecked(
     state: &AppState,
     ctx: &RequestContext,
 ) -> Result<CatalogAuthority, ApiError> {
@@ -34,7 +52,35 @@ pub(super) async fn resolve(
     }
 }
 
-pub(super) fn resolve_read(
+/// Resolves the request's catalog authority for a read, after the production
+/// activation check for reads (ADR-045 section 14.3).
+pub(super) async fn resolve_read(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<CatalogAuthority, ApiError> {
+    let authority = resolve_read_unchecked(state, ctx)?;
+    authority
+        .format_gate(FormatAccess::Read)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(authority)
+}
+
+/// Refuses a write in a scope whose format-capability marker this binary
+/// cannot write (ADR-045 section 14.3), for write paths that resolve the
+/// authority for reading, such as Delta staging and commits.
+pub(super) async fn require_format_writes(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> Result<(), ApiError> {
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    load_format_gate(&storage, FormatAccess::Write)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(())
+}
+
+fn resolve_read_unchecked(
     state: &AppState,
     ctx: &RequestContext,
 ) -> Result<CatalogAuthority, ApiError> {

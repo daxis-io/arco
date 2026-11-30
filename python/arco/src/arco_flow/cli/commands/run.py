@@ -222,9 +222,10 @@ def _wait_for_completion(*, config, run_id: str, timeout: int) -> None:
                 ).payload
                 state = run.get("state")
                 if state in _TERMINAL_STATES:
-                    console.print(f"[green]✓[/green] Run finished: {state}")
                     if state != "SUCCEEDED":
+                        err_console.print(f"[red]✗[/red] Run finished: {state}")
                         raise SystemExit(1)
+                    console.print(f"[green]✓[/green] Run finished: {state}")
                     return
                 time.sleep(2)
     except ApiError as err:

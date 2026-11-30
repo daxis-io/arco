@@ -284,6 +284,25 @@ pub struct Config {
     #[serde(default = "default_idempotency_stale_timeout_secs")]
     pub idempotency_stale_timeout_secs: u64,
 
+    /// Largest task output, in bytes, that `PUT /api/v1/tasks/{taskId}/output`
+    /// accepts. Larger bodies are refused with `413` before they are buffered.
+    ///
+    /// Default: 4 MiB, which fits behind the narrowest common serverless front
+    /// door. Range: 1 byte to 256 MiB, the version-1 publication verification
+    /// limit. Raise it only as far as every proxy in front of the API accepts.
+    #[serde(default = "default_task_output_max_bytes")]
+    pub task_output_max_bytes: u64,
+
+    /// Largest number of task output uploads one API process serves at once.
+    /// Further uploads get `503` with `Retry-After` until a permit frees.
+    ///
+    /// Each upload holds about its body plus one 8 MiB comparison range, so
+    /// plan for roughly `(task_output_max_bytes + 8 MiB) x` this value of
+    /// process memory (96 MiB at the defaults), before buffer and adapter
+    /// overheads. Default: 8. Range: 1 to 1024.
+    #[serde(default = "default_task_output_max_concurrent_uploads")]
+    pub task_output_max_concurrent_uploads: usize,
+
     /// Enable the operator-only control-store endpoints at
     /// `/internal/control-store/*`.
     ///
@@ -323,6 +342,34 @@ const MAX_IDEMPOTENCY_STALE_TIMEOUT_SECS: u64 = 3600; // 1 hour max
 
 fn default_idempotency_stale_timeout_secs() -> u64 {
     300 // 5 minutes, matching arco_catalog::idempotency::DEFAULT_STALE_TIMEOUT
+}
+
+const fn default_task_output_max_bytes() -> u64 {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_BYTES
+}
+
+const fn default_task_output_max_concurrent_uploads() -> usize {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS
+}
+
+fn validate_task_output_max_concurrent_uploads(uploads: usize) -> Result<usize> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_CONCURRENT_UPLOADS;
+    if uploads == 0 || uploads > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS must be between 1 and {max}"
+        )));
+    }
+    Ok(uploads)
+}
+
+fn validate_task_output_max_bytes(bytes: u64) -> Result<u64> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES;
+    if bytes == 0 || bytes > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_OUTPUT_MAX_BYTES must be between 1 and {max}"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Audit configuration for security event logging.
@@ -428,6 +475,8 @@ impl Default for Config {
             catalog_control_v1_cursor_key: None,
             audit: AuditConfig::default(),
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
+            task_output_max_bytes: default_task_output_max_bytes(),
+            task_output_max_concurrent_uploads: default_task_output_max_concurrent_uploads(),
             control_store_operator_endpoints: false,
             control_store_operator_group: None,
         }
@@ -657,6 +706,8 @@ impl Config {
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
     /// - `ARCO_AUDIT_ACTOR_HMAC_KEY`
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
+    /// - `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (1-268435456, default: 4194304)
+    /// - `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` (1-1024, default: 8)
     ///
     /// JWTs must include tenant/workspace/user claims. The user claim defaults
     /// to `sub` unless overridden via `ARCO_JWT_USER_CLAIM`.
@@ -906,6 +957,13 @@ impl Config {
             }
             config.idempotency_stale_timeout_secs = secs;
         }
+        if let Some(bytes) = env_u64("ARCO_FLOW_TASK_OUTPUT_MAX_BYTES")? {
+            config.task_output_max_bytes = validate_task_output_max_bytes(bytes)?;
+        }
+        if let Some(uploads) = env_usize("ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS")? {
+            config.task_output_max_concurrent_uploads =
+                validate_task_output_max_concurrent_uploads(uploads)?;
+        }
 
         if !config.unity_catalog.mount_prefix.starts_with('/') {
             return Err(Error::InvalidInput(
@@ -950,6 +1008,29 @@ impl Config {
             self.unity_catalog
                 .activity_tables
                 .resolve(tenant, workspace),
+        )
+    }
+
+    /// Returns the effective task output upload cap in bytes.
+    ///
+    /// A deserialized configuration bypasses the environment validation, so
+    /// the value is clamped into the supported range here as well.
+    #[must_use]
+    pub fn task_output_max_bytes(&self) -> u64 {
+        self.task_output_max_bytes.clamp(
+            1,
+            arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES,
+        )
+    }
+
+    /// Returns the effective bound on concurrent task output uploads.
+    ///
+    /// Clamped into the supported range like [`Self::task_output_max_bytes`].
+    #[must_use]
+    pub fn task_output_max_concurrent_uploads(&self) -> usize {
+        self.task_output_max_concurrent_uploads.clamp(
+            1,
+            arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_CONCURRENT_UPLOADS,
         )
     }
 
@@ -1222,6 +1303,45 @@ mod tests {
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;
+
+    #[test]
+    fn task_output_cap_defaults_to_4_mib_and_is_bounded() {
+        let config = Config::default();
+        assert_eq!(config.task_output_max_bytes(), 4 * 1024 * 1024);
+        assert_eq!(validate_task_output_max_bytes(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_output_max_bytes(256 * 1024 * 1024).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert!(validate_task_output_max_bytes(0).is_err());
+        assert!(validate_task_output_max_bytes(256 * 1024 * 1024 + 1).is_err());
+
+        let oversized: Config = serde_json::from_value(serde_json::json!({
+            "http_port": 8080,
+            "grpc_port": 9090,
+            "debug": false,
+            "task_output_max_bytes": u64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(oversized.task_output_max_bytes(), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn task_output_upload_concurrency_defaults_to_8_and_is_bounded() {
+        assert_eq!(Config::default().task_output_max_concurrent_uploads(), 8);
+        assert_eq!(validate_task_output_max_concurrent_uploads(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_output_max_concurrent_uploads(1024).unwrap(),
+            1024
+        );
+        assert!(validate_task_output_max_concurrent_uploads(0).is_err());
+        assert!(validate_task_output_max_concurrent_uploads(1025).is_err());
+        let zero = Config {
+            task_output_max_concurrent_uploads: 0,
+            ..Config::default()
+        };
+        assert_eq!(zero.task_output_max_concurrent_uploads(), 1);
+    }
 
     #[test]
     fn api_secret_config_diagnostics_redact_secrets() {

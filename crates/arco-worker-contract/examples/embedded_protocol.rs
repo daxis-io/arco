@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         execution_location_id: None,
         partition_key: Some("date=d:2026-01-01".to_string()),
         heartbeat_timeout_sec: Some(300),
+        requires_visible_output: Some(true),
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://api.arco.dev".to_string(),
         task_token: "<task-scoped-jwt>".to_string(),

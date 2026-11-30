@@ -108,6 +108,7 @@ const FLOW_COMPACTOR_MAIN: &str = "crates/arco-flow/src/bin/arco_flow_compactor.
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
+const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
 const FLOW_PATHS: &str = "crates/arco-core/src/flow_paths.rs";
 const FLOW_RECONCILER: &str = "crates/arco-flow/src/orchestration/compactor/reconciler.rs";
 const FLOW_SERVICE: &str = "crates/arco-flow/src/orchestration/flow_service.rs";
@@ -2389,6 +2390,38 @@ fn delta_families() -> Vec<Family> {
                 ),
             ],
             note: "the reference worker writes its smoke table's data file create-only; the API commits the table's log",
+        },
+        Family {
+            id: "flow-task-outputs",
+            root: Root::Workspace,
+            prefix: "outputs/".into(),
+            key_template: "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
+            samples: strings(["outputs/run/analytics.daily/attempt-1-att_1/part-00000.parquet"]),
+            access: vec![always(Api, &[Read, Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_OUTPUT_UPLOAD,
+                    Item::Fn("task_output_path"),
+                    r#""outputs/{run}/{task}/attempt-{attempt}-{attempt_id}/part-00000.parquet""#,
+                ),
+                does(
+                    Create,
+                    FLOW_OUTPUT_UPLOAD,
+                    Item::Fn("store"),
+                    ".put_raw(path, body, WritePrecondition::DoesNotExist)",
+                ),
+                does(
+                    Read,
+                    FLOW_OUTPUT_UPLOAD,
+                    Item::Fn("stored_output_matches"),
+                    ".get_range_with_ownership(path, offset..end)",
+                ),
+            ],
+            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
         },
     ]
 }

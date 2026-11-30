@@ -11,13 +11,25 @@ import httpx
 from arco_flow import __version__
 from arco_flow.cli.config import ArcoFlowConfig
 
+PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
+
 
 class ApiError(RuntimeError):
     """HTTP API error."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        body: dict[str, Any] | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.body = body
+        """Parsed JSON error object, when the response carried one."""
+        self.retry_after = retry_after
+        """Seconds from a numeric ``Retry-After`` header, when present."""
 
 
 @dataclass
@@ -138,12 +150,24 @@ class ArcoFlowApiClient:
         if response.is_success:
             return
         message = response.text
+        body: dict[str, Any] | None = None
         try:
             data = response.json()
-            message = data.get("message") or data.get("error") or data.get("detail") or message
         except json.JSONDecodeError:
-            pass
-        raise ApiError(response.status_code, f"{response.status_code}: {message}")
+            data = None
+        if isinstance(data, dict):
+            body = data
+            message = data.get("message") or data.get("error") or data.get("detail") or message
+        retry_after: float | None = None
+        try:
+            retry_after = float(response.headers.get("Retry-After", ""))
+        except ValueError:
+            retry_after = None
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        raise ApiError(
+            response.status_code, f"{response.status_code}: {message}", body, retry_after
+        )
 
     def deploy_manifest(
         self,
@@ -400,6 +424,48 @@ class ArcoFlowApiClient:
                     "shouldCancel": False,
                 },
             )
+        return ApiResponse(payload=response.json())
+
+    def upload_task_output(
+        self,
+        *,
+        task_key: str | None = None,
+        task_id: str | None = None,
+        attempt: int,
+        attempt_id: str,
+        data: bytes,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> ApiResponse:
+        """Upload one attempt's Parquet output through the task-token route.
+
+        Arco chooses the storage key from the attempt scope, writes the bytes
+        create-only, and answers with the unverified publication descriptor
+        to send in the completion callback. No storage credentials are used.
+
+        Args:
+            task_key: Legacy task key, used only when ``task_id`` is absent.
+            task_id: Opaque callback task id from the dispatch envelope.
+            attempt: Current one-indexed attempt number.
+            attempt_id: Current attempt identifier.
+            data: The bytes of exactly one Parquet file.
+            task_token: Task-scoped bearer token from the dispatch envelope.
+            callback_base_url: API base URL from the dispatch envelope.
+
+        Returns:
+            The ``{"created": bool, "publication": {...}}`` response.
+        """
+        callback_task_id = _resolve_callback_task_id(task_id=task_id, task_key=task_key)
+        headers = self._build_headers(task_token=task_token)
+        headers["Content-Type"] = PARQUET_CONTENT_TYPE
+        response = self._client.request(
+            "PUT",
+            self._url(f"/tasks/{callback_task_id}/output", base_url=callback_base_url),
+            params={"attempt": attempt, "attemptId": attempt_id},
+            content=data,
+            headers=headers,
+        )
+        self._raise_for_status(response)
         return ApiResponse(payload=response.json())
 
     def task_completed(

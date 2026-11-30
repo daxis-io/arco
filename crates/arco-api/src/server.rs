@@ -154,6 +154,8 @@ pub struct AppState {
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
+    /// Permits for concurrent task output uploads in this process.
+    task_output_upload_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -173,6 +175,10 @@ impl std::fmt::Debug for AppState {
             .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
             .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
+            .field(
+                "task_output_upload_permits",
+                &self.task_output_upload_permits.available_permits(),
+            )
             .finish()
     }
 }
@@ -221,6 +227,9 @@ impl AppState {
             client
         });
         let audit = audit_emitter.unwrap_or_else(|| Arc::new(AuditEmitter::with_tracing()));
+        let task_output_upload_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.task_output_max_concurrent_uploads(),
+        ));
         let durable_audit = Arc::new(DurableAuditSink::new(Arc::clone(&storage)));
         Self {
             config,
@@ -234,7 +243,13 @@ impl AppState {
             durable_audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             worker_pull_pilot: None,
+            task_output_upload_permits,
         }
+    }
+
+    /// Returns the permits that bound concurrent task output uploads.
+    pub(crate) fn task_output_upload_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.task_output_upload_permits)
     }
 
     /// Creates new application state with in-memory storage (for testing).

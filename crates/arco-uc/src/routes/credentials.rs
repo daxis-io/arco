@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use arco_catalog::StateToken;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{
@@ -70,7 +71,7 @@ pub(crate) struct TableAuthorization {
 /// A workspace's permission and storage governance inputs for one admission.
 pub(super) struct TableAccessSnapshot {
     permissions: Option<Arc<CompiledPermissionSet>>,
-    pub(super) observed: ObservedStorageGovernance,
+    observed: ObservedStorageGovernance,
 }
 
 /// Governed-path authorization evidence shared by credential and table-read routes.
@@ -78,6 +79,23 @@ pub(super) struct TableAccessSnapshot {
 pub(crate) struct AuthorizedCredentialPath {
     pub(crate) observed: ObservedStorageGovernance,
     pub(crate) decision: CredentialVendingDecision,
+    tenant_identity_cut: Option<StateToken>,
+}
+
+impl AuthorizedCredentialPath {
+    pub(crate) async fn revalidate(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+    ) -> UnityCatalogResult<()> {
+        revalidate_disclosure_authority(
+            state,
+            ctx,
+            &self.observed,
+            self.tenant_identity_cut.as_ref(),
+        )
+        .await
+    }
 }
 
 /// Temporary credential route group.
@@ -301,7 +319,7 @@ async fn vend_path_credentials(
     // latest committed watermark and refuse to hand out the credential if the
     // ledger moved underneath the decision, so a revocation committed inside
     // that window cannot be answered with an allow from pre-revocation state.
-    revalidate_observed_watermark(state, ctx, &authorization.observed).await?;
+    authorization.revalidate(state, ctx).await?;
 
     audit::emit_credentials_allow(
         state,
@@ -406,6 +424,22 @@ impl TableAccessSnapshot {
         Ok(target)
     }
 
+    pub(super) async fn revalidate(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+    ) -> UnityCatalogResult<()> {
+        revalidate_disclosure_authority(
+            state,
+            ctx,
+            &self.observed,
+            self.permissions
+                .as_deref()
+                .and_then(CompiledPermissionSet::tenant_identity_cut),
+        )
+        .await
+    }
+
     pub(super) fn require_write_path(
         &self,
         state: &UnityCatalogState,
@@ -472,7 +506,15 @@ pub(crate) async fn authorize_path_access(
         requested_ttl,
         permissions.as_deref(),
     )?;
-    Ok(AuthorizedCredentialPath { observed, decision })
+    let tenant_identity_cut = permissions
+        .as_deref()
+        .and_then(CompiledPermissionSet::tenant_identity_cut)
+        .cloned();
+    Ok(AuthorizedCredentialPath {
+        observed,
+        decision,
+        tenant_identity_cut,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,17 +600,15 @@ fn authorize_observed_path_access(
     Ok(decision)
 }
 
-/// Re-reads the latest committed metastore watermark and fails closed when it
-/// no longer matches the watermark that the freshness observation saw.
+/// Revalidates the authority observed when the path was authorized.
 ///
-/// This closes the time-of-check/time-of-use gap between validating projection
-/// freshness and returning a credential: without it, a request that observed a
-/// fresh watermark and then stalled could return an allow derived from state
-/// that predates a revocation committed in the meantime.
-pub(crate) async fn revalidate_observed_watermark(
+/// Tenant-identity views must still name both cuts when the data or credential
+/// is about to be returned. Workspace-only views retain the metastore check.
+pub(crate) async fn revalidate_disclosure_authority(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     observed: &ObservedStorageGovernance,
+    tenant_identity_cut: Option<&StateToken>,
 ) -> UnityCatalogResult<()> {
     let storage = scoped_storage(state, ctx)?;
     let latest = MetastoreLedger::new(storage)
@@ -576,16 +616,33 @@ pub(crate) async fn revalidate_observed_watermark(
         .latest_watermark()
         .await
         .map_err(|err| credential_projection_error(&err))?;
-    if latest == observed.observed_watermark {
-        return Ok(());
+    if latest != observed.observed_watermark {
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            "metastore ledger advanced during disclosure; denying closed"
+        );
+        return Err(UnityCatalogError::ServiceUnavailable {
+            message: "credential_scope_unavailable".to_string(),
+        });
     }
-    tracing::warn!(
-        request_id = %ctx.request_id,
-        "metastore ledger advanced during credential vending; denying closed"
-    );
-    Err(UnityCatalogError::ServiceUnavailable {
-        message: "credential_scope_unavailable".to_string(),
-    })
+    let Some(expected_cut) = tenant_identity_cut else {
+        return Ok(());
+    };
+    let permissions = resolve_compiled_permissions(state, ctx).await;
+    if authz_context_denial_reason_for_watermark(
+        permissions.as_deref(),
+        ctx,
+        Some(&observed.published.ledger_watermark),
+    )
+    .is_some()
+        || permissions
+            .as_deref()
+            .and_then(CompiledPermissionSet::tenant_identity_cut)
+            != Some(expected_cut)
+    {
+        return Err(credential_scope_denied("authz_stale_identity_cut", None));
+    }
+    Ok(())
 }
 
 /// Maps a projection-load failure onto a stable public reason code.

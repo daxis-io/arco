@@ -1,0 +1,50 @@
+# Monitoring
+
+Provider-neutral observability assets for Arco:
+
+- `dashboard.json`: Grafana dashboard for API, compactor, GC, and storage metrics.
+- `alerts.yaml`: Prometheus alert rules (PromQL). Each rule's `runbook_url`
+  names a runbook under `docs/runbooks/`.
+- `tests/*.test.yaml`: `promtool` drills for the alert rules.
+- `otel-collector.yaml`: OpenTelemetry Collector config that scrapes the
+  Prometheus endpoints, accepts OTLP metrics for push-based pipelines, and
+  forwards both to an OTLP-compatible backend.
+
+## Prometheus scrape targets
+
+Expose metrics from:
+
+- `arco-api`: `GET /metrics`
+- `arco-compactor`: `GET /metrics`
+
+## OpenTelemetry Collector export
+
+The collector scrapes the Prometheus endpoints above and forwards metrics with
+its `otlp` exporter to any OTLP gRPC receiver, such as a managed observability
+backend, another collector, or a local stack. It also accepts OTLP metrics for
+push-based pipelines (useful when `/metrics` is unavailable). Set
+`OTLP_EXPORT_ENDPOINT` to the receiver's `host:port` (used as
+`${env:OTLP_EXPORT_ENDPOINT}` in `otel-collector.yaml`) and update the scrape
+target addresses as needed. The exporter uses TLS by default. Backend-specific
+settings, such as authentication headers or a vendor exporter, belong in your
+own copy of the file; the scrape and receiver configuration stays the same.
+
+If the compactor `/metrics` shared-secret gate is enabled, also set
+`ARCO_METRICS_SECRET` so the collector can scrape it.
+
+```bash
+OTLP_EXPORT_ENDPOINT=otel-backend.example:4317 \
+  otelcol --config monitoring/otel-collector.yaml
+```
+
+## Alert rule drills
+
+```bash
+promtool test rules monitoring/tests/*.test.yaml
+```
+
+## Notes
+
+- Storage inventory gauges (`arco_storage_*`) are updated during GC runs.
+- The compaction lag gauge is a proxy based on time since the last successful
+  compaction cycle until true backlog measurement is implemented.

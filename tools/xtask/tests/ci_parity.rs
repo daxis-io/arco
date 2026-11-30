@@ -82,44 +82,6 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
 }
 
 #[test]
-fn cloud_run_api_provenance_env_is_wired_for_live_uat() {
-    let variables = fs::read_to_string(repo_root().join("infra/terraform/variables.tf"))
-        .expect("read Terraform variables");
-    let cloud_run = fs::read_to_string(repo_root().join("infra/terraform/cloud_run.tf"))
-        .expect("read Cloud Run Terraform");
-    let deploy =
-        fs::read_to_string(repo_root().join("scripts/deploy.sh")).expect("read deploy script");
-    let terraform_validate =
-        fs::read_to_string(repo_root().join(".github/workflows/terraform-plan-validate.yml"))
-            .expect("read Terraform validation workflow");
-
-    assert!(
-        variables.contains("variable \"api_git_sha\""),
-        "Terraform should accept an explicit API git SHA for /version provenance"
-    );
-    assert!(
-        cloud_run.contains("name  = \"ARCO_GIT_SHA\"")
-            && cloud_run.contains("value = var.api_git_sha"),
-        "API Cloud Run service should expose ARCO_GIT_SHA to /version"
-    );
-    assert!(
-        cloud_run.contains("name  = \"ARCO_API_IMAGE\"")
-            && cloud_run.contains("value = var.api_image"),
-        "API Cloud Run service should expose ARCO_API_IMAGE to /version"
-    );
-    assert!(
-        deploy.contains("TF_VAR_api_git_sha"),
-        "deploy.sh should pass git SHA provenance into Terraform"
-    );
-    assert!(
-        terraform_validate.contains("-var=\"api_git_sha=abc123\"")
-            && terraform_validate.contains("ARCO_GIT_SHA")
-            && terraform_validate.contains("ARCO_API_IMAGE"),
-        "Terraform plan validation should assert API provenance env wiring"
-    );
-}
-
-#[test]
 fn ci_runs_proto_contract_checks() {
     let harness = ToolHarness::new().expect("create fake tool harness");
 
@@ -143,6 +105,47 @@ fn ci_runs_proto_contract_checks() {
         }),
         "xtask ci should run the frozen baseline breaking check; log:\n{log}"
     );
+}
+
+#[test]
+fn local_ci_clippy_matches_workflow_clippy() {
+    let workflow_clippy = workflow_clippy_commands();
+    let harness = ToolHarness::new().expect("create fake tool harness");
+
+    let output = harness.run_xtask(["ci"]);
+
+    assert!(
+        output.status.success(),
+        "xtask ci should succeed with fake toolchain:\n{}",
+        command_output_text(&output)
+    );
+    let log = harness.read_log().expect("read fake tool log");
+    let local_clippy: Vec<String> = log
+        .lines()
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        local_clippy, workflow_clippy,
+        "xtask ci should run exactly the clippy commands the CI workflow runs, so lints in \
+         test targets fail locally before they fail in CI"
+    );
+}
+
+#[test]
+fn contributor_docs_show_workflow_clippy_command() {
+    let workflow_clippy = workflow_clippy_commands();
+
+    for doc in ["CONTRIBUTING.md", ".github/pull_request_template.md"] {
+        let text = fs::read_to_string(repo_root().join(doc))
+            .unwrap_or_else(|err| panic!("read {doc}: {err}"));
+        for command in &workflow_clippy {
+            assert!(
+                text.contains(command.as_str()),
+                "{doc} should show the CI clippy command `{command}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -489,6 +492,34 @@ fn command_output_text(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// Every `cargo clippy` command line that a step of the CI workflow runs, in
+/// workflow order.
+fn workflow_clippy_commands() -> Vec<String> {
+    let ci =
+        fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("read CI workflow");
+    let ci: serde_yaml::Value = serde_yaml::from_str(&ci).expect("parse CI workflow");
+    let jobs = ci
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("CI workflow should define jobs");
+
+    let commands: Vec<String> = jobs
+        .values()
+        .filter_map(|job| job.get("steps").and_then(serde_yaml::Value::as_sequence))
+        .flatten()
+        .filter_map(|step| step.get("run").and_then(serde_yaml::Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !commands.is_empty(),
+        "CI workflow should run cargo clippy; no step runs it"
+    );
+    commands
 }
 
 fn yaml_str<'a>(value: &'a serde_yaml::Value, key: &str) -> &'a str {

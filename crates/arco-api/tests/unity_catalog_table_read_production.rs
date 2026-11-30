@@ -50,6 +50,9 @@ mod event_streams;
 mod governed_catalog_read;
 #[path = "support/table_select_admin.rs"]
 mod table_select_admin;
+#[cfg(feature = "test-utils")]
+#[path = "support/tenant_identity_delta.rs"]
+mod tenant_identity_delta;
 
 #[path = "support/usage.rs"]
 mod usage;

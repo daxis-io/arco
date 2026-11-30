@@ -1150,7 +1150,7 @@ fn admitted_expected_plan<'a>(
                 &fields.base_active_id_root_b64,
                 &fields.base_delivery_order_root_b64,
             ] {
-                if root.len() != 380 {
+                if root.len() != crate::state_store::control_mvp::directory::ROOT_B64_LEN {
                     return Err(invariant_violation("selected directory root width differs"));
                 }
             }
@@ -4760,7 +4760,7 @@ mod behavioral_tests {
         {
             let final_route = false; // Control transport is ordinary-only; rejection has separate coverage.
             for case in 0..19 {
-                selected_read_case(final_route, case).await;
+                Box::pin(selected_read_case(final_route, case)).await;
             }
         }
     }
@@ -6518,10 +6518,22 @@ mod behavioral_tests {
     async fn admitted_expected_plan_validates_every_directory_root() {
         let (store, original) = super::super::tests::inspection_fixture().await;
         for (malformation, replacement) in [
-            ("short", "A".repeat(379)),
-            ("long", "A".repeat(381)),
-            ("base64", "!".repeat(380)),
-            ("directory", "A".repeat(380)),
+            (
+                "short",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN - 1),
+            ),
+            (
+                "long",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN + 1),
+            ),
+            (
+                "base64",
+                "!".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN),
+            ),
+            (
+                "directory",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN),
+            ),
         ] {
             for root in 0..6 {
                 // Deliberately malformed private model, never selected as authority.

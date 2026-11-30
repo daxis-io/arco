@@ -1,4 +1,9 @@
-//! Opt-in conformance test against a real Amazon S3 bucket.
+//! Opt-in conformance test against an S3 bucket.
+//!
+//! `s3_backend_satisfies_storage_conformance` runs against a real bucket or,
+//! with `AWS_ENDPOINT` and `AWS_ALLOW_HTTP=true`, against the MinIO-compatible
+//! emulator in the root `docker-compose.yml` (see CONTRIBUTING.md). The R2 tests
+//! qualify Cloudflare R2 specifically and only run against R2.
 
 #![allow(clippy::expect_used)]
 
@@ -266,7 +271,7 @@ fn r2_configuration_rejects_aws_profile_or_session_inheritance() {
 }
 
 #[tokio::test]
-#[ignore = "requires ARCO_TEST_S3_BUCKET and cloud credentials"]
+#[ignore = "requires ARCO_TEST_S3_BUCKET and S3 credentials (a real bucket or the local emulator)"]
 async fn s3_backend_satisfies_storage_conformance() {
     let bucket = std::env::var("ARCO_TEST_S3_BUCKET").expect("ARCO_TEST_S3_BUCKET must be set");
     let backend: Arc<dyn StorageBackend> =

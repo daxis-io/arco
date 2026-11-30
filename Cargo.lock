@@ -369,6 +369,7 @@ dependencies = [
  "proptest",
  "prost-types 0.13.5",
  "reqwest",
+ "rivers-retry",
  "rustls",
  "serde",
  "serde_json",
@@ -495,8 +496,12 @@ dependencies = [
  "async-trait",
  "bytes",
  "object_store",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "ulid",
+ "url",
 ]
 
 [[package]]
@@ -3294,7 +3299,7 @@ dependencies = [
  "md-5",
  "parking_lot",
  "percent-encoding",
- "quick-xml 0.37.5",
+ "quick-xml 0.41.0",
  "rand 0.8.7",
  "reqwest",
  "ring",
@@ -3933,6 +3938,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4280,6 +4295,14 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rivers-retry"
+version = "0.0.0+d7cbc206"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

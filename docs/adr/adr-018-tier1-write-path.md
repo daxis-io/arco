@@ -153,7 +153,7 @@ The canonical storage layout per ADR-005 remains:
 
 1. Remove `write_catalog_snapshot()` from `Tier1Writer`
 2. Remove API IAM permissions for `snapshots/` and `manifests/`
-3. Verify IAM smoke test passes (API cannot write snapshots)
+3. Verify against the deployment's storage access policy that the API cannot write snapshots
 
 ### Phase 3: Fencing Enforcement
 

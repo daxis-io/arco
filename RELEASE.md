@@ -43,13 +43,22 @@ bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
 
 Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow` before final tagging.
 
+## Release Gates
+
+`release-sbom.yml` waits for the tag's `ci.yml` run and its Release Tag Discipline job. That run includes `cargo deny check advisories` and the advisory-exception shape check, but not the exception expiry check, the Python audits, the packaged integration profile or live R2 qualification. Before pushing a tag, confirm that each gate below passed for the exact commit to be tagged, and link the evidence in the release notes or the GitHub release description. Scheduled runs use the head of `main` and `workflow_dispatch` runs use the head of the branch they name, so hold other merges to `main` until the tag is pushed, or push a release branch at the release commit and dispatch the gate workflows on it.
+
+1. Security Audit: a passing `.github/workflows/security-audit.yml` run on the release commit that started on the same UTC day as the tag push, either that day's scheduled run or a `workflow_dispatch` run started just before tagging. An earlier run does not count: the expiry check compares `review-by` dates with the run date, and the advisory databases change over time. It runs `cargo deny check advisories`, `python3 .github/scripts/check_advisory_exceptions.py --check-expiry`, the bans, licenses and sources policy, and both Python audits. An advisory exception past its `review-by` date fails this gate; renew it with fresh evidence or remove it before tagging (`docs/runbooks/advisory-exceptions.md`).
+2. Packaged integration profile: a passing `.github/workflows/independent-integration-profile.yml` run on the release commit, from its push to `main` or from `workflow_dispatch`.
+3. Live provider qualification: CI proves the storage adapters against local emulators only. A release that claims a live provider profile, such as Cloudflare R2, needs an owner-run, owner-reviewed live campaign on the exact commit to be tagged. Live campaigns run in the private operations repository, not in this repository's CI. Without one, the release notes or the GitHub release description must state that the profile is unqualified for that release. `docs/runbooks/provider-qualification-030.md` records the current public status.
+
 ## Release Steps
 
 1. Prepare release docs:
    - Update `CHANGELOG.md` with `## [X.Y.Z] - YYYY-MM-DD`.
    - Add/update `release_notes/vX.Y.Z.md` using `release_notes/TEMPLATE.md`.
+   - For a new minor or major release line, update the Supported Versions table in `SECURITY.md` to match the support policy stated there.
 2. Open a PR with the release-doc updates and ensure required checks pass.
-3. Merge the PR to `main`, then validate release-tag discipline:
+3. Merge the PR to `main`, confirm the [release gates](#release-gates) for the merge commit, then validate release-tag discipline:
    ```bash
    bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
    ```

@@ -264,12 +264,13 @@ impl StorageBackend for S3StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
+    use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
     use arco_storage_object_store::ObjectStoreBackend;
     use bytes::Bytes;
     use object_store::DynObjectStore;
@@ -363,6 +364,97 @@ mod tests {
             }
             let _ = socket.shutdown().await;
         }
+    }
+
+    /// Answers every `ListObjectsV2` request with `body` and counts them.
+    async fn serve_list_page(listener: TcpListener, body: String, counts: Arc<RequestCounts>) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(request) = read_request(&mut socket).await else {
+                continue;
+            };
+            let request_line = request.lines().next().unwrap_or_default();
+            let response = if request_line.starts_with("GET ")
+                && request_line.contains("list-type=2")
+            {
+                counts.gets.fetch_add(1, Ordering::SeqCst);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// Lists the bucket root through the production S3 clients against a
+    /// loopback endpoint serving `body`. Returns the listing and the number of
+    /// list requests the endpoint answered.
+    async fn list_loopback_page(body: String) -> (arco_core::Result<Vec<ObjectMeta>>, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let counts = Arc::new(RequestCounts::default());
+        let server = tokio::spawn(serve_list_page(listener, body, counts.clone()));
+        let builder = || {
+            configured_s3_builder("list-probe")
+                .with_endpoint(&endpoint)
+                .with_allow_http(true)
+                .with_access_key_id("test-access-key")
+                .with_secret_access_key("test-secret-key")
+                .with_region("us-east-1")
+        };
+        let (normal, conditional) = build_s3_clients(builder(), builder(), "list-probe").unwrap();
+        let backend = S3StorageBackend::from_clients("list-probe", normal, conditional, false);
+        let listed = timeout(Duration::from_secs(5), backend.list(""))
+            .await
+            .expect("S3 list probe timed out");
+        server.abort();
+        (listed, counts.gets.load(Ordering::SeqCst))
+    }
+
+    /// Renders one `ListObjectsV2` page in the layout of the S3 API reference,
+    /// appending `root_attributes` to the root start tag.
+    fn list_objects_v2_page(root_attributes: &str, contents: &[String]) -> String {
+        let key_count = contents.len();
+        let contents = contents.concat();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"{root_attributes}>
+  <Name>list-probe</Name>
+  <Prefix></Prefix>
+  <KeyCount>{key_count}</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>{contents}
+</ListBucketResult>
+"#
+        )
+    }
+
+    /// Renders one `Contents` entry. `key` and `etag` are raw XML text.
+    fn list_contents(key: &str, etag: &str, size: u64) -> String {
+        format!(
+            "
+  <Contents>
+    <Key>{key}</Key>
+    <LastModified>2026-11-29T12:00:00.000Z</LastModified>
+    <ETag>{etag}</ETag>
+    <Size>{size}</Size>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>"
+        )
+    }
+
+    fn listed_identity(objects: &[ObjectMeta]) -> Vec<(&str, u64, Option<&str>)> {
+        objects
+            .iter()
+            .map(|meta| (meta.path.as_str(), meta.size, meta.etag.as_deref()))
+            .collect()
     }
 
     fn assert_storage_backend<T: StorageBackend>() {}
@@ -526,5 +618,141 @@ mod tests {
         assert_eq!(counts.puts.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_response_namespace_flood_is_rejected() {
+        let contents = [list_contents("ledger/flood.json", "&quot;flood&quot;", 1)];
+        let (control, _) = list_loopback_page(list_objects_v2_page("", &contents)).await;
+        assert_eq!(
+            control
+                .expect("the page without the flood must parse")
+                .len(),
+            1
+        );
+
+        // A hostile or compromised endpoint can declare any number of
+        // namespaces on one start tag; quick-xml 0.41 caps them at 256.
+        let mut flood = String::new();
+        for index in 0..300 {
+            write!(flood, " xmlns:p{index}=\"urn:arco:flood:{index}\"").unwrap();
+        }
+        let (listed, served) = list_loopback_page(list_objects_v2_page(&flood, &contents)).await;
+        let error =
+            listed.expect_err("300 namespace declarations on one start tag must be rejected");
+        assert!(
+            format!("{error:?}").contains("TooManyDeclarations"),
+            "list failed for another reason: {error:?}"
+        );
+        assert_eq!(served, 1, "a rejected list response must not be retried");
+    }
+
+    #[tokio::test]
+    async fn list_response_keys_and_entities_survive_quick_xml_upgrade() {
+        let page = list_objects_v2_page(
+            "",
+            &[
+                list_contents(
+                    "ledger/a&amp;b &lt;c&gt; &apos;d&apos;.json",
+                    "&quot;0123456789abcdef0123456789abcdef&quot;",
+                    42,
+                ),
+                list_contents(
+                    "ledger/caf&#233;/r&#xE9;sum&#xe9;.json",
+                    "\"fedcba9876543210fedcba9876543210-2\"",
+                    0,
+                ),
+            ],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a benign list page must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [
+                (
+                    "ledger/a&b <c> 'd'.json",
+                    42,
+                    Some("\"0123456789abcdef0123456789abcdef\"")
+                ),
+                (
+                    "ledger/caf\u{e9}/r\u{e9}sum\u{e9}.json",
+                    0,
+                    Some("\"fedcba9876543210fedcba9876543210-2\"")
+                ),
+            ]
+        );
+        for meta in &objects {
+            assert_eq!(
+                meta.last_modified.map(|at| at.to_rfc3339()).as_deref(),
+                Some("2026-11-29T12:00:00+00:00")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_response_preserves_whitespace_around_keys_and_etags() {
+        // quick-xml 0.37 trimmed element text, so a key with surrounding
+        // spaces was listed under a path that does not exist. quick-xml 0.38
+        // and later keep keys and ETags exactly as the provider sent them.
+        let page = list_objects_v2_page(
+            "",
+            &[list_contents(
+                " padded/key.json ",
+                " &quot;padded-etag&quot; ",
+                7,
+            )],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a page with padded keys must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [(" padded/key.json ", 7, Some(" \"padded-etag\" "))]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_response_rejects_keys_with_line_breaks() {
+        // object_store rejects control characters in listed paths, so a key
+        // with a line break fails the listing on every quick-xml version. The
+        // LF that quick-xml 0.38 and later make of a literal CR therefore
+        // cannot list a key under a renamed path.
+        for key in [
+            "eol/cr\rkey.json",
+            "eol/crlf\r\nkey.json",
+            "eol/ref&#13;key.json",
+        ] {
+            let page = list_objects_v2_page("", &[list_contents(key, "&quot;eol&quot;", 1)]);
+            let (listed, served) = list_loopback_page(page).await;
+            let error = listed.expect_err("a listed key with a line break must be rejected");
+            assert!(
+                format!("{error:?}").contains("illegal character sequence"),
+                "listing {key:?} failed for another reason: {error:?}"
+            );
+            assert_eq!(served, 1, "a rejected list response must not be retried");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_response_normalizes_literal_line_breaks_in_etags() {
+        // From quick-xml 0.38, literal CR and CRLF in element text become LF,
+        // as XML 1.0 requires, while a `&#13;` character reference is kept.
+        // quick-xml 0.37 kept the literal line breaks.
+        let page = list_objects_v2_page(
+            "",
+            &[list_contents(
+                "eol/etag.json",
+                "&quot;cr\rcrlf\r\nref&#13;&quot;",
+                3,
+            )],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a page with line breaks in an ETag must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [("eol/etag.json", 3, Some("\"cr\ncrlf\nref\r\""))]
+        );
     }
 }

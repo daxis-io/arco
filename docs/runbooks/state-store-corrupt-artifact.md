@@ -28,7 +28,7 @@ current base first.
 ## Detection
 
 - Alert: `ArcoControlStoreReadIntegrityFailures`
-  (`infra/monitoring/alerts.yaml`, group `arco.state_store`; the
+  (`monitoring/alerts.yaml`, group `arco.state_store`; the
   `arco_state_store_read_integrity_failures_total` emitter exists as of
   2026-09-23).
 - Client-visible fallout rolls up into `ArcoApiErrorRateHigh` on any root bound
@@ -55,13 +55,11 @@ head/current.json
 
 Steps:
 
-1. Fetch the pointer and verify the manifest hash yourself:
-
-   ```bash
-   BASE="gs://${BUCKET}/tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}"
-   gcloud storage cat "${BASE}/head/current.json" | jq
-   gcloud storage cat "${BASE}/manifests/${MANIFEST_ID}.json" | shasum -a 256
-   ```
+1. Fetch the pointer and verify the manifest hash yourself. With
+   `BASE=tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}`
+   in the catalog bucket, read `${BASE}/head/current.json` with your storage
+   provider's object reader and pipe it through `jq`, then pipe
+   `${BASE}/manifests/${MANIFEST_ID}.json` through `shasum -a 256`.
 
 2. Walk `tx_refs` and hash each `transactions/{tx_id}.json`, comparing against
    the recorded `checksum_sha256`, to locate the first broken link. Segment

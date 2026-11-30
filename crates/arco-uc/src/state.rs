@@ -8,6 +8,7 @@ use std::time::Duration;
 use arco_catalog::CatalogAuthorityBindings;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::metastore::publish::PublishedStorageGovernanceCache;
+pub use arco_catalog::storage_governance::managed_roots::ManagedRootRevocationGuard;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -147,6 +148,8 @@ pub struct UnityCatalogState {
     /// Arco-owned analytical storage for allocated Delta tables.
     pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
     pub(crate) event_stream_batcher: Arc<EventStreamBatcher>,
+    /// Optional publication guard for managed-root revocation.
+    pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
 }
 
 impl UnityCatalogState {
@@ -163,6 +166,7 @@ impl UnityCatalogState {
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
             event_stream_batcher: Arc::new(EventStreamBatcher::default()),
+            managed_root_revocation: None,
         }
     }
 
@@ -179,6 +183,7 @@ impl UnityCatalogState {
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
             event_stream_batcher: Arc::new(EventStreamBatcher::default()),
+            managed_root_revocation: None,
         }
     }
 
@@ -189,6 +194,16 @@ impl UnityCatalogState {
         storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
     ) -> Self {
         self.managed_delta_storage = storage;
+        self
+    }
+
+    /// Installs the managed-root revocation guard for this deployment.
+    #[must_use]
+    pub fn with_managed_root_revocation(
+        mut self,
+        guard: Arc<dyn ManagedRootRevocationGuard>,
+    ) -> Self {
+        self.managed_root_revocation = Some(guard);
         self
     }
 

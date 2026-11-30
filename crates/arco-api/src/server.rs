@@ -148,6 +148,7 @@ pub struct AppState {
     audit: Arc<AuditEmitter>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
+    worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -165,6 +166,7 @@ impl std::fmt::Debug for AppState {
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit", &self.audit)
             .field("catalog_authority_bindings", &"<exact-root bindings>")
+            .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
             .finish()
     }
 }
@@ -223,6 +225,7 @@ impl AppState {
             sensor_evaluator,
             audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
+            worker_pull_pilot: None,
         }
     }
 
@@ -252,6 +255,10 @@ impl AppState {
     /// Returns an error if the storage backend is not configured (should never happen).
     pub fn storage_backend(&self) -> Result<Arc<dyn arco_core::storage::StorageBackend>> {
         Ok(Arc::clone(&self.storage))
+    }
+
+    pub(crate) fn worker_pull_pilot(&self) -> Option<&crate::worker_pull_pilot::WorkerPullPilot> {
+        self.worker_pull_pilot.as_deref()
     }
 
     /// Returns the sync compactor if configured.
@@ -825,9 +832,20 @@ impl Server {
 
     fn create_state(&self) -> Result<Arc<AppState>> {
         let bindings = self.config.catalog_authority_bindings()?;
+        let (storage, worker_pull_pilot) = match self.config.worker_pull_pilot_path.as_deref() {
+            Some(path) => {
+                crate::worker_pull_pilot::validate_api_config(&self.config)?;
+                let (storage, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+                    path,
+                    Arc::clone(&self.storage),
+                )?;
+                (storage, Some(Arc::new(pilot)))
+            }
+            None => (Arc::clone(&self.storage), None),
+        };
         let mut state = AppState::new_with_audit(
             self.config.clone(),
-            Arc::clone(&self.storage),
+            storage,
             Arc::clone(&self.sensor_evaluator),
             self.audit_emitter.clone(),
         )
@@ -844,6 +862,7 @@ impl Server {
                 )
             })
             .transpose()?;
+        state.worker_pull_pilot = worker_pull_pilot;
         Ok(Arc::new(state))
     }
 
@@ -886,10 +905,17 @@ impl Server {
         state: &AppState,
         config: arco_uc::UnityCatalogConfig,
     ) -> UnityCatalogState {
-        UnityCatalogState::with_config(Arc::clone(&state.storage), config)
+        let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
-            .with_permission_source(Arc::clone(&state.catalog_permissions))
+            .with_permission_source(Arc::clone(&state.catalog_permissions));
+        if let Some(pilot) = &state.worker_pull_pilot
+            && pilot.native_delta_table_id.is_some()
+        {
+            uc.with_managed_root_revocation(pilot.clone())
+        } else {
+            uc
+        }
     }
 
     fn mount_unity_catalog(
@@ -947,6 +973,18 @@ impl Server {
                     .route_layer(task_rate_limit_layer)
                     .layer(task_auth_layer),
             );
+
+        if let Some(pilot) = state.worker_pull_pilot() {
+            let pull =
+                if pilot.native_delta_table_id.is_some() {
+                    pilot.host.execution_router().merge(
+                        crate::worker_pull_pilot::native_delta::routes(state.clone()),
+                    )
+                } else {
+                    pilot.host.router()
+                };
+            router = router.nest_service(crate::worker_pull_pilot::MOUNT, pull);
+        }
 
         // Operator-only control-store surface (roadmap Phase 4/5: "write APIs
         // behind internal or operator-only access"). Default off: when the
@@ -1227,7 +1265,7 @@ impl Server {
         };
 
         let state = self.create_state()?;
-        let http_addr = SocketAddr::from(([0, 0, 0, 0], self.config.http_port));
+        let http_addr = SocketAddr::new(self.config.bind_ip, self.config.http_port);
         let router = self.create_router(Arc::clone(&state), credential_provider);
 
         let http_listener = tokio::net::TcpListener::bind(http_addr)
@@ -1250,7 +1288,7 @@ impl Server {
             return serve_http.await;
         }
 
-        let grpc_addr = SocketAddr::from(([0, 0, 0, 0], self.config.grpc_port));
+        let grpc_addr = SocketAddr::new(self.config.bind_ip, self.config.grpc_port);
         let grpc_service = grpc_transactions::service(state);
         tracing::info!(
             http_port = self.config.http_port,
@@ -1297,6 +1335,26 @@ impl Server {
         let state = self
             .create_state()
             .expect("valid server fixture configuration");
+        self.create_router(state, None)
+    }
+
+    /// Creates a signed request test router with a supplied catalog permission source.
+    #[doc(hidden)]
+    #[cfg(feature = "test-utils")]
+    #[allow(
+        clippy::expect_used,
+        reason = "invalid fixture configuration or state ownership is a test bug"
+    )]
+    pub fn test_router_with_catalog_permissions(
+        &self,
+        permissions: Arc<dyn CompiledPermissionSource>,
+    ) -> Router {
+        let mut state = self
+            .create_state()
+            .expect("valid server fixture configuration");
+        Arc::get_mut(&mut state)
+            .expect("new fixture state is uniquely owned")
+            .catalog_permissions = permissions;
         self.create_router(state, None)
     }
 

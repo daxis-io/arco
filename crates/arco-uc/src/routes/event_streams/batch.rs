@@ -13,7 +13,7 @@ use super::{
     BoundEvent, DeltaRoot, Event, Privilege, StreamBinding, StreamReceipt,
     UnityCatalogRequestContext, UnityCatalogResult, UnityCatalogState, bad_request,
     initialize_append, load_stream_root, prepare_event, reject_table_commit_for_control_v1,
-    revalidate_observed_watermark, unavailable,
+    unavailable,
 };
 use crate::routes::credentials::TableAccessSnapshot;
 
@@ -183,7 +183,6 @@ async fn commit_batch(
     };
     let paths = root.paths;
     let publish_context = first.ctx.clone();
-    let observed = &snapshot.observed;
     let coordinator = DeltaCommitCoordinator::with_paths(stream.storage.clone(), paths.clone());
     if let Err(err) = initialize_append(
         state,
@@ -191,7 +190,7 @@ async fn commit_batch(
         &paths,
         &coordinator,
         &publish_context,
-        observed,
+        &snapshot,
     )
     .await
     {
@@ -209,7 +208,7 @@ async fn commit_batch(
             event,
         };
         let result = async {
-            revalidate_observed_watermark(state, &ctx, observed).await?;
+            snapshot.revalidate(state, &ctx).await?;
             prepare_event(&stream.storage, &paths, &stream.binding.schema, &row).await
         }
         .await;
@@ -226,7 +225,7 @@ async fn commit_batch(
     if appends.is_empty() {
         return;
     }
-    if let Err(err) = revalidate_observed_watermark(state, &publish_context, observed).await {
+    if let Err(err) = snapshot.revalidate(state, &publish_context).await {
         for (_, reply) in replies {
             let _ = reply.send(Err(err.clone()));
         }

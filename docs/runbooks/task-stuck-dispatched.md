@@ -22,10 +22,12 @@
 
 ### 1. Worker Failed to Receive Task (Most Common)
 
-The task was enqueued to Cloud Tasks but the worker never received it:
-- Cloud Tasks delivery failure
-- Worker pod crashed between dispatch and ack
-- Network partition between Cloud Tasks and worker
+The task was enqueued to the task transport (the operator-owned HTTP
+dispatcher, or Cloud Tasks when the deployment uses that transport) but the
+worker never received it:
+- Transport delivery failure
+- Worker instance crashed between dispatch and ack
+- Network partition between the transport and the worker
 
 ### 2. Worker Processing Silently
 
@@ -59,15 +61,10 @@ WHERE t.state = 'Dispatched'
 ORDER BY t.dispatched_at ASC;
 ```
 
-### 2. Check Cloud Tasks Queue
+### 2. Check the Task Transport Queue
 
-```bash
-# List tasks in queue (requires gcloud CLI)
-gcloud tasks list --queue=arco-tasks --location=us-central1 --limit=50
-
-# Get specific task details
-gcloud tasks describe <task-name> --queue=arco-tasks --location=us-central1
-```
+Inspect the queued task in the configured transport, using the queue the
+dispatcher is configured with.
 
 **Look for:**
 - Task status (PENDING, RUNNING, FAILED)
@@ -77,54 +74,31 @@ gcloud tasks describe <task-name> --queue=arco-tasks --location=us-central1
 
 ### 3. Check Worker Logs
 
-```bash
-# Find which worker should have received the task
-kubectl logs -l app=arco-worker --since=30m | grep <task_id>
-
-# Check for errors during task receipt
-kubectl logs -l app=arco-worker --since=30m | grep -i "error\|panic" | head -50
-```
+- Search the worker instances' logs from the last 30 minutes for `<task_id>` to
+  find which worker should have received the task.
+- Search the same logs for `error` and `panic` during task receipt.
 
 ### 4. Check Scheduler Dispatch Logs
 
-```bash
-# Verify scheduler dispatched the task
-kubectl logs -l app=arco-scheduler --since=30m | grep <task_id>
-```
+Search the scheduler's logs from the last 30 minutes for `<task_id>` to verify
+it dispatched the task.
 
 ### 5. Check Network Connectivity
 
-```bash
-# From worker pod, verify Cloud Tasks connectivity
-kubectl exec -it arco-worker-0 -- curl -v https://cloudtasks.googleapis.com/
-
-# Check DNS resolution
-kubectl exec -it arco-worker-0 -- nslookup cloudtasks.googleapis.com
-```
+From a worker instance, verify that the transport endpoint resolves in DNS and
+accepts connections.
 
 ## Resolution Steps
 
 ### Force Task Recovery (Scheduler Handles This)
 
-The scheduler should automatically detect zombie tasks via `dispatch_ack_timeout`. Verify this is working:
-
-```bash
-# Check scheduler zombie detection
-kubectl logs -l app=arco-scheduler --since=10m | grep "zombie"
-```
+The scheduler should automatically detect zombie tasks via `dispatch_ack_timeout`. Verify this is
+working by searching the scheduler's logs from the last 10 minutes for `zombie`.
 
 If the scheduler is not recovering zombie tasks:
 
-1. **Check timeout configuration:**
-```bash
-kubectl get configmap arco-scheduler-config -o yaml | grep -i timeout
-```
-
-2. **Force a scheduler tick:**
-```bash
-# Restart scheduler to force immediate zombie check
-kubectl delete pod -l app=arco-scheduler
-```
+1. **Check timeout configuration:** review the scheduler's configured timeouts.
+2. **Force a scheduler tick:** restart the scheduler to force an immediate zombie check.
 
 ### Manual Task Reset (Emergency Only)
 
@@ -144,36 +118,21 @@ WHERE task_id = '<stuck_task_id>'
   AND state = 'Dispatched';
 ```
 
-### Delete and Recreate Cloud Task
+### Delete the Stuck Transport Task
 
-If the Cloud Task itself is stuck:
-
-```bash
-# Delete the stuck task
-gcloud tasks delete <task-name> --queue=arco-tasks --location=us-central1
-
-# The scheduler will re-dispatch on next tick
-```
+If the transport-side task itself is stuck, delete it with the transport's
+tools. The scheduler re-dispatches it on the next tick.
 
 ### Increase Dispatch Ack Timeout
 
-If tasks legitimately take longer to start:
-
-```yaml
-# Update scheduler config
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: arco-scheduler-config
-data:
-  dispatch_ack_timeout: "120s"  # Increase from 30s
-```
+If tasks legitimately take longer to start, raise `dispatch_ack_timeout` in the
+scheduler's configuration, for example from the 30s default to `120s`.
 
 ## Prevention
 
 1. **Worker Health Checks:**
    - Ensure workers have `/health` endpoint
-   - Configure Cloud Run min instances > 0 to avoid cold starts
+   - Keep at least one warm worker instance to avoid cold starts
 
 2. **Heartbeat Reliability:**
    - Use dedicated heartbeat thread
@@ -181,7 +140,7 @@ data:
 
 3. **Monitoring:**
    - Alert on `Dispatched` state duration
-   - Track Cloud Tasks delivery latency
+   - Track the task transport's delivery latency
 
 4. **Idempotency:**
    - Ensure workers are idempotent
@@ -193,7 +152,7 @@ data:
 |--------|-----------|-------|
 | `arco_flow_tasks_total{from_state="dispatched", to_state="running"}` rate | < 1/min per worker | Ack slow |
 | `arco_flow_task_duration_seconds{state="dispatched"}` p95 | > 60s | Dispatch lag |
-| Cloud Tasks `task_attempt_dispatched` count | Increasing while tasks stuck | Retry storm |
+| Task transport dispatch-attempt count | Increasing while tasks stuck | Retry storm |
 
 ## Two-Timeout Model
 

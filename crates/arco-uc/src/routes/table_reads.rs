@@ -6,6 +6,8 @@
 pub(super) mod delta;
 mod discovery;
 
+pub use delta::validate_native_delta_append;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -33,9 +35,7 @@ use crate::audit;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::routes::common::{authoritative_catalog_reader, map_catalog_error, scoped_storage};
-use crate::routes::credentials::{
-    authorize_path_access, authorize_table_access, revalidate_observed_watermark,
-};
+use crate::routes::credentials::{authorize_path_access, authorize_table_access};
 use crate::state::{GovernedCatalogReadConfig, UnityCatalogState};
 
 pub(crate) use discovery::discovery_routes;
@@ -238,7 +238,7 @@ async fn authorized_table_read(
     )
     .await?;
     verify_unchanged_object(&storage, &object.relative_path, &initial_meta).await?;
-    revalidate_observed_watermark(state, ctx, &final_path_authorization.observed).await?;
+    final_path_authorization.revalidate(state, ctx).await?;
 
     if let Some(expected_snapshot_id) = request.expected_snapshot_id.as_deref() {
         if expected_snapshot_id != snapshot_id {

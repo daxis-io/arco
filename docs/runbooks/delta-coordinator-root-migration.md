@@ -221,7 +221,7 @@ finalizes it and reports `recovered`.
 
 One call verifies at most 1,000,000 committed versions and lists at most
 4,000,000 objects under one `_delta_log/`. In practice the platform's request
-timeout sets the ceiling first, and an apply must finish within one call.
+timeout sets the ceiling first, so size it for an apply to finish in one call.
 
 - **Verification**, in a dry run and again in every apply: the migration lists
   `_delta_log/` 1,000 objects per list request, so a log of N objects (versions

@@ -4,38 +4,45 @@
 //!
 //! Every check and repair walks the manifest chain from the snapshot that the
 //! manifest pointer selects, through each `previous_manifest_path`. It
-//! protects every snapshot it reaches and the base and L0 directories those
-//! snapshots reference; anything else under those prefixes is an orphan.
+//! protects every manifest it reaches and the base and L0 directories those
+//! manifests reference; anything else under those prefixes is an orphan.
 //!
-//! The walk handles these shapes explicitly (#500):
+//! The walk handles the retired legacy root manifest,
+//! `state/orchestration/manifest.json`, and revisits explicitly (#500):
 //!
-//! - **Without a pointer, the retired legacy root manifest is the current
-//!   manifest.** The compactor bootstraps from
-//!   `state/orchestration/manifest.json`, so the walk protects what it
-//!   references, if it exists, and a legacy root that does not parse fails
-//!   the check and the repair. The first snapshot the compactor then
-//!   publishes has no predecessor, so the walk does not follow the legacy
-//!   root's own link.
-//! - **The retired legacy root manifest ends the chain.** Builds before
-//!   v0.1.5 recorded `state/orchestration/manifest.json` as the predecessor
-//!   of their first pointer-layout snapshot, and overwrote that object with
-//!   every head they published. It is not an immutable snapshot: its own
-//!   predecessor link is a copy of some head's link, so following it loops
-//!   back into the chain. No immutable history precedes it. The walk protects
-//!   what the object currently references, if it still exists, and stops.
-//! - **A revisited snapshot fails the check and the repair.** Writers link
+//! - **Without a pointer, the legacy root is the current manifest.** The
+//!   compactor bootstraps from it, so the walk protects what it references,
+//!   if it exists. The first snapshot the compactor then publishes has no
+//!   predecessor, so the walk does not follow the legacy root's own link.
+//! - **The legacy root ends the chain at its oldest snapshot.** Builds before
+//!   v0.1.5 recorded the legacy root as the predecessor of a snapshot they
+//!   published while no pointer existed, and overwrote that object with
+//!   every head they published. Its own link is a copy of some head's link,
+//!   so following it loops back into the chain. The walk protects what the
+//!   object currently references, if it still exists, and stops there.
+//!   Without a pointer no older snapshot existed either, unless the pointer
+//!   had been lost. So a listed snapshot outside the chain whose path names
+//!   a smaller manifest id than the path of the snapshot that links to the
+//!   legacy root is history the walk cut off: that link was rewritten, or
+//!   such a build published over a lost pointer. The check then fails with
+//!   an [`OrchestrationManifestChainLegacyRootLink`], and a repair fails the
+//!   same way when its report lists such a snapshot.
+//! - **A revisited manifest fails the check and the repair.** Writers link
 //!   each snapshot to the one the pointer selected when it was published,
 //!   which has a smaller manifest id, so a link back to a manifest the walk
-//!   already read means create-only history was rewritten. The snapshots
-//!   that the rewritten link used to reach would then look like orphans, and
-//!   cleanup against this chain could delete history that is still live. So
-//!   the reconciler fails closed instead of reporting a finding and carrying
-//!   on. The error's source is an [`OrchestrationManifestChainCycle`] that
-//!   names the current manifest, every hop up to and including the looping
-//!   hop, and each hop's manifest id, revision and epoch. Repair automation
-//!   counts the run as `check_failed` and deletes nothing.
+//!   already read means create-only history was rewritten. The error's
+//!   source is an [`OrchestrationManifestChainCycle`].
+//!
+//! In both failures the snapshots that the rewritten link used to reach
+//! would look like orphans, and cleanup could delete history that is still
+//! live, so the reconciler fails closed instead of reporting a finding and
+//! carrying on. A legacy root that does not parse fails closed too, because
+//! the walk cannot tell what it references. Both errors name the current
+//! manifest and every hop with the manifest id, revision and epoch it
+//! records. Repair automation counts such a run as `check_failed` and
+//! deletes nothing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use chrono::{DateTime, Duration, Utc};
@@ -50,14 +57,17 @@ use crate::paths::{
     orchestration_base_snapshot_dir, orchestration_l0_dir, orchestration_manifest_pointer_path,
 };
 
-use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer};
+use super::manifest::{OrchestrationManifest, OrchestrationManifestPointer, parse_manifest_id};
 
 const ORCHESTRATION_BASE_PREFIX: &str = "state/orchestration/base";
 const ORCHESTRATION_L0_PREFIX: &str = "state/orchestration/l0";
 const ORCHESTRATION_MANIFEST_PREFIX: &str = "state/orchestration/manifests";
 const DEFAULT_MINIMUM_REPORT_AGE_BEFORE_DELETE_SECS: i64 = 60 * 60;
-/// Hops a cycle message names at each end of the chain; the rest are counted.
-const CYCLE_MESSAGE_EDGE_HOPS: usize = 8;
+/// Hops a chain error message names at each end of the chain; the rest are
+/// counted.
+const MESSAGE_EDGE_HOPS: usize = 8;
+/// Older snapshots a legacy root link message names; the rest are counted.
+const MESSAGE_OLDER_SNAPSHOTS: usize = 8;
 
 /// One manifest the chain walk read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,24 +75,13 @@ const CYCLE_MESSAGE_EDGE_HOPS: usize = 8;
 pub struct OrchestrationManifestChainHop {
     /// Path the manifest was read from.
     pub path: String,
-    /// Manifest id. For the current manifest, the id the pointer records.
+    /// Manifest id the manifest records. An intact snapshot records the id
+    /// that its path names.
     pub manifest_id: String,
     /// Revision the manifest records.
     pub revision_ulid: String,
-    /// Epoch the manifest records. For the current manifest, at least the
-    /// pointer's epoch.
+    /// Epoch the manifest records.
     pub epoch: u64,
-}
-
-impl OrchestrationManifestChainHop {
-    fn new(path: &str, manifest: &OrchestrationManifest) -> Self {
-        Self {
-            path: path.to_string(),
-            manifest_id: manifest.manifest_id.clone(),
-            revision_ulid: manifest.revision_ulid.clone(),
-            epoch: manifest.epoch,
-        }
-    }
 }
 
 impl fmt::Display for OrchestrationManifestChainHop {
@@ -119,13 +118,7 @@ impl OrchestrationManifestChainCycle {
     /// Returns the cycle an [`OrchestrationReconciler`] error carries, if any.
     #[must_use]
     pub fn from_error(error: &Error) -> Option<&Self> {
-        match error {
-            Error::Storage {
-                source: Some(source),
-                ..
-            } => source.downcast_ref(),
-            _ => None,
-        }
+        storage_error_source(error)
     }
 
     /// Returns the index in [`Self::hops`] of the manifest the looping link
@@ -140,33 +133,15 @@ impl OrchestrationManifestChainCycle {
 
 impl fmt::Display for OrchestrationManifestChainCycle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.hops.len();
         let revisited = self.revisited_hop_index();
         write!(
             f,
-            "cycle detected in orchestration manifest chain at {}: current manifest {}, \
-             {count} {}:",
+            "cycle detected in orchestration manifest chain at {}: current manifest {}, {}:",
             self.revisited_path,
             self.current_manifest_path,
-            if count == 1 { "hop" } else { "hops" },
+            counted(self.hops.len(), "hop", "hops"),
         )?;
-        let mut separator = " ";
-        let mut omitted = 0_usize;
-        for (index, hop) in self.hops.iter().enumerate() {
-            if index >= CYCLE_MESSAGE_EDGE_HOPS
-                && count - index > CYCLE_MESSAGE_EDGE_HOPS
-                && Some(index) != revisited
-            {
-                omitted += 1;
-                continue;
-            }
-            if omitted > 0 {
-                write!(f, " -> [{omitted} hops omitted]")?;
-                omitted = 0;
-            }
-            write!(f, "{separator}hop {} {hop}", index + 1)?;
-            separator = " -> ";
-        }
+        write_hops(f, &self.hops, revisited)?;
         match revisited {
             Some(index) => write!(f, " -> {}, which is hop {}", self.revisited_path, index + 1),
             None => write!(f, " -> {}", self.revisited_path),
@@ -175,6 +150,127 @@ impl fmt::Display for OrchestrationManifestChainCycle {
 }
 
 impl std::error::Error for OrchestrationManifestChainCycle {}
+
+/// A chain that ends at the retired legacy root manifest while storage lists
+/// older manifest snapshots outside it.
+///
+/// Builds before v0.1.5 linked a snapshot to the legacy root only when they
+/// published it while no pointer existed, so in an intact chain no snapshot
+/// is older than the one that links to it. The module documentation
+/// describes what an older one means. [`OrchestrationReconciler`] checks and repairs
+/// fail with a storage error whose source is this value; [`Self::from_error`]
+/// recovers it. The message starts with `orchestration manifest chain ends at
+/// the legacy root manifest` and names the hops the way an
+/// [`OrchestrationManifestChainCycle`] message does, then the eight newest
+/// older snapshots, and counts the rest; [`Self::hops`] and
+/// [`Self::older_snapshot_paths`] always hold all of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct OrchestrationManifestChainLegacyRootLink {
+    /// Snapshot the manifest pointer selects, where the walk starts.
+    pub current_manifest_path: String,
+    /// Every manifest the walk read, in walk order from the current manifest.
+    /// The last one links to the legacy root.
+    pub hops: Vec<OrchestrationManifestChainHop>,
+    /// Snapshots outside the chain whose path names a smaller manifest id
+    /// than the path of the last hop, newest first.
+    pub older_snapshot_paths: Vec<String>,
+}
+
+impl OrchestrationManifestChainLegacyRootLink {
+    /// Returns the legacy root link an [`OrchestrationReconciler`] error
+    /// carries, if any.
+    #[must_use]
+    pub fn from_error(error: &Error) -> Option<&Self> {
+        storage_error_source(error)
+    }
+}
+
+impl fmt::Display for OrchestrationManifestChainLegacyRootLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let legacy_root = FlowPaths::orchestration_manifest_path();
+        write!(
+            f,
+            "orchestration manifest chain ends at the legacy root manifest {legacy_root} while \
+             older manifest snapshots exist: current manifest {}, {}:",
+            self.current_manifest_path,
+            counted(self.hops.len(), "hop", "hops"),
+        )?;
+        write_hops(f, &self.hops, None)?;
+        let older = self.older_snapshot_paths.len();
+        write!(
+            f,
+            " -> {legacy_root}; {} outside the chain, newest first:",
+            counted(older, "older snapshot", "older snapshots"),
+        )?;
+        let mut separator = " ";
+        for path in self
+            .older_snapshot_paths
+            .iter()
+            .take(MESSAGE_OLDER_SNAPSHOTS)
+        {
+            write!(f, "{separator}{path}")?;
+            separator = ", ";
+        }
+        if older > MESSAGE_OLDER_SNAPSHOTS {
+            write!(f, " and {} more", older - MESSAGE_OLDER_SNAPSHOTS)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for OrchestrationManifestChainLegacyRootLink {}
+
+/// Returns the `T` that a storage error carries as its source, if any.
+fn storage_error_source<T: std::error::Error + 'static>(error: &Error) -> Option<&T> {
+    match error {
+        Error::Storage {
+            source: Some(source),
+            ..
+        } => source.downcast_ref(),
+        _ => None,
+    }
+}
+
+/// Formats a count with the singular or plural noun.
+fn counted(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+/// Writes `hops` in walk order, each as ` hop <n> <hop>` joined by ` -> `.
+/// Past `2 * MESSAGE_EDGE_HOPS` hops it names the first and last
+/// `MESSAGE_EDGE_HOPS` and the hop at `keep`, and counts the rest.
+fn write_hops(
+    f: &mut fmt::Formatter<'_>,
+    hops: &[OrchestrationManifestChainHop],
+    keep: Option<usize>,
+) -> fmt::Result {
+    let count = hops.len();
+    let mut separator = " ";
+    let mut omitted = 0_usize;
+    for (index, hop) in hops.iter().enumerate() {
+        if index >= MESSAGE_EDGE_HOPS && count - index > MESSAGE_EDGE_HOPS && Some(index) != keep {
+            omitted += 1;
+            continue;
+        }
+        if omitted > 0 {
+            write!(f, " -> [{omitted} hops omitted]")?;
+            omitted = 0;
+        }
+        write!(f, "{separator}hop {} {hop}", index + 1)?;
+        separator = " -> ";
+    }
+    Ok(())
+}
+
+/// Returns the manifest id that a canonical snapshot path names.
+fn snapshot_path_manifest_id(path: &str) -> Option<u64> {
+    let manifest_id = path
+        .strip_prefix(ORCHESTRATION_MANIFEST_PREFIX)?
+        .strip_prefix('/')?
+        .strip_suffix(".json")?;
+    parse_manifest_id(manifest_id).ok()
+}
 
 /// Historical current-head legacy-manifest issue variants retained for report compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,12 +362,111 @@ impl Default for OrchestrationReconciliationPolicy {
     }
 }
 
+/// What the chain walk reached.
 #[derive(Debug, Clone, Default)]
 struct ProtectedReferences {
     current_manifest_path: Option<String>,
-    manifest_paths: BTreeSet<String>,
+    /// Every path the walk read a manifest from, mapped to its index in
+    /// `hops`. Each path is stored once, here, so the walk order is the
+    /// index order.
+    manifest_paths: HashMap<String, usize>,
+    /// What each manifest the walk read records, in walk order.
+    hops: Vec<HopRecord>,
+    /// Set when the walk ended at the retired legacy root manifest.
+    legacy_root_link: Option<LegacyRootLink>,
     base_dirs: BTreeSet<String>,
     l0_dirs: BTreeSet<String>,
+}
+
+/// What a manifest the walk read records, apart from its path.
+#[derive(Debug, Clone)]
+struct HopRecord {
+    manifest_id: String,
+    revision_ulid: String,
+    epoch: u64,
+}
+
+/// The snapshot whose link ended the walk at the legacy root.
+#[derive(Debug, Clone, Copy)]
+struct LegacyRootLink {
+    /// Manifest id its path names, or `None` for a path that is not a
+    /// canonical snapshot path.
+    snapshot_id: Option<u64>,
+}
+
+impl ProtectedReferences {
+    fn protects_manifest(&self, path: &str) -> bool {
+        self.manifest_paths.contains_key(path)
+    }
+
+    /// Records the manifest the walk read at `path` and protects what it
+    /// references.
+    fn record_hop(&mut self, path: String, manifest: &OrchestrationManifest) {
+        self.manifest_paths.insert(path, self.hops.len());
+        self.hops.push(HopRecord {
+            manifest_id: manifest.manifest_id.clone(),
+            revision_ulid: manifest.revision_ulid.clone(),
+            epoch: manifest.epoch,
+        });
+        self.protect_artifacts(manifest);
+    }
+
+    fn protect_artifacts(&mut self, manifest: &OrchestrationManifest) {
+        if let Some(snapshot_id) = &manifest.base_snapshot.snapshot_id {
+            self.base_dirs
+                .insert(orchestration_base_snapshot_dir(snapshot_id));
+        }
+
+        for delta in &manifest.l0_deltas {
+            self.l0_dirs.insert(orchestration_l0_dir(&delta.delta_id));
+        }
+    }
+
+    /// Returns every manifest the walk read, in walk order.
+    fn chain_hops(&self) -> Vec<OrchestrationManifestChainHop> {
+        let mut paths = vec![""; self.hops.len()];
+        for (path, &index) in &self.manifest_paths {
+            if let Some(slot) = paths.get_mut(index) {
+                *slot = path.as_str();
+            }
+        }
+        paths
+            .into_iter()
+            .zip(&self.hops)
+            .map(|(path, hop)| OrchestrationManifestChainHop {
+                path: path.to_string(),
+                manifest_id: hop.manifest_id.clone(),
+                revision_ulid: hop.revision_ulid.clone(),
+                epoch: hop.epoch,
+            })
+            .collect()
+    }
+
+    /// Fails when the walk ended at the legacy root and `snapshot_paths`
+    /// names a snapshot outside the chain that is older than the one linking
+    /// to it; the module documentation describes why.
+    fn ensure_legacy_root_ends_the_chain(&self, snapshot_paths: &[String]) -> Result<()> {
+        let Some(link) = self.legacy_root_link else {
+            return Ok(());
+        };
+        let mut older: Vec<(u64, &String)> = snapshot_paths
+            .iter()
+            .filter(|path| !self.protects_manifest(path))
+            .filter_map(|path| Some((snapshot_path_manifest_id(path)?, path)))
+            .filter(|(id, _)| link.snapshot_id.is_none_or(|linked| *id < linked))
+            .collect();
+        if older.is_empty() {
+            return Ok(());
+        }
+        older.sort_unstable_by_key(|&entry| std::cmp::Reverse(entry));
+        older.dedup();
+        let error = OrchestrationManifestChainLegacyRootLink {
+            current_manifest_path: self.current_manifest_path.clone().unwrap_or_default(),
+            hops: self.chain_hops(),
+            older_snapshot_paths: older.into_iter().map(|(_, path)| path.clone()).collect(),
+        };
+        Err(Error::storage_with_source(error.to_string(), error))
+    }
 }
 
 /// Reconciles immutable orchestration state against current manifest references.
@@ -305,18 +500,23 @@ impl OrchestrationReconciler {
     ///
     /// # Errors
     ///
-    /// Returns an error if manifests or storage metadata cannot be read, or
-    /// if the manifest chain revisits a manifest. That error carries an
-    /// [`OrchestrationManifestChainCycle`]; see the module documentation.
+    /// Returns an error if manifests or storage metadata cannot be read, if
+    /// the legacy root manifest does not parse, if the manifest chain
+    /// revisits a manifest, or if it ends at the legacy root while storage
+    /// lists an older snapshot outside it. Those last two errors carry an
+    /// [`OrchestrationManifestChainCycle`] or an
+    /// [`OrchestrationManifestChainLegacyRootLink`]; see the module
+    /// documentation.
     pub async fn check(&self) -> Result<OrchestrationReconciliationReport> {
         let protected = self.current_references().await?;
         let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
+        protected.ensure_legacy_root_ends_the_chain(&manifest_paths)?;
         let base_dirs = self.list_top_level_dirs(ORCHESTRATION_BASE_PREFIX).await?;
         let l0_dirs = self.list_top_level_dirs(ORCHESTRATION_L0_PREFIX).await?;
 
         let mut orphan_manifest_snapshots: Vec<String> = manifest_paths
             .into_iter()
-            .filter(|path| !protected.manifest_paths.contains(path))
+            .filter(|path| !protected.protects_manifest(path))
             .collect();
         let mut orphan_base_dirs: Vec<String> = base_dirs
             .into_iter()
@@ -362,7 +562,8 @@ impl OrchestrationReconciler {
     ///
     /// # Errors
     ///
-    /// Returns an error if storage reads or deletes fail.
+    /// Returns an error if storage reads or deletes fail, or if the manifest
+    /// chain fails the walk (see [`Self::repair_with_scope`]).
     pub async fn repair(
         &self,
         report: &OrchestrationReconciliationReport,
@@ -374,12 +575,15 @@ impl OrchestrationReconciler {
     /// Repairs orchestration issues found in a reconciliation report using an explicit scope.
     ///
     /// Re-walks the manifest chain first, so it deletes nothing when the
-    /// chain revisits a manifest.
+    /// chain revisits a manifest, or ends at the legacy root while the report
+    /// lists an older snapshot outside it.
     ///
     /// # Errors
     ///
-    /// Returns an error if storage reads or deletes fail, or if the manifest
-    /// chain revisits a manifest (see [`Self::check`]).
+    /// Returns an error if storage reads or deletes fail, if the legacy root
+    /// manifest does not parse, if the manifest chain revisits a manifest, or
+    /// if it ends at the legacy root while the report lists an older snapshot
+    /// outside it (see [`Self::check`]).
     #[allow(clippy::too_many_lines)]
     pub async fn repair_with_scope(
         &self,
@@ -387,6 +591,7 @@ impl OrchestrationReconciler {
         scope: OrchestrationRepairScope,
     ) -> Result<OrchestrationRepairResult> {
         let protected = self.current_references().await?;
+        protected.ensure_legacy_root_ends_the_chain(&report.orphan_manifest_snapshots)?;
         let report_ready_for_delete = self.report_ready_for_delete(report);
         let mut result = OrchestrationRepairResult::default();
 
@@ -401,7 +606,7 @@ impl OrchestrationReconciler {
                 .increment(1);
                 continue;
             }
-            if protected.manifest_paths.contains(manifest_path) {
+            if protected.protects_manifest(manifest_path) {
                 result.skipped_paths += 1;
                 counter!(
                     metric_names::ORCH_RECONCILER_SKIPPED_PATHS_TOTAL,
@@ -547,44 +752,44 @@ impl OrchestrationReconciler {
     /// legacy root and cycle handling.
     async fn current_references(&self) -> Result<ProtectedReferences> {
         let mut protected = ProtectedReferences::default();
-        let Some((current_manifest_path, manifest)) = self.read_current_manifest().await? else {
+        let Some((current_manifest_path, mut manifest)) = self.read_current_manifest().await?
+        else {
             // The compactor bootstraps from the legacy root without a pointer.
             self.protect_legacy_root_manifest(&mut protected).await?;
             return Ok(protected);
         };
         protected.current_manifest_path = Some(current_manifest_path.clone());
-        Self::protect_manifest_artifacts(&manifest, &mut protected);
-        protected
-            .manifest_paths
-            .insert(current_manifest_path.clone());
 
-        let mut visited_paths = BTreeSet::from([current_manifest_path.clone()]);
-        let mut hops = vec![OrchestrationManifestChainHop::new(
-            &current_manifest_path,
-            &manifest,
-        )];
-        let mut previous_manifest_path = manifest.previous_manifest_path.clone();
-        while let Some(path) = previous_manifest_path.take() {
-            if path == FlowPaths::orchestration_manifest_path() {
+        let mut path = current_manifest_path;
+        loop {
+            let previous_path = manifest.previous_manifest_path.take();
+            let links_to_legacy_root =
+                previous_path.as_deref() == Some(FlowPaths::orchestration_manifest_path());
+            if links_to_legacy_root {
+                protected.legacy_root_link = Some(LegacyRootLink {
+                    snapshot_id: snapshot_path_manifest_id(&path),
+                });
+            }
+            protected.record_hop(path, &manifest);
+            let Some(previous_path) = previous_path else {
+                break;
+            };
+            if links_to_legacy_root {
                 self.protect_legacy_root_manifest(&mut protected).await?;
                 break;
             }
-            if !visited_paths.insert(path.clone()) {
+            if protected.protects_manifest(&previous_path) {
+                let hops = protected.chain_hops();
                 let cycle = OrchestrationManifestChainCycle {
-                    current_manifest_path,
+                    current_manifest_path: protected.current_manifest_path.unwrap_or_default(),
                     hops,
-                    revisited_path: path,
+                    revisited_path: previous_path,
                 };
                 return Err(Error::storage_with_source(cycle.to_string(), cycle));
             }
 
-            let manifest = self.read_manifest_at(&path).await?;
-            if path.starts_with(&format!("{ORCHESTRATION_MANIFEST_PREFIX}/")) {
-                protected.manifest_paths.insert(path.clone());
-            }
-            Self::protect_manifest_artifacts(&manifest, &mut protected);
-            hops.push(OrchestrationManifestChainHop::new(&path, &manifest));
-            previous_manifest_path.clone_from(&manifest.previous_manifest_path);
+            manifest = self.read_manifest_at(&previous_path).await?;
+            path = previous_path;
         }
 
         Ok(protected)
@@ -600,30 +805,13 @@ impl OrchestrationReconciler {
         match self.storage.get_raw(path).await {
             Ok(bytes) => {
                 let manifest = Self::parse_manifest(path, &bytes)?;
-                Self::protect_manifest_artifacts(&manifest, protected);
+                protected.protect_artifacts(&manifest);
                 Ok(())
             }
             Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
                 Ok(())
             }
             Err(error) => Err(error.into()),
-        }
-    }
-
-    fn protect_manifest_artifacts(
-        manifest: &OrchestrationManifest,
-        protected: &mut ProtectedReferences,
-    ) {
-        if let Some(snapshot_id) = &manifest.base_snapshot.snapshot_id {
-            protected
-                .base_dirs
-                .insert(orchestration_base_snapshot_dir(snapshot_id));
-        }
-
-        for delta in &manifest.l0_deltas {
-            protected
-                .l0_dirs
-                .insert(orchestration_l0_dir(&delta.delta_id));
         }
     }
 
@@ -638,37 +826,30 @@ impl OrchestrationReconciler {
         })
     }
 
-    /// Reads the snapshot the manifest pointer selects, or returns `None`
-    /// without a pointer.
+    /// Reads the snapshot the manifest pointer selects, as the snapshot
+    /// records itself, or returns `None` without a pointer.
     async fn read_current_manifest(&self) -> Result<Option<(String, OrchestrationManifest)>> {
-        let pointer_path = orchestration_manifest_pointer_path();
-        match self.storage.get_raw(pointer_path).await {
-            Ok(pointer_bytes) => {
-                let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
-                    .map_err(|e| Error::Serialization {
-                        message: format!("failed to parse manifest pointer: {e}"),
-                    })?;
-
-                match self.storage.get_raw(&pointer.manifest_path).await {
-                    Ok(manifest_bytes) => {
-                        let mut manifest: OrchestrationManifest =
-                            serde_json::from_slice(&manifest_bytes).map_err(|e| {
-                                Error::Serialization {
-                                    message: format!("failed to parse manifest: {e}"),
-                                }
-                            })?;
-                        manifest.manifest_id.clone_from(&pointer.manifest_id);
-                        manifest.epoch = manifest.epoch.max(pointer.epoch);
-                        Ok(Some((pointer.manifest_path, manifest)))
-                    }
-                    Err(error) => Err(error.into()),
-                }
-            }
+        let pointer_bytes = match self
+            .storage
+            .get_raw(orchestration_manifest_pointer_path())
+            .await
+        {
+            Ok(pointer_bytes) => pointer_bytes,
             Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => {
-                Ok(None)
+                return Ok(None);
             }
-            Err(error) => Err(error.into()),
-        }
+            Err(error) => return Err(error.into()),
+        };
+        let pointer: OrchestrationManifestPointer = serde_json::from_slice(&pointer_bytes)
+            .map_err(|e| Error::Serialization {
+                message: format!("failed to parse manifest pointer: {e}"),
+            })?;
+        let manifest_bytes = self.storage.get_raw(&pointer.manifest_path).await?;
+        let manifest: OrchestrationManifest =
+            serde_json::from_slice(&manifest_bytes).map_err(|e| Error::Serialization {
+                message: format!("failed to parse manifest: {e}"),
+            })?;
+        Ok(Some((pointer.manifest_path, manifest)))
     }
 
     async fn list_paths(&self, prefix: &str) -> Result<Vec<String>> {
@@ -1733,6 +1914,44 @@ mod tests {
         assert_eq!(OrchestrationManifestChainCycle::from_error(&other), None);
     }
 
+    #[test]
+    fn legacy_root_link_message_names_the_newest_older_snapshots_and_counts_the_rest() {
+        let manifest_id = format!("{:020}", 12);
+        let hop = OrchestrationManifestChainHop {
+            path: orchestration_manifest_snapshot_path(&manifest_id),
+            revision_ulid: revision_for(&manifest_id),
+            manifest_id,
+            epoch: 1,
+        };
+        let older: Vec<String> = (1..=10)
+            .rev()
+            .map(|index| orchestration_manifest_snapshot_path(&format!("{index:020}")))
+            .collect();
+        let link = OrchestrationManifestChainLegacyRootLink {
+            current_manifest_path: hop.path.clone(),
+            hops: vec![hop.clone()],
+            older_snapshot_paths: older.clone(),
+        };
+
+        assert_eq!(
+            link.to_string(),
+            format!(
+                "orchestration manifest chain ends at the legacy root manifest \
+                 {LEGACY_ROOT_MANIFEST_PATH} while older manifest snapshots exist: current \
+                 manifest {}, 1 hop: hop 1 {hop} -> {LEGACY_ROOT_MANIFEST_PATH}; 10 older \
+                 snapshots outside the chain, newest first: {} and 2 more",
+                hop.path,
+                older[..8].join(", ")
+            )
+        );
+        let error = Error::storage_with_source(link.to_string(), link.clone());
+        assert_eq!(
+            OrchestrationManifestChainLegacyRootLink::from_error(&error),
+            Some(&link)
+        );
+        assert_eq!(OrchestrationManifestChainCycle::from_error(&error), None);
+    }
+
     #[tokio::test]
     async fn check_reports_a_self_linked_manifest_as_a_one_hop_cycle() -> Result<()> {
         let storage = create_storage().await?;
@@ -1761,6 +1980,263 @@ mod tests {
             )),
             "{message}"
         );
+
+        Ok(())
+    }
+
+    /// Each hop records what the manifest at its path says. For the current
+    /// manifest that can differ from what the pointer records, and an
+    /// operator needs the snapshot's own values to spot an overwritten one.
+    #[tokio::test]
+    async fn cycle_hops_record_what_each_manifest_says() -> Result<()> {
+        let storage = create_storage().await?;
+        let head_path = orchestration_manifest_snapshot_path("00000000000000000002");
+        let first = write_manifest_snapshot(
+            &storage,
+            "00000000000000000001",
+            Some(head_path.clone()),
+            "base-1",
+            "delta-1",
+            "one",
+        )
+        .await?;
+        write_manifest_snapshot(
+            &storage,
+            "00000000000000000002",
+            Some(first.0.clone()),
+            "base-2",
+            "delta-2",
+            "two",
+        )
+        .await?;
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: "00000000000000000007".to_string(),
+            manifest_path: head_path.clone(),
+            epoch: 9,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+
+        let error = OrchestrationReconciler::new(storage)
+            .check()
+            .await
+            .expect_err("a snapshot cycle must fail the check");
+        let cycle = OrchestrationManifestChainCycle::from_error(&error)
+            .expect("the check error carries the structured cycle");
+        assert_eq!(
+            cycle.hops.first(),
+            Some(&OrchestrationManifestChainHop {
+                path: head_path,
+                manifest_id: "00000000000000000002".to_string(),
+                revision_ulid: revision_for("00000000000000000002"),
+                epoch: 1,
+            }),
+            "{error}"
+        );
+
+        Ok(())
+    }
+
+    /// Only the oldest snapshot a build before v0.1.5 published links to the
+    /// legacy root. A later snapshot that names it cuts older history off the
+    /// chain, so the check and the repair fail closed instead of reporting
+    /// that history as orphans and deleting it.
+    #[tokio::test]
+    async fn check_and_repair_fail_closed_on_a_later_snapshot_linked_to_the_legacy_root()
+    -> Result<()> {
+        for legacy_root_copies_head in [false, true] {
+            let storage = create_storage().await?;
+            let first = write_manifest_snapshot(
+                &storage,
+                "00000000000000000001",
+                None,
+                "base-1",
+                "delta-1",
+                "one",
+            )
+            .await?;
+            let second = write_manifest_snapshot(
+                &storage,
+                "00000000000000000002",
+                Some(first.0.clone()),
+                "base-2",
+                "delta-2",
+                "two",
+            )
+            .await?;
+            // As if rewritten: the third snapshot names the legacy root
+            // instead of the second.
+            let third = write_manifest_snapshot(
+                &storage,
+                "00000000000000000003",
+                Some(LEGACY_ROOT_MANIFEST_PATH.to_string()),
+                "base-3",
+                "delta-3",
+                "three",
+            )
+            .await?;
+            let fourth = write_manifest_snapshot(
+                &storage,
+                "00000000000000000004",
+                Some(third.0.clone()),
+                "base-4",
+                "delta-4",
+                "four",
+            )
+            .await?;
+            let fifth = write_manifest_snapshot(
+                &storage,
+                "00000000000000000005",
+                Some(fourth.0.clone()),
+                "base-5",
+                "delta-5",
+                "five",
+            )
+            .await?;
+            write_pointer(&storage, "00000000000000000005", &fifth.0).await?;
+            if legacy_root_copies_head {
+                let head = storage.get_raw(&fifth.0).await?;
+                storage
+                    .put_raw(LEGACY_ROOT_MANIFEST_PATH, head, WritePrecondition::None)
+                    .await?;
+            }
+            // No writer creates this name, so it is not older history.
+            let stray_path = format!("{ORCHESTRATION_MANIFEST_PREFIX}/stray.json");
+            storage
+                .put_raw(
+                    &stray_path,
+                    Bytes::from_static(b"{}"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+
+            let reconciler = OrchestrationReconciler::new(storage.clone());
+            let check = reconciler.check().await;
+            assert!(
+                check.is_err(),
+                "legacy_root_copies_head={legacy_root_copies_head}: a later snapshot linked to \
+                 the legacy root must fail the check: {check:?}"
+            );
+            let error = check.expect_err("checked above");
+            let message = error.to_string();
+            let hop = |path: &str, manifest_id: &str| {
+                format!(
+                    "{path} (manifest_id {manifest_id}, revision {}, epoch 1)",
+                    revision_for(manifest_id)
+                )
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "storage error: orchestration manifest chain ends at the legacy root \
+                     manifest {LEGACY_ROOT_MANIFEST_PATH} while older manifest snapshots exist: \
+                     current manifest {}, 3 hops: hop 1 {} -> hop 2 {} -> hop 3 {} -> \
+                     {LEGACY_ROOT_MANIFEST_PATH}; 2 older snapshots outside the chain, newest \
+                     first: {}, {}",
+                    fifth.0,
+                    hop(&fifth.0, "00000000000000000005"),
+                    hop(&fourth.0, "00000000000000000004"),
+                    hop(&third.0, "00000000000000000003"),
+                    second.0,
+                    first.0,
+                )
+            );
+            let link = OrchestrationManifestChainLegacyRootLink::from_error(&error)
+                .expect("the check error carries the structured legacy root link");
+            assert_eq!(link.current_manifest_path, fifth.0);
+            assert_eq!(
+                link.hops
+                    .iter()
+                    .map(|hop| (hop.path.as_str(), hop.manifest_id.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (fifth.0.as_str(), "00000000000000000005"),
+                    (fourth.0.as_str(), "00000000000000000004"),
+                    (third.0.as_str(), "00000000000000000003"),
+                ]
+            );
+            assert_eq!(
+                link.older_snapshot_paths,
+                vec![second.0.clone(), first.0.clone()]
+            );
+            assert_eq!(OrchestrationManifestChainCycle::from_error(&error), None);
+
+            let report = OrchestrationReconciliationReport {
+                checked_at: Utc::now() - Duration::hours(2),
+                current_manifest_path: Some(fifth.0.clone()),
+                missing_current_head_legacy_manifest_path: None,
+                current_head_legacy_manifest_issue: None,
+                orphan_manifest_snapshots: vec![first.0.clone(), second.0.clone()],
+                orphan_base_dirs: vec![first.1.clone(), second.1.clone()],
+                orphan_l0_dirs: vec![first.2.clone(), second.2.clone()],
+            };
+            let repair = reconciler.repair(&report).await;
+            assert!(
+                repair.is_err(),
+                "legacy_root_copies_head={legacy_root_copies_head}: repair must not delete the \
+                 history the link cut off: {repair:?}"
+            );
+            let repair_error = repair.expect_err("checked above");
+            assert_eq!(
+                OrchestrationManifestChainLegacyRootLink::from_error(&repair_error),
+                Some(link),
+                "{repair_error}"
+            );
+            for (manifest_path, base_dir, l0_dir) in [&first, &second, &third, &fourth, &fifth] {
+                assert!(storage.head_raw(manifest_path).await?.is_some());
+                assert!(!storage.list_meta(base_dir).await?.is_empty());
+                assert!(!storage.list_meta(l0_dir).await?.is_empty());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The walk keeps what the legacy root references even when no snapshot
+    /// on the chain does, as when that object still holds the manifest from
+    /// before the first pointer-layout publish.
+    #[tokio::test]
+    async fn check_and_repair_keep_what_only_the_legacy_root_references() -> Result<()> {
+        let storage = create_storage().await?;
+        let chain = seed_pre_v0_1_5_chain(&storage, None).await?;
+        let (pre_pointer_path, pre_pointer_base_dir, pre_pointer_l0_dir) = write_manifest_snapshot(
+            &storage,
+            "00000000000000000000",
+            None,
+            "base-pre-pointer",
+            "delta-pre-pointer",
+            "pre-pointer",
+        )
+        .await?;
+        let pre_pointer = storage.get_raw(&pre_pointer_path).await?;
+        storage
+            .put_raw(
+                LEGACY_ROOT_MANIFEST_PATH,
+                pre_pointer,
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage.delete(&pre_pointer_path).await?;
+
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.current_manifest_path, Some(chain[2].0.clone()));
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
+
+        report.checked_at -= Duration::hours(2);
+        let result = reconciler.repair(&report).await?;
+        assert_eq!(result.deleted_objects, 0, "{result:?}");
+        assert!(!storage.list_meta(&pre_pointer_base_dir).await?.is_empty());
+        assert!(!storage.list_meta(&pre_pointer_l0_dir).await?.is_empty());
 
         Ok(())
     }

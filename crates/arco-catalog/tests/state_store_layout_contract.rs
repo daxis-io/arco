@@ -1,13 +1,14 @@
-//! Layout contract between the state kernel and platform IAM.
+//! Layout contract between the state kernel and its storage access grant.
 //!
-//! `infra/terraform/iam_conditions.tf` grants the API service account
-//! sole-writer authority beneath one tenant/workspace-relative prefix, and
-//! `tools/xtask/tests/terraform_iam.rs` pins that Terraform local to
-//! `arco_core::storage_keys::CONTROL_STATE_OBJECT_PREFIX`. This test closes the
-//! loop from the other side: every object path the kernel actually writes must
-//! fall under that same constant, so a layout change in the kernel that moves
-//! writes outside the granted prefix fails here instead of in production with
-//! a 403.
+//! The storage access contract
+//! (`docs/guide/src/reference/storage-access-contract.md`) tells deployers to
+//! scope the state kernel's writes to one tenant/workspace-relative prefix,
+//! `arco_core::storage_keys::CONTROL_STATE_OBJECT_PREFIX`, and
+//! `tools/xtask/tests/storage_access_contract.rs` builds that family from the
+//! constant. This test closes the loop from the other side: every object path
+//! the kernel actually writes must fall under that same constant, so a layout
+//! change in the kernel that moves writes outside the granted prefix fails here
+//! instead of in production with a 403.
 
 use arco_catalog::ControlMvpPaths;
 use arco_core::storage_keys::CONTROL_STATE_OBJECT_PREFIX;
@@ -59,7 +60,7 @@ fn authority_layout_paths_fall_under_the_granted_prefix() {
 #[test]
 fn authority_layout_is_versioned_under_the_granted_prefix() {
     // The kernel's hard-cut layout is control/v1/domains/{domain}/...; pin the
-    // shape so the IAM comment in iam_conditions.tf stays truthful.
+    // shape so the storage access contract's key template stays truthful.
     assert_eq!(
         ControlMvpPaths::new("catalog").base_prefix(),
         format!("{CONTROL_STATE_OBJECT_PREFIX}v1/domains/catalog")
@@ -77,9 +78,9 @@ fn directory_layout_falls_under_the_granted_prefix() {
 
 #[test]
 fn retired_state_store_prefix_is_not_written() {
-    // `state-store/` was the prefix Terraform granted before this contract
-    // existed; nothing writes there. Guard against a regression that reintroduces
-    // it into the kernel layout.
+    // `state-store/` was the kernel's prefix before this contract existed;
+    // nothing writes there. Guard against a regression that reintroduces it
+    // into the kernel layout.
     let paths = ControlMvpPaths::new("catalog");
     for path in [
         paths.base_prefix(),

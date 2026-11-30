@@ -142,9 +142,10 @@ Coverage gaps:
 
 `ArcoMetastoreLedgerHeadBlocked` keeps firing for about 90 minutes after the
 last refusal, also once the head is repaired, and no endpoint reports a
-head's state. To confirm a repair, wait at least 10 minutes after it and until
-a request in the workspace has read the head again (every Unity Catalog or
-native Delta request that checks authorization does). Then check that:
+head's state. To confirm a repair, wait 10 minutes after it, so that the query
+below no longer covers refusals from before the repair. Then let a request in
+the workspace read the head (every Unity Catalog or native Delta request that
+checks authorization does) and, one scrape interval later, check that:
 
 - the API has logged no `metastore ledger head is blocked` or
   `metastore ledger head could not be settled` for the workspace since the

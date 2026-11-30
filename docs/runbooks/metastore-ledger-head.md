@@ -101,9 +101,9 @@ logged only at debug level.
   scrapes a replica or after it last scrapes one (shutdown, crash or
   scale-in), is missed; the page then fires on the next refusal that a scrape
   records. Scrape each API replica as its own target, with a unique `instance`
-  label: if one series alternates between replicas, `increase()` counts every
-  alternation as a reset and an increase, so once any replica has refused,
-  the page fires with no new refusal and does not resolve. Follow
+  label: if one series alternates between replicas, `increase()` reads its
+  drops as counter resets and its rises as increases, so once any replica has
+  refused, the page fires with no new refusal and does not resolve. Follow
   [Blocked states that need escalation](#blocked-states-that-need-escalation).
 - `ArcoMetastoreLedgerHeadSettlementStalled` (warning): reads refused with
   `in_flight`, `settle_race` or `storage_error` for 15 minutes, three times
@@ -147,14 +147,21 @@ Coverage gaps:
 `ArcoMetastoreLedgerHeadBlocked` keeps firing for about 90 minutes after the
 last refusal, also once the head is repaired, and no endpoint reports a
 head's state. To confirm a repair, wait 10 minutes after it, so that the query
-below no longer covers refusals from before the repair. Then send, or wait
-for, a request in the workspace that its grants allow and that reads the head
-(every Unity Catalog or native Delta request that checks authorization does)
-and, one scrape interval later, check that:
+below no longer covers refusals from before the repair. Then send a request
+in the workspace that its grants allow and that checks authorization, which
+reads the head. Many Unity Catalog reads, such as getting a table, check no
+authorization and never read the head. With the facade, a read without side
+effects that does is `GET {mount}/permissions/{securable_type}/{full_name}`,
+where `{mount}` is `ARCO_UNITY_CATALOG_MOUNT_PREFIX`, sent by a principal with
+`MANAGE` on that securable, for example a catalog. Without the facade, use a
+native Delta request that checks authorization. One scrape interval later,
+check that:
 
-- the request succeeded. A denial that logged neither message below failed
-  before settlement, which records no ledger refusal (see the coverage gaps
-  above), so the head is not confirmed;
+- the request succeeded. A denial confirms nothing, whatever it logged: an
+  in-flight append (logged only at debug level and counted as `in_flight`), a
+  head read that failed before settlement (see the coverage gaps above) and a
+  failure after the head read, such as a permission view that does not
+  compile, all deny. Retry, and diagnose from the denial log's `reason`;
 - the API has logged no `metastore ledger head is blocked` or
   `metastore ledger head could not be settled` for the workspace since the
   repair; and
@@ -176,13 +183,22 @@ reason, including one read less often than every 10 minutes, which the query
 cannot see. Do not silence it: a silence hides those workspaces, and any new
 wedge with the same reason, until it ends. Acknowledge the page and let it
 resolve, about 90 minutes after the repaired workspace's last refusal. Before
-closing the incident, search the API logs of the last 90 minutes, in every
-workspace, for `metastore ledger head is blocked` and
-`metastore ledger head could not be settled`, and repair or escalate each other
-workspace they name. A page that still fires more than 90 minutes and one
-scrape interval after the repair means another workspace is refusing. Vending
-and managed Delta checks can still deny as stale until the projection is
-republished; see [Republish after settlement](#republish-after-settlement).
+closing the incident, search the API logs in every workspace, from 90 minutes
+before the page first fired until now, for `metastore ledger head is blocked`
+and `metastore ledger head could not be settled`. For each workspace they
+name, including the repaired one if it appears after the repair, follow the
+reason's row in
+[Blocked states that need escalation](#blocked-states-that-need-escalation).
+The first log carries `reason`. The second carries `internal_error` instead:
+`storage error: ...` is `storage_error` and `CAS failed: ...` is
+`settle_race`, neither of which feeds the page, and anything else is
+`integrity_error`. A page that still fires more than 90 minutes plus one rule
+evaluation interval after the repair means that a workspace is still refusing:
+another one, or the repaired one again. The pager can show the resolution up
+to Alertmanager's `group_interval` later. If the logs name no workspace, check
+that each replica is scraped as its own target. Vending and managed Delta
+checks can still deny as stale until the projection is republished; see
+[Republish after settlement](#republish-after-settlement).
 
 ## Automatic settlement
 
@@ -253,8 +269,8 @@ governed table-location checks keep denying with
 watermark and how settlement treats it, and `MetastoreLedger::repair_head`
 settles them. A ledger built with `MetastoreLedger::with_abandon_after` can
 fence an append inside the default bounds. No operator endpoint exposes these
-yet. After a repair, follow [Confirming recovery](#confirming-recovery) before
-silencing the page.
+yet. After a repair, follow [Confirming recovery](#confirming-recovery). Do
+not silence the page: acknowledge it and let it resolve.
 
 ## Do not edit ledger objects by hand
 

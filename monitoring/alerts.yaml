@@ -593,9 +593,9 @@ groups:
       # first scrapes a replica or after it last scrapes one (shutdown, crash,
       # scale-in), is missed; the page then fires on the next recorded
       # refusal. Each API replica must be its own scrape target with a unique
-      # instance label: a series that alternates between replicas reads as
-      # resets and increases, so once any replica has refused, the page fires
-      # with no new refusal and does not resolve.
+      # instance label: a series that alternates between replicas has its
+      # drops read as resets and its rises as increases, so once any replica
+      # has refused, the page fires with no new refusal and does not resolve.
       - alert: ArcoMetastoreLedgerHeadBlocked
         expr: |
           sum by (reason) (

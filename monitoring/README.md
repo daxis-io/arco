@@ -18,10 +18,11 @@ Expose metrics from:
 - `arco-compactor`: `GET /metrics`
 
 Scrape each replica as its own target, so that its series carry a unique
-`instance` label. The alert rules take `increase()` over counters, and a
-series that alternates between replicas reads as counter resets and
-increases: `ArcoMetastoreLedgerHeadBlocked` then pages without a new refusal
-and does not resolve. The static targets in `otel-collector.yaml` suit one
+`instance` label. The alert rules take `increase()` over counters, which reads
+the drops of a series that alternates between replicas as counter resets and
+its rises as increases: once any replica has refused,
+`ArcoMetastoreLedgerHeadBlocked` then pages without a new refusal and does not
+resolve. The static targets in `otel-collector.yaml` suit one
 replica per service; with more, list each replica or use service discovery.
 
 ## OpenTelemetry Collector export

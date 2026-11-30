@@ -63,8 +63,7 @@ change with the repository `Dockerfile`, bearer-JWT authentication with
   - `CREATE NAMESPACE IF NOT EXISTS`, then `DROP TABLE IF EXISTS`;
   - `CREATE TABLE ... LOCATION` with an explicit `s3://` location;
   - `INSERT` and `SELECT`;
-  - `ALTER TABLE ... ADD COLUMN`, then `INSERT` and `SELECT` again;
-  - read the `snapshots` metadata table.
+  - `ALTER TABLE ... ADD COLUMN`, then `INSERT` and `SELECT` again.
 - **Trino 484**
   ([`smoke.sql`](../examples/quickstart/trino/smoke.sql), native S3 file
   system), on the table the PyIceberg run wrote:
@@ -178,6 +177,11 @@ table = catalog.load_table("my_namespace.my_table")
 - Staged table creation (`stage-create`) is not supported. Trino's
   `CREATE TABLE` uses it, as does `CREATE TABLE AS SELECT` in Spark and Trino.
   Create the table with another client, or with a plain Spark `CREATE TABLE`.
+- Spark cannot read Iceberg metadata tables by name, such as
+  `SELECT * FROM arco.db.events.snapshots`. Spark asks for table `snapshots`
+  in namespace `db.events`, and Arco answers `NoSuchNamespaceException`, as
+  the REST spec allows. Iceberg's Java client (1.12) falls back to the
+  metadata table only after `NoSuchTableException`.
 - Commits accept only the table updates Arco implements. A client that sends
   another update, such as Trino's extended-statistics `set-statistics`, gets
   HTTP 400; turn that feature off in the client.

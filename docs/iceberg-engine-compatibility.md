@@ -31,23 +31,54 @@ an `idempotency-key-lifetime` of `PT1H` (one hour).
 
 | Engine | Version coverage | Status |
 |--------|------------------|--------|
-| Apache Spark | Unverified | Not tested in CI |
-| Trino | Unverified | Not tested in CI |
+| Apache Spark | 3.5.9 with Iceberg 1.12.0 only | Tested in CI for the operations listed below |
+| Trino | 484 only | Tested in CI for the operations listed below |
 | DuckDB | Unverified | Not tested in CI |
-| PyIceberg | Unverified | Not tested in CI |
+| PyIceberg | 0.12.0 only | Tested in CI for the operations listed below |
 | Flink | Unverified | Not tested in CI |
 
 - **Unverified** means Arco has no verified version range for that engine.
 - **Not tested in CI** means no CI workflow runs the engine against Arco.
+- **Tested in CI** covers only the exact version and the operations listed
+  here. Other versions and operations are unverified.
 
+The [`Engine Quickstart`](../.github/workflows/engine-quickstart.yml) workflow
+runs each tested engine against the
+[quickstart stack](../examples/quickstart/compose.yaml) on pull requests that
+change Arco's code or the quickstart. That stack is `arco-api` built from the
+change with the repository `Dockerfile`, bearer-JWT authentication with
+`ARCO_DEBUG=false`, and the pinned S3-compatible emulator. The operations:
+
+- **PyIceberg 0.12.0**
+  ([`smoke.py`](../examples/quickstart/pyiceberg/smoke.py), PyArrow file IO):
+  - create and list a namespace;
+  - create a table at an explicit `s3://` location;
+  - check that the table exists and is listed;
+  - append rows, then scan them back;
+  - add a column (`set-current-schema` with `-1`);
+  - append again and read the evolved rows;
+  - drop the table.
+- **Spark 3.5.9 with Iceberg 1.12.0**
+  ([`smoke.py`](../examples/quickstart/spark/smoke.py), `S3FileIO`):
+  - `CREATE NAMESPACE IF NOT EXISTS`, then `DROP TABLE IF EXISTS`;
+  - `CREATE TABLE ... LOCATION` with an explicit `s3://` location;
+  - `INSERT` and `SELECT`;
+  - `ALTER TABLE ... ADD COLUMN`, then `INSERT` and `SELECT` again;
+  - read the `snapshots` metadata table.
+- **Trino 484**
+  ([`smoke.sql`](../examples/quickstart/trino/smoke.sql), native S3 file
+  system), on the table the PyIceberg run wrote:
+  - `SELECT` and `INSERT`;
+  - `ALTER TABLE ... ADD COLUMN`, then `INSERT` and `SELECT` again.
+
+Beyond the engine workflow,
 [`iceberg_rest_catalog.rs`](../crates/arco-integration-tests/tests/iceberg_rest_catalog.rs)
 mounts the Iceberg router directly, bypassing the API server's JWT middleware.
 The Rust Iceberg REST client lists namespaces and tables and loads a table
 over loopback HTTP. If binding the loopback port returns `PermissionDenied`,
 the test passes without running the round trip. The Spark-named cases in
 [`delta_engine_smoke.rs`](../crates/arco-integration-tests/tests/delta_engine_smoke.rs)
-send in-process Unity Catalog and native Delta requests. CI coverage with real
-engines is planned.
+send in-process Unity Catalog and native Delta requests.
 
 ## Connection Configuration
 
@@ -64,11 +95,26 @@ storage.
 
 Arco's Iceberg REST catalog has no `/v1/oauth/tokens` endpoint. Clients
 configured to refresh a supplied JWT through the catalog may need to disable
-automatic refresh and supply a new JWT before it expires. These settings are
-unverified against live engines.
+automatic refresh and supply a new JWT before it expires. The engine workflow
+runs with these settings at the tested versions:
 
-- Spark can set `spark.sql.catalog.arco.token-refresh-enabled=false`.
-- Trino can set `iceberg.rest-catalog.oauth2.token-refresh-enabled=false`.
+- Spark sets `spark.sql.catalog.arco.token-refresh-enabled=false`.
+- Trino sets `iceberg.rest-catalog.oauth2.token-refresh-enabled=false` and
+  `iceberg.rest-catalog.oauth2.token-exchange-enabled=false`.
+- PyIceberg configured with only a `token`, and no `credential`, never
+  requests a new token.
+
+Arco gives an Iceberg table created without a location a storage-relative
+default location (`tenant=.../workspace=.../warehouse/<namespace>/<table>`).
+Engines cannot write data files there, so pass an explicit location inside
+the same bucket prefix, for example
+`s3://<bucket>/tenant=<tenant>/workspace=<workspace>/warehouse/<namespace>/<table>`.
+Arco writes table metadata under the workspace's prefix of its own bucket and
+ignores the bucket named in the location.
+
+The [quickstart](../examples/quickstart) holds complete, CI-tested client
+configurations for the tested versions. The snippets below are the minimal
+catalog settings.
 
 ### Apache Spark
 
@@ -129,6 +175,12 @@ table = catalog.load_table("my_namespace.my_table")
 ## Known Limitations
 
 - The REST API has no view endpoints.
+- Staged table creation (`stage-create`) is not supported. Trino's
+  `CREATE TABLE` uses it, as does `CREATE TABLE AS SELECT` in Spark and Trino.
+  Create the table with another client, or with a plain Spark `CREATE TABLE`.
+- Commits accept only the table updates Arco implements. A client that sends
+  another update, such as Trino's extended-statistics `set-statistics`, gets
+  HTTP 400; turn that feature off in the client.
 - Table renames are limited to the same namespace.
 - Stored branch and tag references contain only `snapshot-id` and `type`.
   Commits discard `max-ref-age-ms`, `max-snapshot-age-ms`, and

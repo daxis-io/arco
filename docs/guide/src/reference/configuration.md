@@ -16,6 +16,12 @@ Representative variables include:
 - Catalog feature flags: `ARCO_ICEBERG_*`, `ARCO_UNITY_CATALOG_*`
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
+`ARCO_JWT_SECRET_FILE` and `ARCO_TASK_TOKEN_SECRET_FILE` name a file that holds
+`ARCO_JWT_SECRET` or `ARCO_TASK_TOKEN_SECRET`, for example a mounted container
+secret, so the value stays out of the environment. Surrounding whitespace is
+trimmed. Startup fails if both forms of one secret are set, or if the file is
+unreadable or empty.
+
 ## Flow Services
 
 Dispatcher/sweeper/compactor binaries consume environment-driven configuration under:

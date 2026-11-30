@@ -178,7 +178,7 @@ pub(crate) async fn post_temporary_table_credentials(
     )
     .await?;
 
-    let table = crate::routes::common::catalog_authority(&state, &ctx)
+    let table = crate::routes::common::catalog_authority_for_read(&state, &ctx)
         .await?
         .get_table_by_id(&table_id)
         .await

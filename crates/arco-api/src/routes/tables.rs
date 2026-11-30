@@ -278,7 +278,7 @@ pub(crate) async fn list_tables(
         "Listing tables"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -367,7 +367,7 @@ pub(crate) async fn get_table(
         "Getting table"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_native_table(&namespace, &name)

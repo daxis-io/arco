@@ -258,7 +258,7 @@ async fn commit_transaction(
     let namespace_name = join_namespace(&identifier.namespace, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &identifier.name)
@@ -410,7 +410,7 @@ async fn handle_multi_table_commit(
 
     let separator = state.config.namespace_separator_decoded();
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let mut table_inputs = Vec::with_capacity(req.table_changes.len());
     for change in req.table_changes {

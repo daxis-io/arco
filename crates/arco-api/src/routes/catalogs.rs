@@ -422,7 +422,7 @@ pub(crate) async fn create_catalog(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let catalog = reader
                 .get_catalog(&entity_name)
                 .await
@@ -544,7 +544,7 @@ pub(crate) async fn list_catalogs(
         "Listing catalogs"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (catalogs, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -609,7 +609,7 @@ pub(crate) async fn get_catalog(
         "Getting catalog"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let catalog = reader
         .get_catalog(&name)
@@ -732,7 +732,7 @@ pub(crate) async fn create_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let schema = reader
                 .list_schemas(&catalog)
                 .await
@@ -869,7 +869,7 @@ pub(crate) async fn list_schemas(
         "Listing schemas"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (schemas, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1057,7 +1057,7 @@ pub(crate) async fn register_table_in_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let table = reader
                 .get_table(&catalog, &schema, &entity_name)
                 .await
@@ -1219,7 +1219,7 @@ pub(crate) async fn list_tables_in_schema(
         "Listing tables in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1294,7 +1294,7 @@ pub(crate) async fn get_table_in_schema(
         "Getting table in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_table(&catalog, &schema, &name)

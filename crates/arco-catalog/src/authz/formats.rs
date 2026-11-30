@@ -74,6 +74,16 @@ pub const BINARY_FORMAT_CAPABILITIES: FormatCapabilities =
 pub const READER_ONLY_FORMAT_CAPABILITIES: FormatCapabilities =
     FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, 0);
 
+/// Minimums whose writer level is one above this binary's: a scope with such
+/// a marker serves this binary's reads and refuses its writes.
+#[must_use]
+pub const fn minimums_above_this_writer() -> FormatCapabilities {
+    FormatCapabilities::new(
+        BINARY_FORMAT_CAPABILITIES.reader,
+        BINARY_FORMAT_CAPABILITIES.writer + 1,
+    )
+}
+
 /// The minimums a release 1 marker publishes: level 1 readers and writers.
 pub const RELEASE_1_MARKER_MINIMUMS: FormatCapabilities =
     FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, ADR045_FORMAT_LEVEL_1);
@@ -162,10 +172,10 @@ impl FormatCapabilityMarkerV1 {
         if marker.marker_id.is_empty()
             || marker.attestation.attested_by.is_empty()
             || marker.attestation.drain_attestation.is_empty()
-            || marker.minimum.reader < marker.minimum.writer
+            || marker.minimum.reader == 0
         {
             return Err(FormatGateError::InvalidMarker(
-                "format marker is missing its identity, attestation or a coherent minimum".into(),
+                "format marker is missing its identity, attestation or reader minimum".into(),
             ));
         }
         if let MarkerMode::Recovery { reason } = &marker.mode
@@ -355,6 +365,62 @@ pub async fn load_format_gate(storage: &ScopedStorage, access: FormatAccess) -> 
     )?)
 }
 
+/// Requires an active marker for a write that emits new-format state.
+///
+/// New-format state is an owner, a binding, or any other field of format
+/// level 1 (ADR-045 section 14.3). Before the marker such state must not
+/// exist, so a write that would carry it fails closed instead of publishing
+/// it.
+///
+/// # Errors
+///
+/// Returns the activation check's refusal, or an unsupported-format error
+/// when the scope has no marker.
+pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<()> {
+    match load_format_gate(storage, FormatAccess::Write).await? {
+        FormatGate::Active(_) => Ok(()),
+        FormatGate::PreMarker => Err(CatalogError::UnsupportedAuthorityFormat {
+            message: "new-format catalog state requires the scope's format-capability marker"
+                .into(),
+        }),
+    }
+}
+
+/// The write-path check for one serialized payload: the activation check,
+/// plus [`require_new_format_writes`] when the payload carries an owner.
+///
+/// # Errors
+///
+/// Returns the activation check's refusal, or an unsupported-format error
+/// for an owned payload without an active marker.
+pub async fn admit_write_payload(
+    storage: &ScopedStorage,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    if !gate.is_active() && json_carries_owner(payload) {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message:
+                "an owned catalog record is written only after the scope's format-capability marker"
+                    .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether a serialized payload carries a catalog owner anywhere in it.
+#[must_use]
+pub fn json_carries_owner(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            (matches!(key.as_str(), "owner_principal_id" | "ownerPrincipalId") && !value.is_null())
+                || json_carries_owner(value)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(json_carries_owner),
+        _ => false,
+    }
+}
+
 /// Publishes a marker with `DoesNotExist`.
 ///
 /// Only the offline cutover command calls this; no request path does.
@@ -515,7 +581,7 @@ mod tests {
         let mutations: [fn(&mut serde_json::Value); 6] = [
             |v| v["version"] = 2.into(),
             |v| v["extra"] = true.into(),
-            |v| v["minimum"]["writer"] = 2.into(),
+            |v| v["minimum"]["reader"] = 0.into(),
             |v| v["attestation"]["drainAttestation"] = "".into(),
             |v| v["mode"] = serde_json::json!({"kind": "recovery", "reason": ""}),
             |v| v["scope"]["tenantId"] = "Bad/Tenant".into(),

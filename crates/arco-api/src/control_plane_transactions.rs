@@ -2195,6 +2195,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
             } else {
                 None
             };
+        // The production activation check (ADR-045 section 14.3): a scope whose
+        // format-capability marker this binary cannot write refuses the claim
+        // before anything is written.
+        arco_catalog::authz::formats::load_format_gate(
+            &self.storage,
+            arco_catalog::authz::formats::FormatAccess::Write,
+        )
+        .await
+        .map_err(ApiError::from)?;
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
         // Caller binding (ADR-045 section 7.1). A request with a principal is
         // checked against a bound claim; after the scope's format-capability

@@ -163,7 +163,7 @@ pub(crate) async fn list_namespaces(
         "Listing namespaces"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (namespaces, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -231,7 +231,7 @@ pub(crate) async fn get_namespace(
         "Getting namespace"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let ns = reader
         .get_native_namespace(&name)

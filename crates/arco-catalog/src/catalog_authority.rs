@@ -2005,6 +2005,11 @@ impl CatalogProjectionMaterializer {
                 token.logical_sequence(),
                 token.authority_manifest_id()
             );
+            // ADR-045 section 14.3: owned rows are new-format state, published
+            // only after the scope's format-capability marker.
+            if state.has_owned_rows() {
+                crate::authz::formats::require_new_format_writes(&self.storage).await?;
+            }
             let snapshot = tier1_snapshot::write_catalog_snapshot_in_dir(
                 &self.storage,
                 token.logical_sequence(),
@@ -2921,6 +2926,29 @@ impl CatalogAuthority {
             ControlCatalogAuthority::new_with_continuation_key(storage, scope, key)?;
         authority.store = bindings.reuse_read_cache(&root, authority.store);
         Ok(Self::ControlV1(Box::new(authority)))
+    }
+
+    /// The production activation check for serving `access` in this
+    /// authority's scope (ADR-045 section 14.3).
+    ///
+    /// Request paths call it when they resolve the authority: a scope whose
+    /// marker is invalid, bound to another scope, or above this binary's
+    /// reader level (or, for writes, writer level) is refused before any
+    /// catalog state is read or written.
+    ///
+    /// # Errors
+    ///
+    /// Returns the activation check's refusal.
+    pub async fn format_gate(&self, access: FormatAccess) -> Result<FormatGate> {
+        match self {
+            Self::Legacy { writer, .. } => load_format_gate(writer.storage(), access).await,
+            Self::ControlV1(authority) => match access {
+                FormatAccess::Write => authority.write_format_gate().await,
+                FormatAccess::Read => {
+                    load_format_gate(&authority.storage, FormatAccess::Read).await
+                }
+            },
+        }
     }
 
     /// Returns the selected durable authority kind.
@@ -4000,8 +4028,22 @@ async fn load_receipt_v2(
 ) -> Result<Option<IdempotencyReceiptV2>> {
     txn.get(key)
         .await?
-        .map(|value| decode_json(value.bytes(), "bounded catalog idempotency receipt"))
+        .map(|value| decode_receipt_v2(value.bytes()))
         .transpose()
+}
+
+/// Decodes a bounded authority-8 receipt, whose version is always 2.
+fn decode_receipt_v2(bytes: &[u8]) -> Result<IdempotencyReceiptV2> {
+    let receipt: IdempotencyReceiptV2 = decode_json(bytes, "bounded catalog idempotency receipt")?;
+    if receipt.version != 2 {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message: format!(
+                "unsupported bounded catalog idempotency receipt version {}",
+                receipt.version
+            ),
+        });
+    }
+    Ok(receipt)
 }
 
 fn commit_record_bytes_v2(
@@ -4142,11 +4184,13 @@ async fn stage_commit_records(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn apply_command(
     txn: &mut ControlMvpTxn,
     command: &FrozenCommand,
     occurred_at_ms: i64,
     owner: Option<&str>,
+    owners_allowed: bool,
 ) -> Result<MutationResponseV1> {
     match command {
         FrozenCommand::CreateCatalog {
@@ -4169,7 +4213,7 @@ async fn apply_command(
             .await
         }
         FrozenCommand::PatchCatalog { name, patch } => {
-            patch_catalog(txn, name, patch.clone(), occurred_at_ms).await
+            patch_catalog(txn, name, patch.clone(), occurred_at_ms, owners_allowed).await
         }
         FrozenCommand::DeleteCatalog { name, force } => delete_catalog(txn, name, *force).await,
         FrozenCommand::CreateSchema {
@@ -4197,7 +4241,17 @@ async fn apply_command(
             catalog,
             name,
             patch,
-        } => patch_schema(txn, catalog, name, patch.clone(), occurred_at_ms).await,
+        } => {
+            patch_schema(
+                txn,
+                catalog,
+                name,
+                patch.clone(),
+                occurred_at_ms,
+                owners_allowed,
+            )
+            .await
+        }
         FrozenCommand::DeleteSchema {
             catalog,
             name,
@@ -4227,13 +4281,35 @@ async fn apply_command(
             schema,
             name,
             patch,
-        } => update_table(txn, catalog, schema, name, patch.clone(), occurred_at_ms).await,
+        } => {
+            update_table(
+                txn,
+                catalog,
+                schema,
+                name,
+                patch.clone(),
+                occurred_at_ms,
+                owners_allowed,
+            )
+            .await
+        }
         FrozenCommand::RenameTable {
             catalog,
             schema,
             name,
             new_name,
-        } => rename_table(txn, catalog, schema, name, new_name, occurred_at_ms).await,
+        } => {
+            rename_table(
+                txn,
+                catalog,
+                schema,
+                name,
+                new_name,
+                occurred_at_ms,
+                owners_allowed,
+            )
+            .await
+        }
         FrozenCommand::DropTable {
             catalog,
             schema,
@@ -4282,8 +4358,10 @@ async fn patch_catalog(
     name: &str,
     patch: CatalogPatch,
     occurred_at_ms: i64,
+    owners_allowed: bool,
 ) -> Result<MutationResponseV1> {
     let (old_index, mut record) = resolve_catalog(txn, name).await?;
+    ensure_record_writable(&record, owners_allowed)?;
     let next_name = patch
         .new_name
         .clone()
@@ -4401,9 +4479,11 @@ async fn patch_schema(
     name: &str,
     patch: SchemaPatch,
     occurred_at_ms: i64,
+    owners_allowed: bool,
 ) -> Result<MutationResponseV1> {
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (old_index, mut record) = resolve_schema(txn, &catalog_record.id, name).await?;
+    ensure_record_writable(&record, owners_allowed)?;
     let next_name = patch
         .new_name
         .clone()
@@ -4514,10 +4594,12 @@ async fn update_table(
     name: &str,
     patch: TablePatch,
     occurred_at_ms: i64,
+    owners_allowed: bool,
 ) -> Result<MutationResponseV1> {
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (_, mut record) = resolve_table(txn, &schema_record.id, name).await?;
+    ensure_record_writable(&record, owners_allowed)?;
     if let Some(description) = patch.description {
         record.description = description;
     }
@@ -4547,11 +4629,13 @@ async fn rename_table(
     name: &str,
     new_name: &str,
     occurred_at_ms: i64,
+    owners_allowed: bool,
 ) -> Result<MutationResponseV1> {
     validate_name(new_name, "table")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let (_, schema_record) = resolve_schema(txn, &catalog_record.id, schema).await?;
     let (old_index, mut record) = resolve_table(txn, &schema_record.id, name).await?;
+    ensure_record_writable(&record, owners_allowed)?;
     if new_name != record.name {
         let next_index = name_index_key(TABLE_KIND, Some(&schema_record.id), new_name);
         assert_name_available(txn, &next_index, "table", new_name).await?;
@@ -4672,7 +4756,7 @@ async fn require_index(
         })
 }
 
-async fn require_record<T: for<'de> Deserialize<'de>>(
+async fn require_record<T: AuthorityRecord>(
     txn: &mut ControlMvpTxn,
     key: &[u8],
     entity: &str,
@@ -4680,7 +4764,7 @@ async fn require_record<T: for<'de> Deserialize<'de>>(
 ) -> Result<T> {
     txn.get(key)
         .await?
-        .map(|value| decode_json(value.bytes(), entity))
+        .map(|value| decode_authority_record(value.bytes()))
         .transpose()?
         .ok_or_else(|| CatalogError::InvariantViolation {
             message: format!("{entity} name index for {name} points to a missing object"),
@@ -4702,16 +4786,14 @@ async fn assert_name_available(
     txn.assert_absent(key).await
 }
 
-async fn txn_scan_decoded<T: for<'de> Deserialize<'de>>(
+async fn txn_scan_decoded<T: AuthorityRecord>(
     txn: &mut ControlMvpTxn,
     prefix: &[u8],
 ) -> Result<Vec<(Vec<u8>, T)>> {
     txn_scan_pairs(txn, prefix)
         .await?
         .into_iter()
-        .map(|(key, bytes)| {
-            decode_json(&bytes, "catalog authority object").map(|value| (key, value))
-        })
+        .map(|(key, bytes)| decode_authority_record(&bytes).map(|value| (key, value)))
         .collect()
 }
 
@@ -5048,34 +5130,99 @@ fn decode_json<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> Resul
     })
 }
 
-fn decode_catalog(bytes: &[u8]) -> Result<CatalogRecordV1> {
-    let record: CatalogRecordV1 = decode_json(bytes, "catalog object")?;
-    validate_owned_record_version(
-        record.version,
-        record.owner_principal_id.as_deref(),
-        "catalog",
-    )?;
+/// A `control/v1` catalog object record. Every read of one, on the read
+/// paths and inside mutation transactions alike, decodes through
+/// [`decode_authority_record`], so a record of an unknown version or with an
+/// owner that does not match its version is never read as current or
+/// rewritten.
+trait AuthorityRecord: for<'de> Deserialize<'de> {
+    /// The entity name used in errors.
+    const ENTITY: &'static str;
+
+    /// Checks the record's version and owner.
+    fn validate_format(&self) -> Result<()>;
+
+    /// The record's owner: new-format state (ADR-045 section 4.1).
+    fn owner(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl AuthorityRecord for CatalogRecordV1 {
+    const ENTITY: &'static str = "catalog";
+
+    fn validate_format(&self) -> Result<()> {
+        validate_owned_record_version(self.version, self.owner(), Self::ENTITY)
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.owner_principal_id.as_deref()
+    }
+}
+
+impl AuthorityRecord for SchemaRecordV1 {
+    const ENTITY: &'static str = "schema";
+
+    fn validate_format(&self) -> Result<()> {
+        validate_owned_record_version(self.version, self.owner(), Self::ENTITY)
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.owner_principal_id.as_deref()
+    }
+}
+
+impl AuthorityRecord for TableRecordV1 {
+    const ENTITY: &'static str = "table";
+
+    fn validate_format(&self) -> Result<()> {
+        validate_owned_record_version(self.version, self.owner(), Self::ENTITY)
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.owner_principal_id.as_deref()
+    }
+}
+
+impl AuthorityRecord for ColumnRecordV1 {
+    const ENTITY: &'static str = "column";
+
+    fn validate_format(&self) -> Result<()> {
+        validate_record_version(self.version, Self::ENTITY)
+    }
+}
+
+fn decode_authority_record<T: AuthorityRecord>(bytes: &[u8]) -> Result<T> {
+    let record: T = decode_json(bytes, &format!("{} object", T::ENTITY))?;
+    record.validate_format()?;
     Ok(record)
+}
+
+fn decode_catalog(bytes: &[u8]) -> Result<CatalogRecordV1> {
+    decode_authority_record(bytes)
 }
 
 fn decode_schema(bytes: &[u8]) -> Result<SchemaRecordV1> {
-    let record: SchemaRecordV1 = decode_json(bytes, "schema object")?;
-    validate_owned_record_version(
-        record.version,
-        record.owner_principal_id.as_deref(),
-        "schema",
-    )?;
-    Ok(record)
+    decode_authority_record(bytes)
 }
 
 fn decode_table(bytes: &[u8]) -> Result<TableRecordV1> {
-    let record: TableRecordV1 = decode_json(bytes, "table object")?;
-    validate_owned_record_version(
-        record.version,
-        record.owner_principal_id.as_deref(),
-        "table",
-    )?;
-    Ok(record)
+    decode_authority_record(bytes)
+}
+
+/// ADR-045 section 14.3: an owned (version 2) record is new-format state.
+/// A mutation rewrites one only when the scope's format-capability marker is
+/// active and this binary meets its writer minimum.
+fn ensure_record_writable<T: AuthorityRecord>(record: &T, owners_allowed: bool) -> Result<()> {
+    if record.owner().is_some() && !owners_allowed {
+        return Err(CatalogError::UnsupportedAuthorityFormat {
+            message: format!(
+                "an owned {} record is rewritten only after the scope's format-capability marker",
+                T::ENTITY
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The version of a created record: 2 when it is owned, otherwise 1.
@@ -5115,9 +5262,7 @@ fn validate_owned_record_version(version: u32, owner: Option<&str>, entity: &str
 }
 
 fn decode_column(bytes: &[u8]) -> Result<ColumnRecordV1> {
-    let record: ColumnRecordV1 = decode_json(bytes, "column object")?;
-    validate_record_version(record.version, "column")?;
-    Ok(record)
+    decode_authority_record(bytes)
 }
 
 fn validate_record_version(version: u32, entity: &str) -> Result<()> {
@@ -5484,11 +5629,18 @@ impl ControlCatalogAuthority {
             }
             return self.execute_v2(frozen).await;
         }
+        // The production activation check (ADR-045 section 14.3): a scope
+        // whose marker is invalid, bound to another scope, or requires a
+        // higher reader or writer level than this binary refuses the mutation
+        // before anything is read or written. Without an active marker the
+        // mutation writes, and rewrites, only old formats.
+        let gate = self.write_format_gate().await?;
+        let owners_allowed = gate.is_active();
         // What the mutation records about its caller (ADR-045 sections 4.1,
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity =
             WriteIdentity::resolve_with(&self.authority_scope, frozen.caller.as_ref(), || {
-                self.write_format_gate()
+                std::future::ready(Ok(gate))
             })
             .await?;
         let is_create = matches!(
@@ -5535,6 +5687,7 @@ impl ControlCatalogAuthority {
                 &frozen.command,
                 Utc::now().timestamp_millis(),
                 owner.as_deref(),
+                owners_allowed,
             )
             .await?;
             let predicted = txn.predicted_state_token()?;
@@ -5647,8 +5800,14 @@ impl ControlCatalogAuthority {
                 return Ok(receipt.response);
             }
 
-            let response =
-                apply_command(&mut txn, &frozen.command, frozen.occurred_at_ms, None).await?;
+            let response = apply_command(
+                &mut txn,
+                &frozen.command,
+                frozen.occurred_at_ms,
+                None,
+                false,
+            )
+            .await?;
             let logical_commit_id = txn.logical_commit_id()?;
             let predicted = txn.predicted_state_token()?;
             stage_commit_records_v2(
@@ -7366,5 +7525,357 @@ mod adr045_writer_tests {
                 .await
                 .is_empty()
         );
+    }
+}
+
+/// ADR-045 phase P2 review fixes on `control/v1`: the production activation
+/// check on the real mutation path, owned (new-format) records refused
+/// without a marker, and validated decoding inside mutation transactions.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod adr045_gate_tests {
+    use super::*;
+
+    use arco_core::{AuthorityScope, MemoryBackend};
+
+    use crate::authz::formats::{
+        FORMAT_MARKER_PATH, FormatCapabilities, MarkerAttestation, publish_format_marker,
+    };
+
+    fn storage(workspace: &str) -> ScopedStorage {
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", workspace).unwrap()
+    }
+
+    fn authority(storage: &ScopedStorage) -> ControlCatalogAuthority {
+        ControlCatalogAuthority::new(
+            storage.clone(),
+            StateScope::new("tenant", storage.workspace_id(), "catalog"),
+        )
+        .unwrap()
+    }
+
+    fn marker(workspace: &str, minimum: FormatCapabilities) -> FormatCapabilityMarkerV1 {
+        let mut marker = FormatCapabilityMarkerV1::new(
+            &AuthorityScope::workspace("tenant", workspace).unwrap(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .unwrap();
+        marker.minimum = minimum;
+        marker
+    }
+
+    async fn catalog_count(authority: &ControlCatalogAuthority) -> usize {
+        authority
+            .store
+            .scan(ScanRequest::new(object_prefix(CATALOG_KIND)))
+            .await
+            .unwrap()
+            .entries()
+            .len()
+    }
+
+    /// Writes raw object and index rows, as a future binary or a corrupt
+    /// writer would leave them.
+    async fn put_raw_record(
+        authority: &ControlCatalogAuthority,
+        kind: u8,
+        parent: Option<&str>,
+        id: &str,
+        name: &str,
+        record: serde_json::Value,
+    ) {
+        let mut txn = authority
+            .store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.put(&object_key(kind, id), Bytes::from(record.to_string()))
+            .await
+            .unwrap();
+        txn.put(
+            &name_index_key(kind, parent, name),
+            Bytes::copy_from_slice(id.as_bytes()),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    fn catalog_json(id: &str, name: &str, version: u32, owner: Option<&str>) -> serde_json::Value {
+        let mut value = serde_json::json!({
+            "version": version, "id": id, "name": name, "description": null,
+            "properties": null, "storageRoot": null, "createdAt": 1, "updatedAt": 1
+        });
+        if let Some(owner) = owner {
+            value["ownerPrincipalId"] = owner.into();
+        }
+        value
+    }
+
+    fn rename(to: &str) -> CatalogPatch {
+        CatalogPatch {
+            new_name: Some(to.to_string()),
+            ..CatalogPatch::default()
+        }
+    }
+
+    /// Blocker 1: a marker whose writer minimum is above this binary's
+    /// writer level refuses every mutation in that scope before anything is
+    /// written, while the scope can still be read.
+    #[tokio::test]
+    async fn a_marker_requiring_a_higher_writer_level_refuses_mutations() {
+        let storage = storage("workspace");
+        let authority = authority(&storage);
+        authority
+            .create_catalog("before", None, WriteOptions::default())
+            .await
+            .unwrap();
+        publish_format_marker(
+            &storage,
+            &marker(
+                "workspace",
+                crate::authz::formats::minimums_above_this_writer(),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = authority
+            .create_catalog("after", None, WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::UnsupportedAuthorityFormat { message }
+                if message.contains("format_writer_capability_insufficient")),
+            "{error}"
+        );
+        assert!(
+            authority
+                .delete_catalog("before", false, WriteOptions::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(catalog_count(&authority).await, 1);
+        // Serving reads still passes the reader check.
+        let read = CatalogAuthority::ControlV1(Box::new(authority.clone()));
+        assert!(
+            read.format_gate(FormatAccess::Read)
+                .await
+                .unwrap()
+                .is_active()
+        );
+        assert!(read.format_gate(FormatAccess::Write).await.is_err());
+        assert!(authority.get_catalog("before").await.unwrap().is_some());
+    }
+
+    /// Blocker 1: an invalid marker, a newer marker, and a marker bound to
+    /// another scope all fail closed on the mutation path.
+    #[tokio::test]
+    async fn invalid_newer_and_foreign_markers_refuse_mutations() {
+        // Invalid bytes at the marker path.
+        let invalid = storage("workspace");
+        invalid
+            .put_raw(
+                FORMAT_MARKER_PATH,
+                Bytes::from_static(b"{\"version\":1}"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        // A marker that needs a newer reader than this binary.
+        let newer = storage("workspace");
+        publish_format_marker(&newer, &marker("workspace", FormatCapabilities::new(2, 2)))
+            .await
+            .unwrap();
+        // A marker for another scope, copied into this one.
+        let foreign = storage("workspace");
+        let other = storage("other");
+        publish_format_marker(&other, &marker("other", FormatCapabilities::new(1, 0)))
+            .await
+            .unwrap();
+        foreign
+            .put_raw(
+                FORMAT_MARKER_PATH,
+                other.get_raw(FORMAT_MARKER_PATH).await.unwrap(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+
+        for (case, storage, code) in [
+            ("invalid", invalid, "format_marker_invalid"),
+            ("newer", newer, "format_reader_capability_insufficient"),
+            ("foreign", foreign, "format_marker_scope_mismatch"),
+        ] {
+            let authority = authority(&storage);
+            let error = authority
+                .create_catalog("sales", None, WriteOptions::default())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(code), "{case}: {error}");
+            assert_eq!(catalog_count(&authority).await, 0, "{case}");
+            let serving = CatalogAuthority::ControlV1(Box::new(authority));
+            assert!(
+                serving.format_gate(FormatAccess::Read).await.is_err(),
+                "{case}"
+            );
+        }
+    }
+
+    /// Blocker 2: an owned (version 2) record without a marker is never
+    /// rewritten; with an active marker that this binary meets, it is
+    /// rewritten with its owner.
+    #[tokio::test]
+    async fn owned_records_are_rewritten_only_after_the_marker() {
+        let storage = storage("workspace");
+        let authority = authority(&storage);
+        let id = "0190d2a0-0000-7000-8000-0000000000e1";
+        put_raw_record(
+            &authority,
+            CATALOG_KIND,
+            None,
+            id,
+            "owned",
+            catalog_json(id, "owned", 2, Some("alice")),
+        )
+        .await;
+        let error = authority
+            .patch_catalog("owned", rename("renamed"), WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::UnsupportedAuthorityFormat { message }
+                if message.contains("owned catalog record")),
+            "{error}"
+        );
+        assert!(authority.get_catalog("renamed").await.unwrap().is_none());
+
+        // A marker whose minimums this binary meets (reader 1, writer 0).
+        publish_format_marker(
+            &storage,
+            &marker("workspace", FormatCapabilities::new(1, 0)),
+        )
+        .await
+        .unwrap();
+        let renamed = authority
+            .patch_catalog("owned", rename("renamed"), WriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(renamed.owner_principal_id.as_deref(), Some("alice"));
+    }
+
+    /// Blocker 3: mutation reads decode through the version and owner checks,
+    /// so a future-version or inconsistent record is never read as current
+    /// or rewritten.
+    #[tokio::test]
+    async fn mutation_reads_refuse_future_and_inconsistent_records() {
+        let storage = storage("workspace");
+        let authority = authority(&storage);
+        let future = "0190d2a0-0000-7000-8000-0000000000f1";
+        put_raw_record(
+            &authority,
+            CATALOG_KIND,
+            None,
+            future,
+            "future",
+            catalog_json(future, "future", 3, None),
+        )
+        .await;
+        let inconsistent = "0190d2a0-0000-7000-8000-0000000000f2";
+        put_raw_record(
+            &authority,
+            CATALOG_KIND,
+            None,
+            inconsistent,
+            "inconsistent",
+            catalog_json(inconsistent, "inconsistent", 1, Some("alice")),
+        )
+        .await;
+
+        let error = authority
+            .patch_catalog("future", rename("next"), WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{error}"
+        );
+        let error = authority
+            .patch_catalog("inconsistent", rename("next"), WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::InvariantViolation { .. }),
+            "{error}"
+        );
+        let error = authority
+            .delete_catalog("future", true, WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{error}"
+        );
+
+        // A scan inside a mutation (dropping a catalog checks its schemas)
+        // refuses a future-version child instead of deleting around it.
+        let parent = authority
+            .create_catalog("parent", None, WriteOptions::default())
+            .await
+            .unwrap();
+        let child = "0190d2a0-0000-7000-8000-0000000000f3";
+        put_raw_record(
+            &authority,
+            SCHEMA_KIND,
+            Some(&parent.id),
+            child,
+            "child",
+            serde_json::json!({
+                "version": 3, "id": child, "catalogId": parent.id, "name": "child",
+                "description": null, "properties": null, "storageRoot": null,
+                "createdAt": 1, "updatedAt": 1
+            }),
+        )
+        .await;
+        let error = authority
+            .delete_catalog("parent", true, WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{error}"
+        );
+        assert!(authority.get_catalog("parent").await.is_ok());
+    }
+
+    /// Non-blocking review item: the bounded authority-8 loader decodes only
+    /// version 2 receipts.
+    #[test]
+    fn bounded_receipts_decode_only_version_2() {
+        let receipt = serde_json::json!({
+            "version": 2,
+            "operationFamily": "delete_catalog",
+            "requestDigest": "aa",
+            "response": {"kind": "deleted"},
+            "logicalCommitId": "commit-1",
+            "logicalSequence": 1
+        });
+        let decoded = decode_receipt_v2(receipt.to_string().as_bytes()).unwrap();
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.logical_commit_id, "commit-1");
+        for version in [1, 3] {
+            let mut other = receipt.clone();
+            other["version"] = version.into();
+            assert!(matches!(
+                decode_receipt_v2(other.to_string().as_bytes()),
+                Err(CatalogError::UnsupportedAuthorityFormat { .. })
+            ));
+        }
+        let mut bound = receipt;
+        bound["binding"] = serde_json::json!({});
+        assert!(decode_receipt_v2(bound.to_string().as_bytes()).is_err());
     }
 }

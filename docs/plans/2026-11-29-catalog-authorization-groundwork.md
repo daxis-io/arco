@@ -1,68 +1,70 @@
 # Catalog authorization groundwork (2026-11-29)
 
-Status: proposed, revision 2. Nothing in this plan is implemented.
+Status: proposed, revision 3. Nothing in this plan is implemented.
 
 The design record is
 [ADR-045: Catalog Authorization Enforcement](../adr/adr-045-catalog-authorization-enforcement.md).
 References such as "ADR §8.1" and "D5" point to its sections and decisions.
-
-The baseline is `origin/main` at `a56dafab`. This revision applies the review of
-revision 1 and the owner's decisions D1 through D10.
+The baseline is `origin/main` at `a56dafab`.
 
 ## Goal
 
-Make catalog authorization:
+Catalog authorization should be:
 
 - the same on every protocol;
 - admitted before any durable effect;
 - possible to provision without hand-written ledger events;
 - fail-closed.
 
-The groundwork closes ADR gaps G1 through G9. The one exception is group grants
-(G5), which wait for the production tenant identity root (ADR §9).
+The groundwork closes ADR gaps G1 through G9. The one exception is group
+grants (G5), which wait for the production tenant identity root.
 
 ## Constraints
 
 - **Fail closed.** There is no global disable, no first-caller administrator,
   and no allow-all outside `cfg(test)` or `test-utils`.
-- **Object storage only.** Grants stay in the metastore ledger. Ownership and
-  hierarchy stay in catalog authority records. There is no second grant
-  authority and no database.
-- **Cloud-agnostic.** Operator tooling is a set of server-binary subcommands.
-  Docs stay provider-neutral.
-- **Compatible releases.** Release 0, a reader patch, is the rollback floor.
-  Release 1 adds no new denials to consumers that are guarded today.
-  Release 2 enforces everything (ADR §14).
+- **One grant authority.** Grants stay in the metastore ledger. Ownership and
+  the object hierarchy stay in the catalog authority records. There is no
+  second grant authority and no database.
+- **Cloud-agnostic.** Operator tooling is a set of server-binary subcommands,
+  and the docs stay provider-neutral.
+- **Release behavior:**
+  - Release 1 keeps today's enforcement. It activates only typed grants (A1)
+    and replay status (A2), as ADR §14.2 describes.
+  - Formats cut over per scope, after an attested drain (ADR §14.3).
+  - Release 2 enforces everywhere and is gated per scope (ADR §14.5).
 
 ## Dependency order
 
 ```text
-#481 (typed grant matching) ──┐
-                              ▼
-P1 model library: typed securables, privilege split, chain + visibility
-   predicate, authorizer modes, admission evidence
-                              │
-                              ▼
-P2 formats + ownership + callers + bound receipts
-   (reader commit → release 0 patch; writer commit → release 1)
-                              │
-               ┌──────────────┴──────────────┐
-               ▼                             ▼
-P3 bootstrap, migrate, readiness,    P4 principal + grant API,
-   authz-check                          release-1 transition + shadow
-               └──────────────┬──────────────┘
-                              ▼            ── release 1
-P5 admission order on every mutating path; Delta + Iceberg mutation contracts;
-   owner transfer; Flow worker
-                              │
-                              ▼
-P6 disclosure: visibility everywhere, verb-split responses, credentials,
-   Iceberg reads, #510
-                                           ── release 2 (gated, ADR §14.5)
+#481 ──► P1 model library (typed securables, V2 implies, creation names,
+         ancestor-closed visibility, verb classes, authorizer modes,
+         transition evaluator keeping legacy inputs)
+            │
+            ├──► P1b durable decision-audit sink  ─────────────────────┐
+            ▼                                                          │
+         P2 formats (readers + writers behind the per-scope marker),   │
+            owners, callers, bound receipts; release-0 qualification   │
+            │                                                          │
+     ┌──────┴───────┐                                                  │
+     ▼              ▼                                                  │
+  P3 ledger      P4 grant + principal API,                             │
+  intents and    last-admin at the ledger,                             │
+  repair,        transition wiring                                     │
+  bootstrap,     (A1 and A2, shadow)                                   │
+  migrate,       │                                                     │
+  cutover,       │                                                     │
+  readiness      │                                                     │
+     └──────┬────┘                                                     │
+            ▼  joint release-1 qualification gate ── release 1         │
+         P5 admission order, fences, roots, handles,                   │
+            Iceberg/Delta mutations, owner transfer, Flow              │
+            │                                                          │
+         P6 disclosure, credentials, Iceberg reads, #510               │
+            │  (P5 and P6 merge separately)                            │
+            ▼                                                          │
+         release 2 = P5 + P6 + P1b, deployed together ◄────────────────┘
 ```
-
-P3 and P4 depend only on P1 and P2. They merge in the order shown to keep the
-stack linear.
 
 ## Common gates for every phase
 
@@ -74,393 +76,460 @@ stack linear.
 - `cargo xtask adr-check` and `cargo xtask repo-hygiene-check`
 - `mdbook build docs/guide` when the guide changes
 
-Each PR's `CHANGELOG.md` entry names any behavior change, format change or
-rollback boundary.
+Each PR's `CHANGELOG.md` entry names any change to behavior, format or
+rollback.
 
 ## P1: Model library
 
-**Scope**
+**Scope.** All of this is in `crates/arco-catalog/src/authz`, unless a
+different path is given.
 
-All of it lives in `crates/arco-catalog/src/authz`.
-
-- **`securable.rs` (new).** `SecurableType`, `SecurableRef` and `SecurableChain`,
-  where each chain element carries its owner.
+- **`securable.rs` (new):** `SecurableType`, `SecurableRef` and
+  `SecurableChain`. Each chain element carries its ID, type, owner, parent and
+  version.
 - **`privileges.rs`:**
-  - privilege classes;
-  - the V2 `implies` rule, where `MANAGE` implies management, usage and
-    creation but never data or storage (ADR §3.2, D2);
-  - the applicability and inheritance table (ADR §3.3);
-  - `legacy_implies`, kept for release 1's legacy-OR-new rule only.
-- **`compiler.rs`.** #481's typed matching. A grant index keyed by effective
-  principal and `SecurableRef`. Catalog, schema and table securables no longer
-  need catalog-object records.
+  - the classes;
+  - V2 `implies`: `MANAGE` implies `BROWSE` and usage only (ADR §3.2);
+  - the new privileges `CREATE_CATALOG` and `CREATE_SCHEMA`;
+  - the applicability table, with `BROWSE` grantable only on the metastore or
+    a catalog (ADR §3.3);
+  - `legacy_implies`, kept for the transition.
+- **`compiler.rs`:**
+  - #481's typed matching;
+  - the typed grant index;
+  - the legacy compile inputs, kept for the transition arm: securables
+    backed by catalog-object records, flat compilation, name keys and legacy
+    `implies`.
 - **`decision.rs`:**
-  - the chain decision rule (ADR §3.5);
-  - principal admission as a prerequisite for the owner branch (ADR §3.1);
-  - one re-read of the watermark after a deny (D10).
+  - the chain rule;
+  - principal admission, including the identity binding;
+  - the stale-deny re-read. It re-runs principal admission, visibility and
+    every requirement on the replacement view.
 - **`visibility.rs` (new):**
-  - `meta`, `usage`, `any`, `visible` and `learn`;
-  - the classification in ADR §10.2, by verb class;
+  - `browse`, `gates`, `holds`, `visible` and `learn`;
+  - the field classes;
+  - the verb classes, defined by operation;
+  - the classification;
   - a list filter that is the same predicate.
-- **`access.rs` (new).** The requirement table (ADR §3.6). Public reasons are
-  either generic or specific. Internal reasons are separate.
+- **`access.rs` (new):** the requirement table (ADR §3.6), including placement
+  admission and the rule for updates that combine fields.
 - **`enforce.rs` (new):**
   - `CatalogCaller`;
   - `AdmissionEvidence`;
-  - `CatalogAuthorizer`, with the modes `Enforce`, `Shadow` and `LegacyOrNew`.
-    It reuses `admits_tenant_identity_cut` (`crates/arco-catalog/src/authz/compiler.rs:147-157`).
-  - decision audit records: `allow`, `deny`, `would_deny` and `replayed`;
-  - an allow-all authorizer gated by test configuration.
-- **`crates/arco-uc/src/permissions.rs`.** Always synthesize a typed
-  `METASTORE` securable.
+  - `CatalogAuthorizer`, with the modes `Enforce`, `Shadow` and
+    `Transition`. `Transition` uses the legacy arm plus A1 and A2 (ADR §14.2).
+    The authorizer reuses `admits_tenant_identity_cut`
+    (`crates/arco-catalog/src/authz/compiler.rs:147-157`).
+  - the decision record types.
+- **`crates/arco-uc/src/permissions.rs`:** a typed metastore securable that is
+  always synthesized.
 
 **Acceptance contract**
 
-1. **Typed matching.** A grant applies only when both type and ID match. A
-   catalog record whose ID equals the metastore ID neither suppresses the
-   metastore securable nor receives metastore grants. This fix also applies to
-   the legacy evaluator, because it is a security fix.
-2. **The `implies` split.**
-   - `MANAGE`, container ownership and metastore `MANAGE` never yield
-     `SELECT`, `MODIFY` or a storage privilege on a descendant.
-   - An object's owner holds every privilege that applies to that object.
-3. **Applicability.**
-   - Each grantable pairing applies exactly as the ADR §3.3 table says.
-   - Other pairings are reported as `privilege_not_applicable`.
-4. **Principal admission.** A disabled or unknown caller gets nothing from
-   ownership or grants. A disabled owner keeps the ownership record.
-5. **Visibility.** `visible` is the only list filter. For any grant set,
-   listing a parent yields exactly the children for which `visible` holds.
-6. **Classification.** For a caller who can neither see nor learn of an
-   object, reads produce byte-identical 404s and mutations byte-identical
-   403s, whether the object is missing or hidden.
-7. **Stale deny.** A deny triggers exactly one watermark re-read, and the
-   decision uses the replacement view whole. An unavailable view denies.
-8. **No route behavior changes** in P1, except item 1.
+1. **Typed matching.** It holds, and the collision with a catalog named after
+   the workspace ID is fixed. The fix applies on both arms.
+2. **V2 `implies`.** Management, container ownership and metastore `MANAGE`
+   never yield creation, data or storage privileges on descendants. An owner
+   holds everything on its own object.
+3. **Applicability.** Every pairing matches ADR §3.3. `BROWSE` on a schema or
+   table is `privilege_not_applicable`.
+4. **Ancestor closure.** `visible` is closed under ancestors. For any grant
+   set, a list of children equals the get predicate.
+5. **Classification.**
+   - Reads give a uniform 404, and mutations a uniform 403.
+   - The class follows the operation. Every row in the ADR §10.3 table has a
+     test.
+6. **Stale deny.** It re-reads once and re-evaluates everything on the new
+   view. A source error denies.
+7. **Transition arms.**
+   - The legacy arm gives the same results as `main` on its existing inputs.
+   - A1 counts only typed rows with provenance from the grant service.
+8. **No behavior change**, except item 1.
 
 **Tests**
 
-- `crates/arco-catalog/tests/permission_compilation.rs`, including #481's
-  cases:
-  - cross-type identical IDs;
-  - three-level inheritance;
-  - the applicability table;
-  - the `implies` split;
-  - an owner versus a container owner;
-  - a disabled owner;
-  - `USE_SCHEMA` granted on a catalog;
-  - `USE_CATALOG` not satisfying `USE_SCHEMA`.
-- `crates/arco-catalog/tests/visibility.rs` (new): a property test that the
-  list filter equals the get predicate over random grant sets, plus a
-  classification table test for each verb.
-- The stale-deny re-read.
-- In `arco-uc`, a catalog named after the workspace ID.
+- `crates/arco-catalog/tests/permission_compilation.rs`, which includes
+  #481's tests.
+- `crates/arco-catalog/tests/visibility.rs`, with a property test for
+  ancestor closure and list-versus-get, and a decision-table test.
+- A legacy-arm parity test against compiled views from `main`.
+- The stale-deny test.
 
-**Depends on** #481. Land it first, or fold its commit in with attribution.
+**Depends on** #481.
+
+## P1b: Durable decision-audit sink
+
+This phase is a release 2 dependency.
+
+**Scope.** Under `crates/arco-core/src/audit.rs`:
+
+- an object-store `AuditSink`, behind the existing trait
+  (`crates/arco-core/src/audit.rs:508`). It writes immutable, append-only
+  batches with `DoesNotExist`, and each record carries a dedupe key.
+- a bounded queue, with failure classes and health probes (ADR §15).
+
+Wiring goes in `crates/arco-api/src/server.rs`.
+
+**Acceptance contract**
+
+1. Delivery is at least once. Each record has a dedupe key, and batches are
+   immutable.
+2. Retention is configurable, and defaults to 400 days.
+3. **Privileged operations write their audit record ahead of the effect.**
+   - These are grant changes, transfers, bootstrap, recovery, migration and
+     credential minting.
+   - When the sink is down, they fail closed with 503 `audit_unavailable`.
+4. **Shedding.** Shadow records are shed first, and every drop is counted.
+   `deny` records and mutation `allow` records are never shed. When the queue
+   is full of those, mutations fail closed.
+5. **Health.** The probe writes a record and reads it back. Readiness reports
+   `decision_audit_degraded`.
+
+**Tests**
+
+- Injected sink outages for each class.
+- Dedupe of records delivered more than once.
+- Retention configuration.
+- The probe.
+
+**Depends on** P1, for the record types.
 
 ## P2: Formats, ownership, callers and bound receipts
 
 **Scope**
 
-P2 lands as two commits. The first is backported as release 0.
+- **Reader commit:**
+  - `CatalogRecordV2`, `SchemaRecordV2` and `TableRecordV2`;
+  - `IdempotencyReceiptV3`;
+  - the nullable owner column in Parquet;
+  - binding fields in legacy writer records, legacy transaction records,
+    handle records, Iceberg transaction records, Delta commit records and
+    worker-pull receipts;
+  - the governance intent format (ADR §5.2);
+  - the format-capability marker.
+- **Writer commit:**
+  - `WriteOptions.caller`;
+  - owner on create;
+  - bound receipts and records;
+  - an audit actor that names the principal;
+  - a configurable receipt lifetime;
+  - dev requests without a principal are unowned and record `would_deny`.
 
-- **Reader commit (release 0).** It decodes all of these and writes none:
-  - `CatalogRecordV2`, `SchemaRecordV2` and `TableRecordV2`, each with an
-    owner;
-  - `IdempotencyReceiptV3`, binding scope, principal, family and digest;
-  - the nullable Parquet `owner_principal_id` column
-    (`crates/arco-catalog/src/parquet_util.rs`);
-  - principal-bound fields in legacy idempotency markers
-    (`crates/arco-catalog/src/idempotency.rs`), legacy transaction records,
-    Iceberg transaction records (`crates/arco-iceberg/src/coordinator.rs`) and
-    worker-pull receipts.
-- **Writer commit (release 1).**
-  - Adapters pass a caller through `WriteOptions.caller`.
-  - Creates by an admitted caller record the owner atomically.
-  - A dev request without a principal creates an unowned object and emits
-    `would_deny:unauthenticated_principal`.
-  - Receipts write V3, and the other stores write principal fields.
-  - The audit actor becomes the principal.
-  - The receipt lifetime is configurable, but never below the advertised
-    window (D3).
+  Every new-format write is gated on the scope's capability marker. Without
+  the marker, the writer emits the old formats (ADR §14.3).
+- **Release 0 qualification.** On the current release line, a branch
+  backports the readers. Where it is small, it also backports preservation,
+  the binding check and typed-grant evaluation. That branch runs the six
+  checks in ADR §14.3 with the real binary. The result decides between
+  cutting release 0 and documenting the forward-only boundary
+  (recommendation (b)).
 
 **Acceptance contract**
 
-1. Pre-P2 records and snapshots decode under release 0 and release 1, with no
-   owner.
-2. A release 0 binary reads every record that release 1 writes. That is the
-   rollback test.
-3. Every create, on every protocol and both authority kinds, records the
-   admitted caller as owner, in the same transaction or lock.
-4. A V3 receipt replays only to the same admitted principal. Another principal
-   gets `idempotency_conflict`.
-5. The P2 writer commit makes no change to any route's allow or deny result.
-6. `CHANGELOG.md` names release 0 as the rollback floor.
+1. **Old formats decode.** Old records decode as unowned and unbound.
+2. **No marker, old formats.** A scope without a marker gets only old-format
+   writes, so rolling back to the previous release works there.
+3. **Atomic ownership.** With a marker, every create by an admitted caller
+   records its owner atomically.
+4. **Receipt binding.** A replay by a different principal is
+   `idempotency_conflict`.
+5. **No decision changes.** The writer commit does not change any allow or
+   deny.
+6. **Release 0 decision recorded.** The qualification report is checked in
+   with the release decision. `CHANGELOG.md` names either the rollback floor
+   or the forward-only boundary.
 
 **Tests**
 
-- Decode fixtures for each old format.
-- The cross-version rollback test.
-- Owner recorded on native, UC and Iceberg create and register, and on managed
-  Delta allocation.
-- The dev case with no principal.
+- Decode fixtures.
+- Gating on the marker.
+- A cross-version suite run with the real binary from the release line:
+  read, mutate, replay, projection, migrated grants and revoke.
+- Owner per protocol.
+- The dev case without a principal.
 - Receipt binding.
 
-**Depends on** P1, for `CatalogCaller`.
+**Depends on** P1.
 
-## P3: Bootstrap, migration, readiness and authz-check
+## P3: Ledger intents and repair, bootstrap, migration, cutover and readiness
 
 **Scope**
 
-All new modules are in `crates/arco-catalog/src/authz/admin/`.
-
-- **`bootstrap.rs` (new):**
-  - the receipt protocol in ADR §5.2, with the states `prepared`,
-    `events_committed` and `committed`;
-  - exact event values and digests stored in the receipt;
-  - re-planning when another writer takes the sequence;
-  - projection republish;
-  - `--recover` for a disabled recorded principal and for an active principal
-    that lost its admin grant;
-  - principal creation only for workspace-alias scopes. Other scopes fail with
-    `identity_authority_required`.
-- **`declarative.rs` (new).** The bootstrap file: several principals, opt-in
-  starter grants (D4), and representative service principals for
-  `authz-check`.
-- **`migrate.rs` (new).** The ADR §12 behaviors:
-  - a dry-run that exits non-zero on blocking findings;
-  - identity evidence or an approved mapping file;
-  - version revalidation before apply;
-  - `default` creation and reparenting;
-  - the writer guard against renaming or deleting `default` while
-    null-parent namespaces exist;
-  - grant reconciliation by tuple;
-  - an inventory of group and inert grants;
-  - inverse steps that check the expected state;
-  - `--verify`.
-- **`readiness.rs` (new).** The ADR §14.4 checks, with severities and fixes.
-  SEVERE findings refuse a production start unless an audited per-check ignore
-  flag is set.
-- **`crates/arco-api/src/main.rs`.** The subcommands `bootstrap-metastore`,
-  `authz-migrate`, `authz-readiness` and `authz-check`. The last runs the
-  release 2 decision read-only for a named principal and operation.
-- **Guide.** `docs/guide/src/reference/catalog-authorization-operations.md`
-  (new): a provider-neutral runbook.
+- **`crates/arco-catalog/src/metastore/ledger.rs`:**
+  - intent-then-append (ADR §5.2);
+  - `recover_pending`, which handles each of the four cases (ADR §5.3);
+  - abandoning a reservation with a precondition on its marker bytes.
+- **`crates/arco-catalog/src/authz/admin/bootstrap.rs` (new):** the receipt
+  protocol (ADR §5.4).
+  - Re-planning is limited to the suffix that has not been reserved.
+  - An unresolved reservation stops bootstrap.
+  - The projection is republished until it succeeds.
+  - `--recover` handles both cases.
+  - Principals can be created only for the pilot.
+- **`declarative.rs` (new):**
+  - break-glass principals;
+  - starter grants, using the names from P1;
+  - the list of probe principals.
+- **`migrate.rs` (new):** ADR §12.
+  - proof at admission time, or an approved mapping;
+  - a frozen, content-addressed plan;
+  - each step checkpointed in the migration receipt;
+  - insert the typed tuple, then tombstone the old row;
+  - reparenting, and the writer guard on `default`;
+  - conditional inverse steps;
+  - `--verify` against reconciled state.
+- **`cutover.rs` (new):** `authz-cutover --attest-drained`, which writes the
+  capability marker after the computed readiness checks pass for the scope.
+- **`readiness.rs` (new):**
+  - the computed checks and the attestations (ADR §14.4), with severities;
+  - the probe re-runs;
+  - a per-check ignore flag, which is audited.
+- **`crates/arco-api/src/main.rs`:** the subcommands `bootstrap-metastore`,
+  `metastore-ledger-repair`, `authz-migrate`, `authz-cutover`,
+  `authz-readiness` and `authz-check`.
+- **Guide:** `docs/guide/src/reference/catalog-authorization-operations.md`
+  (new).
 
 **Acceptance contract**
 
-1. **Bootstrap writes** the compatibility principal (pilot only), the
-   deterministic metastore `MANAGE` grant, the projection and a committed
-   receipt. A re-run with the same inputs changes nothing.
-2. **Crash resumption.** A crash before the pending watermark, between the
-   pending watermark and the event, and between the event and the latest
-   watermark each resumes to exactly one principal event, one grant and one
-   committed receipt.
-3. **Pending watermark.** While the watermark is pending, permission reads in
-   the scope deny. Readiness reports `ledger_watermark_pending`.
-4. **Sequence races.** An ordinary grant writer that wins the planned
-   sequence causes a re-plan. Neither writer's events are lost or changed.
-5. **Projection.** A projection response lost after `events_committed` is
-   repaired on resume.
-6. **Refusals.** A different principal, an inactive existing principal and a
-   non-pilot scope are refused. Of two concurrent runs, one wins.
-7. **Recovery.** `--recover` proceeds only in the two ADR §5.3 cases, and
-   writes the next generation plus an audit event.
-8. **Migration identity.** Migration never maps a name-keyed grant without
-   historical evidence or an approved exact mapping. In particular, a name
-   whose original object was replaced stays unmapped.
-9. **Revalidation.** Apply aborts if the catalog snapshot version or the
-   ledger watermark moved since the dry-run.
-10. **Reparenting.** It reparents every null-parent namespace under the lock.
-    The writer refuses to rename or delete `default` while any null-parent
-    namespace exists.
-11. **Reversal.** An inverse step runs only while the expected state matches.
-    Otherwise it reports drift.
-12. **Readiness.** It reports every ADR §14.4 finding with a fix. The SEVERE
-    ignore flag is per check and audited.
+1. **Intents.** An intent is written before its reservation. A stale intent,
+   one whose event does not own the reservation, is deleted.
+2. **`recover_pending`.** It handles every case in the ADR §5.3 table.
+   - In-band, it stops at an unresolved reservation.
+   - The repair command abandons a reservation only while its event is still
+     missing.
+3. **Bootstrap crashes.** A crash before the reservation, between the
+   reservation and the pending marker, between the pending marker and the
+   event, and between the event and the latest watermark each resume to
+   exactly one set of events and one committed receipt.
+4. **Sequence loss.** A collision at event k keeps events before k with
+   their original sequences and bytes, and re-plans only k onward.
+5. **Projection.** A lost projection response is repaired.
+6. **Migration identity.** A grant whose object was renamed into the grant's
+   name *after* the grant was admitted is not mapped to that object.
+   Ambiguous proof needs a mapping.
+7. **Migration steps.**
+   - Each step is checked against its own pre-state and checkpointed.
+   - A crash between the insert and the tombstone resumes at the tombstone.
+   - A concurrent change to the old row stops apply.
+   - A concurrent revoke of the typed tuple leaves no access.
+8. **`--verify`** fails on any active name-keyed grant, null-parent
+   namespace, duplicate tuple, step without a checkpoint, or mapped grant
+   without a typed row.
+9. **Cutover** refuses to write the marker without the drain attestation and
+   passing computed checks.
+10. **Readiness** computes every check in ADR §14.4, and consumes the two
+    attestations.
 
 **Tests**
 
-- Fault injection at each bootstrap write, on both sides of the watermark
-  write.
-- A sequence-stealing writer.
-- A lost projection response.
-- Recovery when the principal is active but its grant is gone.
-- The replaced-name migration case.
-- Version drift on apply.
-- Reparenting and the `default` guard.
-- An inverse step after drift.
+- Fault injection at every boundary of the ledger and the bootstrap.
+- A pending watermark from a writer that has no intent: repair and abandon.
+- Re-planning a suffix.
+- The rename-into-name migration case.
+- Each interruption and concurrent change in the migration.
+- `--verify` cases.
+- Cutover refusals.
 - Readiness severities.
-- A golden dry-run report.
 
 **Depends on** P1 and P2.
 
-## P4: Principal and grant API, and the release-1 transition
+## P4: Principal and grant API, last-admin at the ledger, and transition wiring
 
 **Scope**
 
 - **`crates/arco-catalog/src/authz/admin/grants.rs` and `principals.rs`
-  (new).** ADR §6:
-  - whole-PATCH validation before any write;
-  - grant identity by tuple, with deterministic IDs for new rows;
-  - a remove that tombstones every matching active row, including UUIDv7 rows
-    from the extension;
-  - rejection of inert, disabled, unknown and group grants;
-  - the last-admin invariant on revoke and on disable;
-  - `privileged_self_grant`;
-  - a `PUT` that never changes lifecycle;
-  - a pilot-only guard.
-- **`crates/arco-catalog/src/authz/privileges.rs`.** `CREATE_CATALOG` and
-  `CREATE_SCHEMA` (D4).
-- **`crates/arco-uc/src/routes/permissions.rs`.** `PATCH`, and a `GET` served
-  from the chain model. The extension becomes an alias over the grant service.
-- **`crates/arco-api/src/routes/principals.rs` (new)** and its mount, plus the
-  OpenAPI update.
-- **The release-1 transition** (ADR §14.2):
-  - Each consumer guarded today switches to `LegacyOrNew`: UC table create,
-    managed Delta allocation, native Delta stage and commit, worker-pull, UC
-    Delta preview, table reads, discovery, credentials, usage and event
-    streams.
-  - Every route that is unguarded today calls the authorizer in `Shadow` mode,
-    at the adapter.
-- **Guide.** Rewrite `docs/guide/src/reference/catalog-privilege-matrix.md` to
-  the ADR §3.3 and §3.6 tables.
+  (new):** ADR §6.
+  - Addition-only validation.
+  - Removals for cleanup.
+  - Tuple identity, with every matching row tombstoned on remove.
+  - Safe prefix order through intents.
+  - The last-admin check on each event's post-state (ADR §5.5).
+  - `privileged_self_grant`.
+  - Identity binding, with audited rebinding.
+  - A `PUT` that never changes lifecycle.
+- **Existing governance writers move to intent-then-append.** These are the
+  table `SELECT` extension and the UC storage-governance writers.
+- **`crates/arco-uc/src/routes/permissions.rs`:**
+  - `PATCH`;
+  - `GET`, using the legacy-or-typed rule for reads;
+  - the extension becomes an alias.
+- **`crates/arco-api/src/routes/principals.rs` (new).**
+- **Transition wiring (ADR §14.2):**
+  - Each guarded consumer runs in `Transition` mode, with its legacy arm, A1
+    and the shared checks. The consumers are UC table create, managed Delta
+    allocation, native Delta, worker-pull, UC Delta preview, table reads,
+    discovery, credentials, usage and event streams.
+  - Every route without a guard today runs in `Shadow`.
+  - A2 for receipts.
+- **Guide:** rewrite the privilege matrix.
 
 **Acceptance contract**
 
-1. **PATCH validation.** PATCH accepts UC's `changes` shape. One invalid
-   change rejects the whole request before any write, with the stable codes in
-   ADR §6.2.
-2. **UUID rows.** Revoking a tuple that has only a legacy UUIDv7 row leaves no
-   active row. Adding a tuple that already has a UUIDv7 row writes nothing.
-3. **Last admin.** Revoking metastore `MANAGE` from, or disabling, the last
-   effective administrator returns 409 `last_metastore_admin`.
-4. **No reactivation.** `PUT` on a disabled or tombstoned principal never
-   reactivates it.
-5. **Self-grants.** They carry `privileged_self_grant`.
-6. **Grants and renames.** A grant survives a rename. A drop followed by
-   re-creating the same name does not inherit it.
-7. **Release 1 transition.** Every consumer guarded today accepts both a
-   legacy grant that works today and a new typed grant. None denies a request
-   that it allows today.
-8. **Shadow evaluation.** Every route that is unguarded today emits
-   `would_deny` exactly where the release 2 decision would deny, and its
-   response is unchanged.
-9. **Both authorities.** The API works for legacy and `control/v1` roots.
+1. **PATCH validation.** One invalid *addition* rejects the whole PATCH.
+   Removing an existing inert, disabled, group or inapplicable row succeeds.
+2. **Legacy UUIDv7 rows.** Revoking a tuple tombstones them. An add on a
+   tuple that has such a row writes nothing.
+3. **Last admin.**
+   - Concurrent revokes or disables of the last two admins leave exactly one.
+   - A multi-change swap that crashes after any committed prefix never
+     reaches zero admins.
+   - The last revoke or disable returns 409.
+4. **Identity binding.** A changed issuer or claim fails admission until it
+   is rebound.
+5. **Self-grant.** It is audited as `privileged_self_grant`.
+6. **Release 1 matrix**, for every guarded consumer:
+   - **current-deny, new-allow** through A1, using a typed grant;
+   - **new-allow through ownership only**, which stays denied, with
+     `would_allow` recorded;
+   - **current-allow, new-deny**: legacy `MANAGE` data access, an unresolved
+     name-keyed grant, or a missing usage gate. These stay allowed, with
+     `would_deny` recorded.
+   - the shared checks deny on both arms.
+7. **Shadow routes.** Routes without a guard emit `would_deny` and leave
+   their responses unchanged.
+8. **Both authorities.** It works with legacy and `control/v1`.
 
 **Tests**
 
-- PATCH validation.
-- Upgrade and revoke of a UUID-keyed grant.
-- The last-admin invariant on revoke and on disable.
-- Disabled-principal `PUT`.
-- The self-grant audit reason.
-- A rename and re-create matrix.
-- A transition matrix: each consumer with a legacy grant and with a typed
-  grant.
-- Shadow `would_deny` on representative unguarded routes.
-- End to end: bootstrap, grant, then delegated DDL through a consumer that is
-  guarded today.
+- PATCH validation and cleanup.
+- Revoking UUID rows.
+- Concurrency and the crash-in-prefix case for the last admin.
+- Rebinding.
+- The release 1 matrix.
+- Shadow routes.
+- End to end: bootstrap, grant through A1, then a call through a guarded
+  consumer.
 
 **Depends on** P1 and P2. The end-to-end tests also need P3.
+
+**Joint release-1 qualification gate (P3 and P4).** Release 1 ships only when
+all of these pass together:
+
+- migration writes, followed by projection refresh;
+- consumer parity on the release 1 matrix;
+- shadow evaluation;
+- cutover;
+- readiness, on a fixture deployment.
 
 ## P5: Admission order on every mutating path
 
 **Scope**
 
 - **`crates/arco-catalog/src/catalog_authority.rs`:**
-  - admission inside `execute` and `execute_v2`, after the receipt lookup;
-  - production constructors require an authorizer;
-  - `ExpectedTarget`, `ReplaceTable { expected_id }` and
-    `TransferOwner { expected_id, new_owner }`;
-  - the ADR §7 replay rule.
-- **`crates/arco-catalog/src/writer.rs`.** A fenced `admit`. Writer
-  idempotency records are written under the lock after admission.
-- **Native legacy routes**
-  (`crates/arco-api/src/routes/catalogs.rs:394,695,1011`). Remove the
-  adapter-level claims. Replay by committed ID.
-- **`crates/arco-api/src/control_plane_transactions.rs`:**
-  - read-only lookup, then `admit`, then claim and `Prepared` with evidence;
-  - root transactions admit every catalog child before the root claim and
-    before any child runs;
-  - metastore children are rejected before the claim;
-  - recovery is bound to the evidence;
-  - receipt getters are bound to the principal.
-- **`crates/arco-api/src/grpc_transactions.rs`** and
-  **`crates/arco-api/src/routes/transactions.rs`.** Error mapping only.
-- **Native and UC DDL routes.** They pass the caller and delete their
-  pre-checks. Owner transfer is added on the UC update routes.
-- **Delta** (ADR §8.2): `crates/arco-api/src/routes/delta.rs`,
-  `crates/arco-uc/src/routes/delta_commits.rs` and
-  `crates/arco-api/src/worker_pull_pilot/native_delta.rs`. Admission comes
-  before storage reads, `ResumeSelected` re-admits the principal, and a missing
-  table gets the uniform response on finalized replay.
-- **Iceberg mutations** (ADR §8.1): create, register, register-overwrite,
-  commit, multi-table commit, drop and rename.
-  - Publication is reordered so the catalog commit comes last.
-  - Compensation by name is removed.
-  - Admission comes before reading the register metadata.
-  - Multi-table records are bound to the principal.
-- **`crates/arco-api/src/bin/arco_flow_worker.rs`.** A configured
-  service-principal token, and DDL before the data write.
-- **Mode switch.** Mutation consumers move from `LegacyOrNew` to `Enforce`,
-  and shadow-only mutation routes move to `Enforce`. `control/v1` route
-  restrictions are unchanged (ADR §1.5).
+  - admission inside `execute` and `execute_v2`;
+  - authorizer-only constructors;
+  - `ExpectedTarget`;
+  - `ReplaceTable { expected_id }`;
+  - `TransferOwner { expected_id, new_owner }`, with
+    `privileged_ownership_escalation`;
+  - pre-minted IDs for frozen Iceberg operations;
+  - replay admission (ADR §7).
+- **`crates/arco-catalog/src/writer.rs`:**
+  - a fenced `admit`;
+  - re-admission at apply against frozen evidence;
+  - writer idempotency records under the lock.
+- **Native legacy routes** (`crates/arco-api/src/routes/catalogs.rs:394,695,1011`):
+  remove the adapter claims, and replay by ID.
+- **`crates/arco-api/src/control_plane_transactions.rs`:** the ADR §1.3
+  table.
+  - Read-only lookup, then `admit`, then claim and `Prepared` with the
+    evidence, then apply with re-admission.
+  - `admission_conflict`.
+  - Root transactions: pre-claim admission, and the catalog child before the
+    orchestration child.
+  - 409 `prepared_without_admission_evidence` for work prepared before the
+    upgrade.
+  - Getters bound to the recorded principal.
+- **`crates/arco-api/src/control_plane_transactions/handles.rs`:** admission at
+  prepare, frozen into the handle, then catalog participants first at commit,
+  with re-admission.
+- **gRPC and HTTP transaction routes:** error mapping only.
+- **Native and UC DDL routes:** pass the caller, delete the pre-checks, and
+  add owner transfer.
+- **Native storage governance**
+  (`crates/arco-api/src/routes/storage_governance.rs:74`): its direct
+  `AuthzDecision::evaluate` moves to the authorizer.
+- **Delta (ADR §8.2):**
+  - admission reads first, payload reads after;
+  - replay lookup before fresh `MODIFY`;
+  - incarnation-bound commit records;
+  - the uniform 403 for replays of a missing table;
+  - worker-pull receipts bound to the principal and the ID;
+  - worker-pull resume revokes its intent when the principal is no longer
+    admitted. This is new behavior.
+- **Iceberg mutations (ADR §8.1):**
+  - the operation freeze, with a new ID minted before any write;
+  - publication intents for keyed requests;
+  - metadata, then pointer, then catalog commit, with a re-check;
+  - compensation by name removed;
+  - register admission before the payload read;
+  - multi-table replay lookup before `MODIFY`.
+- **Flow worker:** a service-principal token, with DDL before the data
+  write.
+- **Mode switch:** mutation consumers move to `Enforce`. The `control/v1`
+  restrictions stay.
 
 **Acceptance contract**
 
-1. **No durable effect on denial.** A denied request on any mutating path
-   leaves no idempotency marker, claim, `Prepared` record, root child, staged
-   object, metadata file, pointer or intent. Storage snapshot diffs cover every
-   path.
-2. **Root transactions.** A request with an orchestration child first and a
-   denied catalog child publishes nothing and claims nothing.
-3. **Raced admission.** If the target changes after `admit`, the `Prepared`
-   record is aborted with no catalog change.
-4. **Recovery.** Only the recorded principal drives recovery. Another
-   principal gets `idempotency_conflict`.
-5. **Replay.**
-   - A completed drop or rename replays to the same admitted principal.
-   - Content needs current read authorization, or the replay is status-only.
-   - A disabled principal is denied.
-6. **Iceberg retries.**
-   - A replace retried after a pointer-publication failure succeeds.
-   - The old table stays loadable until the catalog commit.
-   - No path drops by name.
-7. **Iceberg register.** A denied register reads no metadata file. The storage
-   read counter is zero.
-8. **Iceberg multi-table replay.** For another principal it returns
-   `idempotency_conflict`. For the same principal without current read access
-   it is status-only.
-9. **Delta.** Admission precedes every storage read. A worker-pull resume with
-   a disabled principal, or with a replaced incarnation, fails closed.
-10. **gRPC.** `ApplyCatalogDdl` and `CommitRootTransaction` give HTTP-identical
-    decisions for the legacy operations they support.
-11. **Owner transfer.** It runs under the fence, requires an active new owner,
-    and is audited.
-12. **Flow worker.** The smoke flow passes with a separately bootstrapped admin
-    and a worker granted only `CREATE_CATALOG`. It passes on both the
-    token-required entry point and the debug/dev entry point.
-13. **One evaluator.** Nothing outside `arco-catalog::authz` calls
+1. **No durable effect on denial.** A request denied at fenced admission
+   leaves no durable effect. Decision audit records are a separate output
+   and are asserted separately.
+2. **A target that changes after admission** ends `admission_conflict`, with
+   no catalog publication.
+3. **Root ordering.** With an orchestration child first, a catalog
+   replacement in the gap publishes no child. The catalog child runs first
+   and ends `admission_conflict`.
+4. **Handles.** A handle whose catalog participant conflicts at commit
+   publishes no participant.
+5. **Pre-upgrade work.** Prepared work from before the upgrade returns 409
+   `prepared_without_admission_evidence`.
+6. **Recovery.** Only the recorded principal drives it, and it re-admits.
+7. **Replay.**
+   - Replay admission is evaluated before fresh authorization.
+   - After a revoke or drop, the same principal gets a status-only replay,
+     as in the ADR §7.2 table.
+   - Another principal gets a conflict.
+8. **Iceberg incarnation.**
+   - Register publishes under a new catalog ID, not the input metadata's
+     UUID.
+   - A keyed retry adopts only exact objects.
+   - A replacement retry after the pointer write failed succeeds, and the old
+     table stays loadable until the commit.
+9. **Iceberg ordering.**
+   - A denied register performs no payload read.
+   - A multi-table replay after a revoke returns a status-only 204 to the
+     same principal.
+10. **Delta.**
+    - A replay of a missing-table commit returns the uniform 403 to anyone
+      except the bound principal, who gets status only.
+    - A worker-pull resume with a disabled principal revokes the intent.
+11. **Owner transfer.** It is fenced, needs an active new owner, and is
+    audited as an escalation when the target is oneself.
+12. **gRPC parity** for the legacy operations it supports.
+13. **Flow worker.** A separate admin, plus a worker granted only
+    `CREATE_CATALOG`, on both entry points.
+14. **One evaluator.** Nothing outside `arco-catalog::authz` calls
     `AuthzDecision::evaluate`. A CI grep enforces it.
 
 **Tests**
 
-- The no-durable-effect sweep across every mutating route and gRPC method.
-- The orchestration-first root case.
-- An admission race.
-- Recovery by another principal.
-- Replay status-only versus with content.
-- The Iceberg pointer-failure retry.
-- The register storage-read counter.
-- Multi-table replay.
-- Delta order and worker-pull resume.
+- The no-effect sweep, run separately from the audit-output assertions.
+- Races between admission and apply, for the transaction service, roots and
+  handles.
+- The orchestration-first root.
+- Pre-upgrade prepared work.
+- The replay status table.
+- Iceberg register incarnation, keyed adoption, and the pointer-failure
+  retry.
+- The register payload counter.
+- Multi-table replay after a revoke.
+- Delta and worker-pull.
+- Owner transfer.
 - The gRPC mirror.
-- Flow worker entry points.
-- The `crates/arco-api/tests/catalog_object_authz.rs` suite, which comes from
-  #509 at `185c8d1a` and is retargeted. It gains the #509 review gaps:
-  separate parent-privilege failures, a signer call count, and marker
-  assertions.
+- Flow.
+- `crates/arco-api/tests/catalog_object_authz.rs`, which comes from #509 at
+  `185c8d1a` and is retargeted.
 
 **Depends on** P1 through P4.
 
@@ -468,132 +537,143 @@ All new modules are in `crates/arco-catalog/src/authz/admin/`.
 
 **Scope**
 
-- **Read paths** use the visibility predicate and the verb-split
-  classification (ADR §10):
-  - native, UC and Iceberg get, HEAD, conditional load and list;
-  - catalog inventory;
-  - lineage reads, with neighbors elided;
-  - HTTP and gRPC receipt getters;
-  - governed-read discovery and metadata, where the predicate is intersected
-    with `profile.admits`;
-  - catalog and schema storage roots, treated as storage fields;
-  - the browser snapshot policy (ADR §10.4).
-- **Expected-identity and early adapter errors** move after classification.
-- **Credentials** (ADR §11):
-  - decisions bound to the operation, the incarnation, the placement and the
-    evidence;
-  - management never satisfies them;
-  - the governed allowlist and the post-mint fence stay;
-  - a TTL cap;
-  - Iceberg create with delegation follows ADR §11, with unsupported
-    delegation rejected before any write;
-  - the Iceberg write-credential signal follows the owner's answer.
-- **Iceberg public API changes**, recorded in `CHANGELOG.md`:
-  `IcebergRequestContext` fields and `CredentialRequest` fields. Nested
-  namespace grant IDs are mapped and documented.
-- **#510**'s conditional `loadTable` validation, ported on top.
-- **Docs:** `docs/iceberg-engine-compatibility.md`, the privilege matrix, and
-  the release 2 upgrade guide with the per-scope gates.
+- **Read paths:** the ancestor-closed rule, field classes and verb classes
+  (ADR §10).
+  - Native, UC and Iceberg get, HEAD, conditional load and list.
+  - Inventory.
+  - Lineage reads, with neighbors elided.
+  - Getters.
+  - Governed discovery: `visible ∧ profile.admits`, identity fields only.
+  - Storage roots.
+  - Browser domains (ADR §10.4).
+- **Early adapter errors and expected-identity failures** go through
+  classification.
+- **Credentials (ADR §11):**
+  - the bound decision;
+  - full revalidation before the mint and before delivery, covering the
+    permission watermark, identity cut, workspace binding,
+    storage-governance watermark, catalog record version and placement;
+  - fresh re-mint on replay;
+  - read on load, and write only with an explicit signal (recommendation
+    (a));
+  - Iceberg create with delegation;
+  - a TTL cap.
+- **Iceberg public API changes,** recorded in `CHANGELOG.md`:
+  `IcebergRequestContext` and `CredentialRequest`. Grant IDs for nested
+  namespaces are mapped.
+- **#510 port at head `838bbf48`:** visibility and authorization run before
+  the single pointer GET.
+- **Docs:** the engine compatibility guide, the privilege matrix, and the
+  release 2 upgrade guide.
 
 **Acceptance contract**
 
-1. **Consistent reads.** A cross-protocol read matrix gives identical results
-   for identical grants. Listing agrees with point lookup.
-2. **Uniform responses.** A caller who cannot see or learn of an object gets a
-   byte-identical 404 on reads and a byte-identical 403 on mutations, with no
-   validators.
-3. **Engine probes.** `table_exists` and `CREATE … IF NOT EXISTS` behave per
-   ADR §10.2.
-4. **Lineage.** Lineage never returns a node or edge that is not visible.
-   Inventory counts only visible items.
-5. **Receipt getters** answer only the recorded principal.
-6. **Discovery** applies the usage gates and the profile allowlist.
-7. **Storage fields** reach only `SELECT` or `MODIFY` holders. Snapshot
-   artifacts need metastore `SELECT`.
-8. **Management and credentials.** Management never yields credentials. Each
-   credential decision is bound to the requested operation and placement, and
-   it is revalidated after minting.
-9. **Iceberg create with delegation.**
-   - An unsupported mode returns 400 before any write.
-   - Provider failure after the commit leaves the table created.
-   - A retry replays and tries vending again.
-10. **#510.** Authorization precedes ETag and 304 handling.
-11. **Release 2 gates.** Readiness enforces ADR §14.5 for every known scope.
+1. **One rule.** Point reads, lists, traversal and governed discovery agree
+   with ADR §10.1 and §10.2 on every row of the decision table.
+2. **Uniform responses.** They are byte-identical within a verb class. That
+   covers POST-based reads and getters, which get 404.
+3. **Lineage and inventory** expose only visible items.
+4. **Storage fields.** Only `SELECT` or `MODIFY` holders get them.
+5. **Browser domains.** `catalog`, `lineage` and `search` need metastore
+   `SELECT`. `executions` is unchanged.
+6. **Credential revalidation.** A credential mint or re-mint fails when any
+   evidence item changes between the mint and delivery. Management never
+   yields credentials.
+7. **Iceberg write credentials.** An Iceberg load without a write signal
+   gets read credentials only.
+8. **Unsupported delegation** returns 400 before any write. A provider
+   failure after commit leaves the table and allows a fresh-mint retry.
+9. **#510.** Authorization, then a single pointer GET, then ETag and 304.
+   HEAD is a separate endpoint. The delegation behavior is preserved.
 
 **Tests**
 
-- A byte-identical denial test for each verb class.
-- The list and get equivalence.
-- Lineage neighbor elision.
-- The receipt getter.
-- Discovery with and without usage.
-- Storage-field redaction, including catalog and schema roots.
-- The snapshot policy.
-- The credential decision matrix.
-- The delegation failure and retry.
-- An iceberg-rust round trip with exact grants in
-  `crates/arco-integration-tests`.
-- A non-gating timing comparison.
+- The decision table, across protocols.
+- Byte-identical responses for each class.
+- Lineage elision.
+- Getters.
+- Discovery.
+- Storage fields.
+- Browser domains.
+- Each evidence item changing during a credential mint.
+- The write signal.
+- Delegation failure and retry.
+- #510's ETag tests, retargeted.
+- An iceberg-rust round trip with exact grants.
+- A timing comparison, which does not gate.
 
-**Depends on** P5. Release 2 needs both P5 and P6.
+**Depends on** P5.
+
+**Release 2** is P5, P6 and P1b, deployed together, gated per scope
+(ADR §14.5).
 
 ## How #509, #508, #510 and #481 rebase onto the groundwork
 
-The held branches are not force-pushed. Each phase PR ports the surviving code,
-with attribution in its commit messages. #508 and #509 close with a pointer
-once P5 and P6 open. #510 reopens on top of P6.
+The held branches are not force-pushed. Each phase ports the surviving code,
+with attribution. #508 and #509 close with a pointer once P5 and P6 open.
+#510 reopens on P6.
 
 ### #481 (typed grant matching)
 
-- **Survives.** Its compiler change and tests are the base of P1.
+- **Survives:** the typed-match compiler change and its tests.
+- **Adapted:** its parent resolution moves to typed authority chains. #481
+  rejects an ambiguous bare parent ID. With typed chains, that case cannot
+  arise.
+- **Stays in P1:** the fix for metastore synthesis, which #481 leaves in UC.
 
 ### #509 (native and UC, head `185c8d1a`)
 
 | Component | Fate | Phase |
 |---|---|---|
-| Requirement constructors and `evaluate` (`185c8d1a:crates/arco-uc/src/catalog_access.rs:194-318`) | **Move** to `arco-catalog::authz::access`. They are rekeyed to `SecurableRef` and rewritten for the V2 model: no implicit data from `MANAGE`, rename needs destination create, and creation privileges are added. | P1 |
-| `resolve_admitted_permissions` (`185c8d1a:crates/arco-uc/src/permissions.rs:88-123`) | **Superseded.** `main` already has `admits_tenant_identity_cut` (`crates/arco-catalog/src/authz/compiler.rs:147-157`). | P1 |
-| Name-keyed `Securable::Catalog` and `Securable::Schema` (`185c8d1a:crates/arco-uc/src/catalog_access.rs:61-110`) | **Replaced** by typed IDs | P1 |
-| Client-visible denial reasons (`185c8d1a:crates/arco-uc/src/catalog_access.rs:139-145`) | **Become internal.** The public response follows ADR §10.2. | P1 |
+| Requirement constructors and `evaluate` (`185c8d1a:crates/arco-uc/src/catalog_access.rs:194-318`) | **Move** to `arco-catalog::authz::access`, rewritten for the V2 model and the ADR §3.6 table | P1 |
+| `resolve_admitted_permissions` (`185c8d1a:crates/arco-uc/src/permissions.rs:88-123`) | **Superseded** by `main`'s `admits_tenant_identity_cut`. Caller eligibility, source freshness and storage-specific checks stay in the authorizer. | P1 |
+| Name-keyed securables (`185c8d1a:crates/arco-uc/src/catalog_access.rs:61-110`) | **Replaced** by typed IDs | P1 |
+| Client-visible denial reasons (`185c8d1a:crates/arco-uc/src/catalog_access.rs:139-145`) | **Become internal** | P1 |
 | `catalog_authz::require` and `table_access` (`185c8d1a:crates/arco-api/src/routes/catalog_authz.rs:26-84`) | **Deleted.** Fenced admission replaces them. | P5 |
-| `authorize_catalog_ddl` and `authorize_root_mutations` (`185c8d1a:crates/arco-api/src/routes/transactions.rs:162,211`) | **Deleted.** The transaction service admits before claiming, for HTTP and gRPC alike. | P5 |
-| Native and UC DDL guards | **Replaced.** Routes pass the caller. Adapter idempotency claims are removed. | P5 |
-| Browser metastore `SELECT` | **Survives** as ADR §10.4. Under the `MANAGE` split, administrators now need an explicit grant. | P6 |
-| Lineage write guard | **Survives** as an authorizer call. Lineage reads gain visibility filtering. | P5, P6 |
-| `catalog_object_authz.rs` and `governed_catalog_read.rs` tests | **Survive**, retargeted, with a gRPC mirror and the #509 review gaps | P5, P6 |
-| Fixture ledger seeding in `crates/arco-test-utils/src/fixtures.rs` | **Replaced** by bootstrap and grant-service helpers | P3, P4 |
-| Privilege-matrix rewrite | **Survives**, updated to ADR §3 | P4 |
+| `authorize_catalog_ddl` and `authorize_root_mutations` (`185c8d1a:crates/arco-api/src/routes/transactions.rs:162,211`) | **Deleted.** The transaction service admits before it claims, with catalog children first. | P5 |
+| Native and UC DDL guards | **Replaced** | P5 |
+| Native storage-governance evaluator (`crates/arco-api/src/routes/storage_governance.rs:74`, already on `main`) | **Converted** to the authorizer, for the grep gate | P5 |
+| Browser metastore `SELECT` | **Survives** for `catalog`, `lineage` and `search`. `executions` is unchanged (ADR §10.4). | P6 |
+| Lineage guard | **Survives.** Reads gain visibility. | P5, P6 |
+| `catalog_object_authz.rs` and `governed_catalog_read.rs` tests | **Survive**, retargeted | P5, P6 |
+| Fixture seeding | **Replaced** by bootstrap and grant helpers | P3, P4 |
 
 ### #508 (Iceberg, head `cb0fad2c`)
 
 | Component | Fate | Phase |
 |---|---|---|
-| `IcebergRequestContext.principal`, taken only from the verified context | **Survives**, recorded as a public API change | P5 |
-| `IcebergRequestContext.permissions` and the server's copy of the admission rule (`cb0fad2c:crates/arco-api/src/server.rs:445-461`) | **Replaced** by the authorizer handle. `main`'s shared helper supersedes the copy. | P5 |
-| `require`, `require_namespace` and `require_table` (`cb0fad2c:crates/arco-iceberg/src/routes/authz.rs:22-88`) | **Replaced** by fenced admission (P5) and the visibility predicate (P6). 403-for-missing becomes the verb split: read 404, mutation 403. | P5, P6 |
-| Route-to-privilege table | **Survives**, adjusted: usage on every table route, `MANAGE` for namespace properties, `HEAD` under the visibility predicate | P5, P6 |
-| Schema `MODIFY` required for create with delegation (`cb0fad2c:crates/arco-iceberg/src/routes/tables.rs:250-256`) | **Replaced** by ADR §11: the creator's ownership supplies `MODIFY`, and the delegation mode is validated before publication | P6 |
-| Drop, rename and register-overwrite by name (`cb0fad2c:crates/arco-iceberg/src/routes/tables.rs:951-971,1241-1247`) | **Replaced** by `ExpectedTarget` and `ReplaceTable`, with the publication reorder | P5 |
-| Multi-table `MODIFY` on every member | **Survives.** It moves before the transaction-record lookup, and the record gains a principal binding. | P5 |
-| `CredentialRequest` request and decision, and GCS `skip_all` | **Survives.** The decision is bound to the operation instead of "strongest". | P6 |
-| Listing filter before paginating | **Moves** into the shared predicate, with a page-fetch cap | P6 |
-| `tests/support/authz.rs` and the module-scope test in `server.rs` | **Replaced** by bootstrap and grant helpers. The test moves into `mod tests`. | P5 |
-| `commit_flow`, `credential_vending` and `governed_locations` tests | **Survive** | P5, P6 |
+| `IcebergRequestContext.principal` | **Survives**, recorded as a public API change | P5 |
+| `permissions` field and the server's copy of admission (`cb0fad2c:crates/arco-api/src/server.rs:445-461`) | **Replaced** by the authorizer handle | P5 |
+| `require`, `require_namespace` and `require_table` (`cb0fad2c:crates/arco-iceberg/src/routes/authz.rs:22-88`) | **Replaced.** 403-for-missing becomes the verb split. | P5, P6 |
+| Route-to-privilege table | **Survives.** Table routes need the usage gates, or `BROWSE` at catalog level. HEAD is a read under the ancestor-closed rule. Namespace properties need `MANAGE`. | P5, P6 |
+| Drop and register-overwrite by name (`cb0fad2c:crates/arco-iceberg/src/routes/tables.rs:951-971,1241-1247`) | **Replaced** by `ExpectedTarget`, `ReplaceTable` and the operation freeze | P5 |
+| Rename handler (`cb0fad2c:crates/arco-iceberg/src/routes/catalog.rs:87-110`; cross-namespace 406 at `:96`) | **Survives.** Its check moves into fenced admission, with destination `CREATE_TABLE`. The 406 stays. | P5 |
+| Multi-table checks (`cb0fad2c:crates/arco-iceberg/src/routes/catalog.rs:411-433`, already before coordinator replay) | **Survive** as fresh-write checks. The new work is receipt ownership and the replay-first order before them (ADR §8.1). | P5 |
+| Create with delegation needs schema `MODIFY` (`cb0fad2c:crates/arco-iceberg/src/routes/tables.rs:250-256`) | **Replaced** by ADR §11 | P6 |
+| `CredentialRequest` decision | **Survives**, bound to the operation and fully revalidated | P6 |
+| Listing filter | **Moves** into the shared predicate | P6 |
+| Test support | **Replaced.** The module-scope test moves. | P5 |
 
-### #510 (Iceberg conditional load, head `b780cb72`, stacked on #508)
+### #510 (Iceberg conditional load, head `838bbf48`, stacked on #508)
 
-- **Survives entirely.** It is ported onto P6.
-- The ordering rule is fixed: visibility, then authorization, then the pointer
-  HEAD, then ETag and 304.
-- Denials carry no validators.
+- **Port head `838bbf48`**, not `b780cb72`.
+- Its `load_table` authorizes first (`838bbf48:crates/arco-iceberg/src/routes/tables.rs:507`).
+  It then resolves the effective metadata, including pending metadata,
+  through a **single pointer GET** (`:523`). ETag and `If-None-Match` follow,
+  and then the 304 (`:565`).
+- **HEAD is a separate endpoint** (`:655`).
+- **Kept:** that single-GET order and the delegation behavior.
+- **Adapted:** only the authorization step. It becomes visibility plus the
+  ADR §3.6 load requirement, which must run before the pointer GET. Denials
+  carry no validators.
 
 ## Follow-on work (outside this groundwork)
 
-- **Tenant identity root in production.** It brings group grants, an
-  identity-bound source, tenant-wide disable, and qualification across several
-  issuers.
-- **A durable object-store sink for decision audit records** (ADR §15).
-- **Grant-option delegation.**
-- **More securables:** volumes, functions, models and views.
-- **`control/v1` table-commit authority paths.**
-- **Delegated storage credentials,** per table.
+- The production tenant identity root, which brings group grants,
+  tenant-wide disable, and qualification across several issuers.
+- Grant-option delegation.
+- Volumes, functions, models and views.
+- `control/v1` authority paths for table commits.
+- Delegated storage credentials per table.
+- A per-catalog option for write credentials on load, if the owner wants it
+  (recommendation (a) defers it).

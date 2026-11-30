@@ -85,11 +85,7 @@ struct RepairAutomationConfig {
 impl Default for RepairAutomationConfig {
     fn default() -> Self {
         Self {
-            // Destructive automation is opt-in: the default reports findings
-            // without deleting anything. Set
-            // ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce to enable
-            // enforcement deliberately (#357).
-            mode: RepairAutomationMode::DryRun,
+            mode: RepairAutomationMode::Disabled,
             interval: Duration::from_secs(300),
             scope: OrchestrationRepairScope::Full,
         }
@@ -97,6 +93,10 @@ impl Default for RepairAutomationConfig {
 }
 
 impl RepairAutomationConfig {
+    const fn should_spawn_loop(&self) -> bool {
+        !matches!(self.mode, RepairAutomationMode::Disabled)
+    }
+
     fn from_env() -> Result<Self> {
         Self::from_env_reader(|key| std::env::var(key).ok())
     }
@@ -819,7 +819,7 @@ async fn main() -> Result<()> {
     };
 
     let app = build_router(state.clone(), internal_auth);
-    if repair_automation.mode != RepairAutomationMode::Disabled {
+    if repair_automation.should_spawn_loop() {
         tokio::spawn(run_repair_automation_loop(state.clone()));
     }
 
@@ -1105,17 +1105,18 @@ mod tests {
     }
 
     #[test]
-    fn repair_automation_config_defaults_to_non_destructive_dry_run() {
+    fn repair_automation_config_defaults_to_no_loop() {
         let config =
             RepairAutomationConfig::from_env_reader(|_| None).expect("default repair config");
 
         assert_eq!(
             config.mode,
-            RepairAutomationMode::DryRun,
-            "destructive repair enforcement must be explicit opt-in (#357)"
+            RepairAutomationMode::Disabled,
+            "the default must not spawn the repair loop"
         );
         assert_eq!(config.interval, std::time::Duration::from_secs(300));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+        assert!(!config.should_spawn_loop());
     }
 
     #[test]
@@ -1129,8 +1130,19 @@ mod tests {
         .expect("parse repair automation config");
 
         assert_eq!(config.mode, RepairAutomationMode::Enforce);
+        assert!(config.should_spawn_loop());
         assert_eq!(config.interval, std::time::Duration::from_secs(42));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_dry_run_spawns_loop() {
+        let config = RepairAutomationConfig::from_env_reader(|key| {
+            (key == "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE").then(|| "dry_run".to_string())
+        })
+        .expect("parse repair automation config");
+        assert_eq!(config.mode, RepairAutomationMode::DryRun);
+        assert!(config.should_spawn_loop());
     }
 
     #[test]

@@ -459,8 +459,8 @@ Listing is needed only by these components, on these families.
   is idle (`ARCO_ANTI_ENTROPY_MAX_OBJECTS_PER_RUN=0` turns it off), and its
   repair automation runs in `dry_run` mode unless
   `ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=disabled`. The flow compactor's repair
-  automation also defaults to `dry_run` and lists `state/orchestration/` unless
-  `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=disabled`. Both compactors also
+  automation defaults to `disabled`; an explicit `dry_run` or `enforce` mode
+  lists `state/orchestration/` periodically. Both compactors also
   list when a caller of their internal reconcile endpoint asks for a check.
 - The native Delta routes compile catalog permissions by replaying the
   metastore ledger, so the API lists `ledger/metastore/` and, before the first

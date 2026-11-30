@@ -8,10 +8,19 @@ This ADR is the design record. Nothing in it is implemented yet. The phased
 implementation plan is
 [Catalog authorization groundwork](../plans/2026-11-29-catalog-authorization-groundwork.md).
 
-This is revision 4, which answers the re-review of revision 3. The owner
-decided the last four questions on 2026-11-29 (D11 to D14 under
-[Decisions](#decisions)), so no owner questions remain open. Implementation
-details that the reviewers agreed can wait are listed under
+This is revision 5, which answers the re-review of revision 4. It records four
+activation decisions:
+
+- the ledger protocol starts only after old writers drain (section 5.2);
+- the bootstrap admin is bound in an explicit step after the marker
+  (section 14.3);
+- migrated grants stay staged until release 2 (section 12.3);
+- the class B allow acknowledgement must arrive before the first durable
+  effect (section 15.3).
+
+The owner decided the last four questions on 2026-11-29 (D11 to D14 under
+[Decisions](#decisions)), so no owner questions remain open. Proposed phase
+criteria are listed under
 [Deferred to phase acceptance criteria](#deferred-to-phase-acceptance-criteria).
 
 Related ADRs:
@@ -183,9 +192,14 @@ The Flow smoke worker sends a caller-chosen table location
 - **`CatalogCaller`.** It holds the verified principal, the request scope and a
   server-issued request record ID. A client-supplied request ID is kept only
   for correlation.
-- **Principal admission.** The principal must be known, `Active`, of an
-  eligible kind, and bound to the issuer and claim it was provisioned under
-  (section 6.1). Ownership, grants and replay confer nothing without admission.
+- **Principal admission.** The principal must be known, `Active` and of an
+  eligible kind. Ownership, grants and replay confer nothing without
+  admission.
+  - **New evaluator.** It also requires the principal to be bound to an issuer
+    and claim (section 6.1).
+  - **Release 1 legacy arm.** It admits principals as today and does not
+    require a binding, so release 1 does not change legacy decisions.
+  - **Release 2.** The binding is required everywhere (section 14.2).
 - **`CatalogAuthorizer`.** It holds:
   - the admitted view;
   - the requirements (section 3.6);
@@ -224,10 +238,13 @@ The Flow smoke worker sends a caller-chosen table location
 
 - A **catalog writer fence** covers one writer call: a `control/v1` transaction
   or one legacy lock hold.
-- The **root coordinator fence** is the root lock. It is held from the root
-  claim through child execution and super-manifest publication
-  (`crates/arco-api/src/control_plane_transactions.rs:549-556,586-690`). It
-  serializes roots.
+- The **root coordinator fence** is the root lock. It serializes roots.
+  - **Today** the lock is taken at
+    `crates/arco-api/src/control_plane_transactions.rs:549-556`, after the
+    root claim at `:247`, and held through child execution and super-manifest
+    publication (`:586-690`).
+  - **Proposed change:** take the lock before the claim, so it covers the
+    claim as well.
 - **Lock order** is always root lock, then writer lock. A writer never takes
   the root lock, and no other cross-domain lock exists.
 
@@ -263,7 +280,7 @@ records it, `Prepared` is aborted, and nothing is published.
 | Legacy writer DDL | One lock hold covers admission, the writer's idempotency record and publication. Adapter claims (`crates/arco-api/src/routes/catalogs.rs:394,695,1011`) and replay by name (`:412-428`) are removed. |
 | Legacy transaction service | 1. Lookup. 2. `admit`. 3. Claim and `Prepared` with evidence. 4. Apply, using the table above. |
 | Root transactions | 1. Catalog children are admitted before the root claim; metastore children get 501. 2. Under the root fence, the **catalog child runs first**. <br>**Terminal statuses:** <br>• `committed`. <br>• `admission_conflict`: no child is visible. <br>• `partially_applied`: the catalog child is visible and the orchestration child failed. <br>The root error path must not abort a root whose catalog child is visible, as it does today (`crates/arco-api/src/control_plane_transactions.rs:327-334`). It records `partially_applied` with the visible child's commit and reports it. Recovery, by the recorded principal or by maintenance, re-drives the orchestration child under the root fence and publishes the super-manifest. A visible catalog child is never undone. |
-| Durable handles | **Release 2 supports at most one catalog participant per handle.** <br>• A handle with more fails at stage or prepare with 400 `handle_catalog_participant_limit`. In release 1 such handles are reported in shadow. <br>• Prepare admits the catalog participant and freezes its evidence through the prepare CAS. <br>• Commit runs that participant first, under the table above. <br>• If it ends in `admission_conflict`, nothing is published. <br>• If a later orchestration participant fails, the handle is `partially_applied` and is recovered like a root. |
+| Durable handles | **Release 2 supports at most one catalog participant per handle.** The cap counts catalog children nested in root mutations. <br>• A handle with more fails at stage or prepare with 400 `handle_catalog_participant_limit`, before any publication. In release 1 such handles are reported in shadow. <br>• Prepare admits the catalog participant and freezes its evidence through the prepare CAS. <br>• Commit runs that participant first, under the table above. <br>• If it ends in `admission_conflict`, nothing is published. <br>• If a later orchestration participant fails, the handle is `partially_applied` and is recovered like a root. |
 | Work prepared before the upgrade | The request path refuses to drive it, with 409 `prepared_without_admission_evidence`. Operators drain it before release 2. |
 | gRPC | Covered by the transaction-service rows. Parity holds for the legacy operations it supports, until the listener is removed (`docs/adr/adr-043-s3-state-token-authority.md:74-75`). |
 
@@ -462,6 +479,25 @@ declarative file.
 Every governance writer uses one slot-ownership protocol. That includes
 bootstrap, the grant and principal services, migration and repair.
 
+**Protocol activation needs a drain first. This is decided.**
+
+- Old governance writers delete reservations on failure and after ambiguous
+  appends (`crates/arco-catalog/src/metastore/ledger.rs:133-181`). Matching
+  reservation bytes therefore cannot prove ownership while old writers share
+  the scope.
+- So no new-protocol reservation or adoption happens in a scope until every
+  pre-release-1 governance writer for that scope has drained.
+- The operator attests the drain through `authz-cutover --activate-protocol`.
+  That command writes a per-scope **protocol-activation record**. Old binaries
+  ignore the record, and it changes no existing format.
+- Without that record, release-1 binaries keep using today's protocol in the
+  scope. Bootstrap and the grant service refuse to run there, with
+  `ledger_protocol_not_active`. This is the **mixed-writer rejection**.
+- No mixed-writer protocol is defined.
+- Rolling back after activation is a whole-scope swap. Release-1 governance
+  writers stop before old ones start, so the two protocols never write the
+  same scope at once.
+
 **Ownership rules.**
 
 - **The owner token.** Slot `N` has exactly one owner token: its reservation.
@@ -491,8 +527,24 @@ written.
 | An intent, but no reservation | **Adopt.** Reserve for the intent's event ID, then append the intent's exact bytes. An in-flight owner that reaches its own reservation finds its own event ID and digest. It proceeds, and both parties write identical bytes. Nothing is stolen. |
 | A reservation and a matching intent, but no event | Append the intent's exact bytes |
 | A reservation and its event | Advance the latest watermark |
-| A reservation with neither an intent nor an event | **In-band:** stop with `ledger_reservation_unresolved`. <br>**Offline only, after a drain attestation for the scope:** occupy the reserved event's path with a **filler event**, written with `DoesNotExist` under the reserved event ID. The filler does not change replayed state. A paused writer that resumes then fails its exact-bytes check, so it can never publish. The latest watermark then advances normally. Writers from before this protocol release reservations on failure, so this repair cannot run while they serve the scope. |
+| A reservation with neither an intent nor an event | **In-band:** stop with `ledger_reservation_unresolved`. <br>**Offline only, in an activated scope:** occupy the reserved event's path with a **filler event**, written with `DoesNotExist` under the reserved event ID. A paused writer that resumes then fails its exact-bytes check and can never publish. The latest watermark then advances normally. |
 | A pending marker, but no reservation | The marker is stale. Reset it. |
+
+**Filler compatibility. This is decided.**
+
+- **Before the marker,** a filler must be **backward-readable and
+  replay-neutral for old readers**. The old binary must decode it, and
+  replaying it must leave state unchanged. Production has no dedicated no-op
+  event: the analogous `GrantAdmissionAborted` is compiled only for tests
+  (`crates/arco-catalog/src/metastore/events.rs:263-267`). A pre-marker filler
+  therefore uses an existing production event variant that re-asserts a
+  record exactly as it already is in replayed state.
+- **When no such filler can be built,** for example in an empty ledger, the
+  operator cuts the scope over first. Once the marker exists, the orphan is
+  repaired with a dedicated filler variant. That moves the forward-only
+  boundary ahead of the repair.
+- The filler's exact encoding is a phase acceptance criterion. Its
+  compatibility requirement is not.
 
 - **A lost or ambiguous append response** is resolved by retrying the exact
   bytes.
@@ -501,6 +553,11 @@ written.
   bytes.
 
 #### 5.3 Bootstrap receipt
+
+Bootstrap runs only in a scope where the ledger protocol has been activated
+(section 5.2). Before the marker it writes the existing event format, with no
+binding fields. The bootstrap admins are bound in the binding step after the
+marker (section 14.3).
 
 The receipt moves through `prepared`, then `events_committed`, then
 `committed`. Each move is a conditional write. The receipt records each
@@ -554,6 +611,10 @@ empty, the server returns 409 `last_metastore_admin`.
 **Creating admins.** An admin may grant metastore `MANAGE`, and the grant is
 audited. Bootstrap is the only path from an empty set.
 
+**Before the binding step** (section 14.3), the grant and principal services
+are not active, so the only writes that could shrink the admin set are
+bootstrap and recovery. The invariant applies from the binding step on.
+
 ### 6. Principals and grants
 
 #### 6.1 Principals
@@ -563,8 +624,14 @@ audited. Bootstrap is the only path from an empty set.
 - **`PUT` never changes lifecycle.**
 - **Identity binding.** A principal is bound to the issuer and claim it was
   provisioned under.
-  - When the configuration no longer matches, admission fails with
-    `principal_identity_binding_mismatch`.
+  - Today's principal record has no binding field
+    (`crates/arco-catalog/src/metastore/events.rs:66-83`).
+  - Binding fields are written only after the marker. The first ones are the
+    bootstrap admins, in the binding step (section 14.3). Existing principals
+    are bound by a migration step (section 12.4).
+  - When the configuration no longer matches, the new evaluator fails
+    admission with `principal_identity_binding_mismatch`.
+  - In release 1, the legacy arm admits unbound principals as it does today.
   - Rebinding is an audited lifecycle change, subject to section 5.4.
 - **IDs are never recycled.**
 - **Groups** get 501.
@@ -686,7 +753,9 @@ credentials does a fresh mint under every check in section 11.
    - the caller.
 5. **Publish.**
 
-**Create and replace** freeze the same fields, without a source.
+**Create, and replace without a source,** freeze the same fields, minus the
+source. **Register with overwrite** follows the five register steps above,
+including source admission.
 
 **Keyed and unkeyed requests.**
 
@@ -748,7 +817,7 @@ reads, made after admission. Staging writes fresh ULID paths
 |---|---|---|
 | Managed allocation (`crates/arco-api/src/routes/delta.rs:160`) | `control/v1` rejected. Owner equals principal. Fenced managed creation on `turntable.verification`. | Section 7.2 |
 | Stage (`crates/arco-api/src/routes/delta.rs:246-268`) | `control/v1` rejected. Visibility, `MODIFY` and usage. | none |
-| Commit (`crates/arco-api/src/routes/delta.rs:322-376`) | `control/v1` rejected. Replay lookup in the placement-independent index first, then fresh `MODIFY` and usage. | Immutable replay is **read-only**. Finalizing a committed record is the separately authorized recovery in section 7.2; today's `replay_committed` mixes the two (`crates/arco-delta/src/coordinator.rs:386-399`). A caller whose replay admission fails gets the uniform mutation 403. |
+| Commit (`crates/arco-api/src/routes/delta.rs:322-376`) | `control/v1` rejected. Replay lookup in the placement-independent index first, then fresh `MODIFY` and usage. | Immutable replay is **read-only**. Finalizing a committed record is the separately authorized recovery in section 7.2; today's `replay_committed` mixes the two (`crates/arco-delta/src/coordinator.rs:386-399`). A failed replay admission follows section 7.1: a binding mismatch gets `idempotency_conflict`, and a subject that is no longer admitted gets the uniform mutation 403. The replay index never reports a completion that is not durable, including after a lost response or after the placement has been removed. |
 | UC preview commit and backfill (`crates/arco-uc/src/routes/delta_commits.rs:947`) | `control/v1` rejected (`:952`). The table resolution (`:181-190`) and the event-stream check (`:177`) are admission reads. Then `MODIFY` and usage. | No caller-bound replay (section 7.2) |
 | UC preview commit list (`crates/arco-uc/src/routes/delta_commits.rs:705`) | A read: visibility, `SELECT` and usage | n/a |
 | Worker-pull stage and commit (`crates/arco-api/src/worker_pull_pilot/native_delta.rs:104,166`) | Admission as the accepted run's principal (`:356-381`). The intent records the evidence. The root and location must be unchanged (`:366-372`). | Section 7.2. A binding or eligibility mismatch is a replay-admission failure. It never yields status. |
@@ -935,31 +1004,55 @@ A name that resolves uniquely today is never proof.
 
 #### 12.3 Representation in release 1, effect at release 2
 
-**Release 1 changes only representation.**
+**Decided: migrated rows are staged until release 2.** One activation rule
+covers every migration-derived grant.
 
-- Migration *inserts* the typed rows. Under A1 (section 14.2), each typed row
-  is effective at once, at the consumers that are guarded today.
-- The legacy rows **stay in place** until the release 2 retirement step. The
-  legacy arm therefore keeps producing exactly today's allows.
-- Lineage, meaning the link from each typed tuple to its legacy rows, is
-  recorded durably in the metastore ledger. It is recorded even when an
-  identical active typed row already existed.
+- **Staging.** After the marker, migration writes typed rows as **staged**.
+  - Old and new binaries alike treat a staged row as inactive.
+  - A staged row allows nothing in release 1 on either arm. It is not counted
+    by A1 and it does not inherit.
+  - Its encoding is a phase criterion. One option is a non-active lifecycle
+    with migration provenance, which the old compiler already ignores
+    (`crates/arco-catalog/src/authz/grants.rs:28-30`).
+- **A1 applies only to grants written new through the grant service.** Those
+  are explicit operator intent.
+- **The legacy rows stay in place** through release 1. The legacy arm keeps
+  producing exactly today's allows.
+- **Lineage** links each typed tuple to its legacy rows. It is recorded
+  durably in the metastore ledger, even when an identical typed row already
+  existed.
 
-**Effective-access changes take effect at release 2,** when the legacy arm is
-removed and the legacy rows are retired. These changes are:
+**The impact report** (`--plan`) previews release 2 per principal and object.
+It separates two kinds of change:
 
-- new usage-gate requirements;
-- the narrower `MANAGE`, which no longer gives data access;
-- exact-ID binding, where history binds a grant to object X while the name
-  now resolves to Y.
+- **Additions,** such as access gained through inheritance, or through
+  exact-ID binding to object X while the name now resolves to Y.
+- **Removals,** such as new usage gates, the narrower `MANAGE`, or the loss of
+  access to Y.
 
-There is no promise of parity across release 2. Before release 2:
+The report also separates operator-approved mappings from mechanically
+inferred historical mappings.
 
-- `--plan` lists, per principal and object, every access that will shrink or
-  move at release 2.
-- Operators may prepare explicit compensating grants, for example `USE_*`
-  grants, which take effect under A1.
-- Shadow `would_deny` records show the same differences on live traffic.
+Before release 2, operators may write explicit compensating grants through
+the grant service, which take effect at once under A1. Shadow `would_deny` and
+`would_allow` records show the same differences on live traffic.
+
+**Activation at release 2.** Staged rows are activated and legacy rows retired
+in **one activation step**, and only after **every release-1 writer for the
+scope has drained**:
+
+1. Release-1 binaries stop serving the scope.
+2. Release-2 binaries start with the scope in the fail-closed
+   `scope_not_ready` mode (section 14.4).
+3. The activation step runs through the slot protocol in safe prefix order.
+   Activations come first, then retirements.
+4. The post-activation verify (section 12.5) runs, and only then is the scope
+   served.
+
+No release-1 worker ever serves a policy that is only partly retired. The
+operator's acceptance of the impact report is part of the shadow-review
+attestation (section 14.4), and inferred mappings activate only once that
+report is accepted.
 
 **Revocation is immediate on both representations.** A revoke of a tuple
 tombstones every typed row for the tuple and every legacy row in its lineage
@@ -971,6 +1064,10 @@ approved mapping, legacy cleanup (a tombstone, by grant ID), or adjudication.
 
 #### 12.4 Other steps
 
+- **Binding existing principals.** This step runs after the marker. It binds
+  existing principals to the current identity configuration, and the operator
+  approves it. The impact report lists every principal that is still unbound,
+  because those principals lose new-evaluator admission at release 2.
 - **Reparenting.** Migration reparents namespaces that have a null parent,
   under the lock with a version check.
 - **Owner import** happens only on a typed ID with an active principal. Other
@@ -999,8 +1096,11 @@ approved mapping, legacy cleanup (a tombstone, by grant ID), or adjudication.
   cleanup as reconciled.
 - **Schema-level and table-level `BROWSE`.** No such row lacks a disposition.
 
-At the release 2 retirement step, verify also requires that every legacy row
-has been tombstoned.
+Verify runs twice around the release 2 activation step:
+
+- **Before it,** every check above must pass.
+- **After it** (section 12.3), verify also requires that every staged row is
+  active or explicitly abandoned, and that every legacy row is tombstoned.
 
 ### 13. Restore
 
@@ -1027,10 +1127,13 @@ temporary, strict-by-default flag with a removal release.
 everywhere and emits `would_deny` and `would_allow`. Release 1 adds exactly two
 kinds of new allow:
 
-- **A1: typed grants.** A typed row written by the grant service or by a
-  migration insert, with provenance, in a scope whose bootstrap receipt has
-  committed. It is evaluated under the full new rule, only at the consumers
-  guarded today. It is audited as `allow_via=typed`.
+- **A1: typed grants written through the grant service.**
+  - **When:** in a scope that has passed the binding step (section 14.3).
+  - **Not covered:** migration rows, which stay staged until release 2
+    (section 12.3).
+  - **Evaluation:** the full new rule, including the principal binding.
+  - **Where:** only at the consumers guarded today.
+  - **Audit:** `allow_via=typed`.
 - **A2: replay status** for an admitted, bound principal (section 7).
 
 **Still shadow only in release 1:**
@@ -1051,16 +1154,18 @@ deny.
 
 **Common checks apply on both arms:**
 
-- principal admission;
-- lifecycle;
+- principal lifecycle and eligible kind;
 - placement;
 - the profile allowlist;
 - view freshness;
 - revocation tombstones.
 
-**Ending the transition.** The transition is scope-bound. It starts when the
-bootstrap receipt commits. Release 2 removes the legacy arm, the legacy
-`implies`, name keys and flat compilation, after the retirement step.
+The issuer and claim binding is checked only on the new arm in release 1. It
+applies everywhere from release 2 (section 1.1).
+
+**Ending the transition.** The transition is scope-bound. It starts at the
+binding step. Release 2 removes the legacy arm, the legacy `implies`, name
+keys and flat compilation, at the activation step (section 12.3).
 
 **Release 1 newly denies exactly three things:**
 
@@ -1070,61 +1175,80 @@ bootstrap receipt commits. Release 2 removes the legacy arm, the legacy
 
 #### 14.3 Cutover cycle and release 0
 
-A scope moves through four stages, in this order.
+A scope moves through these stages, in this order. **Nothing new is written
+before the marker** apart from the compatible writes listed below.
 
-1. **Eligibility (before the marker).** All of these must hold:
-   - a drain attestation;
-   - a valid identity configuration;
-   - a resolved slot `head + 1` (section 5.2);
-   - a committed bootstrap receipt;
-   - a healthy P1b sink, because the class A records need it (section 15).
-2. **Marker publication.** `authz-cutover` writes the format-capability marker
-   with `DoesNotExist`. The marker is bound to the **exact scope**, meaning the
-   tenant and authority root, and to the minimum reader and writer
-   capabilities. It also records the attestation.
+0. **Drain and protocol activation.** Old governance writers drain. The
+   operator attests the drain, and `authz-cutover --activate-protocol` writes
+   the activation record (section 5.2).
+1. **Offline bootstrap** (section 5.3). It runs through the slot protocol and
+   writes the existing event format, with **no binding fields**. The bootstrap
+   principal therefore cannot yet be admitted by the new evaluator.
+2. **Eligibility.** All of these must hold:
+   - the protocol-activation record exists;
+   - the identity configuration is valid;
+   - slot `head + 1` is resolved;
+   - the bootstrap receipt has committed;
+   - the P1b sink is healthy, because class A needs it.
+3. **Marker publication.** `authz-cutover` writes the format-capability
+   marker with `DoesNotExist`.
+   - The marker is bound to the **exact scope**, meaning the tenant and the
+     authority root, and to the minimum reader and writer capabilities.
+   - It records the attestation.
    - **Production activation check.** A binary writes new formats only where
-     the marker's scope equals the request's exact scope, and where the
-     binary's capabilities meet the marker's minimums.
-3. **After the marker.** The new formats activate:
-   - V2 and V3 records;
-   - owners;
-   - bound markers;
-   - identity-binding fields;
-   - reparenting;
-   - migration steps after the marker.
-4. **Release 2 readiness** (section 14.4).
+     the marker's scope equals the request's exact scope, and only if its
+     capabilities meet the marker's minimums.
+4. **The binding step. This is decided.** The first governance writes after
+   the marker bind the bootstrap admins and the break-glass principals to the
+   current identity configuration, through the slot protocol and class A
+   audit. Until this step commits, the grant service, the principal API and
+   A1 stay **inactive** in the scope.
+5. **Activation after binding.** These turn on:
+   - the grant service, the principal API and A1;
+   - the new formats: V2 and V3 records, owners, and bound receipts and
+     markers;
+   - the migration steps that run after the marker: staged typed rows,
+     principal binding and reparenting.
+6. **Release 2.** Release 2 readiness (section 14.4) is checked, then the
+   release 2 activation step runs (section 12.3).
 
-**Allowed before the marker.** These writes are compatible with the old binary:
+**Allowed before the marker.** Each of these writes is compatible with the old
+binary:
 
-- bootstrap events and grant-service events, in the existing event format;
-- migration typed-row inserts, and `--plan`;
-- revokes;
-- intents, which are separate objects;
+- bootstrap events in the existing event format, with no binding fields;
+- events from existing writers, such as the table `SELECT` extension, written
+  through the slot protocol;
+- migration `--plan`, which is read-only;
+- intents and the protocol-activation record, which are separate objects;
 - decision audit objects, which live under a separate root;
-- reservations in today's byte format.
+- reservations in today's byte format;
+- fillers that meet the pre-marker compatibility rule in section 5.2.
 
 **Why the old binary preserves their behavior.** The old binary:
 
 - decodes all of these writes;
-- honors metastore-level grants and every revoke, because a revoke is a
-  `Deleted` upsert;
-- ignores typed catalog, schema and table grants, and privilege names it
-  cannot parse (`crates/arco-catalog/src/authz/grants.rs:31`);
-- ignores intents and audit objects.
+- honors metastore-level grants and `Deleted` revokes;
+- ignores privilege names it cannot parse
+  (`crates/arco-catalog/src/authz/grants.rs:31`);
+- ignores intents, the activation record and audit objects;
+- replays a pre-marker filler with no effect on state.
 
-**A rollback before the marker** therefore keeps every revoke, the bootstrap
-admin and every legacy allow. It loses only A1 allows, which means it fails
-closed.
+**Rollback before the marker** keeps the bootstrap admin and every legacy allow
+and revoke. The grant service and A1 are not active before the marker, so a
+rollback loses nothing. It is a whole-scope swap (section 5.2).
 
 **Not allowed before the marker:**
 
+- writes through the grant service or the principal API;
+- A1;
+- identity-binding fields;
 - the new formats;
 - owners;
 - bound receipts;
-- identity-binding fields;
+- staged rows;
 - reparenting;
-- legacy-row retirement;
-- filler repair (section 5.2) while old writers can serve the scope.
+- retirement;
+- dedicated filler variants.
 
 **After the marker the scope is forward-only, unless release 0 qualifies.**
 Release 0 qualifies only if the real release-0 binary handles state that
@@ -1154,7 +1278,9 @@ There are three categories.
    - a bound marker is present;
    - the admin set is non-empty under the current identity configuration;
    - ledger slots are resolved;
-   - `--verify` passes, including the retirement step;
+   - `--verify` passes before activation. After the activation step, the
+     post-activation verify (section 12.5) passes before the scope is served;
+   - the binding step has committed;
    - the P1b sink is healthy, with its read-back probe;
    - the representative probe principals pass;
    - a valid shadow-review attestation exists.
@@ -1175,7 +1301,8 @@ no off switch.
 - the scope;
 - the release 2 evaluator and policy digest;
 - the identity-configuration digest;
-- the watermark and catalog version it reviewed.
+- the watermark and catalog version it reviewed;
+- the impact report it accepted (section 12.3).
 
 It is valid only while those digests are unchanged, and only within a bounded
 validity window.
@@ -1247,9 +1374,33 @@ acknowledged: an object-store put with `DoesNotExist` that returned success.
 | Class | Events | Durability | Overload or sink failure |
 |---|---|---|---|
 | **A, privileged** | grant and principal changes, ownership transfer, bootstrap, recovery, ledger repair, migration, cutover, credential mint | Synchronous acknowledged `attempt` before the effect | Fail closed with 503 `audit_unavailable`. The effect does not happen. |
-| **B, enforced mutation decisions** (release 2) | mutation `allow` and `deny` | Group commit: an acknowledged batch flush before the response, with bounded latency | Mutation `allow`: fail closed with 503. Mutation `deny`: the deny is still returned, the record is counted as lost, and health reports `decision_audit_degraded` as a release 2 gate failure. |
+| **B, enforced mutation decisions** (release 2) | mutation `allow` and `deny` | **Decided:** an `allow` is accepted *before the mutation's first durable effect*, in one of two ways (below). Group commit may batch the acknowledgements. | Mutation `allow`: 503 `audit_unavailable`, with **no effect**. No claim, `Prepared` record, intent, staged object or mutation is written. Mutation `deny`: the deny is still returned, the record is counted as lost, and health reports `decision_audit_degraded`, which fails a release 2 gate. |
 | **C, read allows** | read `allow` | Best effort, batched | Shed, and counted |
 | **D, shadow and replay** | `would_deny`, `would_allow`, `replayed` | Best effort, batched | Shed first, and counted |
+
+**How a class B allow is accepted.** One of these two must happen before the
+mutation's first durable effect. A response is never flushed after a commit
+in a way that could report a committed mutation as a failure.
+
+- **Before the effect.** The sink acknowledges the `allow` record after fenced
+  admission (step 5 in section 1.2) and before step 6. This is required on
+  every path whose first durable effect comes before its authority commit:
+  - the legacy transaction service's claim and `Prepared` record;
+  - root claims and handle state;
+  - Iceberg publication intents, metadata and pointers;
+  - Delta staging;
+  - worker-pull intents;
+  - legacy writer publication.
+- **Atomic with the receipt.** The `allow` record is written in the same
+  authority commit as the mutation and its receipt. The sink then delivers it
+  from the authority. This is allowed only where the commit is the first
+  durable effect, which today means `control/v1` catalog DDL. That path already
+  stages its audit record inside the commit
+  (`crates/arco-catalog/src/catalog_authority.rs:726,3739,3766`).
+
+Either way, an `allow` that cannot be accepted means the mutation never
+happens. The `outcome` record that follows the commit stays best effort, and
+the sweep in section 15.1 completes any outcome that is lost.
 
 #### 15.4 Release dependency
 
@@ -1344,13 +1495,19 @@ D14 were decided by the owner on 2026-11-29.
    - **OVERRIDE:** break-glass principals and `--recover`.
    - **GUARDRAIL:**
      - The last-admin check against the post-state, under exclusive slot
-       ownership.
-     - Filler repair, offline only.
+       ownership. The protocol starts only after old writers drain.
+     - Filler repair runs offline only. A pre-marker filler stays
+       backward-readable and replay-neutral.
+     - The bootstrap admin is bound only after the marker, before the grant
+       service and A1 activate.
 9. **D9. Rollout.**
    - **SAFE DEFAULT:**
      - Two enforcement releases.
-     - Release 1 keeps today's enforcement, plus A1 and A2.
-     - Per-scope cutover in four stages.
+     - Release 1 keeps today's enforcement, plus A2, and A1 for grant-service
+       grants after the binding step.
+     - Migrated rows stay staged until the release 2 activation step, which
+       runs only after release-1 writers drain.
+     - Per-scope cutover, in the stages of section 14.3.
    - **OVERRIDE:** shadow evaluation, per-scope cutover, and temporary named
      flags.
    - **GUARDRAIL:** release 2 gates are non-waivable, and a failing scope is
@@ -1379,9 +1536,12 @@ D14 were decided by the owner on 2026-11-29.
 13. **D13. Durable decision audit.** Decided by the owner on 2026-11-29.
     - **SAFE DEFAULT:** release 2 is gated on the durable decision-audit sink
       (P1b) and its section 15 contract.
-    - **GUARDRAIL:** P1b also ships in release 1, because release 1's
-      privileged operations need class A write-ahead (section 15.4). This
-      strengthens the decision rather than changing it.
+    - **GUARDRAIL:**
+      - P1b also ships in release 1, because release 1's privileged
+        operations need class A write-ahead (section 15.4). This strengthens
+        the decision rather than changing it.
+      - A class B allow is accepted before the mutation's first durable
+        effect, or atomically with its receipt (section 15.3).
 14. **D14. `MANAGE` does not confer creation.** Decided by the owner on
     2026-11-29.
     - **SAFE DEFAULT:** `MANAGE` implies only discovery and usage. An admin
@@ -1404,7 +1564,15 @@ D14 were decided by the owner on 2026-11-29.
   for credentials.
 - **The ledger has exclusive slot ownership,** with no reservation deletes,
   filler fencing, offline repair of unowned slots, and the last-admin check
-  against the post-state.
+  against the post-state. The protocol activates only after old writers
+  drain. Mixed writers are rejected.
+- **Activation order.**
+  - The bootstrap admin is bound after the marker, before the grant service
+    and A1.
+  - Migrated grants stay staged until release 2.
+  - Legacy retirement runs only after release-1 writers drain.
+- **A class B allow** is acknowledged before the mutation's first durable
+  effect.
 - **Readiness** has three categories, and its release 2 gates are
   non-waivable.
 - **Audit** distinguishes `privileged_self_grant` from
@@ -1443,8 +1611,12 @@ D14 were decided by the owner on 2026-11-29.
 - **Delta** finalization becomes an explicitly authorized recovery.
 - **The ledger** gains intents, exclusive slot ownership and filler repair.
   Writers stop deleting reservations.
-- **Release 1** preserves today's access on the legacy arm. Access changes take
-  effect at release 2, and are previewed before it.
+- **Release 1** preserves today's access on the legacy arm.
+  - Only explicit grant-service grants add access, after the binding step.
+  - Migrated grants and other access changes take effect at release 2, and
+    are previewed before it.
+  - The release 2 activation step needs a drain of release-1 writers and a
+    short fail-closed interval for the scope.
 - **Formats** change per scope after an attested drain. The marker is
   forward-only unless release 0 qualifies.
 - **Registration and custom placement** need an admin. The Flow worker uses
@@ -1455,8 +1627,11 @@ D14 were decided by the owner on 2026-11-29.
 
 ## Deferred to phase acceptance criteria
 
-The decisions above are fixed. The re-review agreed that these mechanisms and
-fixtures can be settled as phase acceptance criteria.
+These are **proposed** phase criteria. They are not design choices that the
+reviews have passed. They cover the encodings, provider plumbing, sizing and
+fixtures that sit underneath the decisions above. Each must keep the
+guarantees those decisions fix, such as backward-readability before the
+marker and acknowledgement before the first effect.
 
 - **Wire encodings.**
   - The status-only response shapes in section 7.3, including the worker-pull
@@ -1469,7 +1644,10 @@ fixtures can be settled as phase acceptance criteria.
 - **Provider-specific plumbing.**
   - `MatchesVersion` and `DoesNotExist` behavior per backend.
   - Fence-token propagation.
-  - The filler event's exact mutation.
+  - The filler event's exact mutation. Before the marker it must be
+    backward-readable and replay-neutral.
+  - The encoding of staged rows.
+  - The shape of the protocol-activation record.
   - Adapters for the audit sink.
 - **Persisted shapes and paths.**
   - Intents, the capability marker, publication intents, and the

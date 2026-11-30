@@ -1,6 +1,6 @@
 # Catalog authorization groundwork (2026-11-29)
 
-Status: proposed, revision 4. None of this plan is implemented yet.
+Status: proposed, revision 5. None of this plan is implemented yet.
 
 The design record is
 [ADR-045: Catalog Authorization Enforcement](../adr/adr-045-catalog-authorization-enforcement.md).
@@ -31,8 +31,13 @@ for the production tenant identity root.
   hierarchy stay in the catalog authority. There is no database.
 - **Cloud-agnostic.** Tooling runs as server-binary subcommands. The docs stay
   provider-neutral.
-- **Release 1** keeps today's enforcement, plus A1 and A2 (ADR §14.2).
-  - Scopes cut over in four stages (ADR §14.3).
+- **Release 1** keeps today's enforcement, plus A2 (ADR §14.2).
+  - A1 adds access only for grant-service grants, and only after a scope's
+    binding step.
+  - Migrated grants stay staged until release 2 (ADR §12.3).
+  - Scopes cut over in the stages of ADR §14.3. Those stages are: drain and
+    protocol activation, offline bootstrap, eligibility, the marker, the
+    binding step, activation, and then release 2.
   - Privileged operations need the durable audit sink.
 - **Release 2** enforces everywhere. Its gates are non-waivable (ADR §14.4).
 
@@ -125,8 +130,9 @@ format or rollback.
    - An owner holds everything on its own object.
    - An inherited `MANAGE` holder cannot create.
    - The exact creation privilege, with usage, can.
-3. **Applicability** matches ADR §3.3, including `BROWSE` on schemas and
-   tables.
+3. **Applicability** matches ADR §3.3. A new `BROWSE` grant on a schema or a
+   table is rejected with `privilege_not_applicable`. Existing rows of that
+   kind can still be removed.
 4. **Ancestor closure.** `visible` is ancestor-closed, and list equals get.
 5. **Classification** returns a uniform read 404 and a uniform mutation 403.
    The public reason is always generic.
@@ -178,7 +184,10 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 3. **Outcomes.** An `attempt` with no `outcome` reads as `unknown`. The sweep
    completes lost outcomes from durable effects.
 4. **Class B** (once activated):
-   - a mutation `allow` fails closed when its batch is not acknowledged;
+   - a mutation `allow` is accepted **before the mutation's first durable
+     effect**, or atomically with its receipt on `control/v1` (ADR §15.3);
+   - a missing acknowledgement gives 503 `audit_unavailable`, with no claim,
+     `Prepared` record, intent, staged object or mutation written;
    - a mutation `deny` is still returned, counted as lost, and reported as
      degraded.
 5. **Classes C and D** are shed under overload, with D shed first. Every drop
@@ -189,9 +198,13 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 
 **Tests.** Phase acceptance criteria cover:
 
+- **A failed audit acknowledgement before the first mutation effect.** An
+  `allow` whose acknowledgement is lost at the pre-effect point leaves no
+  durable effect. This is a highest-value check.
+- recovery of an acknowledged class A attempt whose effect was interrupted;
 - sink outages, for each class;
 - crashes with queued decisions;
-- failed acknowledgements;
+- adoption after an ambiguous put;
 - dedupe;
 - restart;
 - the probe.
@@ -238,7 +251,7 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 
 - Decode fixtures.
 - Marker gating and the activation check.
-- The real-binary rollback suite, covering:
+- **The real-binary rollback suite**, a highest-value check, covering:
   - read;
   - mutate;
   - replay;
@@ -256,12 +269,17 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 
 - **`crates/arco-catalog/src/metastore/ledger.rs`** gets the slot-ownership
   protocol (ADR §5.2):
+  - **protocol activation**: an attested drain of old governance writers, and
+    the per-scope activation record. Without the record, new-protocol
+    reservation and adoption are refused with `ledger_protocol_not_active`;
   - write the intent, then reserve;
   - writers never delete a reservation. This removes the deletes at `:133-181`;
   - recovery of slot `head+1` runs in every governance write and in the repair
     command, whether or not a pending marker exists;
   - adopt in-flight intents;
-  - filler repair runs offline, only after a drain attestation;
+  - filler repair runs offline, in an activated scope;
+  - before the marker, a filler must be backward-readable and replay-neutral;
+    otherwise the repair waits for the marker;
   - after a collision, re-plan only the suffix.
 - **`admin/bootstrap.rs` (new):**
   - the receipt states;
@@ -274,17 +292,28 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
   - admission-time proof at the effective admission event, or an approved
     mapping;
   - a frozen plan, checkpointed per step;
-  - **typed-row inserts only, in release 1,** with lineage recorded even when
-    the typed row already exists;
-  - an impact report of every access that will shrink or move at release 2;
+  - **staged typed rows only, in release 1**, written after the marker. They
+    are inactive on both arms and in the old binary. Lineage is recorded even
+    when the typed row already exists;
+  - an impact report that separates release-2 additions from removals, and
+    approved mappings from inferred ones;
+  - principal binding, after the marker;
   - dispositions for unresolved legacy rows and for schema- and table-level
     `BROWSE`;
   - reparenting, plus a guard on `default`;
-  - the **retirement step at release 2**, which tombstones legacy rows;
+  - the **release-2 activation step**. It activates staged rows and then
+    tombstones legacy rows, in safe prefix order. It runs only after every
+    release-1 writer for the scope has drained, with the scope fail-closed
+    until the post-activation verify passes;
   - `--verify` against the reconciled state, which recognizes an authorized
     revoke.
-- **`admin/cutover.rs` (new):** the four stages in ADR §14.3, writing an exact
-  scope marker that records minimum capabilities and the attestation.
+- **`admin/cutover.rs` (new):** the stages in ADR §14.3.
+  - `--activate-protocol` writes the activation record, after the drain.
+  - The marker binds the exact scope, the minimum capabilities and the
+    attestation.
+  - The **binding step** binds the bootstrap and break-glass admins after the
+    marker. It must commit before the grant service, the principal API or A1
+    activate.
 - **`admin/readiness.rs` (new):**
   - the three categories in ADR §14.4;
   - non-waivable release-2 gates;
@@ -315,14 +344,26 @@ Every privileged command uses the class A write-ahead from P1b.
 4. **Migration identity.**
    - A rename into a grant's name after admission does not map.
    - A reactivated row uses its effective admission event.
-5. **Release-1 migration access.** It never changes legacy-arm access. The
-   impact report lists every change that release 2 will make.
-6. **Revokes.** A revoke during migration suppresses both representations.
-   `--verify` then accepts the revoke as reconciled.
+5. **Release-1 migration access.** It changes no access on either arm, because
+   staged rows allow nothing. Release 1 never allows both object X, from
+   history, and object Y, the name's current target. The impact report lists
+   every change release 2 will make.
+6. **Revokes.** A revoke during migration suppresses every representation:
+   legacy, staged and typed. That holds both before and after the staged
+   rows are inserted. `--verify` then accepts the revoke as reconciled.
+6a. **Mixed writers.** In a scope without the activation record, release-1
+    bootstrap and the grant service refuse to run. A pre-marker filler
+    decodes and replays as no change in the real release-0 binary.
+6b. **Activation order.**
+    - Before the binding step, the grant service and A1 are inactive.
+    - The activation step refuses to run while a release-1 writer still
+      serves the scope.
+    - The scope is not served until the post-activation verify passes.
 7. **`--verify`** fails while any of these remains: an undisposed legacy row,
    an undisposed `BROWSE` row, a null-parent namespace, a duplicate, or a step
-   that was never checkpointed. At retirement it also fails while any legacy
-   row is still active.
+   that was never checkpointed. After the release-2 activation step it also
+   fails while any staged row is neither active nor explicitly abandoned, or
+   while any legacy row is still active.
 8. **Cutover.**
    - Stage 1 eligibility does not require the marker.
    - The marker binds the exact scope and the minimum capabilities.
@@ -334,6 +375,12 @@ Every privileged command uses the class A write-ahead from P1b.
 
 **Tests.** Phase acceptance criteria cover:
 
+- **mixed-writer rejection**, a highest-value check;
+- **a revoke during migration**, both before and after staged insertion, a
+  highest-value check;
+- the binding-step order;
+- activation with a release-1 writer still live, which must be refused;
+- a pre-marker filler, read by the real release-0 binary;
 - an in-flight intent;
 - repair racing a reserved writer;
 - an old writer resuming after repair;
@@ -386,7 +433,8 @@ Every privileged route uses the class A write-ahead.
 4. **Bindings.** A changed issuer or claim fails admission.
 5. **Self-grants** are audited as `privileged_self_grant`.
 6. **The release-1 matrix** holds for every guarded consumer:
-   - current deny, new allow through A1;
+   - current deny, new allow through A1, which covers grant-service grants
+     only, after the binding step. A staged migration row never allows;
    - an allow that only ownership would give stays denied, with `would_allow`;
    - current allow, new deny stays allowed, with `would_deny`. This covers
      legacy `MANAGE` data, unresolved name rows, table `BROWSE` and missing
@@ -410,11 +458,12 @@ Every privileged route uses the class A write-ahead.
 **Joint release-1 qualification gate (P3 + P4).** Release 1 ships only after
 all of these pass on a fixture deployment:
 
-- migration inserts and the impact report;
+- staged migration rows and the impact report;
 - lineage revoke;
 - consumer parity;
 - shadow evaluation;
-- the four cutover stages;
+- the cutover stages, including protocol activation and the binding step;
+- mixed-writer rejection;
 - readiness;
 - class A audit.
 
@@ -497,8 +546,11 @@ all of these pass on a fixture deployment:
      published.
    - An orchestration failure after a visible catalog child is
      `partially_applied`, and recovery completes the root.
-4. **Handles.** A handle with two catalog participants is rejected. A
-   single-participant conflict publishes nothing.
+4. **Handles.**
+   - A handle with two catalog participants is rejected before any
+     publication. The count includes catalog children nested in roots.
+   - The apply-race test runs on a one-catalog handle, and its conflict
+     publishes nothing.
 5. **Replay.**
    - Replay admission comes before fresh authorization.
    - A mismatch never discloses status.
@@ -519,14 +571,23 @@ all of these pass on a fixture deployment:
 10. **Flow.**
     - A worker granted only `CREATE_CATALOG` completes through
       managed placement and owner-derived `MODIFY`.
+    - Native and UC creation both return the same approved placement that the
+      data writes later use.
     - A separate admin bootstraps.
     - Both entry points work.
 11. **The evaluator grep gate** passes.
+12. **Class B audit acknowledgement before the first effect.** On every
+    mutating path, a failed `allow` acknowledgement gives 503 with no durable
+    effect: no claim, `Prepared` record, intent, staged object, pointer or
+    mutation. This is a highest-value check.
 
 **Tests.** Phase acceptance criteria cover:
 
-- two catalog participants in one handle, with a race on the second;
-- an Iceberg response lost after the commit;
+- two catalog participants in one handle, rejected before publication;
+- **an Iceberg response lost after the catalog commit**, a highest-value
+  check;
+- **a failed audit acknowledgement before the first mutation effect**, a
+  highest-value check;
 - a pre-commit pointer failure;
 - a register source read before admission;
 - Delta finalization after a revoke;

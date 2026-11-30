@@ -37,6 +37,9 @@ pub struct CallbackError {
     /// Received attempt ID (for 409 Conflict).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received_attempt_id: Option<String>,
+    /// Largest accepted request body in bytes (for 413 Payload Too Large).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
 }
 
 impl CallbackError {
@@ -51,6 +54,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -65,6 +69,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -88,6 +93,7 @@ impl CallbackError {
             received_attempt: Some(attempt),
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -102,6 +108,7 @@ impl CallbackError {
             received_attempt: Some(received),
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -116,6 +123,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: Some(expected.to_string()),
             received_attempt_id: Some(received.to_string()),
+            limit_bytes: None,
         }
     }
 
@@ -130,6 +138,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -144,6 +153,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 
@@ -158,6 +168,97 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates an "output conflict" error (409): this attempt already
+    /// uploaded a task output with different bytes.
+    #[must_use]
+    pub fn output_conflict() -> Self {
+        Self {
+            error: "output_conflict".to_string(),
+            message: "A different output was already uploaded for this task attempt; \
+                      only identical bytes can be re-uploaded"
+                .to_string(),
+            state: None,
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates a "publication already bound" error (409): the attempt already
+    /// succeeded with a publication, so no further output can be published.
+    #[must_use]
+    pub fn publication_already_bound() -> Self {
+        Self {
+            error: "publication_already_bound".to_string(),
+            message: "This attempt already succeeded with a publication; no further task output \
+                      can be published for it"
+                .to_string(),
+            state: Some("SUCCEEDED".to_string()),
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates an "attempt not active" error (409): the task is not dispatched
+    /// or running, so no attempt is executing.
+    #[must_use]
+    pub fn attempt_not_active(state: &str) -> Self {
+        Self {
+            error: "attempt_not_active".to_string(),
+            message: format!("No attempt is executing; task state is {state}"),
+            state: Some(state.to_string()),
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates an "upload capacity exhausted" error (503): the API process is
+    /// already handling its configured number of concurrent output uploads.
+    #[must_use]
+    pub fn output_upload_capacity_exhausted(max_concurrent: usize) -> Self {
+        Self {
+            error: "upload_capacity_exhausted".to_string(),
+            message: format!(
+                "The API is already handling {max_concurrent} concurrent task output uploads; \
+                 retry after the Retry-After interval"
+            ),
+            state: None,
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates a "payload too large" error (413) for a task output upload.
+    #[must_use]
+    pub fn output_too_large(limit_bytes: u64) -> Self {
+        Self {
+            error: "payload_too_large".to_string(),
+            message: format!(
+                "Task output exceeds the upload limit of {limit_bytes} bytes; return a smaller \
+                 output, or raise ARCO_FLOW_TASK_OUTPUT_MAX_BYTES on the API (at most \
+                 268435456) if every proxy in front of the API accepts larger requests"
+            ),
+            state: None,
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: Some(limit_bytes),
         }
     }
 
@@ -172,6 +273,7 @@ impl CallbackError {
             received_attempt: None,
             expected_attempt_id: None,
             received_attempt_id: None,
+            limit_bytes: None,
         }
     }
 }

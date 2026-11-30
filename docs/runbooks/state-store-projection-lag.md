@@ -27,7 +27,7 @@ beyond that, staleness must be explicit, never silent.
 
 ## Detection
 
-Alerts (`infra/monitoring/alerts.yaml`, group `arco.state_store`):
+Alerts (`monitoring/alerts.yaml`, group `arco.state_store`):
 
 - `ArcoProjectionWatermarkLagHigh` — backlog depth in logical sequences
   (`committed_sequence - latest_projected_sequence`, the `pending_sequences`
@@ -81,8 +81,8 @@ Alerts (`infra/monitoring/alerts.yaml`, group `arco.state_store`):
 
 ## Remediation
 
-- Re-run the drain (`gcloud run jobs execute "arco-control-store-worker-${ENV}"`,
-  or the operator endpoint above); it resumes from its last acked record id
+- Re-run the drain (trigger one control-store worker execution, or call the
+  operator endpoint above); it resumes from its last acked record id
   (acks are idempotent: re-acking the same `(consumer_id, record_id)` pair is
   a no-op returning the existing receipt), and drains are coalesced with ack
   retries, so a repeated invocation is safe.

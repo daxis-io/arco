@@ -48,11 +48,11 @@ Grounding: `crates/arco-catalog/src/state_store/control_mvp.rs`.
 
 Steps:
 
-1. Confirm whether the token's artifact is actually gone:
+1. Confirm whether the token's artifact is actually gone: check whether this
+   key exists in the catalog bucket with your storage provider's object tools:
 
-   ```bash
-   gcloud storage ls \
-     "gs://${BUCKET}/tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}/manifests/${MANIFEST_ID}.json"
+   ```
+   tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}/manifests/${MANIFEST_ID}.json
    ```
 
 2. If the artifact exists but the read fails on a checksum or sequence

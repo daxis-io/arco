@@ -110,9 +110,11 @@ scripts/run_user_acceptance_pipeline_uat.sh --deterministic
 ```
 
 That command runs the Arco-owned local pipeline UAT together
-with the focused Batch 0 reconciliation checks. It is CI-safe and does not run
-live GCP, durable-storage, or deployed API/worker gates. The former live SQL
-acceptance path is blocked until an external engine harness replaces it. Local
+with the focused Batch 0 reconciliation checks. It is CI-safe and needs no
+cloud credentials or deployed environment. The former durable-storage and
+deployed API/worker modes were removed: they depended on an external engine
+harness, and acceptance against a deployed environment is operator tooling
+outside this repository. Local
 branch-readiness checks combine the deterministic gate with shell smoke tests, formatting,
 and diff whitespace checks are available through:
 
@@ -130,22 +132,6 @@ scripts/run_user_acceptance_pipeline_uat.sh --with-hygiene --serial-cargo --isol
 Clippy remains a separate CI hygiene gate. The deterministic UAT command proves
 orchestration correctness; it must not absorb repo-wide lint backlog into the
 acceptance signal.
-
-Future durable or deployed UAT output must be validated separately before it is
-accepted as evidence:
-
-```bash
-tools/validate_user_acceptance_evidence.sh --require-kind durable_storage --require-kind deployed_api_worker target/uat-evidence
-```
-
-Durable-storage evidence must use a redacted bucket identifier and include
-tenant, workspace, run, plan, schedule, backfill, partition-count, chunk-count,
-retry-task, and retry-attempt proof fields for the required scenarios. Deployed
-API/worker evidence must include tenant/workspace identity, run identity,
-successful run and task rows, satisfied dependencies, catalog-run-index rows,
-and partition-status rows for the run under test. Evidence artifacts must not
-contain secret-like keys such as tokens, passwords, credentials, or
-authorization headers.
 
 The current CLI exposes `arco dev --check` as a check-only workflow. It verifies
 CLI/configuration wiring and lists the missing runtime pieces, but it does not

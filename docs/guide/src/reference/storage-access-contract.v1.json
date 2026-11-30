@@ -1,0 +1,4303 @@
+{
+  "schema": "arco.storage-access-contract.v1",
+  "summary": "Object-storage access each deployed Arco component needs, derived from the code. Keys are relative to the catalog bucket or container; map the operations to your provider's permissions yourself.",
+  "normative_operations": [
+    "create",
+    "overwrite",
+    "delete",
+    "list"
+  ],
+  "read_coverage": "non-normative: reads are recorded where a write protocol depends on them (lock fencing, compare-and-swap, create-conflict read-back) and on a few known read paths; other reads are not registered, so give each component read access to every root and prefix it uses",
+  "limits": [
+    "The registry is maintained from the code by hand and checked against it; a call site that writes, deletes or lists an unregistered family is not detected until a call-site tripwire exists.",
+    "Anchors prove that the named code exists; they do not prove which binary reaches it.",
+    "Gated access applies only when the named configuration enables it.",
+    "Conditional permission templates (key-prefix, path and list-prefix conditions) must be verified on the target provider before you rely on them."
+  ],
+  "operations": [
+    {
+      "id": "read",
+      "meaning": "read an object or its metadata by exact key (get, ranged get, head); non-normative"
+    },
+    {
+      "id": "create",
+      "meaning": "write an object at a key that holds no object yet"
+    },
+    {
+      "id": "overwrite",
+      "meaning": "replace an object that already exists"
+    },
+    {
+      "id": "delete",
+      "meaning": "delete an object by exact key"
+    },
+    {
+      "id": "list",
+      "meaning": "enumerate the keys under a prefix, in lexicographic order"
+    }
+  ],
+  "conditions": [
+    {
+      "id": "if-absent",
+      "meaning": "the write succeeds only when no object exists at the key, and reports a conflict otherwise"
+    },
+    {
+      "id": "if-match",
+      "meaning": "the write succeeds only when the object's current version token equals the token the writer read, and returns the new token (compare-and-swap)"
+    },
+    {
+      "id": "unconditional",
+      "meaning": "the write carries no precondition"
+    }
+  ],
+  "roots": [
+    {
+      "id": "workspace",
+      "template": "tenant={tenant}/workspace={workspace}/",
+      "description": "every workspace-scoped object in the catalog bucket or container named by ARCO_STORAGE_BUCKET; a component that serves one workspace needs access only under that workspace's root"
+    },
+    {
+      "id": "bucket",
+      "template": "",
+      "description": "the top of the catalog bucket or container, outside every tenant and workspace; objects here are shared by every tenant and workspace in the bucket"
+    },
+    {
+      "id": "table",
+      "template": "tenant={tenant}/workspace={workspace}/{table_location}/",
+      "description": "the workspace-relative location a table was registered with; a table registered without a location uses tables/{table_id}"
+    },
+    {
+      "id": "managed-delta",
+      "template": "{managed_prefix}/tenant={tenant}/workspace={workspace}/",
+      "description": "the S3-compatible bucket and key prefix named by ARCO_MANAGED_DELTA_ROOT, used only when managed Delta is enabled"
+    }
+  ],
+  "components": [
+    {
+      "id": "api",
+      "binary": "arco-api",
+      "role": "HTTP API: catalog, lineage, orchestration, control-plane transaction and native Delta routes, plus the optional Unity Catalog, Iceberg, event-stream and usage surfaces"
+    },
+    {
+      "id": "control-store-worker",
+      "binary": "arco_control_store_worker",
+      "role": "scheduled maintenance job for the bound control/v1 root: projection drain and trim, durable maintenance, retention, garbage collection and catalog audit expiry"
+    },
+    {
+      "id": "compactor",
+      "binary": "arco-compactor serve",
+      "role": "catalog compactor service: Tier-1 and executions compaction, sync compaction for the API, automatic anti-entropy and repair checks"
+    },
+    {
+      "id": "anti-entropy",
+      "binary": "arco-compactor anti-entropy",
+      "role": "one-shot anti-entropy pass that finds ledger events compaction missed and asks the compactor to reprocess them"
+    },
+    {
+      "id": "flow-compactor",
+      "binary": "arco_flow_compactor",
+      "role": "orchestration micro-compactor: folds orchestration events into state/orchestration/ and runs orchestration repair checks"
+    },
+    {
+      "id": "flow-dispatcher",
+      "binary": "arco_flow_dispatcher",
+      "role": "flow controller that dispatches ready tasks to workers"
+    },
+    {
+      "id": "flow-sweeper",
+      "binary": "arco_flow_sweeper",
+      "role": "flow controller that repairs stuck orchestration state (the anti-entropy sweeper)"
+    },
+    {
+      "id": "flow-automation-reconciler",
+      "binary": "arco_flow_automation_reconciler",
+      "role": "flow controller that reconciles orchestration automation into events"
+    },
+    {
+      "id": "flow-timer-ingest",
+      "binary": "arco_flow_timer_ingest",
+      "role": "receives timer callbacks and appends them to the orchestration ledger"
+    },
+    {
+      "id": "flow-worker",
+      "binary": "arco_flow_worker",
+      "role": "minimal reference worker for the pipeline smoke path; it writes smoke-table data files and calls the API for everything else"
+    }
+  ],
+  "gates": [
+    {
+      "id": "control-v1",
+      "enabled_when": "the API binds a control/v1 catalog root: ARCO_CATALOG_CONTROL_V1_TENANT_ID and ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID are set (with ARCO_CATALOG_CONTROL_V1_CURSOR_KEY)"
+    },
+    {
+      "id": "control-store-operator-endpoints",
+      "enabled_when": "ARCO_CONTROL_STORE_OPERATOR_ENDPOINTS=true on the API (default off)"
+    },
+    {
+      "id": "api-local-tier1-compaction",
+      "enabled_when": "ARCO_COMPACTOR_URL is unset on the API, so the API compacts Tier-1 catalog domains in-process"
+    },
+    {
+      "id": "api-local-orchestration-compaction",
+      "enabled_when": "ARCO_ORCH_COMPACTOR_URL is unset on the API, so the API compacts orchestration events in-process"
+    },
+    {
+      "id": "flow-local-compaction",
+      "enabled_when": "ARCO_FLOW_COMPACTOR_URL is unset on a flow controller, so it compacts orchestration events in-process"
+    },
+    {
+      "id": "unity-catalog",
+      "enabled_when": "ARCO_UNITY_CATALOG_ENABLED=true on the API"
+    },
+    {
+      "id": "iceberg",
+      "enabled_when": "ARCO_ICEBERG_ENABLED=true on the API"
+    },
+    {
+      "id": "event-streams",
+      "enabled_when": "ARCO_EVENT_STREAM_BINDINGS or ARCO_ACTIVITY_TABLE_BINDINGS is set on the API"
+    },
+    {
+      "id": "usage",
+      "enabled_when": "ARCO_USAGE_TABLE_BINDINGS is set on the API"
+    },
+    {
+      "id": "managed-delta",
+      "enabled_when": "ARCO_MANAGED_DELTA_ROOT is set on the API"
+    },
+    {
+      "id": "catalog-repair",
+      "enabled_when": "ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the compactor's internal reconcile endpoint"
+    },
+    {
+      "id": "orchestration-repair",
+      "enabled_when": "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce, or a repair request to the flow compactor's internal reconcile endpoint"
+    }
+  ],
+  "families": [
+    {
+      "id": "catalog-ledger-events",
+      "root": "workspace",
+      "prefix": "ledger/",
+      "key_template": "ledger/{domain}/{event_id}.json",
+      "description": "legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "list"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn ledger_event",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn append_ledger_event_after",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn existing_ledger_event_matches",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn run_pass",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn list_files",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn check",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/main.rs",
+          "item": "fn run_compaction_cycle",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-ledger-events",
+      "root": "workspace",
+      "prefix": "ledger/orchestration/",
+      "key_template": "ledger/orchestration/{date}/{event_id}.json",
+      "description": "every orchestration append creates its event and reads it back on a conflict; the sweeper lists the ledger to prove an idle workspace is fresh, and treats a failed listing as a stale ledger",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-timer-ingest",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn orchestration_event_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/ledger.rs",
+          "item": "fn append",
+          "shows": [
+            "read",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn orchestration_ledger_freshness",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
+          "item": "fn run_handler",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-ledger-events",
+      "root": "workspace",
+      "prefix": "ledger/metastore/",
+      "key_template": "ledger/metastore/{event_id}.json",
+      "description": "native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes append to it",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const METASTORE_LEDGER_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn event_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn append_event",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn load_events",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/permissions.rs",
+          "item": "fn compiled_permissions",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/delta.rs",
+          "item": "fn require_catalog_privilege",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-ledger-sequences",
+      "root": "workspace",
+      "prefix": "ledger/metastore-sequences/",
+      "key_template": "ledger/metastore-sequences/{sequence:020}.event_id",
+      "description": "appends reserve a sequence marker and delete it on rollback; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create",
+            "delete"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const METASTORE_LEDGER_SEQUENCE_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn sequence_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn append_event",
+          "shows": [
+            "create",
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn latest_watermark_from_sequence_markers",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn max_reserved_sequence",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/permissions.rs",
+          "item": "fn compiled_permissions",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-ledger-watermarks",
+      "root": "workspace",
+      "prefix": "ledger/metastore-latest/",
+      "key_template": "ledger/metastore-latest/{watermark|pending}.json",
+      "description": "the permission compile reads the latest and pending watermarks; Unity Catalog appends advance them by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const METASTORE_LEDGER_LATEST_WATERMARK",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "const METASTORE_LEDGER_PENDING_WATERMARK",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn update_watermark_marker_inner",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn latest_watermark",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-domain-locks",
+      "root": "workspace",
+      "prefix": "locks/",
+      "key_template": "locks/{domain}.lock.json",
+      "description": "the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn domain_lock",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/scoped_storage.rs",
+          "item": "fn lock",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn new",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/notification_consumer.rs",
+          "item": "fn process_tier1_domain_events",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn try_acquire",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "retention-gc-lock",
+      "root": "workspace",
+      "prefix": "locks/workspace-retention-gc.lock.json",
+      "key_template": "locks/workspace-retention-gc.lock.json",
+      "description": "control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/workspace_snapshot.rs",
+          "item": "const RETENTION_GC_LOCK_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn recover_stale_epoch",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn holds_live_retention_lease",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn repair_with_scope",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn try_acquire",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "control-store-worker-job-records",
+      "root": "workspace",
+      "prefix": "locks/control-store-worker/",
+      "key_template": "locks/control-store-worker/{domain}/selected-job.json",
+      "description": "the worker persists the selected maintenance job without a precondition and deletes it when the job finishes",
+      "conditions": {
+        "create": [
+          "unconditional"
+        ],
+        "overwrite": [
+          "unconditional"
+        ]
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "create",
+            "overwrite",
+            "delete"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "const SELECTED_JOB_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn selected_job_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn persist_selected_job",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn clear_selected_job",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn load_selected_job",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-compaction-lock",
+      "root": "bucket",
+      "prefix": "locks/orchestration.compaction.lock.json",
+      "key_template": "locks/orchestration.compaction.lock.json",
+      "description": "every orchestration append and the API cancel route hold this lock around compaction; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-timer-ingest",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/paths.rs",
+          "item": "const ORCHESTRATION_COMPACTION_LOCK_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn append_events_and_compact",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/orchestration_compaction.rs",
+          "item": "fn append_events_and_compact_with_result",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/state.rs",
+          "item": "fn cancel_run",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn validate_fencing_lock",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn try_acquire",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "control-plane-root-lock",
+      "root": "bucket",
+      "prefix": "locks/root.lock.json",
+      "key_template": "locks/root.lock.json",
+      "description": "root control-plane transactions hold this lock; it is built over the unscoped backend",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/control_plane_transactions.rs",
+          "item": "fn root_lock",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn execute_claimed_root",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn try_acquire",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-batch-repair-locks",
+      "root": "bucket",
+      "prefix": "locks/transactions/orchestration/",
+      "key_template": "locks/transactions/orchestration/{tx_id}.repair.lock.json",
+      "description": "orchestration batch repair holds one lock per prepared transaction; built over the unscoped backend",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn repair_prepared_orchestration_batch",
+          "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn try_acquire",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "control-plane-commit-receipts",
+      "root": "workspace",
+      "prefix": "commits/",
+      "key_template": "commits/{root|orchestration}/{commit_id}.json",
+      "description": "commit receipts are created once; a create conflict marks the transaction for repair",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/control_plane_transactions.rs",
+          "item": "fn root_commit_receipt",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/control_plane_transactions.rs",
+          "item": "fn orchestration_commit_receipt",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn execute_claimed_root",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn finalize_orchestration_commit",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-idempotency-markers",
+      "root": "workspace",
+      "prefix": "_catalog/idempotency/",
+      "key_template": "_catalog/idempotency/{operation}/{key_hash}.json",
+      "description": "legacy catalog DDL claims an Idempotency-Key create-only, then finalizes or takes the claim over by version match; the operator shadow import lists the markers",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "list"
+          ],
+          "when": [
+            "control-store-operator-endpoints"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/idempotency.rs",
+          "item": "fn storage_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/idempotency.rs",
+          "item": "fn claim",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/idempotency.rs",
+          "item": "fn finalize",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/idempotency.rs",
+          "item": "fn takeover",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/shadow_replay.rs",
+          "item": "fn load_extended_catalog_shadow_source",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/shadow_replay.rs",
+          "item": "fn idempotency_comparison",
+          "shows": [
+            "list"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "control-plane-transactions",
+      "root": "workspace",
+      "prefix": "transactions/",
+      "key_template": "transactions/{idempotency/{domain}/{hash_prefix}/{key_hash}|{domain}/{tx_id}|root/{tx_id}.manifest|handles/{handle_id}/...|catalog/{intent_id}.intent}.json",
+      "description": "transaction claims, records, root super-manifests, durable handles and legacy catalog intents are created once, then advanced by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/control_plane_transactions.rs",
+          "item": "fn idempotency",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/control_plane_transactions.rs",
+          "item": "fn record",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn catalog_transaction_intent_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn claim_idempotency",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn store_prepared",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn finalize_visible",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-restore-journal",
+      "root": "workspace",
+      "prefix": "transactions/restores/",
+      "key_template": "transactions/restores/{restore_id}/journal.json",
+      "description": "control-store GC lists restore journals and refuses to collect while one protects the workspace",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "list"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": "workspace restore has no caller in the deployed binaries",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/workspace_restore.rs",
+          "item": "fn restore_journal_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/workspace_restore.rs",
+          "item": "fn deny_gc_while_restore_journal_protected",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn plan_gc_page_bounded",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs",
+          "item": "fn capture_snapshot",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "control-state-kernel",
+      "root": "workspace",
+      "prefix": "control/",
+      "key_template": "control/{v1/domains/{domain}/...|directory/v1/domains/{domain}/...|v1/projections/...}",
+      "description": "the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning)",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "control-v1",
+            "control-store-operator-endpoints"
+          ]
+        },
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "create",
+            "overwrite",
+            "delete",
+            "list"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn base_prefix",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/directory.rs",
+          "item": "fn new",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/catalog_authority.rs",
+          "item": "const CATALOG_AUDIT_PROJECTION_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn put_immutable",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn commit_inner",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn collect_gc_page_at",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/catalog_authority.rs",
+          "item": "fn expire_audit_partitions",
+          "shows": [
+            "delete",
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs",
+          "item": "fn inventory",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn plan_gc_page_inner",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn inventory_gc_page_bounded",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs",
+          "item": "fn checkpoint_evidence",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn collect_domain",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn expire_catalog_audit",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-root-manifest",
+      "root": "workspace",
+      "prefix": "manifests/root.manifest.json",
+      "key_template": "manifests/root.manifest.json",
+      "description": "every legacy catalog write re-publishes the root manifest without a precondition",
+      "conditions": {
+        "create": [
+          "unconditional"
+        ],
+        "overwrite": [
+          "unconditional"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "const ROOT_MANIFEST",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn initialize",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn read_root_manifest",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-domain-pointers",
+      "root": "workspace",
+      "prefix": "manifests/",
+      "key_template": "manifests/{domain}.pointer.json",
+      "description": "the legacy writer creates missing pointers and repairs the catalog pointer's history; each Tier-1 compaction publishes its pointer by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": "workspace-manifests",
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn domain_manifest_pointer",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn bootstrap_tier1_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/publish.rs",
+          "item": "fn publish_snapshot_pointer_transaction",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/publish.rs",
+          "item": "fn publish",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn repair_legacy_catalog_manifest_history",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact_catalog",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn resolve_tier1_manifest_path",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-executions-manifest",
+      "root": "workspace",
+      "prefix": "manifests/executions.manifest.json",
+      "key_template": "manifests/executions.manifest.json",
+      "description": "the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn domain_manifest",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn initialize",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn ensure_json_exists",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/compactor.rs",
+          "item": "fn publish_manifest",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-manifest-snapshots",
+      "root": "workspace",
+      "prefix": "manifests/",
+      "key_template": "manifests/{domain}/{manifest_id}.json",
+      "description": "immutable domain manifests: the legacy writer creates bootstrap snapshots and every Tier-1 compaction creates one",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": "workspace-manifests",
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn domain_manifest_snapshot",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_writer.rs",
+          "item": "fn bootstrap_tier1_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact_lineage",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn read_tier1_manifest",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-deploy-manifests",
+      "root": "workspace",
+      "prefix": "manifests/",
+      "key_template": "manifests/{manifest_id}.json",
+      "description": "deploy_manifest creates each manifest once; the manifests route and the latest-manifest fallback list every key under manifests/; dispatch and sweep read an accepted run's frozen manifest",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": "workspace-manifests",
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn manifest_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn deploy_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn list_manifests",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn load_latest_manifest",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
+          "item": "fn load_accepted_run_plan",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-deploy-idempotency",
+      "root": "workspace",
+      "prefix": "manifests/idempotency/",
+      "key_template": "manifests/idempotency/{encoded_key}.json",
+      "description": "deploy_manifest records the Idempotency-Key create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn manifest_idempotency_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn deploy_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn load_idempotency_record",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-deploy-manifest-index",
+      "root": "workspace",
+      "prefix": "manifests/_index.json",
+      "key_template": "manifests/_index.json",
+      "description": "deploy_manifest overwrites the latest-manifest index without a precondition",
+      "conditions": {
+        "create": [
+          "unconditional"
+        ],
+        "overwrite": [
+          "unconditional"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "const MANIFEST_LATEST_INDEX_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/manifests.rs",
+          "item": "fn deploy_manifest",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn load_latest_manifest",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delta-coordinator-state",
+      "root": "workspace",
+      "prefix": "delta/coordinator/",
+      "key_template": "delta/coordinator/{table_id}.json",
+      "description": "staging binds the coordinator state create-only; reserve and finalize advance it by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn coordinator_state",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn store_state",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn load_state",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delta-staging",
+      "root": "workspace",
+      "prefix": "delta/staging/",
+      "key_template": "delta/staging/{table_id}/{stage_id}.json",
+      "description": "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "delete"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn staging_payload",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn stage_commit_payload",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn stage_payload_for_idempotency",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn handle_commit_registration",
+          "shows": [
+            "delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delta-idempotency-markers",
+      "root": "workspace",
+      "prefix": "delta/idempotency/",
+      "key_template": "delta/idempotency/{table_id}/{hash_prefix}/{key_hash}.json",
+      "description": "native Delta commits record their Idempotency-Key create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn idempotency_marker_from_hash",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn write_idempotency_record",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn read_idempotency_record",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delta-table-logs",
+      "root": "table",
+      "prefix": "_delta_log/",
+      "key_template": "_delta_log/{version:020}.json",
+      "description": "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn delta_log_prefix",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn delta_log_json",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn commit",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn recover_inflight",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn validate_state_root",
+          "shows": [
+            "read",
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn preview_finalized_version",
+          "shows": [
+            "list"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "table-data-files",
+      "root": "table",
+      "prefix": "",
+      "key_template": "{data_file}",
+      "description": "event-stream and usage ingest write Parquet data files directly under the bound table's location, create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "event-streams",
+            "usage"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-uc/src/routes/event_streams.rs",
+          "item": "fn prepare_event",
+          "shows": [
+            "key",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn stage_replacement",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn write_once",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow-worker-smoke-data",
+      "root": "workspace",
+      "prefix": "warehouse/pipeline_smoke/",
+      "key_template": "warehouse/pipeline_smoke/{run_id}/{task_key}/part-00000-{suffix}.parquet",
+      "description": "the reference worker writes its smoke table's data file create-only; the API commits the table's log",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-worker",
+          "operations": [
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-api/src/bin/arco_flow_worker.rs",
+          "item": "fn smoke_table_location",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_flow_worker.rs",
+          "item": "fn materialize_delta_table",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-run-key-reservations",
+      "root": "workspace",
+      "prefix": "run_keys/",
+      "key_template": "run_keys/{hex_run_key}.json",
+      "description": "run-key reservations are created once; the fingerprint backfill updates them by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/run_key.rs",
+          "item": "fn reservation_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/run_key.rs",
+          "item": "fn reserve_run_key",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn backfill_run_key",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/run_key.rs",
+          "item": "fn get_reservation",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-backfill-idempotency",
+      "root": "workspace",
+      "prefix": "orchestration/backfills/idempotency/",
+      "key_template": "orchestration/backfills/idempotency/{encoded_key}.json",
+      "description": "create_backfill claims the key create-only and finalizes it by version match, or without a precondition when it holds no version",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match",
+          "unconditional"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn backfill_idempotency_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn store_backfill_idempotency_record",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn finalize_backfill_idempotency_record",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn write_backfill_idempotency_record",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-accepted-plans",
+      "root": "workspace",
+      "prefix": "accepted_plans/",
+      "key_template": "accepted_plans/{plan_id}.json",
+      "description": "trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
+          "item": "fn plan_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
+          "item": "fn persist",
+          "shows": [
+            "read",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
+          "item": "fn load_accepted_run_plan",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-task-logs",
+      "root": "workspace",
+      "prefix": "logs/",
+      "key_template": "logs/{run_id}/{task_key}/attempt-{attempt}.log",
+      "description": "task log upload stores each attempt's log create-only; log reads page through a run's logs by listing",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn upload_run_logs",
+          "shows": [
+            "key",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn read_run_log_page",
+          "shows": [
+            "list"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-state-artifacts",
+      "root": "workspace",
+      "prefix": "state/orchestration/",
+      "key_template": "state/orchestration/{l0/{delta_id}|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json",
+      "description": "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for its repair checks (dry run by default); any controller or API without a remote compactor URL compacts in-process and writes them itself",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "delete"
+          ],
+          "when": [
+            "orchestration-repair"
+          ]
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "api-local-orchestration-compaction"
+          ]
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-timer-ingest",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn orchestration_l0_dir",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn orchestration_base_snapshot_dir",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/paths.rs",
+          "item": "const ORCHESTRATION_MANIFEST_SNAPSHOT_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn write_parquet_file",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
+          "item": "fn list_paths",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
+          "item": "fn list_top_level_dirs",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
+          "item": "fn check",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
+          "item": "fn repair_with_scope",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
+          "item": "fn delete_prefix",
+          "shows": [
+            "delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-manifest-pointer",
+      "root": "workspace",
+      "prefix": "state/orchestration/manifest.pointer.json",
+      "key_template": "state/orchestration/manifest.pointer.json",
+      "description": "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "api-local-orchestration-compaction"
+          ]
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        },
+        {
+          "component": "flow-timer-ingest",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "flow-local-compaction"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/paths.rs",
+          "item": "const ORCHESTRATION_MANIFEST_POINTER_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn publish_manifest",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/publish.rs",
+          "item": "fn publish_snapshot_pointer_transaction",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "retention-mutation-epoch",
+      "root": "workspace",
+      "prefix": "retention/coordination/mutation-epoch.json",
+      "key_template": "retention/coordination/mutation-epoch.json",
+      "description": "control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "const RETENTION_MUTATION_EPOCH_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn claim_inner",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn settle",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn collect_gc_page_at",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs",
+          "item": "fn activate",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn repair_with_scope",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/bin/arco_control_store_worker.rs",
+          "item": "fn read_epoch_record",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "maintenance-retention-pins",
+      "root": "workspace",
+      "prefix": "retention/pins/",
+      "key_template": "retention/pins/{pin_id}/{latest|revisions/{revision}}.json",
+      "description": "maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read",
+            "create",
+            "delete",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "list"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/workspace_snapshot.rs",
+          "item": "fn retention_pin_latest_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn put_immutable_reconciled",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs",
+          "item": "fn activate",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp.rs",
+          "item": "fn collect_gc_page_at",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/retention_coordination.rs",
+          "item": "fn delete_reclaimable",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs",
+          "item": "fn expired_pin_page",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/gc/reachability.rs",
+          "item": "fn next_inner",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/gc/collector.rs",
+          "item": "fn load_protection_set",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs",
+          "item": "fn capture_snapshot",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-snapshot-records",
+      "root": "workspace",
+      "prefix": "retention/snapshots/",
+      "key_template": "retention/snapshots/{snapshot_id}.json",
+      "description": "workspace snapshot records that retention pins can target",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": "the workspace snapshot service has no caller in the deployed binaries; retention only reads the records a pin targets",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/workspace_snapshot.rs",
+          "item": "fn snapshot_record_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/gc/collector.rs",
+          "item": "fn load_protection_set",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "workspace-export-records",
+      "root": "workspace",
+      "prefix": "retention/exports/",
+      "key_template": "retention/exports/{export_id}.json",
+      "description": "workspace export records that retention pins can target",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "control-store-worker",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": "the workspace export service has no caller in the deployed binaries; retention only reads the records a pin targets",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/workspace_snapshot.rs",
+          "item": "fn export_record_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-tier1-snapshots",
+      "root": "workspace",
+      "prefix": "snapshots/",
+      "key_template": "snapshots/{domain}/v{version}/{file}.parquet",
+      "description": "Tier-1 compaction writes snapshot Parquet create-only; the compactor's repair checks (dry run by default) list it and enforce-mode repair deletes orphans; the API compacts in-process without a remote compactor URL and under the Unity Catalog facade",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "delete"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "api-local-tier1-compaction",
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn snapshot_file",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_snapshot.rs",
+          "item": "fn put_state_if_absent",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn retained_versions",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn list_files",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn check",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/main.rs",
+          "item": "fn run_repair_automation_once",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn repair_deletions_coordinated",
+          "shows": [
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/common.rs",
+          "item": "fn catalog_authority",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-tier2-state",
+      "root": "workspace",
+      "prefix": "state/executions/",
+      "key_template": "state/executions/snapshot_v{version}_{ulid}.parquet",
+      "description": "the executions compactor writes Tier-2 Parquet create-only; a repair check that names the executions domain lists it",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "delete"
+          ],
+          "when": [
+            "catalog-repair"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn state_snapshot",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn state_dir",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/compactor.rs",
+          "item": "fn compact_domain_with_events",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/compactor.rs",
+          "item": "fn write_parquet",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn list_files",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/reconciler.rs",
+          "item": "fn repair_deletions_coordinated",
+          "shows": [
+            "delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "catalog-quarantine",
+      "root": "workspace",
+      "prefix": "quarantine/",
+      "key_template": "quarantine/{domain}/{event_file}",
+      "description": "the executions compactor copies unknown-version and late events into quarantine create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "compactor",
+          "operations": [
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn quarantine_event",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/compactor.rs",
+          "item": "fn quarantine_event_bytes",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "anti-entropy-cursors",
+      "root": "workspace",
+      "prefix": "state/anti_entropy/",
+      "key_template": "state/anti_entropy/{domain}/cursor.json",
+      "description": "anti-entropy, run as a job or automatically by the compactor when idle, overwrites its scan cursor without a precondition",
+      "conditions": {
+        "create": [
+          "unconditional"
+        ],
+        "overwrite": [
+          "unconditional"
+        ]
+      },
+      "access": [
+        {
+          "component": "anti-entropy",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn cursor_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn save_cursor",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/anti_entropy.rs",
+          "item": "fn load_cursor",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-compactor/src/main.rs",
+          "item": "fn run_auto_anti_entropy",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "uc-delta-preview-records",
+      "root": "workspace",
+      "prefix": "uc/delta_preview/",
+      "key_template": "uc/delta_preview/{table_id}.json",
+      "description": "Unity Catalog Delta preview commits advance a per-table record by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn delta_preview_backfill_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn store_backfill_state",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/delta_commits.rs",
+          "item": "fn load_backfill_state",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "governance-projection-files",
+      "root": "workspace",
+      "prefix": "snapshots/metastore/",
+      "key_template": "snapshots/metastore/v{sequence}/{file}.parquet",
+      "description": "the API-side storage-governance publisher writes projection Parquet create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "fn publish_metastore_projection_set",
+          "shows": [
+            "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "fn put_if_absent",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "governance-projection-manifests",
+      "root": "workspace",
+      "prefix": "manifests/metastore_projection/",
+      "key_template": "manifests/metastore_projection/{manifest_id}.json",
+      "description": "the storage-governance publisher writes each projection manifest create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "const METASTORE_PROJECTION_MANIFEST_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "fn put_manifest_if_absent",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "fn publish_metastore_projection_set",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "governance-projection-pointer",
+      "root": "workspace",
+      "prefix": "manifests/metastore_projection.pointer.json",
+      "key_template": "manifests/metastore_projection.pointer.json",
+      "description": "the storage-governance publisher advances its pointer by version match; managed Delta reads it to resolve governed roots",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "unity-catalog"
+          ]
+        },
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": [
+            "managed-delta"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "const METASTORE_PROJECTION_POINTER",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/publish.rs",
+          "item": "fn publish_metastore_projection_set",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "event-stream-records",
+      "root": "workspace",
+      "prefix": "event-streams/v1/",
+      "key_template": "event-streams/v1/{tables/{table_id}.sha256|{stream}.sha256|pins/{pin_id}.json}",
+      "description": "event-stream ingest records table, stream and pin digests create-only; native Delta stage and commit read the table marker on every deployment to refuse stream-owned tables",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "event-streams"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-uc/src/event_streams.rs",
+          "item": "fn event_stream_table_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/event_streams.rs",
+          "item": "fn stream_binding_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/event_streams/pins.rs",
+          "item": "fn pin_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/event_streams.rs",
+          "item": "fn validate_binding",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/event_streams/pins.rs",
+          "item": "fn create",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/event_streams.rs",
+          "item": "fn is_event_stream_table",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/delta.rs",
+          "item": "fn reject_event_stream_target",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "usage-records",
+      "root": "workspace",
+      "prefix": "usage/v1/",
+      "key_template": "usage/v1/{tables/{table}.sha256|destination.sha256|indexes/{table}/{digest}.json}",
+      "description": "usage ingest records digests and indexes create-only; native Delta stage and commit read the table marker on every deployment to refuse usage-owned tables",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "usage"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn ownership_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn ensure_destination",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn index_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn write_once",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-uc/src/routes/usage.rs",
+          "item": "fn is_usage_table",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/delta.rs",
+          "item": "fn reject_event_stream_target",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iceberg-table-pointers",
+      "root": "workspace",
+      "prefix": "_catalog/iceberg_pointers/",
+      "key_template": "_catalog/iceberg_pointers/{table_uuid}.json",
+      "description": "Iceberg table pointers are created once, advanced by version match and deleted when a table is dropped",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite",
+            "delete"
+          ],
+          "when": [
+            "iceberg"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn pointer_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/pointer.rs",
+          "item": "fn create",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/pointer.rs",
+          "item": "fn compare_and_swap",
+          "shows": [
+            "overwrite"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/pointer.rs",
+          "item": "fn delete",
+          "shows": [
+            "delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iceberg-idempotency-markers",
+      "root": "workspace",
+      "prefix": "_catalog/iceberg_idempotency/",
+      "key_template": "_catalog/iceberg_idempotency/{table_uuid}/{hash_prefix}/{key_hash}.json",
+      "description": "Iceberg commits claim an idempotency marker create-only and finalize it by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "iceberg"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn idempotency_marker_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/idempotency.rs",
+          "item": "fn claim",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/idempotency.rs",
+          "item": "fn finalize",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iceberg-transaction-records",
+      "root": "workspace",
+      "prefix": "_catalog/iceberg_transactions/",
+      "key_template": "_catalog/iceberg_transactions/{tx_id}.json",
+      "description": "Iceberg multi-table transactions record their state create-only and advance it by version match",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": [
+            "iceberg"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn transaction_record_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/transactions.rs",
+          "item": "fn create",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/transactions.rs",
+          "item": "fn compare_and_swap",
+          "shows": [
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iceberg-commit-receipts",
+      "root": "workspace",
+      "prefix": "events/",
+      "key_template": "events/{date}/iceberg/{pending|committed}/{commit_key}.json",
+      "description": "Iceberg commits record pending and committed receipts create-only",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "iceberg"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn pending_receipt_prefix",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/commit.rs",
+          "item": "fn write_pending_receipt",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/commit.rs",
+          "item": "fn write_committed_receipt",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "iceberg-table-metadata",
+      "root": "table",
+      "prefix": "metadata/",
+      "key_template": "metadata/{version}-{uuid}.metadata.json",
+      "description": "Iceberg table creation writes the first metadata file without a precondition and removes it on rollback; commits create later metadata files create-only",
+      "conditions": {
+        "create": [
+          "if-absent",
+          "unconditional"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "delete"
+          ],
+          "when": [
+            "iceberg"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-iceberg/src/routes/tables.rs",
+          "item": "fn create_table",
+          "shows": [
+            "key",
+            "create",
+            "delete"
+          ]
+        },
+        {
+          "file": "crates/arco-iceberg/src/commit.rs",
+          "item": "fn commit_table",
+          "shows": [
+            "create"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "managed-delta-placements",
+      "root": "workspace",
+      "prefix": "delta/placements/",
+      "key_template": "delta/placements/{table_id}.json",
+      "description": "placement markers sit in catalog storage and bind a table to the managed root create-only; native Delta stage and commit read the marker on every deployment",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
+            "create"
+          ],
+          "when": [
+            "managed-delta"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn placement_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn create",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn load_placement",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn resolve_analytical_storage",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "managed-delta-probes",
+      "root": "managed-delta",
+      "prefix": "managed-delta/probes/",
+      "key_template": "managed-delta/probes/{operation_id}",
+      "description": "the managed storage probe writes, reads back and deletes one object under the managed root",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "delete"
+          ],
+          "when": [
+            "managed-delta"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn probe_target",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/delta.rs",
+          "item": "fn probe_managed_delta_storage",
+          "shows": [
+            "create",
+            "delete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "managed-delta-table-logs",
+      "root": "managed-delta",
+      "prefix": "tables/",
+      "key_template": "tables/{table_id}/_delta_log/{version:020}.json",
+      "description": "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create",
+            "list"
+          ],
+          "when": [
+            "managed-delta"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/managed_delta.rs",
+          "item": "fn table_uri",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn commit",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn validate_state_root",
+          "shows": [
+            "list"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tier2-sequence-counters",
+      "root": "workspace",
+      "prefix": "sequence/",
+      "key_template": "sequence/{domain}.sequence.json",
+      "description": "Tier-2 ingest sequence counters",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "EventWriter, the only writer, is constructed only by tests",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/catalog_paths.rs",
+          "item": "fn sequence_counter",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-inbox-bundles",
+      "root": "workspace",
+      "prefix": "_inbox/orchestration/",
+      "key_template": "_inbox/orchestration/{run}/{producer}/{attempt}/{bundle}",
+      "description": "ADR-041 L0 inbox bundles",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "the ADR-041 event log that writes inbox bundles has no production caller",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn orchestration_l0_inbox_bundle_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-receipt-segments",
+      "root": "workspace",
+      "prefix": "receipts/orchestration/",
+      "key_template": "receipts/orchestration/{run}/{producer}/{receipt}",
+      "description": "ADR-041 receipt segments",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "the ADR-041 event log that writes receipt segments has no production caller",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn orchestration_receipt_segment_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow-execution-ledger",
+      "root": "workspace",
+      "prefix": "ledger/flow/",
+      "key_template": "ledger/flow/{domain}/{date}/{event_id}.json",
+      "description": "legacy scheduler execution events",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "written only by the arco-flow outbox LedgerWriter, which no deployed binary constructs",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/flow_paths.rs",
+          "item": "fn flow_event_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "identity-reference-records",
+      "root": "workspace",
+      "prefix": "retention/identity-references/",
+      "key_template": "retention/identity-references/{reference}.json",
+      "description": "identity-probe retention references",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "identity references belong to the tenant identity root, which no deployed binary constructs",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/state_store/identity_probe.rs",
+          "item": "const REFERENCE_PREFIX",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "deprecated-core-paths",
+      "root": "workspace",
+      "prefix": "core/",
+      "key_template": "core/{snapshots/v{version}/...|commits/...}",
+      "description": "pre-ADR-003 core/ layout",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "deprecated ScopedStorage path helpers that no code calls",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/scoped_storage.rs",
+          "item": "fn core_snapshot_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "deprecated-governance-paths",
+      "root": "workspace",
+      "prefix": "governance/",
+      "key_template": "governance/{tags|owners}.parquet",
+      "description": "pre-ADR-003 governance/ layout, now the search domain",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [],
+      "unreached_writer": "deprecated ScopedStorage path helpers that no code calls",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-core/src/scoped_storage.rs",
+          "item": "fn governance_tags_path",
+          "shows": [
+            "key"
+          ]
+        }
+      ]
+    }
+  ],
+  "shared_prefix_groups": [
+    {
+      "id": "workspace-manifests",
+      "root": "workspace",
+      "prefix": "manifests/",
+      "families": [
+        "catalog-domain-pointers",
+        "catalog-manifest-snapshots",
+        "orchestration-deploy-manifests"
+      ],
+      "reason": "catalog domain pointers, immutable domain manifest snapshots and orchestration deploy manifests sit directly under manifests/ and differ only in their file names, so a grant scoped to the prefix gives every writer of one of them the same operations on the others"
+    }
+  ]
+}

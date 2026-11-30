@@ -1,10 +1,9 @@
 # Runbook: Control-Store Worker Job
 
 Binary: `crates/arco-api/src/bin/arco_control_store_worker.rs`
-Terraform: `infra/terraform/cloud_run_job.tf` (`google_cloud_run_v2_job.control_store_worker`)
-Cloud Run job: `arco-control-store-worker-<env>` (scheduler trigger
-`arco-control-store-worker-trigger-<env>`, default cadence `*/5 * * * *`,
-task timeout 1800 s, no Cloud Run task retries)
+Deployment: a scheduled, single-shot batch job run by the operator's own job
+runner (reference cadence `*/5 * * * *`, task timeout 1800 s, no automatic
+task retries)
 
 ## What it does
 
@@ -13,8 +12,8 @@ root selected by the configured tenant and workspace. Phases are independent:
 a failure in one is logged and recorded, and the remaining phases still run. The
 process exits `0` only when every phase completed or deferred to the next run,
 and non-zero when any phase failed with a typed error or the workspace
-retention epoch is stuck, so a failed execution is visible in Cloud Run job
-history.
+retention epoch is stuck, so a failed execution is visible in the job
+runner's execution history.
 
 1. **Retention epoch inspection** (`phase="epoch"`, `domain="workspace"`).
    Reads `retention/coordination/mutation-epoch.json` and classifies it (see
@@ -123,15 +122,15 @@ foreign objects there as orphans.
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
-| `ARCO_STORAGE_BUCKET` | yes | Catalog bucket (Terraform wires `google_storage_bucket.catalog`). |
+| `ARCO_STORAGE_BUCKET` | yes | Catalog bucket, the same one the API uses (any reference `arco_storage::from_bucket` accepts). |
 | `ARCO_CATALOG_CONTROL_V1_TENANT_ID` | yes | Tenant of the control root. Must equal the API's value. |
 | `ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID` | yes | Workspace of the control root. Must equal the API's value. |
-| `ARCO_CONTROL_STORE_MAINTENANCE_BINDING` | yes | Standard base64 of exactly 32 bytes; see the binding rule below. Mounted from Secret Manager (`control_store_maintenance_binding_secret`). |
+| `ARCO_CONTROL_STORE_MAINTENANCE_BINDING` | yes | Standard base64 of exactly 32 bytes; see the binding rule below. Supply it from the deployment's secret store. |
 | `ARCO_CONTROL_STORE_GC_MAX_PAGES` | no (default 16) | GC pages collected per domain per run. |
 | `ARCO_CONTROL_STORE_MAINTENANCE_MAX_ADVANCES` | no (default 4096) | `advance_at` calls per maintenance job per run; the job resumes from its persisted identity next run when exhausted. |
 | `ARCO_CONTROL_STORE_AUDIT_RETENTION_DAYS` | no (default 400) | Days a catalog audit projection day partition is kept before the GC phase's sweep deletes it. An integer from 30 (`MIN_AUDIT_RETENTION_DAYS`) to 4294967295 (`u32`). |
 | `ARCO_CONTROL_STORE_AUDIT_SWEEP_MAX_OBJECTS` | no (default 4096) | Audit partition objects the sweep deletes per run; a positive integer (`usize`), independent of `ARCO_CONTROL_STORE_GC_MAX_PAGES`. The next run continues where the budget ran out. |
-| `ARCO_LOG_FORMAT` | no | `json` for structured logs (Terraform sets it); anything else is pretty. |
+| `ARCO_LOG_FORMAT` | no | `json` for structured logs (recommended for deployed jobs); anything else is pretty. |
 | `RUST_LOG` | no | Standard `tracing` filter; defaults to `info`. |
 
 An unset or blank limit takes its default. Zero, a non-integer, or an audit
@@ -141,13 +140,10 @@ The startup line (`control-store worker starting`) logs every effective limit:
 `gc_max_pages`, `maintenance_max_advances`, `audit_retention_days`,
 `audit_sweep_max_objects`.
 
-Terraform enables the job only when `control_store_worker_image`,
-`control_store_tenant_id`, `control_store_workspace_id` and
-`control_store_maintenance_binding_secret` are all non-empty. `scripts/deploy.sh`
-accepts the same values as `CONTROL_STORE_WORKER_IMAGE`,
-`CONTROL_STORE_TENANT_ID`, `CONTROL_STORE_WORKSPACE_ID` and
-`CONTROL_STORE_MAINTENANCE_BINDING_SECRET` and refuses a partial set. The
-scheduler trigger is additionally gated on `background_automation_enabled`.
+Deploy the job only with the complete set: the worker image, the control
+root's tenant and workspace, and the maintenance binding secret. Refuse a
+partial set rather than deploying a job that fails every run. Schedule it only
+in deployments where background automation is enabled.
 
 ## The binding secret must never change for a live root
 
@@ -167,25 +163,17 @@ Rotating it on a live root orphans every in-flight maintenance job: the
 persisted identity can no longer be replayed (`recover_activation_at` rejects
 the mismatched binding), and their retention pins stay in place until the
 descriptor lifetime (24 h) and pin retention (8 days) expire. If a rotation has
-already happened, restore the previous secret version
-(`gcloud secrets versions access <previous> --secret <id>`) and re-run the job.
+already happened, restore the previous binding value from the secret store's
+version history and re-run the job.
 
 ## Running it manually
 
-```bash
-# Execute one run now and wait for it to finish.
-gcloud run jobs execute "arco-control-store-worker-${ENV}" \
-  --project "${PROJECT_ID}" --region "${REGION}" --wait
-
-# Bound a one-off run (for example after a large backlog) without changing Terraform.
-gcloud run jobs execute "arco-control-store-worker-${ENV}" \
-  --project "${PROJECT_ID}" --region "${REGION}" --wait \
-  --update-env-vars ARCO_CONTROL_STORE_GC_MAX_PAGES=64,ARCO_CONTROL_STORE_MAINTENANCE_MAX_ADVANCES=8192
-
-# Inspect executions.
-gcloud run jobs executions list --job "arco-control-store-worker-${ENV}" \
-  --project "${PROJECT_ID}" --region "${REGION}"
-```
+Trigger one execution through the job runner and wait for it to finish. To
+bound a one-off run (for example after a large backlog) without changing the
+scheduled job's configuration, override the limits for that execution only,
+for example `ARCO_CONTROL_STORE_GC_MAX_PAGES=64` and
+`ARCO_CONTROL_STORE_MAINTENANCE_MAX_ADVANCES=8192`. The job runner's execution
+history shows each run's exit status.
 
 Do not run two executions concurrently: they contend on the workspace
 retention lock and the second one's phases will all report `deferred`. The
@@ -193,20 +181,20 @@ retention lock and the second one's phases will all report `deferred`. The
 defers, and runs in both; the two sweeps only double-count their summary
 fields.
 
-The image is built with
-`scripts/build-cloud-run-image.sh --bin arco_control_store_worker --image <tag>`
-and needs the `gcp` feature (`--features gcp`) for GCS access, like the other
-Cloud Run images.
+Build the image from the repository `Dockerfile` with
+`--build-arg BIN=arco_control_store_worker` and the storage feature for the
+provider (`--build-arg FEATURES=aws`, `gcp` or `azure`); see
+`docs/guide/src/operations/deploying.md`.
 
 Locally, the same binary runs against any bucket `arco_storage::from_bucket`
-accepts:
+accepts (`s3://`, `gs://` or `az://`), with the matching feature enabled:
 
 ```bash
-ARCO_STORAGE_BUCKET=gs://my-bucket \
+ARCO_STORAGE_BUCKET=s3://my-bucket \
 ARCO_CATALOG_CONTROL_V1_TENANT_ID=tenant \
 ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID=workspace \
-ARCO_CONTROL_STORE_MAINTENANCE_BINDING="$(gcloud secrets versions access latest --secret "$SECRET")" \
-cargo run -p arco-api --features gcp --bin arco_control_store_worker
+ARCO_CONTROL_STORE_MAINTENANCE_BINDING="${BINDING_FROM_SECRET_STORE}" \
+cargo run -p arco-api --features aws --bin arco_control_store_worker
 ```
 
 ## Reading the summary logs
@@ -271,7 +259,7 @@ Maintenance `outcome` values:
   still exits `0`; a persisted identity stays in place and the next run
   replays it. Repeated `deferred` on the same domain across several runs means
   one of: the `epoch` phase reports `in_flight`/`stuck_epoch` (fix the epoch
-  first), a manual `gcloud run jobs execute` overlapping the scheduled run, or
+  first), a manual execution overlapping the scheduled run, or
   a restore/snapshot workflow holding the workspace retention lock.
 - `terminal`: the job reached `Failed`, `Superseded` or `Abandoned`; its
   persisted identity is cleared and the next run prepares a fresh plan. A
@@ -405,7 +393,7 @@ stale `control_gc` epochs automatically; publication epochs such as
 Remedy, in order:
 
 1. Confirm the holder is dead: `holder_id` in the log names the lock holder;
-   check Cloud Run executions for the worker and any snapshot/export/restore
+   check the job runner's executions for the worker and any snapshot/export/restore
    operations for the workspace. Never settle an epoch whose holder may still
    be running.
 2. If `operation_kind="maintenance_root_publish"`, check whether

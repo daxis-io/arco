@@ -18,8 +18,6 @@ workspace = true
 
 [features]
 default = ["jwt-aws-lc"]
-# Enable IAM smoke tests (requires deployed GCP environment)
-iam-smoke = []
 jwt-aws-lc = [
     "arco-api/jwt-aws-lc",
     "arco-core/jwt-aws-lc",

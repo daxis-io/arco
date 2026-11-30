@@ -46,16 +46,16 @@ cargo test -p arco-catalog
 cargo test -p arco-compactor
 cargo test -p arco-flow --features test-utils
 cargo test -p arco-api --lib
-promtool check rules infra/monitoring/alerts.yaml
-promtool test rules infra/monitoring/tests/observability_gate4_alert_drill.test.yaml
-promtool test rules infra/monitoring/tests/observability_orch_alert_drill.test.yaml
-promtool test rules infra/monitoring/tests/control_plane_repair_alerts.test.yaml
+promtool check rules monitoring/alerts.yaml
+promtool test rules monitoring/tests/observability_gate4_alert_drill.test.yaml
+promtool test rules monitoring/tests/observability_orch_alert_drill.test.yaml
+promtool test rules monitoring/tests/control_plane_repair_alerts.test.yaml
 ```
 
 Observed outcomes:
 
 - all listed cargo commands exited `0`
-- `promtool check rules infra/monitoring/alerts.yaml` reported `SUCCESS: 19 rules found`
+- `promtool check rules monitoring/alerts.yaml` reported `SUCCESS: 19 rules found`
 - all three `promtool test rules ...` commands reported `SUCCESS`
 
 Verification note:
@@ -64,7 +64,7 @@ Verification note:
 
 ## Alert Inventory
 
-Active alert source of truth: `infra/monitoring/alerts.yaml`
+Active alert source of truth: `monitoring/alerts.yaml`
 
 PI-1 alerts now active:
 
@@ -76,11 +76,11 @@ PI-1 alerts now active:
 
 Historical pointer only:
 
-- `docs/runbooks/prometheus-alerts.yaml` now points back to `infra/monitoring/alerts.yaml` and is no longer a competing rule source
+- `docs/runbooks/prometheus-alerts.yaml` now points back to `monitoring/alerts.yaml` and is no longer a competing rule source
 
 ## Dashboard Inventory
 
-Dashboard: `infra/monitoring/dashboard.json`
+Dashboard: `monitoring/dashboard.json`
 
 PI-1 panels added:
 

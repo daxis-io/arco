@@ -257,12 +257,12 @@ one starts slower than the one before.
 ## 7) Verify
 
 - The apply reports `bound` or `recovered` with the expected `finalized_version`.
-  If the dry run reported `ready` and the apply reports anything but `bound`,
-  the root was bound in between: by a request that adopted the table, which
-  checks less than the migration, or by another migration or an earlier apply
-  that a timeout cut off (see the audit records). Unless a migration bound it,
-  check the table as [Identify foreign objects](#identify-foreign-objects)
-  describes.
+  If the dry run reported `ready` and the apply reports `already_bound` or
+  `recovered`, the root was bound in between: by a request that adopted the
+  table, which checks less than the migration, or by another migration or an
+  earlier apply that was cut off. Unless an audit record shows that a
+  migration bound it (`bind`), check the table as
+  [Identify foreign objects](#identify-foreign-objects) describes.
 - The coordinator state has `table_root` set to the reported root, and
   `inflight` is `null`.
 - A new stage and commit at `read_version` equal to `finalized_version` succeed.
@@ -318,7 +318,8 @@ this order, whether the table is bound or not:
 
 1. List the table's `_delta_log/` and, for a table registered outside
    `tables/{table_id}`, also `tables/{table_id}/_delta_log/`, with each object's
-   last-modified time and object version. Read `_last_checkpoint` too, if the
+   creation time (or last-modified time, where the store reports none) and
+   object version. Read `_last_checkpoint` too, if the
    listing holds it. Classify only the objects in this listing.
 2. Only then run a dry run, and read the coordinator state object,
    `delta/coordinator/{table_id}.json` under the workspace root. Section 3's
@@ -339,12 +340,14 @@ this order, whether the table is bound or not:
    version is above `latest_version` is foreign, unless it is at
    `inflight.version`. This assumes that the state was not restored from a
    backup older than the log, which would make the table's own newer versions
-   look foreign. A commit receipt under `delta/idempotency/{table_id}/` whose
-   `version` and `delta_log_path` name a version file above `latest_version`
-   shows such a rollback, because the coordinator writes a receipt only once
-   that version's file is in place. Then remove nothing, and restore a newer
-   state backup or get a reviewed plan. The file at `inflight.version` is the reservation's own
-   unless it differs from the reservation's staged payload, the object at
+   look foreign. A commit receipt, under `delta/idempotency/{table_id}/` in the
+   workspace root, whose `version` and `delta_log_path` name a version file
+   above `latest_version` other than the one at `inflight.version` shows such
+   a rollback, because the coordinator writes a receipt only once that
+   version's file is in place. Then remove nothing, and restore a newer state
+   backup, conditional on the object version of the state you read in step 2,
+   or get a reviewed plan. The file at `inflight.version` is the reservation's
+   own unless it differs from the reservation's staged payload, the object at
    `inflight.staged_path` under the same workspace root: compare their SHA-256.
    While the reservation is live, until `inflight.expires_at_ms`, its commit may
    still be writing that file, so wait until the reservation expires and repeat
@@ -358,8 +361,8 @@ this order, whether the table is bound or not:
    that refusal's remedy restores the state instead. Once a first write has
    adopted the table, which the request path does at `tables/{table_id}` over a
    log that holds neither version 0 nor `_last_checkpoint`, every object in the
-   listing that was written before the table's version 0 file is still foreign,
-   whatever its version: for example a checkpoint, or a later version, that a
+   listing that was written before the table's version 0 file is suspect,
+   whatever its version (see the write-time rule after step 5): for example a checkpoint, or a later version, that a
    cleaned-up log left without version 0. A version file at or below
    `latest_version` is the exception. The table has since committed that
    version, and a commit accepts an existing version file only when it matches
@@ -369,23 +372,24 @@ this order, whether the table is bound or not:
    (`{version}.checkpoint.parquet`, or one file of a multi-part or UUID-named
    checkpoint) or a checksum (`{version}.crc`). A compacted log,
    `{start}.{end}.compacted.json`, belongs to its end version. Such an object is
-   foreign when the version file of its version is foreign, when its version is
-   above `latest_version` and the listing holds no version file for it, or when
-   it was written before that version file (before both copies, when both roots
-   hold one). `_last_checkpoint` names a checkpoint in its `version` field: it
-   is foreign when that checkpoint is foreign or not in the listing.
+   foreign when the version file of its version is foreign, or when its version
+   is above `latest_version` and the listing holds no version file for it. It
+   is suspect when it was written before that version file (before both
+   copies, when both roots hold one). `_last_checkpoint` names a checkpoint in
+   its `version` field: it is foreign when that checkpoint is foreign or not in
+   the listing, and suspect when that checkpoint is suspect.
 
-   Steps 4 and 5 read provenance from write times, which hold only for objects
-   that nobody has rewritten or copied since they were first written. A version
+   Steps 4 and 5 mark objects suspect by write time, which shows provenance
+   only for objects that nobody has rewritten or copied since they were first
+   written. A version
    file restored from backup (step 6, or the
    `delta_root_migration_history_incomplete` and
    `delta_root_migration_digest_mismatch` remedies), or a log copied, restored
    or re-encrypted in bulk, perhaps in an earlier window or by another team,
    makes the table's own checkpoints and checksums predate their version files,
    and some stores update an object's time on metadata-only changes. So write
-   time alone never proves an object foreign: keep every object that only the
-   write-time test makes foreign unless the table's owner confirms from its
-   contents that it is not the table's, for example by comparing the state a
+   time alone never proves an object foreign: keep every suspect object unless
+   the table's owner confirms from its contents that it is not the table's, for example by comparing the state a
    checkpoint holds with a replay of the version files up to its version. Use
    creation times where the store reports them. Never remove the checkpoint
    that `_last_checkpoint` names on write order alone.
@@ -400,12 +404,14 @@ this order, whether the table is bound or not:
    Remove only objects from the listing in step 1 and, where your storage
    provider supports it, make each removal conditional on the object version in
    that listing. If time has passed since step 2, repeat steps 1 and 2 first.
-   While the table is unbound, remove its foreign version files from the
-   highest version down, so that the one at `latest_version + 1` goes last:
-   while it exists, first use refuses to adopt the table. For a table without
-   committed history at `tables/{table_id}`, that is version 0, and a foreign
-   `_last_checkpoint` goes last with it: while either exists, first use
-   refuses. Right after the removals, read the state again. If
+   Remove the foreign version file at `latest_version + 1`, if there is one,
+   last: while it exists, first use refuses to adopt an unbound table. For a
+   table without committed history at `tables/{table_id}`, that is version 0,
+   and a foreign `_last_checkpoint` goes last with it: while either exists,
+   first use refuses. Remove the other foreign version files from the lowest
+   version up, nearest the head first, on a bound table too, because commits
+   advance upward from the head. Right after the removals, read the state
+   again. If
    `latest_version` or `inflight.version` has reached the version of a removed
    version file since step 2, a commit reached it meanwhile and its writer may
    have received an error for a commit that will land: treat the table as

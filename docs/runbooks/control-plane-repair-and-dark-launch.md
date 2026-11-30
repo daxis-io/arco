@@ -179,10 +179,13 @@ orphan.
 
 Those builds linked the snapshot they published while no pointer existed, normally the first one,
 to the retired legacy root manifest, `state/orchestration/manifest.json`, and overwrote that object
-with each head they published. Before #500 the walk followed the copied link back into the chain
-and failed with a cycle at that path on every pass. The walk now ends at the legacy root, whether
-or not the object still exists, and protects what the object references. A legacy root that cannot
-be read or does not parse fails the check and the repair.
+with each head they published. Before #500 the walk read the object as the oldest snapshot's
+predecessor and followed its copied link back into the chain, so every pass failed: with a cycle at
+the legacy root path while the object still copied the first snapshot, with a cycle at an earlier
+snapshot path when it copied a later head, or with not found on the legacy root path when the
+object had been removed. The walk now ends at the legacy root, whether or not the object still
+exists, and protects what the object references. A legacy root that cannot be read or does not
+parse fails the check and the repair.
 
 Without a pointer the compactor bootstraps from the legacy root, so while no manifest snapshot
 exists the check protects what that object references. Once a snapshot exists, only the pointer
@@ -220,8 +223,8 @@ it wrote the pointer. Meanwhile compactions normally fail with `immutable manife
 exists`, because the snapshot they would publish next exists. The legacy root can predate every
 snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
 snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
-orphan instead, and a repair whose report has aged past the quarantine deletes nothing while the
-pointer is still missing.
+orphan instead, and while the pointer is still missing, a repair whose report has aged past the
+quarantine and lists a snapshot fails the same way without deleting anything.
 
 Restore the pointer instead of running a repair:
 
@@ -258,7 +261,9 @@ the directories only they reference, may be live history.
   snapshot's original content.
 - If the older snapshots are history from before a lost pointer and you decide that nothing needs
   them, move them out of `state/orchestration/manifests/` instead of deleting them. The directories
-  that only they reference are then reported as orphans.
+  that only they reference are then reported as orphans, and an enforcing repair with an aged
+  report deletes them. To keep the option of moving the snapshots back, copy those directories
+  too.
 
 Then rerun the dry-run reconcile command above and confirm the check passes.
 

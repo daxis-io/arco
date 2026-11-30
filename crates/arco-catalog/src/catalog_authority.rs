@@ -2006,15 +2006,19 @@ impl CatalogProjectionMaterializer {
                 token.authority_manifest_id()
             );
             // ADR-045 section 14.3: owned rows are new-format state, published
-            // only after the scope's format-capability marker.
-            if state.has_owned_rows() {
-                crate::authz::formats::require_new_format_writes(&self.storage).await?;
-            }
+            // only with a new-format permit (an active marker and a binary
+            // that writes format level 1).
+            let permit = if state.has_owned_rows() {
+                Some(crate::authz::formats::require_new_format_writes(&self.storage).await?)
+            } else {
+                None
+            };
             let snapshot = tier1_snapshot::write_catalog_snapshot_in_dir(
                 &self.storage,
                 token.logical_sequence(),
                 &directory,
                 &state,
+                permit,
             )
             .await?;
             // The immutable audit artifact lands after the snapshot files and
@@ -5641,7 +5645,7 @@ impl ControlCatalogAuthority {
         // before anything is read or written. Without an active marker the
         // mutation writes, and rewrites, only old formats.
         let gate = self.write_format_gate().await?;
-        let owners_allowed = gate.is_active();
+        let owners_allowed = crate::authz::formats::new_format_permit(&gate).is_some();
         // What the mutation records about its caller (ADR-045 sections 4.1,
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity =
@@ -7731,9 +7735,10 @@ mod adr045_gate_tests {
         }
     }
 
-    /// Blocker 2: an owned (version 2) record without a marker is never
-    /// rewritten; with an active marker that this binary meets, it is
-    /// rewritten with its owner.
+    /// Blocker 2: an owned (version 2) record is rewritten only with a
+    /// new-format permit. Without a marker it is never rewritten; with an
+    /// active marker and this binary's writer level 1, it is rewritten with
+    /// its owner.
     #[tokio::test]
     async fn owned_records_are_rewritten_only_after_the_marker() {
         let storage = storage("workspace");
@@ -7759,7 +7764,8 @@ mod adr045_gate_tests {
         );
         assert!(authority.get_catalog("renamed").await.unwrap().is_none());
 
-        // A marker whose minimums this binary meets (reader 1, writer 0).
+        // A marker whose minimums this binary meets (reader 1, writer 0); this
+        // binary writes level 1, so it holds a new-format permit.
         publish_format_marker(
             &storage,
             &marker("workspace", FormatCapabilities::new(1, 0)),
@@ -7852,6 +7858,42 @@ mod adr045_gate_tests {
             .unwrap_err();
         assert!(
             matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{error}"
+        );
+        assert!(authority.get_catalog("parent").await.is_ok());
+    }
+
+    /// P2a review round 2 (non-blocking): a scan inside a mutation refuses a
+    /// child whose owner does not match its version, instead of deleting
+    /// around it.
+    #[tokio::test]
+    async fn mutation_scans_refuse_an_inconsistent_child() {
+        let storage = storage("workspace");
+        let authority = authority(&storage);
+        let parent = authority
+            .create_catalog("parent", None, WriteOptions::default())
+            .await
+            .unwrap();
+        let child = "0190d2a0-0000-7000-8000-0000000000f4";
+        put_raw_record(
+            &authority,
+            SCHEMA_KIND,
+            Some(&parent.id),
+            child,
+            "child",
+            serde_json::json!({
+                "version": 1, "id": child, "catalogId": parent.id, "name": "child",
+                "description": null, "properties": null, "storageRoot": null,
+                "createdAt": 1, "updatedAt": 1, "ownerPrincipalId": "alice"
+            }),
+        )
+        .await;
+        let error = authority
+            .delete_catalog("parent", true, WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::InvariantViolation { .. }),
             "{error}"
         );
         assert!(authority.get_catalog("parent").await.is_ok());

@@ -7795,8 +7795,9 @@ mod tests {
     }
 
     /// ADR-045 P2 review (blocker 2): an owned record never reaches a ledger
-    /// event without an active marker, including an update that would carry
-    /// an existing owner.
+    /// event without a new-format permit (an active marker and a binary that
+    /// writes format level 1), including an update that would carry an
+    /// existing owner.
     #[tokio::test]
     async fn owned_ledger_events_need_an_active_marker() {
         let writer = setup();

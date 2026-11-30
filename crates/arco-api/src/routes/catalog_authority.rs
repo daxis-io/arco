@@ -18,12 +18,10 @@ pub(super) async fn resolve(
     state: &AppState,
     ctx: &RequestContext,
 ) -> Result<CatalogAuthority, ApiError> {
-    let authority = resolve_unchecked(state, ctx).await?;
-    authority
-        .format_gate(FormatAccess::Write)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(authority)
+    // The gate runs before any constructor that can write: the legacy
+    // authority initializes its writer and publishes manifests.
+    require_format_writes(state, ctx).await?;
+    resolve_unchecked(state, ctx).await
 }
 
 async fn resolve_unchecked(

@@ -30,7 +30,7 @@ use crate::error::{CatalogError, Result};
 use crate::write_options::DecisionSink;
 
 use super::enforce::CatalogCaller;
-use super::formats::{FormatAccess, FormatGate, load_format_gate};
+use super::formats::{FormatAccess, FormatGate, load_format_gate, new_format_permit};
 
 /// The internal reason of the `would_deny` a create without a principal
 /// records (ADR-045 section 4.1).
@@ -96,10 +96,11 @@ impl WriteIdentity {
         self.principal.as_deref()
     }
 
-    /// Whether this write records new formats: a principal in a scope whose
-    /// marker is active.
+    /// Whether this write records new formats: a principal and a new-format
+    /// permit (an active marker for the scope and a binary that writes
+    /// format level 1).
     pub(crate) const fn writes_new_formats(&self) -> bool {
-        self.principal.is_some() && self.gate.is_active()
+        self.principal.is_some() && new_format_permit(&self.gate).is_some()
     }
 
     /// The owner a create records: the principal, after the marker only.

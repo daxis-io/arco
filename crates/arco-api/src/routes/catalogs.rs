@@ -359,6 +359,10 @@ pub(crate) async fn create_catalog(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let catalog = catalog_authority::resolve(&state, &ctx)
@@ -666,6 +670,10 @@ pub(crate) async fn create_schema(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let schema_record = catalog_authority::resolve(&state, &ctx)
@@ -949,6 +957,10 @@ pub(crate) async fn register_table_in_schema(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let requested_format = normalize_requested_format(req.format.as_deref())?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     // #358 sibling-route closure: a client-supplied location must satisfy
     // storage governance when a governance projection exists for this scope

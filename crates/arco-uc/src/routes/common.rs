@@ -102,6 +102,16 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
                 retry_after_seconds: 5,
             }
         }
+        CatalogError::FormatMarkerUnreadable { path } => {
+            tracing::warn!(path = %path, "format-capability marker is unreadable");
+            UnityCatalogError::CatalogAuthorityUnavailable {
+                error_code: "FORMAT_MARKER_UNREADABLE",
+                message: format!(
+                    "this server needs read access to the scope's format-capability marker at {path} (relative to the workspace root)"
+                ),
+                retry_after_seconds: 5,
+            }
+        }
         CatalogError::RequestFailed {
             http_status,
             message,
@@ -459,7 +469,24 @@ pub(crate) async fn catalog_authority_for_read(
     ctx: &UnityCatalogRequestContext,
 ) -> Result<CatalogAuthority, UnityCatalogError> {
     require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
-    catalog_authority_unchecked(state, ctx).await
+    let storage = scoped_storage(state, ctx)?;
+    match state
+        .catalog_authority_bindings
+        .resolve(&ctx.tenant, &ctx.workspace)
+    {
+        // A read never initializes or writes: the existing-state constructor
+        // only reads what is there.
+        CatalogAuthorityKind::Legacy => Ok(CatalogAuthority::legacy_existing(
+            storage.clone(),
+            Arc::new(Tier1Compactor::new(storage)),
+        )),
+        CatalogAuthorityKind::ControlV1 => CatalogAuthority::control_v1_bound(
+            storage,
+            StateScope::new(&ctx.tenant, &ctx.workspace, "catalog"),
+            state.catalog_authority_bindings.as_ref(),
+        )
+        .map_err(map_catalog_error),
+    }
 }
 
 async fn catalog_authority_unchecked(

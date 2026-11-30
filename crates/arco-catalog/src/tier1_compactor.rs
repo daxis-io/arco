@@ -463,17 +463,23 @@ impl Tier1Compactor {
                 &snapshot_attempt_token(&manifest_id, &next_commit.commit_ulid, &attempt_nonce),
             );
             // ADR-045 section 14.3: owned rows are new-format state, published
-            // only after the scope's format-capability marker.
-            if state.has_owned_rows() {
-                crate::authz::formats::require_new_format_writes(&self.storage)
-                    .await
-                    .map_err(map_processing_error)?;
-            }
+            // only with a new-format permit (an active marker and a binary
+            // that writes format level 1).
+            let permit = if state.has_owned_rows() {
+                Some(
+                    crate::authz::formats::require_new_format_writes(&self.storage)
+                        .await
+                        .map_err(map_processing_error)?,
+                )
+            } else {
+                None
+            };
             let mut snapshot = tier1_snapshot::write_catalog_snapshot_in_dir(
                 &self.storage,
                 next_version,
                 snapshot_dir.as_ref(),
                 &state,
+                permit,
             )
             .await
             .map_err(map_processing_error)?;
@@ -2116,7 +2122,7 @@ mod tests {
             commits: Vec::new(),
         };
 
-        let snapshot = tier1_snapshot::write_catalog_snapshot(&storage, 1, &state)
+        let snapshot = tier1_snapshot::write_catalog_snapshot(&storage, 1, &state, None)
             .await
             .expect("snapshot");
 
@@ -2209,8 +2215,10 @@ mod tests {
     }
 
     /// ADR-045 P2 review (blocker 2): a snapshot with owned rows is new-format
-    /// state. Without the scope's marker the compactor refuses to publish it;
-    /// with an active marker this binary meets, the owner column is written.
+    /// state, published only with a new-format permit. Without the scope's
+    /// marker the compactor refuses to publish it; with an active marker and
+    /// this binary's writer level 1, the owner column is written. (The P2a
+    /// reader binary, writer level 0, refuses even under the marker.)
     #[tokio::test]
     async fn owned_rows_are_published_only_after_the_format_marker() {
         use crate::authz::formats::{
@@ -2311,6 +2319,17 @@ mod tests {
             .expect("namespaces");
         let rows = crate::parquet_util::read_namespaces(&namespaces).expect("read");
         assert_eq!(rows[0].owner_principal_id.as_deref(), Some("alice"));
+
+        // The public snapshot writer still refuses owned rows without a
+        // new-format permit.
+        let state = crate::state::CatalogState {
+            namespaces: rows,
+            ..crate::state::CatalogState::default()
+        };
+        assert!(matches!(
+            tier1_snapshot::write_catalog_snapshot(&storage, 9, &state, None).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
         guard.release().await.expect("release");
     }
 

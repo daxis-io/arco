@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use arco_catalog::authz::formats::FORMAT_MARKER_PATH;
 use arco_catalog::workspace_snapshot::{
     export_record_path, retention_pin_latest_path, retention_pin_revision_path,
     snapshot_record_path,
@@ -81,6 +82,7 @@ const DEPLOYED_CRATES: [&str; 8] = [
 const ACCEPTED_PLAN: &str = "crates/arco-flow/src/orchestration/accepted_plan.rs";
 const ANTI_ENTROPY: &str = "crates/arco-compactor/src/anti_entropy.rs";
 const API_CATALOG_AUTHORITY: &str = "crates/arco-api/src/routes/catalog_authority.rs";
+const AUTHZ_FORMATS: &str = "crates/arco-catalog/src/authz/formats.rs";
 const API_CONFIG: &str = "crates/arco-api/src/config.rs";
 const API_DELTA_ROUTES: &str = "crates/arco-api/src/routes/delta.rs";
 const API_MAIN: &str = "crates/arco-api/src/main.rs";
@@ -502,7 +504,7 @@ impl Gate {
             ),
             Self::ApiLocalTier1Compaction => (
                 API_CATALOG_AUTHORITY,
-                Item::Fn("resolve"),
+                Item::Fn("resolve_unchecked"),
                 ".unwrap_or_else(|| Arc::new(Tier1Compactor::new(storage.clone())));",
             ),
             Self::ApiLocalOrchestrationCompaction => (
@@ -1661,6 +1663,45 @@ fn manifest_families() -> Vec<Family> {
     ];
 
     vec![
+        Family {
+            id: "format-capability-marker",
+            root: Root::Workspace,
+            prefix: FORMAT_MARKER_PATH.into(),
+            key_template: "manifests/format-capability-marker.json",
+            samples: strings([FORMAT_MARKER_PATH]),
+            access: vec![always(Api, &[Read]), always(Compactor, &[Read])],
+            create: NONE,
+            overwrite: NONE,
+            unreached: Some(Unreached {
+                reason: "only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it",
+                confined: &[("publish_format_marker(", &[AUTHZ_FORMATS])],
+            }),
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    AUTHZ_FORMATS,
+                    Item::Const("FORMAT_MARKER_PATH"),
+                    r#""manifests/format-capability-marker.json""#,
+                ),
+                does(
+                    Read,
+                    AUTHZ_FORMATS,
+                    Item::Fn("load_format_marker"),
+                    ".head_raw(FORMAT_MARKER_PATH)",
+                ),
+                caller(
+                    API_CATALOG_AUTHORITY,
+                    Item::Fn("require_format_writes"),
+                    "load_format_gate(&storage, FormatAccess::Write)",
+                ),
+                caller(
+                    TIER1_COMPACTOR,
+                    Item::Fn("sync_compact_catalog"),
+                    "require_new_format_writes(&self.storage)",
+                ),
+            ],
+            note: "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
+        },
         Family {
             id: "catalog-root-manifest",
             root: Root::Workspace,
@@ -2827,7 +2868,7 @@ fn compactor_families() -> Vec<Family> {
                 ),
                 caller(
                     UC_COMMON,
-                    Item::Fn("catalog_authority"),
+                    Item::Fn("catalog_authority_unchecked"),
                     "CatalogAuthority::legacy(storage.clone(), Arc::new(Tier1Compactor::new(storage)))",
                 ),
             ],

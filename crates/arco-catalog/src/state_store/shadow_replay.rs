@@ -1615,7 +1615,7 @@ mod tests {
         storage: &ScopedStorage,
         state: CatalogState,
     ) -> CatalogShadowSourceIdentity {
-        let snapshot = tier1_snapshot::write_catalog_snapshot(storage, 7, &state)
+        let snapshot = tier1_snapshot::write_catalog_snapshot(storage, 7, &state, None)
             .await
             .expect("write catalog snapshot");
         let manifest_id = format_manifest_id(snapshot.version);

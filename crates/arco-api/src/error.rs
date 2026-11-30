@@ -423,6 +423,16 @@ impl From<CatalogError> for ApiError {
                 )
                 .with_retry_after(5)
             }
+            CatalogError::FormatMarkerUnreadable { path } => {
+                tracing::warn!(path = %path, "format-capability marker is unreadable");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "FORMAT_MARKER_UNREADABLE",
+                    format!(
+                        "this server needs read access to the scope's format-capability marker at {path} (relative to the workspace root)"
+                    ),
+                )
+            }
             CatalogError::RequestFailed {
                 http_status,
                 message,

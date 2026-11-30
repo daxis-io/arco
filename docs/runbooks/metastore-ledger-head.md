@@ -77,6 +77,34 @@ Logs carry `tenant`, `workspace`, `authority`, `sequence`, `reason` and
   or a reservation was restored.
 - `metastore append failed before its event landed; its slot is aborted`
   (warn): a writer fenced its own slot after a storage error.
+- `metastore ledger head could not be settled` (warn): a read's settlement
+  failed with `storage_error`, `settle_race` or `integrity_error`. It carries
+  the internal error instead of `reason`, `sequence` and `idle_seconds`.
+
+### Alerts
+
+`monitoring/alerts.yaml` (group `arco.metastore`) alerts on these signals.
+The metrics carry no tenant or workspace label; the logs above and the denial
+log in [Symptoms](#symptoms) do.
+
+- `ArcoMetastoreLedgerHeadBlocked` (critical): reads refused with
+  `slot_mismatch`, `age_unknown`, `settle_span_exceeded` or `integrity_error`
+  in every 5-minute window for 10 minutes. Follow
+  [Blocked states that need escalation](#blocked-states-that-need-escalation).
+- `ArcoMetastoreLedgerHeadSettlementStalled` (warning): reads refused with
+  `in_flight`, `settle_race` or `storage_error` in every 5-minute window for
+  15 minutes, three times the longer abandonment bound. Follow the reason's row
+  in the same table. Appends that keep overlapping reads can also hold
+  `in_flight` without a stuck slot.
+- `ArcoAuthzPermissionViewUnavailable` (warning): Unity Catalog requests denied
+  because their compiled permission view could not be resolved, in every
+  5-minute window for 15 minutes. While a ledger head alert fires, this is the
+  same outage seen from the routes. Otherwise the view failed outside head
+  settlement, which records no ledger refusal: reading a watermark marker
+  (`storage`), parsing one (`serialization`), a latest watermark that names a
+  missing event (`invariant_violation`), or replaying or compiling the ledger
+  (`other` for a compile refusal). Find the workspace in the denial log, check
+  storage for `storage`, and escalate the rest without editing ledger objects.
 
 ## Automatic settlement
 

@@ -547,6 +547,107 @@ groups:
             Current segments: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/state-store-replay-budget"
 
+  # Metastore ledger head alerts.
+  #
+  # Metric names are owned by crates/arco-catalog/src/metrics.rs
+  # (METASTORE_LEDGER_REJECTIONS, AUTHZ_PERMISSION_VIEW_UNAVAILABLE). The
+  # metastore ledger records a latest_watermark refusal when a read cannot
+  # settle an unsettled head (crates/arco-catalog/src/metastore/ledger.rs:
+  # settle_for_reader), and the Unity Catalog routes record a permission view
+  # they could not resolve (crates/arco-uc/src/routes/common.rs:
+  # resolve_compiled_permissions).
+  # Every Unity Catalog and native Delta authorization, storage-governance
+  # publication and credential vending decision reads the head and denies
+  # closed when the read fails. Neither metric carries a tenant or workspace
+  # label; the API logs beside them do (docs/runbooks/metastore-ledger-head.md).
+  - name: arco.metastore
+    rules:
+      # Metastore Ledger Head Blocked Alert
+      # slot_mismatch, age_unknown, settle_span_exceeded and integrity_error do
+      # not clear until the ledger or storage changes. Refusals in every
+      # 5-minute window for 10 minutes page; a shorter run, such as a race
+      # during a rolling deployment, does not.
+      - alert: ArcoMetastoreLedgerHeadBlocked
+        expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: critical
+          service: arco-api
+        annotations:
+          summary: "Metastore ledger head blocked (reason={{ $labels.reason }})"
+          description: |
+            Reads of a metastore ledger head have been refused with reason
+            {{ $labels.reason }} for at least 10 minutes. Unity Catalog and native
+            Delta authorization, storage-governance publication and credential
+            vending deny closed in the affected workspace, and this reason does not
+            clear on its own. The API logs "metastore ledger head is blocked" or
+            "metastore ledger head could not be settled" with the tenant and
+            workspace. Escalate; do not edit ledger objects.
+            Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+      # Metastore Ledger Head Settlement Stalled Alert
+      # in_flight, settle_race and storage_error clear on their own when they
+      # are occasional: a read settles an in-flight slot once it has been idle
+      # past its 60 s or 300 s abandonment bound, and the next read settles
+      # again after a race or a storage error. Refusals in every 5-minute
+      # window for 15 minutes, three times the longer bound, warn. in_flight is
+      # also normal at a low rate whenever a read overlaps an append, so
+      # appends that keep overlapping reads can hold it without a stuck slot.
+      - alert: ArcoMetastoreLedgerHeadSettlementStalled
+        expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"in_flight|settle_race|storage_error"}[5m])
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: arco-api
+        annotations:
+          summary: "Metastore ledger head settlement stalled (reason={{ $labels.reason }})"
+          description: |
+            Reads of a metastore ledger head have been refused with reason
+            {{ $labels.reason }} for at least 15 minutes. Occasional refusals with
+            this reason clear on their own. A run this long means a workspace's
+            head is not settling and its authorization keeps denying closed, or,
+            for in_flight only, that appends keep overlapping reads. Follow the
+            runbook row for {{ $labels.reason }}.
+            Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+      # Compiled Permission View Unavailable Alert
+      # A Unity Catalog request whose compiled permission view cannot be
+      # resolved is denied closed, mostly with 403 permissions_unavailable,
+      # which ArcoApiErrorRateHigh does not count. This rule also sees
+      # failures that the ledger rules above cannot: a latest_watermark read
+      # that fails before settlement starts, because a watermark marker cannot
+      # be read or parsed or the latest watermark names a missing event,
+      # records no ledger refusal. In-flight appends deny views too, so it
+      # holds for 15 minutes, like the in_flight rule.
+      - alert: ArcoAuthzPermissionViewUnavailable
+        expr: |
+          sum by (surface, reason) (
+            increase(arco_authz_permission_view_unavailable_total[5m])
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: arco-api
+        annotations:
+          summary: "Compiled permission views unavailable (surface={{ $labels.surface }}, reason={{ $labels.reason }})"
+          description: |
+            Requests on the {{ $labels.surface }} surface have been denied closed
+            for at least 15 minutes because their compiled permission view could
+            not be resolved (reason {{ $labels.reason }}). The API logs "compiled
+            permission view unavailable; denying closed" with the tenant and
+            workspace. If no metastore ledger head alert is firing, the view failed
+            outside head settlement.
+            Denied requests in the last 5 minutes: {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
+
   - name: arco.orchestration
     rules:
       - alert: ArcoOrchBacklogDepthHigh

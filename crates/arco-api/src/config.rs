@@ -296,9 +296,10 @@ pub struct Config {
     /// Largest number of task output uploads one API process serves at once.
     /// Further uploads get `503` with `Retry-After` until a permit frees.
     ///
-    /// Buffered bodies take at most `task_output_max_bytes` times this value,
-    /// plus one 8 MiB comparison range per upload; size the process memory for
-    /// it. Default: 8. Range: 1 to 1024.
+    /// Each upload holds about its body plus one 8 MiB comparison range, so
+    /// plan for roughly `(task_output_max_bytes + 8 MiB) x` this value of
+    /// process memory (96 MiB at the defaults), before buffer and adapter
+    /// overheads. Default: 8. Range: 1 to 1024.
     #[serde(default = "default_task_output_max_concurrent_uploads")]
     pub task_output_max_concurrent_uploads: usize,
 

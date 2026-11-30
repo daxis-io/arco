@@ -794,14 +794,17 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
 
 /// Uploads the single Parquet output of the task's current attempt.
 ///
-/// Authenticated only by the task token. Arco fences the upload to the
-/// current, executing attempt exactly like the callbacks, once before the body
-/// is read and again on fresh state immediately before the write. It chooses
-/// the object key from that attempt scope, writes it create-only through
-/// workspace storage, and returns the unverified version-1 publication
-/// descriptor with the storage adapter's own object version. The worker sends
-/// the descriptor in its completion callback, where the owner verifier checks
-/// it unchanged. Each API process serves a bounded number of uploads at once.
+/// Authenticated only by the task token. An upload is allowed exactly when the
+/// completion callback would accept and verify a descriptor for the attempt:
+/// the attempt is dispatched or running, or it already succeeded with no
+/// publication bound. The rule is checked before the body is read, again on
+/// fresh state immediately before the write, and a third time after the write
+/// before the descriptor is returned. Arco chooses the object key from the
+/// attempt scope, writes it create-only through workspace storage, and returns
+/// the unverified version-1 publication descriptor with the storage adapter's
+/// own object version. The worker sends the descriptor in its completion
+/// callback, where the owner verifier checks it unchanged. Each API process
+/// serves a bounded number of uploads at once.
 #[utoipa::path(
     put,
     path = "/api/v1/tasks/{task_id}/output",
@@ -821,8 +824,7 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
         (status = 400, description = "Missing attempt identity or not a Parquet file", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
-        (status = 409, description = "Attempt mismatch, attempt not executing, or different bytes already stored for this attempt", body = CallbackErrorResponse),
-        (status = 410, description = "Task no longer active", body = CallbackErrorResponse),
+        (status = 409, description = "The attempt can no longer publish (mismatch, terminal without a bindable success, awaiting retry, not executing, or publication already bound), or different bytes are already stored for it", body = CallbackErrorResponse),
         (status = 413, description = "Output exceeds the upload limit", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
         (status = 503, description = "Concurrent upload limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
@@ -911,37 +913,51 @@ pub(crate) async fn upload_task_output(
         rejected => return callback_result_response(without_payload(rejected)),
     };
 
-    // Re-fence at the write boundary on freshly loaded state. A body can
-    // stream for a long time; an attempt that became terminal, was superseded,
-    // or stopped executing meanwhile is rejected exactly as the first check
-    // would reject it, and nothing is written. The check-then-write window
-    // that remains is closed by completion, not here: an object that lands for
-    // an attempt that turned terminal in that window is never referenced,
-    // because completion requires the active attempt, so it cannot be verified
-    // or become visible, and orphan collection of `outputs/` removes it.
+    // Second check, on freshly loaded state immediately before the write. A
+    // body can stream for a long time; an attempt that lost its publication
+    // authority meanwhile is rejected as the first check would reject it, and
+    // nothing is written.
     let current =
-        match authorize_upload(&ctx, &state, run_id_scope, &task_id, &token, &query).await? {
+        match authorize_upload(&ctx, &state, run_id_scope.clone(), &task_id, &token, &query).await?
+        {
             CallbackResult::Ok(current) => current,
             rejected => return callback_result_response(without_payload(rejected)),
         };
-    if current != authorized {
+    if current.object_path != authorized.object_path {
         return callback_result_response(CallbackResult::<()>::Conflict(
             CallbackError::attempt_id_mismatch(&current.attempt_id, &authorized.attempt_id),
         ));
     }
 
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
-    match store_task_output(&storage, &current, prepared).await {
-        CallbackResult::Ok(response) => {
-            let status = if response.created {
-                StatusCode::CREATED
-            } else {
-                StatusCode::OK
-            };
-            Ok((status, Json(response)).into_response())
+    let response = match store_task_output(&storage, &current, prepared).await {
+        CallbackResult::Ok(response) => response,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Third check, after the write and metadata read and before the
+    // descriptor leaves the API. If the attempt lost its publication authority
+    // while the object was being stored, the descriptor is withheld and the
+    // caller gets the same refusal. The stored object is then an orphan: no
+    // descriptor for it was handed out, completion binds a key of this family
+    // only for the attempt that owns it, and that attempt can no longer
+    // publish. Orphan collection of `outputs/` is tracked in issue #532.
+    match authorize_upload(&ctx, &state, run_id_scope, &task_id, &token, &query).await? {
+        CallbackResult::Ok(still) if still.object_path == current.object_path => {}
+        CallbackResult::Ok(still) => {
+            return callback_result_response(CallbackResult::<()>::Conflict(
+                CallbackError::attempt_id_mismatch(&still.attempt_id, &current.attempt_id),
+            ));
         }
-        rejected => callback_result_response(without_payload(rejected)),
+        rejected => return callback_result_response(without_payload(rejected)),
     }
+
+    let status = if response.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(response)).into_response())
 }
 
 /// Owner-verified publication descriptor for one completed task attempt.

@@ -765,6 +765,27 @@ where
         );
     }
 
+    // Task output uploads are stored at a key bound to the uploading attempt.
+    // A descriptor naming another attempt's key in that family is refused, so
+    // an object left by an attempt that can no longer publish (issue #532
+    // collects those orphans) is never bound to a different attempt.
+    if worker_outcome == WorkerOutcome::Succeeded
+        && request_output
+            .as_ref()
+            .and_then(|output| output.publication.as_ref())
+            .is_some_and(|publication| {
+                super::output_upload::publication_names_another_attempt(publication, &state)
+            })
+    {
+        return finish_callback(
+            "task_completed",
+            CallbackResult::Conflict(CallbackError::invalid_argument(
+                "output.publication.objectPath",
+                "names another attempt's task output",
+            )),
+        );
+    }
+
     // A lost response after successful computation may replay the exact
     // completion solely to reconcile publication. Authentication and attempt
     // fencing above run before any storage I/O.
@@ -2220,6 +2241,166 @@ mod tests {
             assert_eq!(code_version.as_deref(), Some("v1.2.3"));
         } else {
             panic!("Expected TaskCompletionRecorded event");
+        }
+    }
+
+    fn publication_request(publication: PublicationDescriptor) -> TaskCompletedRequest {
+        TaskCompletedRequest {
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            worker_id: "worker-abc".to_string(),
+            traceparent: None,
+            outcome: WorkerOutcome::Succeeded,
+            completed_at: Some(Utc::now()),
+            output: Some(super::super::types::TaskOutput {
+                materialization_id: None,
+                row_count: Some(3),
+                byte_size: Some(publication.byte_size),
+                output_path: None,
+                delta_table: None,
+                delta_version: None,
+                delta_partition: None,
+                output_visibility_state: None,
+                published_at: None,
+                publish_error: None,
+                publication: Some(publication),
+            }),
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress: None,
+        }
+    }
+
+    fn upload_task_state(state: &str) -> TaskState {
+        TaskState {
+            state: state.to_string(),
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            run_id: "run-1".to_string(),
+            task_key: "analytics.daily".to_string(),
+            asset_key: Some("analytics.daily".to_string()),
+            partition_key: None,
+            code_version: None,
+            cancel_requested: false,
+            requires_visible_output: true,
+        }
+    }
+
+    /// Upload authority is publication authority: every attempt the upload
+    /// rule lets publish has its descriptor accepted and verified by the
+    /// completion callback, and every refusal in a terminal state is the
+    /// completion callback's own answer (409, nothing verified or bound).
+    #[tokio::test]
+    async fn upload_authority_matches_completion_publication_acceptance() {
+        let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        let uploaded = PublicationDescriptor::parquet_v1(&own_key, "7", "ab".repeat(32), 10);
+        let already_bound = PublicationDescriptor::parquet_v1(&own_key, "6", "cd".repeat(32), 12);
+        for (state_name, bound) in [
+            ("DISPATCHED", false),
+            ("RUNNING", false),
+            ("SUCCEEDED", false),
+            ("SUCCEEDED", true),
+            ("FAILED", false),
+            ("CANCELLED", false),
+            ("SKIPPED", false),
+        ] {
+            let state = upload_task_state(state_name);
+            let authority = super::super::task_output_publication_authority(
+                &state,
+                1,
+                "att-1",
+                bound.then_some(&already_bound),
+            );
+
+            let ledger = Arc::new(MockLedger::default());
+            let verifier = Arc::new(MockPublicationVerifier::default());
+            let ctx = CallbackContext::new(
+                ledger.clone(),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant-1",
+                "workspace-1",
+            )
+            .with_publication_verifier(verifier.clone());
+            let mut lookup = MockTaskLookup::new();
+            lookup.add_task("task-1", state);
+            if bound {
+                lookup.bind_publication("task-1", already_bound.clone());
+            }
+
+            let result = handle_task_completed(
+                &ctx,
+                "task-1",
+                "token",
+                publication_request(uploaded.clone()),
+                &lookup,
+            )
+            .await;
+            let events = ledger.events.lock().expect("events");
+            let bound_now = events.iter().any(|event| {
+                matches!(
+                    &event.data,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        visibility_state: OutputVisibilityState::Visible,
+                        publication: Some(publication),
+                        ..
+                    } if publication.same_immutable_claim(&uploaded)
+                )
+            });
+            match authority {
+                Ok(_) => {
+                    assert!(matches!(result, CallbackResult::Ok(_)), "{state_name}");
+                    assert_eq!(verifier.calls.load(Ordering::SeqCst), 1, "{state_name}");
+                    assert!(bound_now, "{state_name}: the descriptor must bind");
+                }
+                Err(refusal) => {
+                    assert_eq!(result.status_code(), 409, "{state_name} bound={bound}");
+                    assert!(!refusal.error.is_empty());
+                    assert_eq!(verifier.calls.load(Ordering::SeqCst), 0, "{state_name}");
+                    assert!(!bound_now, "{state_name}: nothing may bind");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_refuses_another_attempts_uploaded_output() {
+        let earlier_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-0");
+        for state_name in ["RUNNING", "SUCCEEDED"] {
+            let ledger = Arc::new(MockLedger::default());
+            let verifier = Arc::new(MockPublicationVerifier::default());
+            let ctx = CallbackContext::new(
+                ledger.clone(),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant-1",
+                "workspace-1",
+            )
+            .with_publication_verifier(verifier.clone());
+            let mut lookup = MockTaskLookup::new();
+            lookup.add_task("task-1", upload_task_state(state_name));
+
+            let result = handle_task_completed(
+                &ctx,
+                "task-1",
+                "token",
+                publication_request(PublicationDescriptor::parquet_v1(
+                    &earlier_key,
+                    "7",
+                    "ab".repeat(32),
+                    10,
+                )),
+                &lookup,
+            )
+            .await;
+            let CallbackResult::Conflict(error) = result else {
+                panic!("{state_name}: expected a conflict");
+            };
+            assert!(error.message.contains("another attempt"), "{state_name}");
+            assert_eq!(verifier.calls.load(Ordering::SeqCst), 0, "{state_name}");
+            assert!(
+                ledger.events.lock().expect("events").is_empty(),
+                "{state_name}"
+            );
         }
     }
 

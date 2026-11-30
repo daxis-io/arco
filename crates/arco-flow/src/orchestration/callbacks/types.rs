@@ -190,6 +190,24 @@ impl CallbackError {
         }
     }
 
+    /// Creates a "publication already bound" error (409): the attempt already
+    /// succeeded with a publication, so no further output can be published.
+    #[must_use]
+    pub fn publication_already_bound() -> Self {
+        Self {
+            error: "publication_already_bound".to_string(),
+            message: "This attempt already succeeded with a publication; no further task output \
+                      can be published for it"
+                .to_string(),
+            state: Some("SUCCEEDED".to_string()),
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
     /// Creates an "attempt not active" error (409): the task is not dispatched
     /// or running, so no attempt is executing.
     #[must_use]

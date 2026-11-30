@@ -146,8 +146,11 @@ bypasses the API. That is planned, not available.
 Uploads are buffered in the API process. Each process serves at most
 `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` uploads at once (default 8) and
 answers further ones with 503 and `Retry-After`, which the Python worker
-retries. Plan for up to the cap times that number, plus 8 MiB per upload, of
-memory per API process: 64 MiB at the defaults.
+retries. Each upload holds about its body plus one 8 MiB comparison range, so
+plan for roughly `(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES + 8 MiB) x
+ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` of memory per API process:
+(4 MiB + 8 MiB) x 8 = 96 MiB at the defaults. This is an approximate bound;
+request buffers and storage-adapter allocations add to it.
 
 ## Monitoring
 

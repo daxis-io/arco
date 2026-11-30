@@ -41,28 +41,40 @@ A worker that holds no storage credentials can let Arco store its output.
 of one Parquet file as the request body and is authenticated only by the
 task-scoped bearer token:
 
-- The upload is fenced exactly like the callbacks. An unknown task, or a
-  token for another tenant or workspace, returns 404. A token for another
-  task or a superseded attempt returns 401. A stale `attempt` or `attemptId`
-  returns 409. A terminal task returns 410. The attempt must also still be
-  executing: a task in `RETRY_WAIT` returns 409 `attempt_already_completed`,
-  like the started callback, and a task that is not dispatched or running
-  returns 409 `attempt_not_active`.
-- The checks run twice. The first check runs before the body is read, so a
-  rejected upload never has its body read. The second runs on freshly loaded
-  state after the whole body has arrived, immediately before the write. An
-  attempt that completed, was cancelled to a terminal state, or was
-  superseded while its body streamed is rejected with the same status and
-  nothing is written.
-- One window remains between the second check and the write. An attempt
-  that becomes terminal in that window can still have its object stored.
-  Such an object is never referenced: completion requires the active
-  attempt, so it can never be verified or become visible. Orphan collection
-  of the `outputs/` family removes it (tracked with the orchestration orphan
-  collection work).
+- An upload is allowed exactly when the completion callback would accept
+  and verify a descriptor for the attempt right now. That is one rule, shared
+  by every check:
+  - the task exists in the token's tenant and workspace (otherwise 404), and
+    the token is for the current attempt (otherwise 401, which covers a
+    superseded attempt);
+  - `attempt` and `attemptId` name the current attempt (otherwise 409, as
+    for completion);
+  - and either the attempt is dispatched or running, or it already
+    `SUCCEEDED` with no publication bound. The second case is late
+    publication: the completion callback accepts and verifies a descriptor
+    when that attempt replays its successful completion.
+- Every other state is refused with the callbacks' answers:
+  - a failed, cancelled or skipped task gets 409 `task_already_terminal`;
+  - a succeeded attempt that already has a publication gets 409
+    `publication_already_bound`;
+  - a task in `RETRY_WAIT` gets 409 `attempt_already_completed`, as the
+    started callback answers;
+  - a task with no executing attempt gets 409 `attempt_not_active`.
 - A cancellation request does not stop uploads while the attempt is still
-  running, just as heartbeats are still accepted. Uploads stop once the
-  attempt reports a terminal result.
+  running, because its successful completion is still accepted.
+- The rule is checked three times:
+  1. before the body is read, so a refused upload never has its body read;
+  2. on freshly loaded state immediately before the write, so an attempt that
+     lost its authority while its body streamed writes nothing;
+  3. after the write and metadata read, before the descriptor is returned.
+  If the third check fails, the descriptor is withheld and the same refusal
+  is returned.
+- The object stored in that case is an orphan that can never be bound. No
+  descriptor for it was handed out. The uploading attempt can no longer
+  publish. The completion callback also refuses, with 409, any descriptor
+  that names another attempt's key in this family, so no other attempt can
+  bind it either, even with a descriptor rebuilt from the bytes. Collection
+  of such orphans under `outputs/` is tracked in issue #532.
 - Arco chooses the key from the current attempt:
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet`
   under the workspace root. An identifier that is not plain path-safe text is
@@ -76,9 +88,11 @@ task-scoped bearer token:
   accepts (see [Deploying Arco](../operations/deploying.md#request-size-limits)).
 - Each API process serves at most `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS`
   uploads at once (default 8). Further uploads get 503
-  `upload_capacity_exhausted` with `Retry-After: 1`. Buffered bodies take at
-  most the cap times this number, plus one 8 MiB comparison range per
-  upload, so size the API's memory for that product.
+  `upload_capacity_exhausted` with `Retry-After: 1`. Each upload holds about
+  its body plus one 8 MiB comparison range, so plan for roughly
+  `(cap + 8 MiB) x concurrent uploads` of memory per API process (96 MiB at
+  the defaults). That is an approximate bound: buffer and storage-adapter
+  allocations add to it.
 - Arco writes the object create-only through its own storage adapter, reads
   the metadata back, and returns `201` with
   `{"created": true, "publication": <version-1 descriptor>}`. The descriptor

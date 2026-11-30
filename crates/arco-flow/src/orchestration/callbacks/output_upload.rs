@@ -20,7 +20,7 @@ use arco_worker_contract::{
 };
 
 use super::handlers::{
-    TaskStateLookup, TaskTokenValidator, finish_callback, lookup_error,
+    TaskState, TaskStateLookup, TaskTokenValidator, finish_callback, lookup_error,
     validate_task_token_for_state,
 };
 use super::types::{CallbackError, CallbackResult};
@@ -40,8 +40,9 @@ pub const TASK_OUTPUT_OBJECT_NAME: &str = "part-00000.parquet";
 /// API gateways and the 32 MiB of HTTP/1 container ingress. Operators raise
 /// it with `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` when their front door allows.
 /// The route buffers the whole body before its create-only write, so the cap
-/// also bounds per-request memory: an API process holds at most about
-/// `cap x concurrent uploads`, plus one 8 MiB comparison range per upload.
+/// also bounds per-request memory: an API process holds roughly at most
+/// `(cap + 8 MiB) x concurrent uploads` (the body plus one comparison range),
+/// before adapter and buffer overheads.
 pub const DEFAULT_TASK_OUTPUT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Largest configurable upload cap: 256 MiB, the version-1 publication
@@ -89,6 +90,126 @@ fn key_segment(value: &str) -> String {
     }
 }
 
+/// Why an attempt may still publish an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicationAuthority {
+    /// The attempt is dispatched or running. Its successful completion binds
+    /// the descriptor.
+    ActiveAttempt,
+    /// The same attempt already succeeded without a publication. A completion
+    /// replay of that attempt binds the descriptor (late publication).
+    LatePublication,
+}
+
+/// The single rule for whether an attempt may publish a task output now.
+///
+/// It is the publication authority of the completion callback
+/// ([`super::handle_task_completed`]), applied after the task token has been
+/// checked against the current attempt:
+///
+/// - the requested attempt and attempt identifier must be the current ones
+///   (409 `attempt_mismatch` or `attempt_id_mismatch`, as the completion
+///   callback answers);
+/// - a dispatched or running attempt may publish
+///   ([`PublicationAuthority::ActiveAttempt`]);
+/// - a `SUCCEEDED` attempt with no publication bound may publish, because the
+///   completion callback accepts and verifies a descriptor on a successful
+///   replay of that attempt ([`PublicationAuthority::LatePublication`]);
+/// - a `SUCCEEDED` attempt with a publication already bound may not (409
+///   `publication_already_bound`);
+/// - any other terminal state may not (409 `task_already_terminal`, as the
+///   completion callback answers);
+/// - a task in `RETRY_WAIT` has already completed this attempt (409
+///   `attempt_already_completed`, as the started callback answers), and a
+///   task that is not dispatched or running has no executing attempt (409
+///   `attempt_not_active`).
+///
+/// A pending cancellation does not stop a running attempt from publishing,
+/// just as its successful completion is still accepted.
+///
+/// The upload route applies this rule three times: before reading the body,
+/// immediately before the write, and after the write and metadata read
+/// before returning the descriptor. A descriptor is only ever handed out
+/// while this rule holds, and the completion callback binds only a
+/// descriptor naming the completing attempt's own key in this family (see
+/// [`publication_names_another_attempt`]).
+///
+/// # Errors
+///
+/// Returns the refusal to send, every one a 409 conflict.
+pub fn task_output_publication_authority(
+    state: &TaskState,
+    attempt: u32,
+    attempt_id: &str,
+    bound_publication: Option<&PublicationDescriptor>,
+) -> Result<PublicationAuthority, Box<CallbackError>> {
+    if attempt != state.attempt {
+        return Err(Box::new(CallbackError::attempt_mismatch(
+            state.attempt,
+            attempt,
+        )));
+    }
+    if attempt_id != state.attempt_id {
+        return Err(Box::new(CallbackError::attempt_id_mismatch(
+            &state.attempt_id,
+            attempt_id,
+        )));
+    }
+    match state.state.as_str() {
+        "DISPATCHED" | "RUNNING" => Ok(PublicationAuthority::ActiveAttempt),
+        "SUCCEEDED" if bound_publication.is_none() => Ok(PublicationAuthority::LatePublication),
+        "SUCCEEDED" => Err(Box::new(CallbackError::publication_already_bound())),
+        "RETRY_WAIT" => Err(Box::new(CallbackError::attempt_already_completed(
+            &state.state,
+            state.attempt,
+        ))),
+        terminal if state.is_terminal() => {
+            Err(Box::new(CallbackError::task_already_terminal(terminal)))
+        }
+        other => Err(Box::new(CallbackError::attempt_not_active(other))),
+    }
+}
+
+/// Whether `publication` names a key in the task output family that is not
+/// the completing attempt's own.
+///
+/// Keys of this family are written only by the upload route, at the key of
+/// the attempt that uploaded them. Refusing any other attempt's key at
+/// completion means an object left behind by an attempt that can no longer
+/// publish is never bound by another attempt. Paths outside the family's key
+/// shape are not affected.
+#[must_use]
+pub fn publication_names_another_attempt(
+    publication: &PublicationDescriptor,
+    state: &TaskState,
+) -> bool {
+    is_task_output_key(&publication.object_path)
+        && publication.object_path
+            != task_output_path(
+                &state.run_id,
+                &state.task_key,
+                state.attempt,
+                &state.attempt_id,
+            )
+}
+
+/// Whether `path` has the shape of a task output key:
+/// `outputs/{run}/{task}/attempt-{n}-{id}/part-00000.parquet`.
+fn is_task_output_key(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(TASK_OUTPUT_PREFIX) else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    matches!(
+        segments.as_slice(),
+        [run, task, attempt, object]
+            if !run.is_empty()
+                && !task.is_empty()
+                && attempt.starts_with("attempt-")
+                && *object == TASK_OUTPUT_OBJECT_NAME
+    )
+}
+
 /// The current attempt an upload was authorized for, and the key it writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizedTaskOutput {
@@ -102,27 +223,15 @@ pub struct AuthorizedTaskOutput {
     pub attempt_id: String,
     /// Server-chosen, scope-relative object key.
     pub object_path: String,
+    /// Why the attempt may publish.
+    pub authority: PublicationAuthority,
 }
 
-/// Fences a task output upload to the task's current, active attempt.
+/// Checks that a task output upload may publish for the current attempt.
 ///
-/// The checks and their order match the callbacks: the task must exist (404),
-/// the task token must match the current attempt scope (401, so a token for a
-/// superseded attempt fails here), the task must not be terminal (410, as for
-/// heartbeats), and the requested attempt and attempt identifier must be the
-/// current ones (409). The attempt must also still be executing: a task in
-/// `RETRY_WAIT` has already completed this attempt and gets 409
-/// `attempt_already_completed`, as the started callback answers, and a task
-/// that is not dispatched or running gets 409 `attempt_not_active`.
-///
-/// A cancellation request does not stop an upload while the attempt is still
-/// running, exactly as heartbeats keep being accepted: the attempt can still
-/// complete, and the upload is refused once the task is terminal.
-///
-/// Callers run this twice: before reading the request body, so a stale worker
-/// never uploads bytes, and again on freshly loaded state after the body has
-/// been read and immediately before the write, so an attempt that became
-/// terminal or was superseded while its body streamed writes nothing.
+/// The task must exist (404) and the task token must match the current
+/// attempt scope (401, so a token for a superseded attempt fails here), as in
+/// every callback. The rest is [`task_output_publication_authority`].
 #[tracing::instrument(
     skip(validator, task_token, lookup),
     fields(task_id = %task_id, attempt = query.attempt, attempt_id = %query.attempt_id)
@@ -169,50 +278,26 @@ where
         return result;
     }
 
-    if state.is_terminal() {
-        let mut error = CallbackError::task_expired();
-        error.state = Some(state.state.clone());
-        return finish_callback(HANDLER, CallbackResult::Gone(error));
-    }
-
-    if query.attempt != state.attempt {
-        return finish_callback(
-            HANDLER,
-            CallbackResult::Conflict(CallbackError::attempt_mismatch(
-                state.attempt,
-                query.attempt,
-            )),
-        );
-    }
-
-    if query.attempt_id != state.attempt_id {
-        return finish_callback(
-            HANDLER,
-            CallbackResult::Conflict(CallbackError::attempt_id_mismatch(
-                &state.attempt_id,
-                &query.attempt_id,
-            )),
-        );
-    }
-
-    match state.state.as_str() {
-        "DISPATCHED" | "RUNNING" => {}
-        "RETRY_WAIT" => {
-            return finish_callback(
-                HANDLER,
-                CallbackResult::Conflict(CallbackError::attempt_already_completed(
-                    &state.state,
-                    state.attempt,
-                )),
-            );
+    // Only a succeeded attempt's binding matters to the rule; skip the read
+    // for every other state.
+    let bound_publication = if state.state == "SUCCEEDED" {
+        match lookup.get_task_publication(task_id).await {
+            Ok(bound) => bound,
+            Err(error) => return lookup_error(HANDLER, task_id, error),
         }
-        other => {
-            return finish_callback(
-                HANDLER,
-                CallbackResult::Conflict(CallbackError::attempt_not_active(other)),
-            );
-        }
-    }
+    } else {
+        None
+    };
+
+    let authority = match task_output_publication_authority(
+        &state,
+        query.attempt,
+        &query.attempt_id,
+        bound_publication.as_ref(),
+    ) {
+        Ok(authority) => authority,
+        Err(refusal) => return finish_callback(HANDLER, CallbackResult::Conflict(*refusal)),
+    };
 
     let object_path = task_output_path(
         &state.run_id,
@@ -226,6 +311,7 @@ where
         attempt: state.attempt,
         attempt_id: state.attempt_id,
         object_path,
+        authority,
     })
 }
 
@@ -273,11 +359,12 @@ pub fn prepare_task_output(body: Bytes) -> CallbackResult<PreparedTaskOutput> {
 /// Stores one authorized attempt's Parquet output and describes it.
 ///
 /// `authorized` must come from [`authorize_task_output_upload`] on state
-/// loaded after the body was read, immediately before this call. Between that
-/// check and the write, an attempt can still become terminal; its object then
-/// lands but is unreferenced: completion requires the active attempt, so it
-/// can never be verified or become visible, and the output family's orphan
-/// collection removes it.
+/// loaded after the body was read, immediately before this call, and the
+/// caller must check again after this returns and withhold the descriptor if
+/// [`task_output_publication_authority`] no longer holds. An object stored
+/// for an attempt that lost its authority meanwhile is then never handed out,
+/// cannot be bound by any other attempt, and is an orphan for the output
+/// family's collection (issue #532).
 ///
 /// The write is create-only. When the key already holds an object, an
 /// identical byte sequence (same size and SHA-256, hashed in bounded ranges)
@@ -475,6 +562,7 @@ mod tests {
 
     struct Lookup {
         tasks: HashMap<String, TaskState>,
+        publication: Option<PublicationDescriptor>,
         fail: bool,
     }
 
@@ -482,8 +570,14 @@ mod tests {
         fn with(state: TaskState) -> Self {
             Self {
                 tasks: HashMap::from([(TASK_ID.to_string(), state)]),
+                publication: None,
                 fail: false,
             }
+        }
+
+        fn bound(mut self, publication: PublicationDescriptor) -> Self {
+            self.publication = Some(publication);
+            self
         }
     }
 
@@ -493,6 +587,13 @@ mod tests {
                 return Err("state unavailable".to_string());
             }
             Ok(self.tasks.get(task_id).cloned())
+        }
+
+        async fn get_task_publication(
+            &self,
+            _task_id: &str,
+        ) -> Result<Option<PublicationDescriptor>, String> {
+            Ok(self.publication.clone())
         }
     }
 
@@ -539,6 +640,7 @@ mod tests {
             attempt: 2,
             attempt_id: "att-2".to_string(),
             object_path: task_output_path("run-1", "analytics.daily", 2, "att-2"),
+            authority: PublicationAuthority::ActiveAttempt,
         }
     }
 
@@ -631,14 +733,14 @@ mod tests {
                 .await,
             ),
             (
-                "terminal task",
-                410,
+                "failed task",
+                409,
                 authorize_task_output_upload(
                     &VALID,
                     TASK_ID,
                     "t",
                     &query(2, "att-2"),
-                    &Lookup::with(task_state("SUCCEEDED")),
+                    &Lookup::with(task_state("FAILED")),
                 )
                 .await,
             ),
@@ -664,6 +766,7 @@ mod tests {
                     &query(2, "att-2"),
                     &Lookup {
                         tasks: HashMap::new(),
+                        publication: None,
                         fail: true,
                     },
                 )
@@ -675,40 +778,50 @@ mod tests {
         }
     }
 
+    fn descriptor_at(path: &str) -> PublicationDescriptor {
+        PublicationDescriptor::parquet_v1(path, "v1", "ab".repeat(32), 10)
+    }
+
     #[tokio::test]
-    async fn only_an_executing_attempt_may_upload() {
-        for (state, expected) in [
-            ("DISPATCHED", 200),
-            ("RUNNING", 200),
-            ("RETRY_WAIT", 409),
-            ("READY", 409),
-            ("PLANNED", 409),
-            ("BLOCKED", 409),
-            ("CANCELLED", 410),
-            ("FAILED", 410),
-            ("SKIPPED", 410),
+    async fn only_an_attempt_that_can_still_publish_may_upload() {
+        let own_key = task_output_path("run-1", "analytics.daily", 2, "att-2");
+        for (state, bound, expected, code) in [
+            ("DISPATCHED", false, 200, ""),
+            ("RUNNING", false, 200, ""),
+            ("SUCCEEDED", false, 200, ""),
+            ("SUCCEEDED", true, 409, "publication_already_bound"),
+            ("FAILED", false, 409, "task_already_terminal"),
+            ("CANCELLED", false, 409, "task_already_terminal"),
+            ("SKIPPED", false, 409, "task_already_terminal"),
+            ("RETRY_WAIT", false, 409, "attempt_already_completed"),
+            ("READY", false, 409, "attempt_not_active"),
+            ("PLANNED", false, 409, "attempt_not_active"),
+            ("BLOCKED", false, 409, "attempt_not_active"),
         ] {
-            let result = authorize_task_output_upload(
-                &VALID,
-                TASK_ID,
-                "t",
-                &query(2, "att-2"),
-                &Lookup::with(task_state(state)),
-            )
-            .await;
-            assert_eq!(result.status_code(), expected, "{state}");
-            if let CallbackResult::Conflict(error) = result {
-                let code = if state == "RETRY_WAIT" {
-                    "attempt_already_completed"
-                } else {
-                    "attempt_not_active"
-                };
-                assert_eq!(error.error, code, "{state}");
+            let mut lookup = Lookup::with(task_state(state));
+            if bound {
+                lookup = lookup.bound(descriptor_at(&own_key));
+            }
+            let result =
+                authorize_task_output_upload(&VALID, TASK_ID, "t", &query(2, "att-2"), &lookup)
+                    .await;
+            assert_eq!(result.status_code(), expected, "{state} bound={bound}");
+            match result {
+                CallbackResult::Ok(authorized) => {
+                    let authority = if state == "SUCCEEDED" {
+                        PublicationAuthority::LatePublication
+                    } else {
+                        PublicationAuthority::ActiveAttempt
+                    };
+                    assert_eq!(authorized.authority, authority, "{state}");
+                }
+                CallbackResult::Conflict(error) => assert_eq!(error.error, code, "{state}"),
+                _ => panic!("{state}: unexpected result"),
             }
         }
 
-        // Cancellation is cooperative: like heartbeats, uploads continue until
-        // the attempt reports a terminal result.
+        // A pending cancellation does not stop a running attempt, just as its
+        // successful completion is still accepted.
         let mut cancelling = task_state("RUNNING");
         cancelling.cancel_requested = true;
         let result = authorize_task_output_upload(
@@ -720,6 +833,37 @@ mod tests {
         )
         .await;
         assert_eq!(result.status_code(), 200);
+    }
+
+    #[test]
+    fn completion_refuses_another_attempts_task_output_key() {
+        let state = task_state("RUNNING");
+        let own = task_output_path("run-1", "analytics.daily", 2, "att-2");
+        let earlier = task_output_path("run-1", "analytics.daily", 1, "att-1");
+        let other_task = task_output_path("run-1", "analytics.other", 2, "att-2");
+        assert!(!publication_names_another_attempt(
+            &descriptor_at(&own),
+            &state
+        ));
+        assert!(publication_names_another_attempt(
+            &descriptor_at(&earlier),
+            &state
+        ));
+        assert!(publication_names_another_attempt(
+            &descriptor_at(&other_task),
+            &state
+        ));
+        // Paths outside the family's key shape are not this rule's concern.
+        for unrelated in [
+            "outputs/run-1/result.parquet",
+            "outputs/result.parquet",
+            "warehouse/pipeline_smoke/run/extract/part-00000-run.parquet",
+        ] {
+            assert!(!publication_names_another_attempt(
+                &descriptor_at(unrelated),
+                &state
+            ));
+        }
     }
 
     #[tokio::test]

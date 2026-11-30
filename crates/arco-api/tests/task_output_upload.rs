@@ -45,7 +45,7 @@ use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
-use arco_worker_contract::callback_task_id;
+use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 const TENANT: &str = "tenant-a";
 const WORKSPACE: &str = "workspace-a";
@@ -559,11 +559,10 @@ async fn stale_and_terminal_attempts_are_rejected_like_the_callbacks() -> Result
             parquet_bytes(&[1]),
         )
         .await?;
-    let (heartbeat, _) = harness
-        .callback("heartbeat", &current, harness.attempt, &harness.attempt_id)
-        .await?;
-    assert_eq!(upload, StatusCode::GONE, "terminal task: {body}");
-    assert_eq!(upload, heartbeat);
+    let (completion, _) = harness.replay_success(&current, None).await?;
+    assert_eq!(upload, StatusCode::CONFLICT, "terminal task: {body}");
+    assert_eq!(body["error"], "task_already_terminal", "{body}");
+    assert_eq!(upload, completion, "completion parity");
     assert!(harness.stored_output().await?.is_none());
     Ok(())
 }
@@ -832,6 +831,43 @@ impl PausedBody {
 }
 
 impl Harness {
+    fn upload_request(&self, token: &str, body: Body) -> Result<Request<Body>> {
+        Ok(Request::builder()
+            .method(Method::PUT)
+            .uri(format!(
+                "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
+                self.task_id, self.attempt, self.attempt_id
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/vnd.apache.parquet")
+            .body(body)?)
+    }
+
+    /// Replays a successful completion of the current attempt, optionally
+    /// carrying a descriptor.
+    async fn replay_success(
+        &self,
+        token: &str,
+        publication: Option<Value>,
+    ) -> Result<(StatusCode, Value)> {
+        let output = publication.map_or_else(
+            || json!({"rowCount": 1}),
+            |publication| json!({"rowCount": 1, "publication": publication}),
+        );
+        self.callback_with(
+            "completed",
+            token,
+            json!({
+                "attempt": self.attempt,
+                "attemptId": self.attempt_id,
+                "workerId": "worker-1",
+                "outcome": "SUCCEEDED",
+                "output": output,
+            }),
+        )
+        .await
+    }
+
     /// Starts an upload whose body pauses after its first half has been read,
     /// which is after the first attempt check.
     async fn start_paused_upload(
@@ -843,15 +879,7 @@ impl Harness {
         PausedBody,
     )> {
         let (stream, polled, paused) = PausedBody::new(body);
-        let request = Request::builder()
-            .method(Method::PUT)
-            .uri(format!(
-                "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
-                self.task_id, self.attempt, self.attempt_id
-            ))
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/vnd.apache.parquet")
-            .body(stream)?;
+        let request = self.upload_request(token, stream)?;
         let upload = tokio::spawn(self.router.clone().oneshot(request));
         tokio::time::timeout(Duration::from_secs(10), polled)
             .await
@@ -922,32 +950,24 @@ async fn response_json(response: axum::response::Response) -> Result<(StatusCode
     ))
 }
 
-/// How an attempt stops executing while its upload body is still streaming.
+/// How an attempt changes while its upload is in flight.
 #[derive(Clone, Copy, Debug)]
 enum Transition {
-    /// The worker reports success: the task is terminal.
-    Completion,
+    /// The worker reports success without a descriptor: the attempt is
+    /// terminal but may still publish late.
+    SuccessWithoutDescriptor,
     /// The run is cancelled and the worker reports cancellation: terminal.
     Cancellation,
     /// The attempt fails retryably: the task awaits its next attempt.
     RetryWait,
     /// The next attempt is dispatched: the uploading attempt is superseded.
-    RetrySupersession,
+    Supersession,
 }
 
 impl Transition {
-    /// Applies the transition and returns the status and error code the
-    /// upload must get, and the callback that answers the same way.
-    async fn apply(
-        self,
-        harness: &Harness,
-        token: &str,
-    ) -> Result<(StatusCode, &'static str, &'static str)> {
+    async fn apply(self, harness: &Harness, token: &str) -> Result<()> {
         match self {
-            Self::Completion => {
-                harness.complete(token, "SUCCEEDED", false).await?;
-                Ok((StatusCode::GONE, "task_expired", "heartbeat"))
-            }
+            Self::SuccessWithoutDescriptor => harness.complete(token, "SUCCEEDED", false).await,
             Self::Cancellation => {
                 let (status, cancelled) = send(
                     &harness.router,
@@ -962,59 +982,343 @@ impl Transition {
                 )
                 .await?;
                 anyhow::ensure!(status.is_success(), "cancel: {status} {cancelled}");
-                harness.complete(token, "CANCELLED", false).await?;
-                Ok((StatusCode::GONE, "task_expired", "heartbeat"))
+                harness.complete(token, "CANCELLED", false).await
             }
-            Self::RetryWait => {
+            Self::RetryWait => harness.complete(token, "FAILED", true).await,
+            Self::Supersession => {
                 harness.complete(token, "FAILED", true).await?;
-                Ok((StatusCode::CONFLICT, "attempt_already_completed", "started"))
-            }
-            Self::RetrySupersession => {
-                harness.complete(token, "FAILED", true).await?;
-                harness.dispatch_next_attempt("att-superseding").await?;
-                Ok((StatusCode::UNAUTHORIZED, "invalid_token", "heartbeat"))
+                harness.dispatch_next_attempt("att-superseding").await
             }
         }
     }
+
+    /// The refusal the shared publication-authority rule gives afterwards, or
+    /// `None` when the attempt may still publish.
+    const fn refusal(self) -> Option<(StatusCode, &'static str)> {
+        match self {
+            Self::SuccessWithoutDescriptor => None,
+            Self::Cancellation => Some((StatusCode::CONFLICT, "task_already_terminal")),
+            Self::RetryWait => Some((StatusCode::CONFLICT, "attempt_already_completed")),
+            Self::Supersession => Some((StatusCode::UNAUTHORIZED, "invalid_token")),
+        }
+    }
+
+    /// The callback status the refusal must equal.
+    async fn callback_parity(self, harness: &Harness, token: &str) -> Result<StatusCode> {
+        Ok(match self {
+            Self::SuccessWithoutDescriptor | Self::Cancellation => {
+                harness.replay_success(token, None).await?.0
+            }
+            Self::RetryWait => {
+                harness
+                    .callback("started", token, harness.attempt, &harness.attempt_id)
+                    .await?
+                    .0
+            }
+            Self::Supersession => {
+                harness
+                    .callback("heartbeat", token, harness.attempt, &harness.attempt_id)
+                    .await?
+                    .0
+            }
+        })
+    }
 }
 
-#[tokio::test]
-async fn attempts_that_end_while_the_body_streams_write_nothing() -> Result<()> {
-    for transition in [
-        Transition::Completion,
-        Transition::Cancellation,
-        Transition::RetryWait,
-        Transition::RetrySupersession,
-    ] {
-        let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
-        let token = harness.token();
-        let body = parquet_bytes(&(0..64).collect::<Vec<_>>());
-        // The body pauses after the first attempt check has passed.
-        let (upload, paused) = harness.start_paused_upload(&token, &body).await?;
-
-        let (expected_status, expected_error, callback) =
-            transition.apply(&harness, &token).await?;
-
-        paused.release();
-        let (status, response) = response_json(upload.await??).await?;
-        assert_eq!(status, expected_status, "{transition:?}: {response}");
+/// Checks an upload response against the publication-authority rule after
+/// `transition`: a bindable descriptor is bound end to end by the same
+/// attempt, and a refusal matches the callbacks and carries no descriptor.
+async fn assert_follows_publication_authority(
+    harness: &Harness,
+    token: &str,
+    transition: Transition,
+    status: StatusCode,
+    response: &Value,
+) -> Result<()> {
+    if let Some((refused, code)) = transition.refusal() {
+        assert_eq!(status, refused, "{transition:?}: {response}");
         assert_eq!(
-            response["error"], expected_error,
+            response.get("error").and_then(Value::as_str),
+            Some(code),
             "{transition:?}: {response}"
         );
         assert!(
             response.get("publication").is_none(),
             "{transition:?}: {response}"
         );
-        assert!(
-            harness.stored_output().await?.is_none(),
-            "{transition:?}: no object may be written"
+        assert_eq!(
+            transition.callback_parity(harness, token).await?,
+            refused,
+            "{transition:?}: callback parity"
         );
+        return Ok(());
+    }
+    // Late publication: the same attempt binds the descriptor by replaying
+    // its successful completion, and the run becomes SUCCEEDED.
+    assert_eq!(status, StatusCode::CREATED, "{transition:?}: {response}");
+    let (status, replay) = harness
+        .replay_success(
+            token,
+            Some(
+                response
+                    .get("publication")
+                    .cloned()
+                    .context("descriptor in the response")?,
+            ),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{transition:?}: {replay}");
+    assert_eq!(harness.run_state().await?, "SUCCEEDED", "{transition:?}");
+    let (status, inspected) = send(
+        &harness.router,
+        Method::GET,
+        &format!("/api/v1/tasks/{}/publication", harness.task_id),
+        Some(token),
+        Body::empty(),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{transition:?}: {inspected}");
+    assert!(
+        inspected
+            .pointer("/publication/ownerEvidence")
+            .is_some_and(Value::is_object),
+        "{transition:?}: {inspected}"
+    );
+    Ok(())
+}
 
-        let (parity, _) = harness
-            .callback(callback, &token, harness.attempt, &harness.attempt_id)
+#[tokio::test]
+async fn transitions_while_the_body_streams_follow_publication_authority() -> Result<()> {
+    for transition in [
+        Transition::SuccessWithoutDescriptor,
+        Transition::Cancellation,
+        Transition::RetryWait,
+        Transition::Supersession,
+    ] {
+        let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+        let token = harness.token();
+        let body = parquet_bytes(&(0..64).collect::<Vec<_>>());
+        // The body pauses after the first check has passed.
+        let (upload, paused) = harness.start_paused_upload(&token, &body).await?;
+        transition.apply(&harness, &token).await?;
+        paused.release();
+
+        let (status, response) = response_json(upload.await??).await?;
+        if transition.refusal().is_some() {
+            assert!(
+                harness.stored_output().await?.is_none(),
+                "{transition:?}: the second check refuses before the write"
+            );
+        }
+        assert_follows_publication_authority(&harness, &token, transition, status, &response)
             .await?;
-        assert_eq!(parity, expected_status, "{transition:?}: {callback} parity");
+    }
+    Ok(())
+}
+
+/// Where the storage gate pauses an upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// Inside the create-only write, before the object exists.
+    Write,
+    /// Inside the metadata read after the write.
+    MetadataRead,
+}
+
+struct ArmedGate {
+    at: Pause,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Memory storage that can pause one task output write or metadata read.
+#[derive(Default)]
+struct GatedBackend {
+    inner: MemoryBackend,
+    gate: std::sync::Mutex<Option<ArmedGate>>,
+}
+
+impl GatedBackend {
+    /// Arms the gate; returns the "paused" signal and the release handle.
+    fn arm(
+        &self,
+        at: Pause,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *self.gate.lock().expect("gate") = Some(ArmedGate {
+            at,
+            entered,
+            release: released,
+        });
+        (paused, release)
+    }
+
+    async fn pass(&self, at: Pause, path: &str) {
+        if !path.contains("/outputs/") {
+            return;
+        }
+        let armed = {
+            let mut gate = self.gate.lock().expect("gate");
+            if gate.as_ref().is_some_and(|armed| armed.at == at) {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some(armed) = armed {
+            let _ = armed.entered.send(());
+            let _ = armed.release.await;
+        }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for GatedBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn get_range_with_ownership(
+        &self,
+        path: &str,
+        range: Range<u64>,
+    ) -> arco_core::Result<ClassifiedBytes> {
+        self.inner.get_range_with_ownership(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.pass(Pause::Write, path).await;
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<arco_core::ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.pass(Pause::MetadataRead, path).await;
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+/// A descriptor for the stored object, as anyone holding its bytes could
+/// rebuild it.
+fn rebuilt_descriptor(key: &str, stored: &ObjectMeta, body: &Bytes) -> Value {
+    serde_json::to_value(PublicationDescriptor::parquet_v1(
+        key,
+        stored.version.clone(),
+        hex::encode(Sha256::digest(body)),
+        body.len() as u64,
+    ))
+    .expect("descriptor json")
+}
+
+#[tokio::test]
+async fn transitions_during_the_write_or_metadata_read_follow_publication_authority() -> Result<()>
+{
+    for pause in [Pause::Write, Pause::MetadataRead] {
+        for transition in [
+            Transition::SuccessWithoutDescriptor,
+            Transition::Cancellation,
+            Transition::Supersession,
+        ] {
+            let backend = Arc::new(GatedBackend::default());
+            let harness = Harness::new(backend.clone(), DEFAULT_CAP).await?;
+            let token = harness.token();
+            let body = parquet_bytes(&[1, 2, 3]);
+            let (paused, release) = backend.arm(pause);
+            let upload = tokio::spawn(
+                harness
+                    .router
+                    .clone()
+                    .oneshot(harness.upload_request(&token, Body::from(body.clone()))?),
+            );
+            tokio::time::timeout(Duration::from_secs(10), paused)
+                .await
+                .context("the upload never reached the gate")?
+                .context("gate dropped")?;
+            transition.apply(&harness, &token).await?;
+            let _ = release.send(());
+
+            let (status, response) = response_json(upload.await??).await?;
+            let label = format!("{pause:?}/{transition:?}");
+            let stored = harness
+                .stored_output()
+                .await?
+                .with_context(|| format!("{label}: the object was written"))?;
+            assert_follows_publication_authority(&harness, &token, transition, status, &response)
+                .await
+                .with_context(|| label.clone())?;
+            if transition.refusal().is_none() {
+                continue;
+            }
+
+            // The descriptor was withheld, and the stored object is an orphan
+            // that no attempt can bind, even with a descriptor rebuilt from
+            // its bytes.
+            let orphan = rebuilt_descriptor(&harness.output_key(), &stored, &body);
+            let (status, _) = harness.replay_success(&token, Some(orphan.clone())).await?;
+            assert!(
+                matches!(status, StatusCode::CONFLICT | StatusCode::UNAUTHORIZED),
+                "{label}: the uploading attempt bound its orphan ({status})"
+            );
+            if matches!(transition, Transition::Supersession) {
+                let next =
+                    harness.token_for(&harness.task_id, harness.attempt + 1, "att-superseding");
+                let (status, refused) = harness
+                    .callback_with(
+                        "completed",
+                        &next,
+                        json!({
+                            "attempt": harness.attempt + 1,
+                            "attemptId": "att-superseding",
+                            "workerId": "worker-2",
+                            "outcome": "SUCCEEDED",
+                            "output": {"rowCount": 3, "publication": orphan},
+                        }),
+                    )
+                    .await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{label}: {refused}");
+                assert!(
+                    refused["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("another attempt")),
+                    "{label}: {refused}"
+                );
+            }
+            assert_ne!(harness.run_state().await?, "SUCCEEDED", "{label}");
+        }
     }
     Ok(())
 }
@@ -1093,14 +1397,39 @@ async fn tokens_for_another_tenant_or_workspace_cannot_upload() -> Result<()> {
     Ok(())
 }
 
+/// A body stream that records whether the server ever polled it.
+fn watched_body() -> (Body, Arc<AtomicBool>) {
+    let polled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&polled);
+    let stream = futures::stream::poll_fn(move |_| {
+        flag.store(true, Ordering::SeqCst);
+        std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from_static(b"PAR1"))))
+    });
+    (Body::from_stream(stream), polled)
+}
+
 #[tokio::test]
 async fn rejected_uploads_never_read_the_body() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let harness = Harness::with_limits(Arc::new(MemoryBackend::new()), DEFAULT_CAP, 1).await?;
     let query = format!(
         "?attempt={}&attemptId={}",
         harness.attempt, harness.attempt_id
     );
     let superseded = harness.token_for(&harness.task_id, harness.attempt, "att-superseded");
+    let foreign_tenant = harness.scoped_token_for(
+        "tenant-b",
+        WORKSPACE,
+        &harness.task_id,
+        harness.attempt,
+        &harness.attempt_id,
+    );
+    let foreign_workspace = harness.scoped_token_for(
+        TENANT,
+        "workspace-b",
+        &harness.task_id,
+        harness.attempt,
+        &harness.attempt_id,
+    );
     for (name, token, expected) in [
         (
             "invalid token",
@@ -1113,18 +1442,97 @@ async fn rejected_uploads_never_read_the_body() -> Result<()> {
             StatusCode::UNAUTHORIZED,
         ),
         ("missing token", None, StatusCode::UNAUTHORIZED),
+        (
+            "foreign tenant",
+            Some(foreign_tenant),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "foreign workspace",
+            Some(foreign_workspace),
+            StatusCode::NOT_FOUND,
+        ),
     ] {
-        let polled = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&polled);
-        let stream = futures::stream::poll_fn(move |_| {
-            flag.store(true, Ordering::SeqCst);
-            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from_static(b"PAR1"))))
-        });
-        let (status, body) = harness
-            .upload_with(token.as_deref(), &query, Body::from_stream(stream))
-            .await?;
-        assert_eq!(status, expected, "{name}: {body}");
+        let (body, polled) = watched_body();
+        let (status, response) = harness.upload_with(token.as_deref(), &query, body).await?;
+        assert_eq!(status, expected, "{name}: {response}");
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }
+
+    // At capacity: the only permit is held by a paused upload.
+    let token = harness.token();
+    let (held, paused) = harness
+        .start_paused_upload(&token, &parquet_bytes(&[1]))
+        .await?;
+    let (body, polled) = watched_body();
+    let (status, response) = harness.upload_with(Some(&token), &query, body).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
+    assert!(
+        !polled.load(Ordering::SeqCst),
+        "at capacity: the body was read"
+    );
+    paused.release();
+    held.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_permits_are_released_on_every_exit() -> Result<()> {
+    let small = parquet_bytes(&[1]);
+    let cap = small.len() as u64 + 16;
+    // One permit: any leak makes the next upload a 503.
+    let harness = Harness::with_limits(Arc::new(MemoryBackend::new()), cap, 1).await?;
+    let token = harness.token();
+    let query = format!(
+        "?attempt={}&attemptId={}",
+        harness.attempt, harness.attempt_id
+    );
+
+    // A streamed body that outgrows the cap.
+    let large = parquet_bytes(&(0..512).collect::<Vec<_>>());
+    let chunks: Vec<std::io::Result<Bytes>> = large
+        .chunks(64)
+        .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+        .collect();
+    let (status, response) = harness
+        .upload_with(
+            Some(&token),
+            &query,
+            Body::from_stream(futures::stream::iter(chunks)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{response}");
+
+    // A body whose stream fails mid-way, as on a client disconnect.
+    let broken = futures::stream::iter(vec![
+        Ok(small.slice(..4)),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client went away",
+        )),
+    ]);
+    let (status, response) = harness
+        .upload_with(Some(&token), &query, Body::from_stream(broken))
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+
+    // A request dropped while its body is being read.
+    let (in_flight, _paused) = harness.start_paused_upload(&token, &small).await?;
+    in_flight.abort();
+    assert!(
+        in_flight
+            .await
+            .expect_err("the request was cancelled")
+            .is_cancelled()
+    );
+
+    let (status, response) = harness
+        .upload(&token, harness.attempt, &harness.attempt_id, small)
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "every permit came back: {response}"
+    );
     Ok(())
 }

@@ -26,10 +26,12 @@ The CLI (`arco`) and the maintenance tools (`cargo xtask`, the
 
 ## Container image
 
-Release tags publish one multi-arch image, `ghcr.io/daxis-io/arco:<release-tag>`
+Release tags publish one multi-arch image, `ghcr.io/daxis-io/arco`
 (`linux/amd64` and `linux/arm64`), signed and attested as described in
-[Installation](../getting-started/installation.md#container-image). The
-repository `Dockerfile` builds the same image.
+[Installation](../getting-started/installation.md#container-image). Deploy it
+by the digest the release notes name. The `<release-tag>` tag points to the
+same index and is never moved. The repository `Dockerfile` builds the same
+image.
 
 The image holds all nine service binaries above, each with every storage
 provider compiled in: Amazon S3 and S3-compatible stores, Google Cloud Storage

@@ -13,6 +13,11 @@ on:
 # Each job declares only the permissions it needs.
 permissions: {}
 
+# One release run per tag at a time, so two runs cannot race to publish it.
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   IMAGE_NAME: ghcr.io/daxis-io/arco
   CARGO_TERM_COLOR: always
@@ -22,16 +27,44 @@ env:
 
 jobs:
   sbom:
+    # Publishing runs only in daxis-io/arco itself (never a fork), for a v* tag
+    # push or a maintainer re-run dispatched from main. Every job that holds
+    # id-token: write or packages: write repeats this condition.
+    if: >-
+      github.repository == 'daxis-io/arco'
+      && github.event.repository.fork == false
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
-      attestations: write
-      id-token: write
+      contents: write # create the release and attach the source SBOMs
+      attestations: write # provenance for the source SBOM files
+      id-token: write # keyless signing of those attestations via GitHub OIDC
+    # The signed tag's identity, recorded after its signature verified. Every
+    # later job works from exactly this commit.
+    outputs:
+      commit_sha: ${{ steps.verified.outputs.commit_sha }}
+      tag_object_sha: ${{ steps.verified.outputs.tag_object_sha }}
     steps:
+      - name: Release context guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY_IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          case "${EVENT_NAME}:${GITHUB_REF}" in
+            push:refs/tags/v* | workflow_dispatch:refs/heads/main) ;;
+            *) echo "release publishing does not run for ${EVENT_NAME} on ${GITHUB_REF}" >&2; exit 1 ;;
+          esac
+          if [ "${GITHUB_REPOSITORY}" != "daxis-io/arco" ] || [ "${REPOSITORY_IS_FORK}" != "false" ]; then
+            echo "release publishing runs only in daxis-io/arco, not ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       - name: Install release tooling for tagged snapshots
         run: |
@@ -179,6 +212,28 @@ jobs:
             exit 1
           fi
 
+      # Record what was verified: the tag object whose signature passed and
+      # the commit it names. Image builds check out this commit and refuse to
+      # run if the tag has since moved.
+      - name: Record the verified release identity
+        id: verified
+        run: |
+          tag_object_sha="$(git rev-parse "refs/tags/${RELEASE_TAG}")"
+          if [ "$(git cat-file -t "${tag_object_sha}")" != "tag" ]; then
+            echo "${RELEASE_TAG} is not an annotated tag object" >&2
+            exit 1
+          fi
+          commit_sha="$(git rev-parse "${tag_object_sha}^{commit}")"
+          if [ "${commit_sha}" != "${TAG_COMMIT_SHA}" ] || [ "${commit_sha}" != "$(git rev-parse HEAD)" ]; then
+            echo "${RELEASE_TAG} moved during verification: ${commit_sha}, ${TAG_COMMIT_SHA}, $(git rev-parse HEAD)" >&2
+            exit 1
+          fi
+          echo "verified ${RELEASE_TAG}: tag object ${tag_object_sha}, commit ${commit_sha}"
+          {
+            echo "commit_sha=${commit_sha}"
+            echo "tag_object_sha=${tag_object_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
           toolchain: 1.88
@@ -247,45 +302,68 @@ jobs:
           if-no-files-found: error
           path: ${{ env.EVIDENCE_ARCHIVE }}
 
-  # Container image: built natively per architecture from the same validated
-  # tag commit, pushed by digest only, smoke-tested from the registry, then
-  # joined into one tagged multi-arch index, signed keyless through GitHub
-  # OIDC, and attested. It runs only after the sbom job has verified the signed
-  # tag, the release-tag CI and the changelog discipline.
+  # Container image. Each architecture is built natively from exactly the
+  # commit the sbom job verified, pushed by digest only, smoke-tested from the
+  # registry, then joined into one index under the release tag. The index is
+  # signed keyless through GitHub OIDC and attested. The tag is never moved
+  # once it exists. Registry steps live in scripts/release_image.sh, which the
+  # Container Image workflow also runs against a local registry on pull
+  # requests.
   image-build:
     name: Image build (${{ matrix.arch }})
     needs: sbom
+    # Same condition as the sbom job.
+    if: >-
+      github.repository == 'daxis-io/arco'
+      && github.event.repository.fork == false
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions:
-      contents: read
-      packages: write
+      contents: read # check out the verified commit
+      packages: write # push the platform image by digest
     strategy:
       fail-fast: true
       matrix:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            syft_sha256: d46a9a61a6ae3d367f0a03748c5e9c59253e586c4388ab26ddcacebc2efa0d92
           - arch: arm64
             runner: ubuntu-24.04-arm
+            syft_sha256: fced89f2b5d414b189190e083d83cf7068d4befdca483c5a4e8ed225d8e9b58e
     env:
       ARCH: ${{ matrix.arch }}
+      VERIFIED_COMMIT_SHA: ${{ needs.sbom.outputs.commit_sha }}
+      VERIFIED_TAG_OBJECT_SHA: ${{ needs.sbom.outputs.tag_object_sha }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.sbom.outputs.commit_sha }}
+          persist-credentials: false
 
-      - name: Confirm the checkout is the release tag commit
+      - name: Confirm the verified commit, and that the tag has not moved
         run: |
-          git fetch --force --tags origin
-          git cat-file -e "${RELEASE_TAG}^{tag}"
-          tag_commit="$(git rev-list -n 1 "${RELEASE_TAG}^{commit}")"
-          if [ "$(git rev-parse HEAD)" != "${tag_commit}" ]; then
-            echo "checked out commit does not match ${RELEASE_TAG} (${tag_commit})" >&2
+          if [[ ! "${VERIFIED_COMMIT_SHA}" =~ ^[0-9a-f]{40}$ || ! "${VERIFIED_TAG_OBJECT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "the sbom job did not provide a verified commit and tag object" >&2
             exit 1
           fi
-          echo "TAG_COMMIT_SHA=${tag_commit}" >> "${GITHUB_ENV}"
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "unexpected release tag: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "${VERIFIED_COMMIT_SHA}" ]; then
+            echo "checked out $(git rev-parse HEAD), not the verified ${VERIFIED_COMMIT_SHA}" >&2
+            exit 1
+          fi
+          git fetch --no-tags --force origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          tag_object_sha="$(git rev-parse "refs/tags/${RELEASE_TAG}")"
+          tag_commit_sha="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [ "${tag_object_sha}" != "${VERIFIED_TAG_OBJECT_SHA}" ] || [ "${tag_commit_sha}" != "${VERIFIED_COMMIT_SHA}" ]; then
+            echo "${RELEASE_TAG} now resolves to tag object ${tag_object_sha} (commit ${tag_commit_sha}); the verified tag was ${VERIFIED_TAG_OBJECT_SHA} (commit ${VERIFIED_COMMIT_SHA})" >&2
+            exit 1
+          fi
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -295,6 +373,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # BuildKit records max-mode SLSA provenance (build arguments, Dockerfile,
+      # base image digests and the source revision) as an attestation manifest
+      # beside the image, so the pushed digest names an index of the image and
+      # its provenance.
       - name: Build and push the platform image by digest
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -302,33 +384,54 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           no-cache: true
-          provenance: false
+          provenance: mode=max
           sbom: false
           build-args: |
             ARCO_VERSION=${{ env.RELEASE_TAG }}
-            ARCO_REVISION=${{ env.TAG_COMMIT_SHA }}
+            ARCO_REVISION=${{ needs.sbom.outputs.commit_sha }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
-      - name: Record the platform digest
+      - name: Resolve and check the platform image
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "unexpected image digest: ${DIGEST}" >&2
-            exit 1
-          fi
+          image_digest="$(bash scripts/release_image.sh platform-digest "${IMAGE_NAME}" "${BUILD_DIGEST}" "${ARCH}")"
+          bash scripts/release_image.sh verify-revision "${IMAGE_NAME}" "${BUILD_DIGEST}" "${ARCH}" "${VERIFIED_COMMIT_SHA}"
           mkdir -p image-digests
-          printf '%s\n' "${DIGEST}" > "image-digests/${ARCH}"
-          echo "PLATFORM_DIGEST=${DIGEST}" >> "${GITHUB_ENV}"
+          {
+            echo "commit=${VERIFIED_COMMIT_SHA}"
+            echo "build_digest=${BUILD_DIGEST}"
+            echo "image_digest=${image_digest}"
+          } > "image-digests/${ARCH}"
+          echo "PLATFORM_DIGEST=${image_digest}" >> "${GITHUB_ENV}"
 
       - name: Smoke-test the pushed platform image
         run: |
           docker pull "${IMAGE_NAME}@${PLATFORM_DIGEST}"
           bash scripts/container_image_smoke.sh "${IMAGE_NAME}@${PLATFORM_DIGEST}"
 
+      # Syft is pinned: the action installs exactly this release (its installer
+      # checks the archive against the release checksums), and the binary must
+      # match the SHA-256 recorded from that release before anything runs it.
+      # The SBOM steps reuse this cached binary.
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.54.0
+
+      - name: Verify the Syft binary
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+          SYFT_SHA256: ${{ matrix.syft_sha256 }}
+        run: |
+          echo "${SYFT_SHA256}  ${SYFT_CMD}" | sha256sum --check --strict
+          "${SYFT_CMD}" version | grep -E '^Version: +1\.54\.0$'
+
       - name: Generate platform image SBOM (SPDX JSON)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
+          syft-version: v1.54.0
           image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ github.token }}
@@ -340,6 +443,7 @@ jobs:
       - name: Generate platform image SBOM (CycloneDX JSON)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
+          syft-version: v1.54.0
           image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ github.token }}
@@ -348,7 +452,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
 
-      - name: Upload platform digest
+      - name: Upload platform digests
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: image-digest-${{ matrix.arch }}
@@ -368,15 +472,43 @@ jobs:
 
   image-publish:
     name: Image publish
-    needs: image-build
+    needs: [sbom, image-build]
+    # Same condition as the sbom job.
+    if: >-
+      github.repository == 'daxis-io/arco'
+      && github.event.repository.fork == false
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write # attach the image SBOMs and digests to the release
+      contents: write # release notes and assets
       packages: write # tag the index and store signatures and attestations
-      attestations: write
+      attestations: write # store the GitHub build provenance and SBOM attestations
       id-token: write # keyless Sigstore signing and attestations via GitHub OIDC
+    env:
+      VERIFIED_COMMIT_SHA: ${{ needs.sbom.outputs.commit_sha }}
     steps:
+      - name: Release context guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY_IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          case "${EVENT_NAME}:${GITHUB_REF}" in
+            push:refs/tags/v* | workflow_dispatch:refs/heads/main) ;;
+            *) echo "release publishing does not run for ${EVENT_NAME} on ${GITHUB_REF}" >&2; exit 1 ;;
+          esac
+          if [ "${GITHUB_REPOSITORY}" != "daxis-io/arco" ] || [ "${REPOSITORY_IS_FORK}" != "false" ]; then
+            echo "release publishing runs only in daxis-io/arco, not ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+
+      # The release scripts come from the verified commit too.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.sbom.outputs.commit_sha }}
+          persist-credentials: false
+
       - name: Download platform digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -399,24 +531,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Create the tagged multi-arch image index
+      # Both platform images must come from the verified commit: the build jobs
+      # say so, and the registry agrees (revision label and BuildKit
+      # provenance of each image).
+      - name: Check both platform images came from the verified commit
         run: |
-          refs=()
-          for arch in amd64 arm64; do
-            digest="$(cat "image-digests/${arch}")"
-            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "unexpected ${arch} digest: ${digest}" >&2
-              exit 1
-            fi
-            refs+=("${IMAGE_NAME}@${digest}")
-            echo "DIGEST_${arch^^}=${digest}" >> "${GITHUB_ENV}"
-          done
-          docker buildx imagetools create --tag "${IMAGE_NAME}:${RELEASE_TAG}" "${refs[@]}"
-          index_digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_TAG}" --format '{{json .Manifest}}' | jq -r .digest)"
-          if [[ ! "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "unexpected index digest: ${index_digest}" >&2
+          if [[ ! "${VERIFIED_COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "the sbom job did not provide a verified commit" >&2
             exit 1
           fi
+          if [ "$(git rev-parse HEAD)" != "${VERIFIED_COMMIT_SHA}" ]; then
+            echo "checked out $(git rev-parse HEAD), not the verified ${VERIFIED_COMMIT_SHA}" >&2
+            exit 1
+          fi
+          build_digests=()
+          for arch in amd64 arm64; do
+            record="image-digests/${arch}"
+            commit="$(sed -n 's/^commit=//p' "${record}")"
+            build_digest="$(sed -n 's/^build_digest=//p' "${record}")"
+            image_digest="$(sed -n 's/^image_digest=//p' "${record}")"
+            if [ "${commit}" != "${VERIFIED_COMMIT_SHA}" ]; then
+              echo "the ${arch} build reports commit '${commit}', not ${VERIFIED_COMMIT_SHA}" >&2
+              exit 1
+            fi
+            bash scripts/release_image.sh verify-revision "${IMAGE_NAME}" "${build_digest}" "${arch}" "${VERIFIED_COMMIT_SHA}"
+            if [ "$(bash scripts/release_image.sh platform-digest "${IMAGE_NAME}" "${build_digest}" "${arch}")" != "${image_digest}" ]; then
+              echo "the ${arch} build reports image ${image_digest}, which its pushed index does not hold" >&2
+              exit 1
+            fi
+            build_digests+=("${build_digest}")
+            echo "DIGEST_${arch^^}=${image_digest}" >> "${GITHUB_ENV}"
+          done
+          echo "BUILD_DIGESTS=${build_digests[*]}" >> "${GITHUB_ENV}"
+
+      # Never moves an existing version tag. A rerun of this job after a later
+      # step failed finds the tag already on these manifests and reuses it;
+      # any other existing index under the tag fails the release.
+      - name: Publish the multi-arch index under the release tag
+        run: |
+          read -r -a build_digests <<<"${BUILD_DIGESTS}"
+          index_digest="$(bash scripts/release_image.sh publish-index "${IMAGE_NAME}" "${RELEASE_TAG}" "${build_digests[@]}")"
           echo "INDEX_DIGEST=${index_digest}" >> "${GITHUB_ENV}"
           docker buildx imagetools inspect "${IMAGE_NAME}@${index_digest}"
 
@@ -470,13 +624,15 @@ jobs:
       - name: Write the image digest and SBOM checksum manifests
         run: |
           {
-            echo "${IMAGE_NAME}:${RELEASE_TAG} ${INDEX_DIGEST}"
-            echo "${IMAGE_NAME}:${RELEASE_TAG} linux/amd64 ${DIGEST_AMD64}"
-            echo "${IMAGE_NAME}:${RELEASE_TAG} linux/arm64 ${DIGEST_ARM64}"
+            echo "index ${IMAGE_NAME}@${INDEX_DIGEST}"
+            echo "linux/amd64 ${IMAGE_NAME}@${DIGEST_AMD64}"
+            echo "linux/arm64 ${IMAGE_NAME}@${DIGEST_ARM64}"
+            echo "tag ${IMAGE_NAME}:${RELEASE_TAG}"
+            echo "commit ${VERIFIED_COMMIT_SHA}"
           } > "image-sboms/arco-image-${RELEASE_TAG}.digests.txt"
           (cd image-sboms && sha256sum ./*.spdx.json ./*.cyclonedx.json "arco-image-${RELEASE_TAG}.digests.txt" \
             | sed 's#  \./#  #' > "arco-image-${RELEASE_TAG}.sbom.sha256")
-          cat "image-sboms/arco-image-${RELEASE_TAG}.sbom.sha256"
+          cat "image-sboms/arco-image-${RELEASE_TAG}.digests.txt" "image-sboms/arco-image-${RELEASE_TAG}.sbom.sha256"
 
       - name: Attest build provenance for the image SBOM files
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
@@ -488,11 +644,41 @@ jobs:
             image-sboms/arco-image-${{ env.RELEASE_TAG }}.sbom.sha256
 
       - name: Attach image SBOMs and digests to the GitHub release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v2
-        with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          files: |
-            image-sboms/*.spdx.json
-            image-sboms/*.cyclonedx.json
-            image-sboms/arco-image-${{ env.RELEASE_TAG }}.digests.txt
-            image-sboms/arco-image-${{ env.RELEASE_TAG }}.sbom.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+            image-sboms/*.spdx.json image-sboms/*.cyclonedx.json \
+            "image-sboms/arco-image-${RELEASE_TAG}.digests.txt" \
+            "image-sboms/arco-image-${RELEASE_TAG}.sbom.sha256"
+
+      # The notes carry the immutable reference users should deploy. A rerun
+      # that finds it already there leaves the notes alone.
+      - name: Write the immutable image reference into the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reference="${IMAGE_NAME}@${INDEX_DIGEST}"
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body > release-notes.md
+          if grep -Fq "${reference}" release-notes.md; then
+            echo "the release notes already name ${reference}"
+            exit 0
+          fi
+          cat >> release-notes.md <<NOTES
+
+          ## Container image
+
+          Deploy the signed image by digest, not by tag:
+
+          \`\`\`
+          ${reference}
+          \`\`\`
+
+          | Platform | Image |
+          |---|---|
+          | linux/amd64 | \`${IMAGE_NAME}@${DIGEST_AMD64}\` |
+          | linux/arm64 | \`${IMAGE_NAME}@${DIGEST_ARM64}\` |
+
+          \`${IMAGE_NAME}:${RELEASE_TAG}\` points to the same index. Built from ${VERIFIED_COMMIT_SHA}. The same references are in \`arco-image-${RELEASE_TAG}.digests.txt\`. To verify the signature and attestations, see docs/guide/src/getting-started/installation.md.
+          NOTES
+          gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md

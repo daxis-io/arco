@@ -849,22 +849,25 @@ tests:
   # not be resolved warn after 15 minutes. This also covers reads that fail
   # before settlement starts, such as an unparseable watermark marker
   # (reason serialization), which record no ledger refusal.
+  # These series are created at the first denial, as the API creates them, so
+  # increase() first sees the second denial, at 2 minutes, and the warning
+  # fires 15 minutes later.
   - name: authz_permission_view_unavailable_warns_after_fifteen_minutes
     interval: 1m
     input_series:
       - series: 'arco_authz_permission_view_unavailable_total{surface="uc",reason="serialization"}'
-        values: "0+1x30"
+        values: "_ 1+1x29"
       # A 10-minute run of in-flight denials stays quiet.
       - series: 'arco_authz_permission_view_unavailable_total{surface="uc",reason="invariant_violation"}'
-        values: "0+1x10 10x19"
+        values: "_ 1+1x9 10x19"
     alert_rule_test:
       - eval_time: 13m
         alertname: ArcoAuthzPermissionViewUnavailable
         exp_alerts: []
-      - eval_time: 15m
+      - eval_time: 16m
         alertname: ArcoAuthzPermissionViewUnavailable
         exp_alerts: []
-      - eval_time: 16m
+      - eval_time: 17m
         alertname: ArcoAuthzPermissionViewUnavailable
         exp_alerts:
           - exp_labels:

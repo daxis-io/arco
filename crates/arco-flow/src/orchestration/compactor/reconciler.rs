@@ -188,7 +188,9 @@ pub struct OrchestrationManifestChainLegacyRootLink {
     /// The last one links to the legacy root.
     pub hops: Vec<OrchestrationManifestChainHop>,
     /// Snapshots outside the chain whose path names a smaller manifest id
-    /// than the path of the last hop, newest first.
+    /// than the path of the last hop, newest first. When that path is not a
+    /// canonical snapshot path it bounds nothing, so this holds every
+    /// snapshot outside the chain.
     pub older_snapshot_paths: Vec<String>,
 }
 
@@ -1116,16 +1118,26 @@ mod tests {
     }
 
     /// A memory backend whose listings report every object `listing_age`
-    /// older than it is.
+    /// older than it is, and whose reads of `failing_get_path` fail with a
+    /// storage error other than not found.
     #[derive(Debug, Default)]
     struct TestBackend {
         inner: MemoryBackend,
         listing_age: Duration,
+        failing_get_path: Option<&'static str>,
     }
 
     #[async_trait]
     impl StorageBackend for TestBackend {
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            if self
+                .failing_get_path
+                .is_some_and(|failing| path.ends_with(failing))
+            {
+                return Err(arco_core::Error::storage(format!(
+                    "injected read failure for {path}"
+                )));
+            }
             self.inner.get(path).await
         }
 
@@ -1276,7 +1288,27 @@ mod tests {
         delta_id: &str,
         artifact_suffix: &str,
     ) -> Result<(String, String, String)> {
-        let manifest_path = orchestration_manifest_snapshot_path(manifest_id);
+        write_manifest_at(
+            storage,
+            orchestration_manifest_snapshot_path(manifest_id),
+            manifest_id,
+            previous_manifest_path,
+            base_snapshot_id,
+            delta_id,
+            artifact_suffix,
+        )
+        .await
+    }
+
+    async fn write_manifest_at(
+        storage: &ScopedStorage,
+        manifest_path: String,
+        manifest_id: &str,
+        previous_manifest_path: Option<String>,
+        base_snapshot_id: &str,
+        delta_id: &str,
+        artifact_suffix: &str,
+    ) -> Result<(String, String, String)> {
         let base_dir = orchestration_base_snapshot_dir(base_snapshot_id);
         let l0_dir = orchestration_l0_dir(delta_id);
         let base_path = format!("{base_dir}/runs.{artifact_suffix}.parquet");
@@ -2601,6 +2633,88 @@ mod tests {
         Ok(())
     }
 
+    /// The walk cannot tell what a legacy root it cannot read references, so
+    /// the check and the repair fail closed, with or without a pointer,
+    /// instead of treating the object as absent.
+    #[tokio::test]
+    async fn check_and_repair_fail_closed_when_the_legacy_root_cannot_be_read() -> Result<()> {
+        for with_pointer in [true, false] {
+            let backend = TestBackend {
+                failing_get_path: Some(LEGACY_ROOT_MANIFEST_PATH),
+                ..TestBackend::default()
+            };
+            let storage = ScopedStorage::new(Arc::new(backend), "acme", "prod")?;
+            let (legacy_path, legacy_base_dir, legacy_l0_dir) = write_manifest_snapshot(
+                &storage,
+                "00000000000000000000",
+                None,
+                "base-legacy",
+                "delta-legacy",
+                "legacy",
+            )
+            .await?;
+            let legacy = storage.get_raw(&legacy_path).await?;
+            storage
+                .put_raw(
+                    LEGACY_ROOT_MANIFEST_PATH,
+                    legacy,
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            storage.delete(&legacy_path).await?;
+            if with_pointer {
+                seed_pre_v0_1_5_chain(&storage, None).await?;
+            }
+            let orphan_l0_dir = orchestration_l0_dir("delta-orphan");
+            storage
+                .put_raw(
+                    &format!("{orphan_l0_dir}/runs.old.parquet"),
+                    Bytes::from_static(b"orphan-l0"),
+                    WritePrecondition::None,
+                )
+                .await?;
+
+            let reconciler = OrchestrationReconciler::new(storage.clone());
+            let check = reconciler.check().await;
+            assert!(
+                matches!(
+                    &check,
+                    Err(error) if error.to_string().contains("injected read failure")
+                ),
+                "with_pointer={with_pointer}: {check:?}"
+            );
+
+            // What a report from before the read failures could list.
+            let report = OrchestrationReconciliationReport {
+                checked_at: Utc::now() - Duration::hours(2),
+                current_manifest_path: None,
+                missing_current_head_legacy_manifest_path: None,
+                current_head_legacy_manifest_issue: None,
+                orphan_manifest_snapshots: Vec::new(),
+                orphan_base_dirs: vec![legacy_base_dir.clone()],
+                orphan_l0_dirs: vec![legacy_l0_dir.clone(), orphan_l0_dir.clone()],
+            };
+            let repair = reconciler
+                .repair_with_scope(&report, OrchestrationRepairScope::Full)
+                .await;
+            assert!(
+                matches!(
+                    &repair,
+                    Err(error) if error.to_string().contains("injected read failure")
+                ),
+                "with_pointer={with_pointer}: {repair:?}"
+            );
+            for dir in [&legacy_base_dir, &legacy_l0_dir, &orphan_l0_dir] {
+                assert!(
+                    !storage.list_meta(dir).await?.is_empty(),
+                    "with_pointer={with_pointer}: {dir} was deleted"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
     /// Without a pointer, snapshots that have settled past the delete
     /// quarantine mean that the pointer was lost. The legacy root, if any,
     /// can predate every one of them, so the check and an aged repair fail
@@ -2804,5 +2918,169 @@ mod tests {
         assert!(object(Some(cutoff)).settled_by(Some(cutoff)));
         assert!(!object(Some(cutoff + Duration::seconds(1))).settled_by(Some(cutoff)));
         assert!(!object(Some(cutoff)).settled_by(None));
+    }
+
+    /// A hop whose path names no manifest id bounds nothing, so when it links
+    /// to the legacy root every canonical snapshot outside the chain may be
+    /// older history.
+    #[tokio::test]
+    async fn check_fails_closed_when_a_non_canonical_hop_links_to_the_legacy_root() -> Result<()> {
+        let storage = create_storage().await?;
+        let outside = write_manifest_snapshot(
+            &storage,
+            "00000000000000000001",
+            None,
+            "base-1",
+            "delta-1",
+            "one",
+        )
+        .await?;
+        let later_outside = write_manifest_snapshot(
+            &storage,
+            "00000000000000000009",
+            None,
+            "base-9",
+            "delta-9",
+            "nine",
+        )
+        .await?;
+        let custom_path = format!("{ORCHESTRATION_MANIFEST_PREFIX}/custom.json");
+        let custom = write_manifest_at(
+            &storage,
+            custom_path.clone(),
+            "00000000000000000002",
+            Some(LEGACY_ROOT_MANIFEST_PATH.to_string()),
+            "base-2",
+            "delta-2",
+            "two",
+        )
+        .await?;
+        let head = write_manifest_snapshot(
+            &storage,
+            "00000000000000000003",
+            Some(custom.0.clone()),
+            "base-3",
+            "delta-3",
+            "three",
+        )
+        .await?;
+        write_pointer(&storage, "00000000000000000003", &head.0).await?;
+
+        let error = OrchestrationReconciler::new(storage)
+            .check()
+            .await
+            .expect_err("a non-canonical hop linked to the legacy root must fail the check");
+        let link = OrchestrationManifestChainLegacyRootLink::from_error(&error)
+            .expect("the check error carries the structured legacy root link");
+        assert_eq!(
+            link.hops
+                .iter()
+                .map(|hop| hop.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![head.0.as_str(), custom_path.as_str()]
+        );
+        assert_eq!(
+            link.older_snapshot_paths,
+            vec![later_outside.0.clone(), outside.0.clone()]
+        );
+
+        Ok(())
+    }
+
+    /// The chain protects its own members, so a member with a smaller id
+    /// than the snapshot that links to the legacy root is not older history.
+    #[tokio::test]
+    async fn legacy_root_link_does_not_list_chain_members_as_older_snapshots() -> Result<()> {
+        let storage = create_storage().await?;
+        let outside = write_manifest_snapshot(
+            &storage,
+            "00000000000000000001",
+            None,
+            "base-1",
+            "delta-1",
+            "one",
+        )
+        .await?;
+        let linked = write_manifest_snapshot(
+            &storage,
+            "00000000000000000003",
+            Some(LEGACY_ROOT_MANIFEST_PATH.to_string()),
+            "base-3",
+            "delta-3",
+            "three",
+        )
+        .await?;
+        // As if rewritten: the second snapshot links up to the third.
+        let member = write_manifest_snapshot(
+            &storage,
+            "00000000000000000002",
+            Some(linked.0.clone()),
+            "base-2",
+            "delta-2",
+            "two",
+        )
+        .await?;
+        let head = write_manifest_snapshot(
+            &storage,
+            "00000000000000000005",
+            Some(member.0.clone()),
+            "base-5",
+            "delta-5",
+            "five",
+        )
+        .await?;
+        write_pointer(&storage, "00000000000000000005", &head.0).await?;
+
+        let error = OrchestrationReconciler::new(storage)
+            .check()
+            .await
+            .expect_err("an older snapshot outside the chain must fail the check");
+        let link = OrchestrationManifestChainLegacyRootLink::from_error(&error)
+            .expect("the check error carries the structured legacy root link");
+        assert_eq!(
+            link.hops
+                .iter()
+                .map(|hop| hop.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![head.0.as_str(), member.0.as_str(), linked.0.as_str()]
+        );
+        assert_eq!(link.older_snapshot_paths, vec![outside.0.clone()]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_lists_name_eight_paths_before_counting_the_rest() {
+        let paths = |count: usize| -> Vec<String> {
+            (1..=count)
+                .rev()
+                .map(|index| orchestration_manifest_snapshot_path(&format!("{index:020}")))
+                .collect()
+        };
+        let manifest_id = format!("{:020}", 12);
+        let hop = OrchestrationManifestChainHop {
+            path: orchestration_manifest_snapshot_path(&manifest_id),
+            revision_ulid: revision_for(&manifest_id),
+            manifest_id,
+            epoch: 1,
+        };
+        for (count, rest) in [(8, ""), (9, " and 1 more")] {
+            let link = OrchestrationManifestChainLegacyRootLink {
+                current_manifest_path: hop.path.clone(),
+                hops: vec![hop.clone()],
+                older_snapshot_paths: paths(count),
+            };
+            let missing = OrchestrationManifestPointerMissing {
+                legacy_root: None,
+                snapshot_paths: paths(count),
+            };
+            let named = paths(count)[..8].join(", ");
+            for message in [link.to_string(), missing.to_string()] {
+                assert!(
+                    message.ends_with(&format!("newest first: {named}{rest}")),
+                    "{count} snapshots: {message}"
+                );
+            }
+        }
     }
 }

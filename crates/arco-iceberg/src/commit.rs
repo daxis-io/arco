@@ -1227,7 +1227,7 @@ pub(crate) fn apply_updates(
 
 /// The `-1` id that `set-current-schema`, `set-default-spec` and
 /// `set-default-sort-order` use to name the schema, spec or sort order added
-/// earlier in the same commit (Iceberg REST spec). PyIceberg and the Java
+/// earlier in the same commit (Iceberg REST spec). `PyIceberg` and the Java
 /// client send it when they evolve a schema.
 const LAST_ADDED_ID: i32 = -1;
 
@@ -1235,9 +1235,9 @@ const LAST_ADDED_ID: i32 = -1;
 /// the commit being applied.
 #[derive(Debug, Default)]
 struct LastAdded {
-    schema_id: Option<i32>,
-    spec_id: Option<i32>,
-    sort_order_id: Option<i32>,
+    schema: Option<i32>,
+    partition_spec: Option<i32>,
+    sort_order: Option<i32>,
 }
 
 fn resolve_last_added(id: i32, last_added: Option<i32>, kind: &str) -> IcebergResult<i32> {
@@ -1274,7 +1274,7 @@ fn apply_update(
             last_column_id,
         } => {
             metadata.schemas.push(schema.clone());
-            last_added.schema_id = Some(schema.schema_id);
+            last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
             if let Some(max_field_id) = max_field_id {
                 if max_field_id > metadata.last_column_id {
@@ -1292,7 +1292,7 @@ fn apply_update(
             }
         }
         TableUpdate::SetCurrentSchema { schema_id } => {
-            let schema_id = resolve_last_added(*schema_id, last_added.schema_id, "schema")?;
+            let schema_id = resolve_last_added(*schema_id, last_added.schema, "schema")?;
             let exists = metadata
                 .schemas
                 .iter()
@@ -1313,10 +1313,11 @@ fn apply_update(
                 }
             }
             metadata.partition_specs.push(spec.clone());
-            last_added.spec_id = Some(spec.spec_id);
+            last_added.partition_spec = Some(spec.spec_id);
         }
         TableUpdate::SetDefaultSpec { spec_id } => {
-            let spec_id = resolve_last_added(*spec_id, last_added.spec_id, "partition spec")?;
+            let spec_id =
+                resolve_last_added(*spec_id, last_added.partition_spec, "partition spec")?;
             let exists = metadata
                 .partition_specs
                 .iter()
@@ -1331,11 +1332,11 @@ fn apply_update(
         }
         TableUpdate::AddSortOrder { sort_order } => {
             metadata.sort_orders.push(sort_order.clone());
-            last_added.sort_order_id = Some(sort_order.order_id);
+            last_added.sort_order = Some(sort_order.order_id);
         }
         TableUpdate::SetDefaultSortOrder { sort_order_id } => {
             let sort_order_id =
-                resolve_last_added(*sort_order_id, last_added.sort_order_id, "sort order")?;
+                resolve_last_added(*sort_order_id, last_added.sort_order, "sort order")?;
             let exists = metadata
                 .sort_orders
                 .iter()

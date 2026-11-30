@@ -253,6 +253,7 @@ class AssetDefinition:
     io: IoConfig = field(default_factory=IoConfig)  # Output configuration
 
     transform_fingerprint: str = ""
+    publishes_output: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "owners", tuple(self.owners))

@@ -18,9 +18,11 @@ Representative variables include:
 
 `ARCO_JWT_SECRET_FILE` and `ARCO_TASK_TOKEN_SECRET_FILE` name a file that holds
 `ARCO_JWT_SECRET` or `ARCO_TASK_TOKEN_SECRET`, for example a mounted container
-secret, so the value stays out of the environment. Surrounding whitespace is
-trimmed. Startup fails if both forms of one secret are set, or if the file is
-unreadable or empty.
+secret, so the value stays out of the environment. A symbolic link is followed
+to the file it names, as Kubernetes secret volumes need. Surrounding whitespace
+is trimmed. Startup fails if both forms of one secret are set, or if the file is
+unreadable or empty. The error names the variable and the path, never the
+contents.
 
 ## Flow Services
 

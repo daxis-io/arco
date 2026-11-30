@@ -40,6 +40,34 @@ def required_env(name: str) -> str:
     return value
 
 
+def write_file_atomically(path: Path, content: str, mode: int, owner: tuple[int, int] | None = None) -> None:
+    """Writes `content` to `path` through a temporary file that has `mode` from
+    the moment it exists, so no other user can ever read a partial or
+    differently permissioned copy, then renames it into place.
+    """
+    tmp = path.with_suffix(".tmp")
+    # A temporary file left by an interrupted run is never reused.
+    tmp.unlink(missing_ok=True)
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode & 0o700)
+    finally:
+        os.umask(old_umask)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if owner is not None:
+            os.chown(tmp, *owner)
+        # Widen to the final mode only after the content and owner are final.
+        os.chmod(tmp, mode)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def init_secrets() -> None:
     SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     for name in (JWT_KEY, TASK_TOKEN_KEY):
@@ -48,12 +76,14 @@ def init_secrets() -> None:
             print(f"keeping existing {path}")
             continue
         # 48 random bytes, URL-safe base64: 64 characters, above the 32-byte
-        # minimum arco-api enforces for task token keys.
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(secrets.token_urlsafe(48) + "\n", encoding="ascii")
-        os.chown(tmp, ARCO_API_UID, ARCO_API_GID)
-        tmp.chmod(0o400)
-        tmp.replace(path)
+        # minimum arco-api enforces for task token keys. Owned by the arco-api
+        # user and readable by it alone.
+        write_file_atomically(
+            path,
+            secrets.token_urlsafe(48) + "\n",
+            0o400,
+            owner=(ARCO_API_UID, ARCO_API_GID),
+        )
         print(f"generated {path}")
 
 
@@ -88,13 +118,10 @@ def mint_token() -> None:
     token = f"{signing_input}.{b64url(signature.digest())}"
 
     TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-    path = TOKEN_DIR / TOKEN_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(token + "\n", encoding="ascii")
-    # Engines run as their own image users, so the token is world-readable
-    # inside its volume. The signing key never leaves the secrets volume.
-    tmp.chmod(0o444)
-    tmp.replace(path)
+    # Engines run as their own image users, so the finished token is
+    # world-readable inside its volume. The signing key never leaves the
+    # secrets volume.
+    write_file_atomically(TOKEN_DIR / TOKEN_FILE, token + "\n", 0o444)
     print(
         f"minted a token for {claims['sub']} in tenant {claims['tenant']}, "
         f"workspace {claims['workspace']}; it expires in {ttl} seconds"

@@ -2904,6 +2904,102 @@ mod tests {
         assert!(table.is_some(), "the table should be created");
     }
 
+    /// Counts calls and vends a credential, so any call is visible both in
+    /// the count and in the response.
+    #[derive(Default)]
+    struct RecordingCredentialProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::state::CredentialProvider for RecordingCredentialProvider {
+        async fn vended_credentials(
+            &self,
+            _request: CredentialRequest,
+        ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![crate::types::StorageCredential::gcs(
+                "gs://recording/",
+                "recorded-token",
+                "2099-01-01T00:00:00Z",
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_empty_delegation_header_never_calls_provider() {
+        let provider = Arc::new(RecordingCredentialProvider::default());
+        let shared: Arc<dyn crate::state::CredentialProvider> =
+            Arc::<RecordingCredentialProvider>::clone(&provider);
+        let state = build_state_with_table_crud_and_write_enabled().with_credentials(shared);
+        seed_namespace_only(&state, "optout").await;
+
+        let create_body = serde_json::json!({
+            "name": "optout_table",
+            "schema": {
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}
+                ]
+            }
+        });
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/optout/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&create_body).unwrap()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            payload
+                .get("storage-credentials")
+                .is_none_or(serde_json::Value::is_null),
+            "an empty delegation header must not vend credentials: {payload}"
+        );
+        assert!(
+            !payload.to_string().contains("recorded-token"),
+            "no vended credential may reach the response: {payload}"
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the credential provider must not be called"
+        );
+
+        // Control: an explicit vending request does reach the provider, so
+        // the zero count above is not vacuous.
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/arco/namespaces/optout/tables/optout_table")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "vended-credentials")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn test_create_table_without_spec_or_order_defaults_to_unpartitioned_unsorted() {
         let state = build_state_with_table_crud_and_write_enabled();

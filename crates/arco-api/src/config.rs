@@ -1052,10 +1052,11 @@ fn env_string(name: &str) -> Option<String> {
 /// Reads a secret from `name`, or from the file that `name` + `_FILE` names.
 ///
 /// The file form keeps the secret out of the process environment, for
-/// example as a mounted container secret. Surrounding whitespace, such as a
-/// trailing newline, is trimmed, as for the inline form. Setting both forms is
-/// an error, as is an unreadable or empty file. Errors never include the
-/// secret.
+/// example as a mounted container secret. A symbolic link is followed to the
+/// file it names, as Kubernetes secret volumes need. Surrounding whitespace,
+/// such as a trailing newline, is trimmed, as for the inline form. Setting both
+/// forms is an error, as is an unreadable or empty file. Errors name the
+/// variable and the path, never the secret.
 fn env_secret(name: &str) -> Result<Option<String>> {
     let file_var = format!("{name}_FILE");
     secret_from_sources(name, env_string(name), &file_var, env_string(&file_var))
@@ -1357,6 +1358,77 @@ mod tests {
                 .to_string()
                 .contains("ARCO_JWT_SECRET_FILE failed to read")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_sources_unreadable_file_names_variable_and_path_not_contents() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let file = secret_file("unreadable-secret-sentinel");
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o000))
+            .expect("make the secret file unreadable");
+        if std::fs::read(file.path()).is_ok() {
+            // Root (or CAP_DAC_OVERRIDE) reads it regardless of the mode, so
+            // the permission error cannot happen here.
+            eprintln!("skipped: this user can read a mode 000 file");
+            return;
+        }
+
+        let path = file_path(&file);
+        let error = secret_from_sources(
+            "ARCO_TASK_TOKEN_SECRET",
+            None,
+            "ARCO_TASK_TOKEN_SECRET_FILE",
+            Some(path.clone()),
+        )
+        .expect_err("unreadable file");
+        let message = error.to_string();
+        assert!(
+            message.contains("ARCO_TASK_TOKEN_SECRET_FILE failed to read"),
+            "{message}"
+        );
+        assert!(message.contains(&path), "{message}");
+        assert!(
+            message.to_ascii_lowercase().contains("permission denied"),
+            "{message}"
+        );
+        assert!(!message.contains("sentinel"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_sources_follow_a_symlink_to_a_readable_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("secret-target");
+        std::fs::write(&target, "symlinked-secret-at-least-32-bytes\n").expect("write target");
+        let link = dir.path().join("secret-link");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let value = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(link.to_string_lossy().into_owned()),
+        )
+        .expect("a symlink to a readable file is followed");
+        assert_eq!(value.as_deref(), Some("symlinked-secret-at-least-32-bytes"));
+
+        // A dangling link fails like a missing file, without the old contents.
+        std::fs::remove_file(&target).expect("remove target");
+        let error = secret_from_sources(
+            "ARCO_JWT_SECRET",
+            None,
+            "ARCO_JWT_SECRET_FILE",
+            Some(link.to_string_lossy().into_owned()),
+        )
+        .expect_err("dangling symlink");
+        let message = error.to_string();
+        assert!(
+            message.contains("ARCO_JWT_SECRET_FILE failed to read"),
+            "{message}"
+        );
+        assert!(!message.contains("symlinked-secret"), "{message}");
     }
 
     #[test]

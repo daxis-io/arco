@@ -2,7 +2,9 @@
 //!
 //! Provides health, ready, and API endpoints for the Arco catalog.
 
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +45,7 @@ use crate::grpc_transactions;
 use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
 use arco_core::audit::AuditEmitter;
+use arco_core::lifecycle::{AbortOnDrop, Lifecycle, Shutdown, incoming_until_shutdown};
 use arco_core::{Redacted, Result};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
@@ -1226,13 +1229,57 @@ impl Server {
         }
     }
 
-    /// Starts the server and blocks until shutdown.
+    /// Starts the server and blocks until a shutdown signal drains it.
+    ///
+    /// Reads the lifecycle settings (`ARCO_SHUTDOWN_TIMEOUT_SECONDS`,
+    /// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`, `ARCO_METRICS_ADDR`), installs
+    /// the `SIGTERM`/`SIGINT` handlers, then [binds](Self::bind) and
+    /// [runs](BoundServer::run) the server. A signal during startup aborts
+    /// the startup and returns `Ok(())`.
+    ///
+    /// This library entry point never exits the process: it does not arm
+    /// the deadline watchdog ([`Lifecycle::arm_process_exit`]). The
+    /// `arco-api` binary arms it itself.
     ///
     /// # Errors
     ///
-    /// Returns an error if the server cannot start or bind to the port.
-    #[allow(clippy::cognitive_complexity)]
+    /// Returns an error if the configuration is invalid, the signal handlers
+    /// cannot be installed, or a listener cannot bind.
     pub async fn serve(&self) -> Result<()> {
+        let lifecycle = Lifecycle::from_env()?;
+        lifecycle
+            .install_signal_handlers()
+            .map_err(|e| arco_core::Error::Internal {
+                message: format!("failed to install shutdown signal handlers: {e}"),
+            })?;
+        match lifecycle
+            .unless_shutdown(self.bind(lifecycle.clone()))
+            .await
+        {
+            Some(bound) => bound?.run().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Validates the configuration and binds every listener without serving.
+    ///
+    /// Binds the HTTP listener, the gRPC listener (unless the governed catalog
+    /// read profile is active) and, when `lifecycle` carries a metrics
+    /// address, the internal operations listener. Port 0 binds an ephemeral
+    /// port; the bound addresses are logged and reported by [`BoundServer`].
+    ///
+    /// Shutdown is driven by `lifecycle`: triggering
+    /// [`Lifecycle::shutdown`] (the signal handlers do) closes the HTTP and
+    /// gRPC listeners and drains in-flight requests with `axum` and `tonic`
+    /// graceful shutdown. A binary that armed the process exit
+    /// ([`Lifecycle::arm_process_exit`]) has the deadline enforced by its
+    /// watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid or a listener cannot bind.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    pub async fn bind(&self, lifecycle: Lifecycle) -> Result<BoundServer> {
         self.validate_config()?;
         let governed = self.config.governed_catalog_read.is_some();
         let iceberg_credentials = !governed
@@ -1279,49 +1326,229 @@ impl Server {
             .map_err(|e| arco_core::Error::Internal {
                 message: format!("failed to bind HTTP listener to {http_addr}: {e}"),
             })?;
-        let serve_http = async {
-            axum::serve(http_listener, router)
+        let http_addr = local_addr(&http_listener)?;
+
+        let ops_listener =
+            lifecycle
+                .bind_ops_listener()
                 .await
                 .map_err(|e| arco_core::Error::Internal {
-                    message: format!("http server error: {e}"),
-                })
-        };
+                    message: e.to_string(),
+                })?;
+        let ops_addr = ops_listener.as_ref().map(local_addr).transpose()?;
+        let ops = ops_listener.map(|listener| {
+            let router = Self::create_ops_router(Arc::clone(&state), lifecycle.shutdown().clone());
+            (listener, router)
+        });
+
         if governed {
-            tracing::info!(
-                http_port = self.config.http_port,
-                "Starting governed catalog read server"
-            );
-            return serve_http.await;
+            tracing::info!(http_addr = %http_addr, "Starting governed catalog read server");
+            return Ok(BoundServer {
+                lifecycle,
+                http_addr,
+                grpc_addr: None,
+                ops_addr,
+                http: (http_listener, router),
+                grpc: None,
+                ops,
+            });
         }
 
         let grpc_addr = SocketAddr::new(self.config.bind_ip, self.config.grpc_port);
         let grpc_service = grpc_transactions::service(state);
-        tracing::info!(
-            http_port = self.config.http_port,
-            grpc_port = self.config.grpc_port,
-            "Starting Arco API server"
-        );
         let grpc_listener = tokio::net::TcpListener::bind(grpc_addr)
             .await
             .map_err(|e| arco_core::Error::Internal {
                 message: format!("failed to bind gRPC listener to {grpc_addr}: {e}"),
             })?;
+        let grpc_addr = local_addr(&grpc_listener)?;
+        tracing::info!(
+            http_addr = %http_addr,
+            grpc_addr = %grpc_addr,
+            "Starting Arco API server"
+        );
 
-        tokio::try_join!(serve_http, async {
-            GrpcServer::builder()
-                .add_service(grpc_service)
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                    grpc_listener,
-                ))
-                .await
-                .map_err(|e| arco_core::Error::Internal {
-                    message: format!("gRPC server error: {e}"),
-                })
-        })?;
-
-        Ok(())
+        Ok(BoundServer {
+            lifecycle,
+            http_addr,
+            grpc_addr: Some(grpc_addr),
+            ops_addr,
+            http: (http_listener, router),
+            grpc: Some((grpc_listener, grpc_service)),
+            ops,
+        })
     }
 
+    /// Router for the internal operations listener (`ARCO_METRICS_ADDR`).
+    ///
+    /// `/metrics` is served in every posture, behind the same
+    /// `ARCO_METRICS_SECRET` gate as the API listener; the listener's
+    /// reachability is the operator's network boundary. `/ready` reports
+    /// `503 shutting down` once a shutdown signal arrived so load balancers
+    /// stop routing while the API drains.
+    fn create_ops_router(state: Arc<AppState>, shutdown: Shutdown) -> Router {
+        Router::new()
+            .route("/health", get(health))
+            .route(
+                "/ready",
+                get(move |state: State<Arc<AppState>>| {
+                    let shutdown = shutdown.clone();
+                    async move {
+                        if shutdown.is_triggered() {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(ReadyResponse {
+                                    ready: false,
+                                    message: Some("shutting down".to_string()),
+                                }),
+                            )
+                                .into_response();
+                        }
+                        ready(state).await.into_response()
+                    }
+                }),
+            )
+            .route("/metrics", get(api_metrics))
+            .with_state(state)
+    }
+}
+
+fn local_addr(listener: &tokio::net::TcpListener) -> Result<SocketAddr> {
+    listener
+        .local_addr()
+        .map_err(|e| arco_core::Error::Internal {
+            message: format!("failed to read bound listener address: {e}"),
+        })
+}
+
+type GrpcService = arco_proto::arco::controlplane::v1::control_plane_transaction_service_server::ControlPlaneTransactionServiceServer<grpc_transactions::GrpcControlPlaneTransactionService>;
+
+/// An API server whose listeners are bound but not yet serving.
+///
+/// Created by [`Server::bind`]; [`BoundServer::run`] serves until the
+/// lifecycle's shutdown token fires and the drain completes.
+pub struct BoundServer {
+    lifecycle: Lifecycle,
+    http_addr: SocketAddr,
+    grpc_addr: Option<SocketAddr>,
+    ops_addr: Option<SocketAddr>,
+    http: (tokio::net::TcpListener, Router),
+    grpc: Option<(tokio::net::TcpListener, GrpcService)>,
+    ops: Option<(tokio::net::TcpListener, Router)>,
+}
+
+impl std::fmt::Debug for BoundServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundServer")
+            .field("http_addr", &self.http_addr)
+            .field("grpc_addr", &self.grpc_addr)
+            .field("ops_addr", &self.ops_addr)
+            .field("lifecycle", &self.lifecycle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundServer {
+    /// Address of the HTTP listener.
+    #[must_use]
+    pub const fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    /// Address of the gRPC listener; `None` for the governed catalog read profile.
+    #[must_use]
+    pub const fn grpc_addr(&self) -> Option<SocketAddr> {
+        self.grpc_addr
+    }
+
+    /// Address of the internal operations listener, when enabled.
+    #[must_use]
+    pub const fn ops_addr(&self) -> Option<SocketAddr> {
+        self.ops_addr
+    }
+
+    /// The lifecycle driving this server's shutdown.
+    #[must_use]
+    pub const fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    /// Serves until shutdown, drains in-flight requests, and returns.
+    ///
+    /// HTTP uses `axum` graceful shutdown. gRPC keeps `tonic`'s server with
+    /// its default transport settings (HTTP/2 only, no stream limit, no
+    /// `TCP_NODELAY` on accepted sockets) and drains through
+    /// `serve_with_incoming_shutdown`, over an accept stream that closes the
+    /// socket on shutdown so new connections are refused. The operations
+    /// listener keeps answering, with `/ready` at 503, until this returns or
+    /// is dropped.
+    ///
+    /// In the `arco-api` binary, which arms the process exit, the deadline
+    /// watchdog bounds the drain.
+    /// An embedder that cancels this future on a runtime it keeps should
+    /// expect `axum`/`tonic` connection tasks to finish on their own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a listener fails before shutdown.
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            lifecycle,
+            http,
+            grpc,
+            ops,
+            ..
+        } = self;
+        let _ops = ops.map(|(listener, router)| {
+            AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, router).await {
+                    tracing::warn!(error = %error, "operations listener failed");
+                }
+            }))
+        });
+
+        let shutdown = lifecycle.shutdown().clone();
+        let (http_listener, router) = http;
+        let serve_http = axum::serve(http_listener, router.layer(lifecycle.in_flight("http")))
+            .with_graceful_shutdown(shutdown.wait())
+            .into_future();
+        let serve_http = async move {
+            serve_http.await.map_err(|e| arco_core::Error::Internal {
+                message: format!("http server error: {e}"),
+            })
+        };
+        let work: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match grpc {
+            None => Box::pin(serve_http),
+            Some((listener, service)) => {
+                // Once its own shutdown signal fires, tonic stops polling its
+                // incoming stream but keeps it alive, so the socket would stay
+                // bound for the whole drain. Instead the stream ends on
+                // shutdown and closes the socket, and tonic, seeing the end,
+                // drains its open connections. tonic's own signal never
+                // fires; passing one only enables that graceful drain.
+                let incoming = incoming_until_shutdown(listener, shutdown);
+                let in_flight = lifecycle.in_flight("grpc");
+                let serve_grpc = async move {
+                    GrpcServer::builder()
+                        .layer(in_flight)
+                        .add_service(service)
+                        .serve_with_incoming_shutdown(incoming, std::future::pending::<()>())
+                        .await
+                        .map_err(|e| arco_core::Error::Internal {
+                            message: format!("gRPC server error: {e}"),
+                        })
+                };
+                Box::pin(async move {
+                    tokio::try_join!(serve_http, serve_grpc)?;
+                    Ok(())
+                })
+            }
+        };
+        lifecycle.run("arco-api", work).await
+    }
+}
+
+impl Server {
     /// Creates a test router for the server.
     ///
     /// This is useful for integration tests where you want to test

@@ -243,33 +243,58 @@ impl Component {
         }
     }
 
-    /// The code that starts the component.
+    /// The code that starts the component. In the service binaries `main`
+    /// arms the shutdown lifecycle and delegates startup to the function
+    /// named here: it reads the storage configuration and builds the
+    /// service (`serve` in `arco-api`, `run_job` in the control-store
+    /// worker, `start` in the Flow controllers, `worker_router` in the Flow
+    /// worker). The compactor dispatches its subcommands in `main`.
     const fn entry(self) -> Anchor {
-        let (file, needle) = match self {
-            Self::Api => (API_MAIN, "Server::with_storage_backend(config, storage)"),
+        let (file, item, needle) = match self {
+            Self::Api => (
+                API_MAIN,
+                "serve",
+                "Server::with_storage_backend(config, storage)",
+            ),
             Self::ControlStoreWorker => (
                 CONTROL_STORE_WORKER,
+                "run_job",
                 r#"required_env("ARCO_CATALOG_CONTROL_V1_TENANT_ID")"#,
             ),
-            Self::Compactor => (COMPACTOR_MAIN, "Commands::Serve {"),
-            Self::AntiEntropy => (COMPACTOR_MAIN, "Commands::AntiEntropy {"),
+            Self::Compactor => (COMPACTOR_MAIN, "main", "Commands::Serve {"),
+            Self::AntiEntropy => (COMPACTOR_MAIN, "main", "Commands::AntiEntropy {"),
             Self::FlowCompactor => (
                 FLOW_COMPACTOR_MAIN,
+                "start",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
-            Self::FlowDispatcher => (FLOW_DISPATCHER, r#"required_env("ARCO_STORAGE_BUCKET")"#),
-            Self::FlowSweeper => (FLOW_SWEEPER, r#"required_env("ARCO_STORAGE_BUCKET")"#),
+            Self::FlowDispatcher => (
+                FLOW_DISPATCHER,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
+            Self::FlowSweeper => (
+                FLOW_SWEEPER,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
             Self::FlowAutomationReconciler => (
                 FLOW_AUTOMATION_RECONCILER,
+                "start",
                 r#"required_env("ARCO_STORAGE_BUCKET")"#,
             ),
-            Self::FlowTimerIngest => (FLOW_TIMER_INGEST, r#"required_env("ARCO_STORAGE_BUCKET")"#),
+            Self::FlowTimerIngest => (
+                FLOW_TIMER_INGEST,
+                "start",
+                r#"required_env("ARCO_STORAGE_BUCKET")"#,
+            ),
             Self::FlowWorker => (
                 FLOW_WORKER,
+                "worker_router",
                 r#".route("/dispatch", post(dispatch_handler))"#,
             ),
         };
-        caller(file, Item::Fn("main"), needle)
+        caller(file, Item::Fn(item), needle)
     }
 }
 

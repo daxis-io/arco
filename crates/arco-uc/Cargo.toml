@@ -32,6 +32,7 @@ arco-flow = { path = "../arco-flow", default-features = false }
 
 # HTTP
 axum = { workspace = true }
+futures = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }

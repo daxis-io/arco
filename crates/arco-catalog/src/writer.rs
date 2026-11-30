@@ -2911,6 +2911,7 @@ impl CatalogWriter {
         mut opts: WriteOptions,
         request: &CatalogTransactionRequest,
     ) -> Result<WriteOptions> {
+        opts.reject_legacy_decision()?;
         if let Some(identity) = &opts.transaction_identity {
             self.validate_catalog_transaction_capability(identity)?;
             if !identity.mutation_authorized
@@ -3281,6 +3282,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Catalog> {
+        opts.reject_legacy_decision()?;
         self.create_catalog_with_metadata(name, description, None, None, opts)
             .await
     }
@@ -3299,6 +3301,7 @@ impl CatalogWriter {
         storage_root: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Catalog> {
+        opts.reject_legacy_decision()?;
         let request_hash = Self::idempotency_request_hash(&serde_json::json!({
             "name": name,
             "description": description,
@@ -3474,6 +3477,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::CreateCatalog {
@@ -3568,6 +3572,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Catalog> {
+        opts.reject_legacy_decision()?;
         self.patch_catalog(
             name,
             CatalogPatch {
@@ -3591,6 +3596,7 @@ impl CatalogWriter {
         patch: CatalogPatch,
         opts: WriteOptions,
     ) -> Result<Catalog> {
+        opts.reject_legacy_decision()?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -3740,6 +3746,7 @@ impl CatalogWriter {
     /// Returns an error if the catalog doesn't exist or storage operations fail.
     #[allow(clippy::too_many_lines)]
     pub async fn delete_catalog(&self, name: &str, force: bool, opts: WriteOptions) -> Result<()> {
+        opts.reject_legacy_decision()?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -3918,6 +3925,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         self.create_schema_with_metadata(catalog, schema, description, None, None, opts)
             .await
     }
@@ -3937,6 +3945,7 @@ impl CatalogWriter {
         storage_root: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         let request_hash = Self::idempotency_request_hash(&serde_json::json!({
             "catalog": catalog,
             "schema": schema,
@@ -4125,6 +4134,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::CreateSchema {
@@ -4253,6 +4263,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -4353,6 +4364,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::CreateSchema {
@@ -4468,6 +4480,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         self.patch_schema_in_catalog(
             catalog,
             schema,
@@ -4493,6 +4506,7 @@ impl CatalogWriter {
         patch: SchemaPatch,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -4674,6 +4688,7 @@ impl CatalogWriter {
         force: bool,
         opts: WriteOptions,
     ) -> Result<()> {
+        opts.reject_legacy_decision()?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -4833,6 +4848,7 @@ impl CatalogWriter {
         description: Option<&str>,
         opts: WriteOptions,
     ) -> Result<Schema> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -4941,6 +4957,7 @@ impl CatalogWriter {
     /// - Namespace contains tables (must be empty)
     /// - Lock acquisition or storage operations fail
     pub async fn delete_namespace(&self, name: &str, opts: WriteOptions) -> Result<()> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -5057,6 +5074,7 @@ impl CatalogWriter {
         req: RegisterTableRequest,
         opts: WriteOptions,
     ) -> Result<Table> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -5203,6 +5221,7 @@ impl CatalogWriter {
         req: RegisterTableRequest,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::RegisterTable {
@@ -5368,6 +5387,7 @@ impl CatalogWriter {
         req: RegisterTableInSchemaRequest,
         opts: WriteOptions,
     ) -> Result<Table> {
+        opts.reject_legacy_decision()?;
         self.register_table_in_schema_impl(catalog, schema, req, opts, None)
             .await
     }
@@ -5383,6 +5403,7 @@ impl CatalogWriter {
         allocation: &ManagedDeltaAllocation,
         opts: WriteOptions,
     ) -> Result<ManagedDeltaPlacement> {
+        opts.reject_legacy_decision()?;
         allocation.validate()?;
         let request = RegisterTableInSchemaRequest {
             name: managed_delta::TABLE.to_string(),
@@ -5431,6 +5452,7 @@ impl CatalogWriter {
         opts: WriteOptions,
         placement: Option<(&ManagedDeltaStorage, &ManagedDeltaAllocation)>,
     ) -> Result<Table> {
+        opts.reject_legacy_decision()?;
         let request = serde_json::json!({
             "catalog": catalog,
             "schema": schema,
@@ -5732,6 +5754,7 @@ impl CatalogWriter {
         req: RegisterTableInSchemaRequest,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         if opts.transaction_identity.is_some()
             && (req.table_type.is_some() || req.properties.is_some())
         {
@@ -5947,6 +5970,7 @@ impl CatalogWriter {
         patch: TablePatch,
         opts: WriteOptions,
     ) -> Result<Table> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -6108,6 +6132,7 @@ impl CatalogWriter {
         patch: TablePatch,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::UpdateTable {
@@ -6280,6 +6305,7 @@ impl CatalogWriter {
         patch: TablePatch,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::UpdateTable {
@@ -6480,6 +6506,7 @@ impl CatalogWriter {
     /// - Lock acquisition or storage operations fail
     #[allow(clippy::manual_let_else, clippy::single_match_else)]
     pub async fn drop_table(&self, namespace: &str, name: &str, opts: WriteOptions) -> Result<()> {
+        opts.reject_legacy_decision()?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -6599,6 +6626,7 @@ impl CatalogWriter {
         name: &str,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::DropTable {
@@ -6729,6 +6757,7 @@ impl CatalogWriter {
         name: &str,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::DropTable {
@@ -6918,6 +6947,7 @@ impl CatalogWriter {
         dest_name: &str,
         opts: WriteOptions,
     ) -> Result<Table> {
+        opts.reject_legacy_decision()?;
         // Cross-namespace rename is not supported
         if source_namespace != dest_namespace {
             return Err(CatalogError::UnsupportedOperation {
@@ -7153,6 +7183,7 @@ impl CatalogWriter {
         new_name: &str,
         opts: WriteOptions,
     ) -> Result<CatalogTransactionCommit> {
+        opts.reject_legacy_decision()?;
         let opts = self.bind_catalog_transaction_request(
             opts,
             &CatalogTransactionRequest::RenameTable {
@@ -7318,6 +7349,7 @@ impl CatalogWriter {
         edge: LineageEdge,
         opts: WriteOptions,
     ) -> Result<LineageEdge> {
+        opts.reject_legacy_decision()?;
         let compactor = self.sync_compactor()?;
 
         let guard = self
@@ -7363,6 +7395,7 @@ impl CatalogWriter {
         edges: Vec<LineageEdge>,
         opts: WriteOptions,
     ) -> Result<Vec<LineageEdge>> {
+        opts.reject_legacy_decision()?;
         if edges.is_empty() {
             return Ok(Vec::new());
         }
@@ -7479,6 +7512,40 @@ mod tests {
         let storage = ScopedStorage::new(backend, "acme", "production").expect("valid storage");
         let compactor = Arc::new(Tier1Compactor::new(storage.clone()));
         CatalogWriter::new(storage).with_sync_compactor(compactor)
+    }
+
+    #[tokio::test]
+    async fn legacy_writer_rejects_decision_before_any_storage_write() {
+        use arco_core::audit::{
+            DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
+        };
+        let writer = setup();
+        let decision = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: DecisionAuditScope::new(writer.storage().scope()),
+                request_id: "r".into(),
+                principal: "p".into(),
+                securable: "s".into(),
+                privilege: "v".into(),
+                reason: "reason".into(),
+                allow_via: None,
+                watermark: "w".into(),
+                identity_cut: None,
+                operation: "create_catalog".into(),
+            },
+        );
+        assert!(matches!(
+            writer
+                .create_catalog(
+                    "example",
+                    None,
+                    WriteOptions::default().with_decision_audit(decision)
+                )
+                .await,
+            Err(CatalogError::AuditUnavailable)
+        ));
+        assert!(writer.storage().list("").await.unwrap().is_empty());
     }
 
     fn test_catalog_identity(

@@ -13,6 +13,7 @@ use tracing::warn;
 use ulid::Ulid;
 use uuid::Uuid;
 
+use arco_core::storage::StorageBackend as _;
 use arco_core::{AuthorityRoot, ScopedStorage, TableFormat, WritePrecondition, WriteResult};
 
 use crate::error::{CatalogError, Result};
@@ -709,7 +710,16 @@ struct CatalogAuditRecordV1 {
     authority_manifest_id: String,
     logical_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
+    decision_audit: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedDecisionAudit {
+    id: String,
+    timestamp: DateTime<Utc>,
+    kind: arco_core::audit::DecisionAuditKind,
+    fields: arco_core::audit::DecisionAuditFields,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1390,7 +1400,9 @@ fn decode_catalog_audit_row(
             ),
         }
     })?;
-    if record.version != RECORD_VERSION {
+    if (record.version != RECORD_VERSION || record.decision_audit.is_some())
+        && (record.version != 2 || record.decision_audit.is_none())
+    {
         return Err(CatalogError::Validation {
             message: format!(
                 "catalog audit record version {} is unsupported",
@@ -1729,36 +1741,47 @@ impl CatalogProjectionMaterializer {
                 message: format!("invalid catalog audit payload: {error}"),
             })?;
         if let Some(decision) = &audit.decision_audit {
-            if decision.kind() != &arco_core::audit::DecisionAuditKind::Allow
-                || decision.fields().principal != audit.actor
-                || !decision_operation_matches(
-                    &audit.operation_family,
-                    &decision.fields().operation,
-                )
+            let decision: PersistedDecisionAudit = serde_json::from_value(decision.clone())
+                .map_err(|error| CatalogError::Validation {
+                    message: format!("invalid decision audit: {error}"),
+                })?;
+            if decision.kind != arco_core::audit::DecisionAuditKind::Allow
+                || decision.fields.principal != audit.actor
+                || !decision_operation_matches(&audit.operation_family, &decision.fields.operation)
+                || decision
+                    .fields
+                    .scope
+                    .authority_scope()
+                    .map_err(CatalogError::from)?
+                    != *self.storage.scope()
+                || decision.id.parse::<Ulid>().is_err()
             {
                 return Err(CatalogError::Validation {
                     message: "atomic decision audit does not match catalog mutation".into(),
-                });
-            }
-            if decision
-                .fields()
-                .scope
-                .authority_scope()
-                .map_err(CatalogError::from)?
-                != *self.storage.scope()
-            {
-                return Err(CatalogError::Validation {
-                    message: "atomic decision audit does not match catalog scope".into(),
                 });
             }
             let token = self
                 .source
                 .resolve_projection_source(record, intent)
                 .await?;
-            let sink = arco_core::audit::DurableAuditSink::new(Arc::clone(self.storage.backend()));
-            sink.deliver_accepted(decision)
-                .await
-                .map_err(CatalogError::from)?;
+            let path = format!("decision-audit/v1/records/{}.json", decision.id);
+            let bytes = encode_json(&[decision], "decision audit batch")?;
+            match self
+                .storage
+                .put(&path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await?
+            {
+                WriteResult::Success { .. } => {}
+                WriteResult::PreconditionFailed { .. }
+                    if self.storage.get(&path).await? == bytes => {}
+                WriteResult::PreconditionFailed { .. } => {
+                    metrics::counter!("arco_decision_audit_collisions_total").increment(1);
+                    metrics::gauge!("arco_decision_audit_degraded").set(1.0);
+                    return Err(CatalogError::Validation {
+                        message: "audit record ID collision".into(),
+                    });
+                }
+            }
             return self
                 .publish_projection(std::future::ready(Ok(token)), &audit_row)
                 .await;
@@ -3844,7 +3867,11 @@ async fn stage_commit_records(
     )
     .await?;
     let audit = CatalogAuditRecordV1 {
-        version: RECORD_VERSION,
+        version: if frozen.decision_audit.is_some() {
+            2
+        } else {
+            RECORD_VERSION
+        },
         operation_id: frozen.operation_id.clone(),
         operation_family: frozen.family.to_string(),
         request_digest: frozen.digest.clone(),
@@ -3852,7 +3879,14 @@ async fn stage_commit_records(
         occurred_at_ms: frozen.occurred_at_ms,
         authority_manifest_id: predicted.authority_manifest_id().to_string(),
         logical_sequence: predicted.logical_sequence(),
-        decision_audit: frozen.decision_audit.clone(),
+        decision_audit: frozen
+            .decision_audit
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| CatalogError::Serialization {
+                message: error.to_string(),
+            })?,
     };
     txn.stage_projection_intent(
         frozen.operation_id.clone(),
@@ -5125,10 +5159,7 @@ impl ControlCatalogAuthority {
                     && decision_operation_matches(frozen.family, &record.fields().operation) => {}
             (false, None) => {}
             _ => {
-                return Err(CatalogError::PreconditionFailed {
-                    message: "release-2 mutation decision audit is missing, invalid, or disabled"
-                        .into(),
-                });
+                return Err(CatalogError::AuditUnavailable);
             }
         }
         if frozen.decision_audit.is_some() && self.projection_notifier_v2.is_some() {

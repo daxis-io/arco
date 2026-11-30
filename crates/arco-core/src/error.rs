@@ -30,6 +30,10 @@ pub enum Error {
     #[error("audit unavailable")]
     AuditUnavailable,
 
+    /// A different immutable audit record already uses this ID.
+    #[error("audit record ID collision")]
+    AuditRecordCollision,
+
     /// A storage operation failed.
     #[error("storage error: {message}")]
     Storage {

@@ -1672,7 +1672,7 @@ mod tests {
             "tenant=tenant/workspace=workspace/decision-audit/v1/probes/",
         )
         .await?;
-        assert_eq!(objects.len(), 1);
+        assert_eq!(objects.len(), 0);
         Ok(())
     }
 

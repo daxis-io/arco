@@ -64,6 +64,10 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// The durable decision audit is unavailable.
+    #[error("audit unavailable")]
+    AuditUnavailable,
+
     /// CAS (Compare-And-Swap) operation failed due to concurrent modification.
     #[error("CAS failed: {message}")]
     CasFailed {
@@ -147,7 +151,8 @@ impl CatalogError {
             Self::PreconditionFailed { .. } => Some(412),
             Self::RequestFailed { http_status, .. } => Some(*http_status),
             Self::UnsupportedOperation { .. } => Some(406),
-            Self::Storage { .. }
+            Self::AuditUnavailable
+            | Self::Storage { .. }
             | Self::Serialization { .. }
             | Self::Parquet { .. }
             | Self::InvariantViolation { .. }
@@ -161,6 +166,10 @@ impl CatalogError {
 impl From<arco_core::Error> for CatalogError {
     fn from(value: arco_core::Error) -> Self {
         match value {
+            arco_core::Error::AuditUnavailable => Self::AuditUnavailable,
+            arco_core::Error::AuditRecordCollision => Self::Validation {
+                message: "audit record ID collision".into(),
+            },
             arco_core::Error::InvalidId { message }
             | arco_core::Error::InvalidInput(message)
             | arco_core::Error::TenantIsolation { message }

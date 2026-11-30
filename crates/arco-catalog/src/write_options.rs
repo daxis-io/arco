@@ -100,6 +100,13 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
+    pub(crate) fn reject_legacy_decision(&self) -> crate::Result<()> {
+        if self.decision_audit.is_some() {
+            return Err(crate::CatalogError::AuditUnavailable);
+        }
+        Ok(())
+    }
+
     /// Supplies the authorized decision for an enabled release-2 control mutation.
     #[must_use]
     pub fn with_decision_audit(mut self, decision: arco_core::audit::DecisionAuditRecord) -> Self {

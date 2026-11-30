@@ -17,9 +17,47 @@ granted, never permanent. Every entry must be a table whose `reason` records:
 - the concrete dependency condition that permits removal.
 
 An exception gets its own issue and review. It must not be hidden inside an
-unrelated feature change. The normal CI gate rejects missing metadata. The
-scheduled Security Audit additionally rejects expired review dates and exposes
-the result through its read-only `Security Audit Status` check and job summary.
+unrelated feature change. Three lanes run
+`.github/scripts/check_advisory_exceptions.py`:
+
+| Lane | Missing metadata | Within 14 days of review-by | Past review-by |
+| --- | --- | --- | --- |
+| Pull request CI (`Cargo Deny (Advisories)`) | fails | warns | warns |
+| `Release Tag Discipline` on a `v*` tag | fails | not checked | fails |
+| Scheduled `Security Audit` | fails | warns and alerts | fails and alerts |
+
+Pull request CI never fails on a date, so an unrelated change is never forced
+to carry a renewal; its exception check runs even when `cargo deny check
+advisories` fails. A release tag cannot ship a lapsed suppression, because
+Release SBOM publishes only after `Release Tag Discipline` succeeds.
+
+### Scheduled audit and alert issue
+
+The scheduled Security Audit runs cargo-deny advisories, the exception
+lifecycle check, the cargo-deny bans/licenses/sources policy and the Python
+dependency audit as separate jobs, so one failing check cannot hide another.
+`Security Audit Status` is the read-only consolidated check and job summary.
+
+`Security Audit Alert` is the only job in that workflow with a write
+permission (`issues: write`). It runs on `main` after every scheduled or
+manually dispatched run and keeps one issue, titled "Scheduled Security Audit
+needs attention" and labelled `security-audit`, in step with the audit:
+
+- it opens the issue, or comments on the open one, when any check did not
+  succeed or any exception is within 14 days of its review-by date, so the
+  issue opens about two weeks before a lapse rather than after it;
+- it closes the issue after a run in which every check succeeds and no
+  exception is inside that window;
+- the issue text holds only the check results, the exception ids with their
+  review-by dates, and the run link.
+
+To prove the path, dispatch the Security Audit workflow on `main` with
+`exercise_alert` enabled: that run also opens and immediately closes an
+`[exercise]` issue. Set the repository variable `SECURITY_AUDIT_ASSIGNEE` to a
+maintainer login to have new tracking issues assigned. GitHub disables
+scheduled workflows in a public repository after 60 days without repository
+activity, and the alert cannot fire while the workflow is disabled; re-enable
+it from the Actions tab if that happens.
 
 ## Granting and reviewing
 
@@ -28,7 +66,9 @@ the result through its read-only `Security Audit Status` check and job summary.
    issue.
 3. Add a dated exception with a review window no longer than 90 days.
 4. Run `python3 .github/scripts/check_advisory_exceptions.py --check-expiry`
-   and `cargo deny check advisories`.
+   and `cargo deny check advisories`. Add `--today <YYYY-MM-DD>` to check the
+   exceptions as of a planned release date, and `--warn-within-days 14` to see
+   what the scheduled audit will report.
 5. At review, repeat the upgrade probe. Remove the exception as soon as the
    patched dependency resolves; otherwise record fresh evidence before changing
    the review date.

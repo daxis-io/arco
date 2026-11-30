@@ -41,6 +41,10 @@ pub fn no_automatic_request_retries() -> RetryConfig {
 /// adapter owns only protocol translation: opaque version tokens, conditional
 /// writes, range validation, bounded listing, metadata, and signed URLs.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent provider options, each set by its own builder method"
+)]
 pub struct ObjectStoreBackend {
     store: Arc<DynObjectStore>,
     conditional_write_store: Arc<DynObjectStore>,
@@ -48,6 +52,7 @@ pub struct ObjectStoreBackend {
     ordered_listing: bool,
     etag_version_tokens: bool,
     generation_preconditions: bool,
+    conditional_request_conflicts: bool,
 }
 
 impl ObjectStoreBackend {
@@ -71,6 +76,7 @@ impl ObjectStoreBackend {
             ordered_listing: false,
             etag_version_tokens: false,
             generation_preconditions: false,
+            conditional_request_conflicts: false,
         }
     }
 
@@ -93,6 +99,7 @@ impl ObjectStoreBackend {
             ordered_listing: true,
             etag_version_tokens: false,
             generation_preconditions: false,
+            conditional_request_conflicts: false,
         }
     }
 
@@ -127,6 +134,23 @@ impl ObjectStoreBackend {
     #[must_use]
     pub const fn with_generation_preconditions(mut self) -> Self {
         self.generation_preconditions = true;
+        self
+    }
+
+    /// Reports a 409 Conflict on a compare-and-swap write as a failed
+    /// precondition.
+    ///
+    /// Use this for S3 and S3-compatible stores. S3 can answer concurrent
+    /// `If-Match` writes with `409 ConditionalRequestConflict` rather than
+    /// 412, and the write was not applied. The adapter reads the current
+    /// version back as it does after a 412. When the store refused every
+    /// writer, that is the version the caller expected, and the caller can
+    /// retry. Without this option such a 409 is a storage error, because other
+    /// stores send it for states that refuse every write, such as a lease or
+    /// an immutability policy on an Azure blob.
+    #[must_use]
+    pub const fn with_conditional_request_conflicts(mut self) -> Self {
+        self.conditional_request_conflicts = true;
         self
     }
 
@@ -202,9 +226,12 @@ fn map_object_store_error(error: object_store::Error) -> Error {
 ///
 /// Every error classified here means the provider did not apply the write,
 /// so the caller receives a typed loser with the current version read back.
+/// `conflicts_lose` adds a 409 on a compare-and-swap write; see
+/// [`ObjectStoreBackend::with_conditional_request_conflicts`].
 fn is_write_precondition_failure(
     precondition: &WritePrecondition,
     error: &object_store::Error,
+    conflicts_lose: bool,
 ) -> bool {
     match precondition {
         WritePrecondition::None => false,
@@ -213,13 +240,12 @@ fn is_write_precondition_failure(
             object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }
         ),
         WritePrecondition::MatchesVersion(_) => match error {
-            // 412; 404 for a missing object; and 409, which S3 can send to
-            // concurrent `If-Match` writes (`ConditionalRequestConflict`).
-            // None applied the write, and the version read back stays correct
-            // even if every racer lost.
-            object_store::Error::Precondition { .. }
-            | object_store::Error::NotFound { .. }
-            | object_store::Error::AlreadyExists { .. } => true,
+            // 412, or 404 for a missing object.
+            object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. } => true,
+            // 409, which S3 can send to concurrent `If-Match` writes
+            // (`ConditionalRequestConflict`). The write was not applied, and
+            // the version read back stays correct even if every racer lost.
+            object_store::Error::AlreadyExists { .. } => conflicts_lose,
             object_store::Error::Generic { source, .. } => {
                 let message = source.to_string();
                 message.contains("ETag required for conditional update")
@@ -447,7 +473,15 @@ impl StorageBackend for ObjectStoreBackend {
                 )
                 .encode(),
             }),
-            Err(error) if is_write_precondition_failure(&precondition, &error) => {
+            Err(error)
+                if is_write_precondition_failure(
+                    &precondition,
+                    &error,
+                    self.conditional_request_conflicts,
+                ) =>
+            {
+                // The caller sees only the loss; keep the provider's answer.
+                tracing::debug!(path, %error, "conditional write was not applied");
                 self.precondition_failed(path).await
             }
             Err(error) => Err(map_object_store_error(error)),
@@ -567,26 +601,39 @@ mod tests {
     }
 
     #[test]
-    fn classifies_conflicts_as_losers_only_for_conditional_writes() {
-        // A compare-and-swap write answered with 409 was not applied.
+    fn classifies_conflicts_as_losers_only_where_they_mean_a_lost_race() {
+        let compare_and_swap = WritePrecondition::MatchesVersion("\"etag\"".to_string());
+        for conflicts_lose in [true, false] {
+            // Create-if-absent already treats an existing object as a loser.
+            assert!(is_write_precondition_failure(
+                &WritePrecondition::DoesNotExist,
+                &conflict_error(),
+                conflicts_lose
+            ));
+            // An unconditional write has no precondition to lose.
+            assert!(!is_write_precondition_failure(
+                &WritePrecondition::None,
+                &conflict_error(),
+                conflicts_lose
+            ));
+            // A rejected request that is not a conflict stays an error.
+            assert!(!is_write_precondition_failure(
+                &compare_and_swap,
+                &s3_generic_error("Client error with status 400 Bad Request"),
+                conflicts_lose
+            ));
+        }
+        // A compare-and-swap write answered with 409 was not applied. Only a
+        // store that sends 409 for a lost race reports it as a loser.
         assert!(is_write_precondition_failure(
-            &WritePrecondition::MatchesVersion("\"etag\"".to_string()),
-            &conflict_error()
+            &compare_and_swap,
+            &conflict_error(),
+            true
         ));
-        // Create-if-absent already treats an existing object as a loser.
-        assert!(is_write_precondition_failure(
-            &WritePrecondition::DoesNotExist,
-            &conflict_error()
-        ));
-        // An unconditional write has no precondition to lose.
         assert!(!is_write_precondition_failure(
-            &WritePrecondition::None,
-            &conflict_error()
-        ));
-        // A rejected request that is not a conflict stays an error.
-        assert!(!is_write_precondition_failure(
-            &WritePrecondition::MatchesVersion("\"etag\"".to_string()),
-            &s3_generic_error("Client error with status 400 Bad Request")
+            &compare_and_swap,
+            &conflict_error(),
+            false
         ));
     }
 
@@ -653,7 +700,7 @@ mod tests {
             "MissingETag",
         ] {
             assert!(
-                is_write_precondition_failure(&precondition, &s3_generic_error(message)),
+                is_write_precondition_failure(&precondition, &s3_generic_error(message), true),
                 "expected a precondition failure for: {message}"
             );
         }

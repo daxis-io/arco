@@ -313,7 +313,8 @@ async fn conflicting_compare_and_swap_is_a_typed_loser_with_the_current_version(
         conflict_updates: true,
         ..Default::default()
     });
-    let backend = ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store, None);
+    let backend = ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store, None)
+        .with_conditional_request_conflicts();
     let WriteResult::Success { version } = backend
         .put(
             "authority/head.json",
@@ -359,6 +360,58 @@ async fn conflicting_compare_and_swap_is_a_typed_loser_with_the_current_version(
             WriteResult::PreconditionFailed { current_version } if current_version.is_empty()
         ),
         "{deleted:?}"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_compare_and_swap_stays_an_error_without_the_opt_in() {
+    let store = Arc::new(TestStore {
+        conflict_updates: true,
+        ..Default::default()
+    });
+    let backend =
+        ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store.clone(), None);
+    let WriteResult::Success { version } = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v1"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("seed write must succeed");
+    };
+    store.reads.lock().unwrap().clear();
+
+    // Outside S3, a 409 on a compare-and-swap write is not a lost race: Azure
+    // sends it when the blob refuses writes. It stays a storage error.
+    let write = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v2"),
+            WritePrecondition::MatchesVersion(version.clone()),
+        )
+        .await;
+    assert!(write.is_err(), "{write:?}");
+    let reads = store.reads.lock().unwrap().len();
+    assert_eq!(reads, 0, "nothing is read back after a storage error");
+
+    // Create-if-absent still reports an existing object as a loser.
+    let duplicate = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"duplicate"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &duplicate,
+            WriteResult::PreconditionFailed { current_version } if *current_version == version
+        ),
+        "{duplicate:?}"
     );
 }
 

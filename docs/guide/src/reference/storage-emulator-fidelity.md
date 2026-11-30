@@ -42,11 +42,25 @@ listing stream and validating order and cursor exclusivity, so page size is an
 adapter property rather than an emulator one.
 
 The adapter reports a losing create (409 or 412) or a losing replace (412,
-409 for a concurrent conflicting write, or 404 for a missing object) as a
-typed precondition loss, so the result rows below record the observed status
-only as evidence. The GCS adapter also reports a replace whose token holds no
-valid generation as a loss without sending it, because no object can match
-that token.
+or 404 for a missing object) as a typed precondition loss, so the result rows
+below record the observed status only as evidence. Two provider adapters add
+a rule:
+
+- **S3** also reports a replace answered with 409 as a loss, because S3 can
+  answer concurrent `If-Match` writes with `409 ConditionalRequestConflict`.
+  S3 may refuse every writer that way, and a writer refused while the winning
+  write is still in flight can read back the old version. On a real bucket,
+  semantic 7 can therefore end with no winner, or with a loser that reads
+  back the version it sent. The shared suite still expects exactly one
+  winner whose version the loser reads back, so a live S3 run can fail
+  semantic 7 on such a race.
+- **GCS** reports a replace whose token holds no valid generation as a loss
+  without sending it, because no object can match that token.
+
+Azure and GCS answer a lost replace with 412. A 409 on a replace through
+their adapters stays a storage error that keeps the provider's error code,
+because Azure sends it when the blob refuses writes, for example under a
+lease or an immutability policy.
 
 What each lane exercises through the adapter:
 
@@ -93,12 +107,13 @@ re-runs those tests on every relevant pull request.
 - **Lost responses after an accepted conditional write.** Loopback unit tests
   in the provider crates cover this, for example
   `safe_get_retries_but_ambiguous_conditional_put_is_attempted_once`.
-- **S3's 409 to concurrent `If-Match` writes, and GCS generations that are not
+- **409 responses to `If-Match` writes, and GCS generations that are not
   numbers.** The emulator lanes do not reproduce S3's
-  `409 ConditionalRequestConflict`, and the GCS lane cannot reach a
-  conditional write. Loopback unit tests in the provider crates cover how the
-  adapter treats them:
-  `conflicting_if_match_put_is_a_typed_loser_with_the_head_version` and
+  `409 ConditionalRequestConflict` or Azure's 409 for a blob that refuses
+  writes, and the GCS lane cannot reach a conditional write. Loopback unit
+  tests in the provider crates cover how the adapters treat them:
+  `conflicting_if_match_put_is_a_typed_loser_with_the_head_version`,
+  `blob_state_conflicts_on_if_match_puts_stay_storage_errors` and
   `generation_tokens_that_cannot_match_are_losers_without_a_write`.
 - **Production latency, throughput, throttling, and multi-region behavior.**
 

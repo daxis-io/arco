@@ -31,6 +31,10 @@ impl S3StorageBackend {
     /// Credentials and endpoint configuration are read by the upstream S3
     /// builder from its standard environment.
     ///
+    /// A 409 Conflict on a compare-and-swap write, which S3 can send to
+    /// concurrent `If-Match` writes (`ConditionalRequestConflict`), is
+    /// answered as a failed precondition with the current version read back.
+    ///
     /// # Errors
     ///
     /// Returns an error for an empty bucket or invalid S3 configuration.
@@ -128,6 +132,8 @@ impl S3StorageBackend {
                 Some(signer),
             )
         };
+        // S3 can answer concurrent `If-Match` writes with 409.
+        inner = inner.with_conditional_request_conflicts();
         if etag_version_tokens {
             inner = inner.with_etag_version_tokens();
         }

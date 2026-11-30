@@ -1292,7 +1292,7 @@ fn lock_families() -> Vec<Family> {
         },
         Family {
             id: "control-plane-root-lock",
-            root: Root::Bucket,
+            root: Root::Workspace,
             prefix: ControlPlaneTxPaths::root_lock(),
             key_template: "locks/root.lock.json",
             samples: vec![ControlPlaneTxPaths::root_lock()],
@@ -1307,17 +1307,22 @@ fn lock_families() -> Vec<Family> {
                     Item::Fn("root_lock"),
                     r#"LockKey::custom("root")"#,
                 ),
+                key(
+                    API_TRANSACTIONS,
+                    Item::Fn("scoped_lock"),
+                    "DistributedLock::new(Arc::new(self.storage.clone()), lock_path)",
+                ),
                 caller(
                     API_TRANSACTIONS,
                     Item::Fn("execute_claimed_root"),
-                    "let root_lock = DistributedLock::new(self.storage.backend().clone(), &root_lock_path);",
+                    "let root_lock = self.scoped_lock(&root_lock_path);",
                 ),
             ]),
-            note: "root control-plane transactions hold this lock; it is built over the unscoped backend",
+            note: "root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own",
         },
         Family {
             id: "orchestration-batch-repair-locks",
-            root: Root::Bucket,
+            root: Root::Workspace,
             prefix: "locks/transactions/orchestration/".into(),
             key_template: "locks/transactions/orchestration/{tx_id}.repair.lock.json",
             samples: strings(["locks/transactions/orchestration/tx.repair.lock.json"]),
@@ -1332,13 +1337,23 @@ fn lock_families() -> Vec<Family> {
                     Item::Fn("repair_prepared_orchestration_batch"),
                     r#""locks/transactions/orchestration/{}.repair.lock.json","#,
                 ),
+                key(
+                    API_TRANSACTIONS,
+                    Item::Fn("scoped_lock"),
+                    "DistributedLock::new(Arc::new(self.storage.clone()), lock_path)",
+                ),
                 caller(
                     API_TRANSACTIONS,
                     Item::Fn("repair_prepared_orchestration_batch"),
-                    "let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);",
+                    "let repair_lock = self.scoped_lock(&repair_lock_path);",
+                ),
+                caller(
+                    API_TRANSACTIONS,
+                    Item::Fn("resume_clean_prepared_orchestration_batch"),
+                    "let repair_lock = self.scoped_lock(&repair_lock_path);",
                 ),
             ]),
-            note: "orchestration batch repair holds one lock per prepared transaction; built over the unscoped backend",
+            note: "orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage",
         },
     ]
 }

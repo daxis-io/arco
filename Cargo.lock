@@ -251,6 +251,7 @@ name = "arco-cli"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "arco-core",
  "chrono",
  "clap",
  "owo-colors",

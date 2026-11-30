@@ -100,7 +100,7 @@ pub fn deterministic_attempt_id(dispatch_id: &str) -> String {
 }
 
 /// Canonical dispatch envelope sent to external workers.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
+#[derive(Clone, Serialize, PartialEq, Eq, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerDispatchEnvelope {
     /// Tenant identifier.
@@ -152,7 +152,7 @@ pub struct WorkerDispatchEnvelope {
     pub payload: Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawWorkerDispatchEnvelope {
     #[serde(alias = "tenant_id")]
@@ -187,6 +187,36 @@ struct RawWorkerDispatchEnvelope {
     traceparent: Option<String>,
     #[serde(default)]
     payload: Value,
+}
+
+impl std::fmt::Debug for WorkerDispatchEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerDispatchEnvelope")
+            .field("tenant_id", &self.tenant_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("task_id", &self.task_id)
+            .field("task_key", &self.task_key)
+            .field("run_id", &self.run_id)
+            .field("attempt", &self.attempt)
+            .field("dispatch_id", &self.dispatch_id)
+            .field("task_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RawWorkerDispatchEnvelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawWorkerDispatchEnvelope")
+            .field("tenant_id", &self.tenant_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("task_id", &self.task_id)
+            .field("task_key", &self.task_key)
+            .field("run_id", &self.run_id)
+            .field("attempt", &self.attempt)
+            .field("dispatch_id", &self.dispatch_id)
+            .field("task_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'de> Deserialize<'de> for WorkerDispatchEnvelope {
@@ -589,4 +619,44 @@ where
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_dispatch_debug_redacts_token_with_wire_roundtrip() {
+        let sentinel = "worker-envelope-token-sentinel";
+        let wire = serde_json::json!({
+            "tenantId": "tenant",
+            "workspaceId": "workspace",
+            "taskKey": "task",
+            "runId": "run",
+            "attempt": 1,
+            "attemptId": "attempt",
+            "dispatchId": "dispatch",
+            "workerQueue": "default",
+            "callbackBaseUrl": "https://callbacks.example",
+            "taskToken": sentinel,
+            "tokenExpiresAt": "2026-11-29T00:00:00Z",
+        });
+        let raw: RawWorkerDispatchEnvelope =
+            serde_json::from_value(wire.clone()).expect("raw envelope");
+        let envelope: WorkerDispatchEnvelope =
+            serde_json::from_value(wire).expect("worker envelope");
+        assert!(
+            !format!("{raw:?}").contains(sentinel),
+            "task_token leaked in raw envelope Debug"
+        );
+        assert!(
+            !format!("{envelope:?}").contains(sentinel),
+            "task_token leaked in envelope Debug"
+        );
+        assert_eq!(envelope.task_id, "task");
+        assert_eq!(
+            serde_json::to_value(&envelope).unwrap()["taskToken"],
+            sentinel
+        );
+    }
 }

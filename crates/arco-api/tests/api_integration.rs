@@ -44,7 +44,7 @@ fn test_router_prod() -> axum::Router {
         debug: false,
         posture: Posture::Private,
         jwt: arco_api::config::JwtConfig {
-            hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+            hs256_secret: Some(TEST_JWT_SECRET.into()),
             issuer: Some(TEST_JWT_ISSUER.to_string()),
             audience: Some(TEST_JWT_AUDIENCE.to_string()),
             ..arco_api::config::JwtConfig::default()
@@ -60,7 +60,7 @@ fn test_router_public() -> axum::Router {
         debug: false,
         posture: Posture::Public,
         jwt: arco_api::config::JwtConfig {
-            hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+            hs256_secret: Some(TEST_JWT_SECRET.into()),
             issuer: Some(TEST_JWT_ISSUER.to_string()),
             audience: Some(TEST_JWT_AUDIENCE.to_string()),
             ..arco_api::config::JwtConfig::default()
@@ -2351,12 +2351,12 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
                 managed_delta_root: None,
             },
             jwt: arco_api::config::JwtConfig {
-                hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+                hs256_secret: Some(TEST_JWT_SECRET.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..Default::default()
             },
-            compactor_url,
+            compactor_url: compactor_url.map(arco_core::Redacted::new),
             ..Config::default()
         }
     }
@@ -2853,7 +2853,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             debug: false,
             posture: Posture::Private,
             jwt: arco_api::config::JwtConfig {
-                rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.to_string()),
+                rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..arco_api::config::JwtConfig::default()
@@ -3084,7 +3084,7 @@ mod audit {
             debug: false,
             posture: Posture::Private,
             jwt: arco_api::config::JwtConfig {
-                hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+                hs256_secret: Some(TEST_JWT_SECRET.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..arco_api::config::JwtConfig::default()

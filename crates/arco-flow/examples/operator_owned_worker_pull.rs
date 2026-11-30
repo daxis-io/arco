@@ -48,7 +48,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map_err(
             |_| "usage: operator_owned_worker_pull CONFIG FIXTURE accept|accept-rivers|ROUTE",
         )?;
-    let scope: Scope = serde_json::from_reader(std::fs::File::open(config)?)?;
+    let scope: Scope = serde_json::from_reader(std::fs::File::open(config)?)
+        .map_err(|_| "invalid worker-pull fixture configuration")?;
     let validation = if action == "validate-s3" {
         Some("inspect")
     } else {

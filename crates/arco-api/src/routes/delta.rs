@@ -22,7 +22,7 @@ use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
 use arco_catalog::{CatalogAuthority, WriteOptions};
 use arco_core::storage::WritePrecondition;
-use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
+use arco_core::{DeltaPaths, Redacted, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
 
 use crate::context::RequestContext;
@@ -508,7 +508,7 @@ pub(crate) struct BoundDeltaTable {
     pub(crate) paths: DeltaPaths,
     pub(crate) data: ScopedStorage,
     pub(crate) coordinator: arco_delta::DeltaCommitCoordinator,
-    pub(crate) analytical_location: Option<String>,
+    pub(crate) analytical_location: Option<Redacted<String>>,
 }
 
 pub(crate) enum DeltaPublicationAccess {
@@ -579,7 +579,7 @@ async fn bind_delta_table(
     reject_stream_table_alias(state, ctx, &storage, &paths).await?;
     let analytical_location =
         if analytical.is_some() {
-            Some(table.location.clone().ok_or_else(|| {
+            Some(table.location.clone().map(Redacted::new).ok_or_else(|| {
                 ApiError::conflict("verified Delta placement has no table location")
             })?)
         } else {

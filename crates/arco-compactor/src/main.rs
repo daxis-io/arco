@@ -51,7 +51,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, builder::TypedValueParser};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -59,7 +59,9 @@ use arco_catalog::reconciler::IssueType;
 use arco_catalog::{Compactor, Reconciler, ReconciliationReport, RepairResult, RepairScope};
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::scoped_storage::ScopedStorage;
-use arco_core::{CatalogDomain, InternalOidcConfig, InternalOidcError, InternalOidcVerifier};
+use arco_core::{
+    CatalogDomain, InternalOidcConfig, InternalOidcError, InternalOidcVerifier, Redacted,
+};
 use arco_storage::from_bucket;
 
 use crate::notification_consumer::{
@@ -244,9 +246,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_URL",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Base URL for this compactor (used for /internal/notify)."
         )]
-        compactor_url: Option<String>,
+        compactor_url: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -258,9 +262,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_ID_TOKEN",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Precomputed identity token for compactor invocation."
         )]
-        compactor_id_token: Option<String>,
+        compactor_id_token: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -289,9 +295,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_METRICS_SECRET",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Optional shared secret for /metrics endpoint. Non-empty (trimmed) values enable the gate; requests must include X-Metrics-Secret or Authorization: Bearer header."
         )]
-        metrics_secret: Option<String>,
+        metrics_secret: Option<Redacted<String>>,
     },
 
     /// Run a single compaction pass.
@@ -326,9 +334,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_URL",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Base URL for the compactor service (used for /internal/notify)."
         )]
-        compactor_url: Option<String>,
+        compactor_url: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -340,9 +350,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_ID_TOKEN",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Precomputed identity token for compactor invocation."
         )]
-        compactor_id_token: Option<String>,
+        compactor_id_token: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -499,9 +511,9 @@ struct ServiceState {
 
 #[derive(Clone)]
 struct AutoAntiEntropyConfig {
-    compactor_url: String,
+    compactor_url: Redacted<String>,
     compactor_audience: Option<String>,
-    compactor_id_token: Option<String>,
+    compactor_id_token: Option<Redacted<String>>,
     max_objects_per_run: usize,
     reprocess_batch_size: usize,
     reprocess_timeout_secs: u64,
@@ -1490,7 +1502,8 @@ async fn main() -> Result<()> {
             let notification_consumer =
                 NotificationConsumer::new(scoped_storage.clone(), notification_config);
             let auto_anti_entropy = AutoAntiEntropyConfig {
-                compactor_url: compactor_url.unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
+                compactor_url: compactor_url
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{port}").into()),
                 compactor_audience,
                 compactor_id_token,
                 max_objects_per_run: anti_entropy_max_objects_per_run,
@@ -1632,13 +1645,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn normalize_metrics_secret(secret: Option<String>) -> Option<String> {
+fn normalize_metrics_secret(secret: Option<Redacted<String>>) -> Option<Redacted<String>> {
     secret.and_then(|value| {
-        let trimmed = value.trim();
+        let trimmed = value.expose_str().trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(trimmed.into())
         }
     })
 }
@@ -1666,7 +1679,7 @@ fn parse_catalog_domain(raw: &str) -> std::result::Result<CatalogDomain, String>
 
 fn build_router(
     state: Arc<ServiceState>,
-    metrics_secret: Option<String>,
+    metrics_secret: Option<Redacted<String>>,
     internal_auth: Arc<InternalAuthState>,
 ) -> Router {
     // Build HTTP router
@@ -1693,7 +1706,7 @@ fn build_router(
         tracing::info!(
             "Metrics endpoint protected (accepts X-Metrics-Secret or Authorization: Bearer)"
         );
-        let secret = Arc::<str>::from(secret);
+        let secret = Arc::new(secret);
         base_router.route(
             "/metrics",
             get(move |headers: axum::http::HeaderMap| {
@@ -1706,7 +1719,7 @@ fn build_router(
                         .get("Authorization")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "));
-                    let secret_bytes = secret.as_bytes();
+                    let secret_bytes = secret.expose_str().as_bytes();
                     let matches_custom = from_custom
                         .is_some_and(|value| constant_time_eq(value.as_bytes(), secret_bytes));
                     let matches_bearer = from_bearer
@@ -1744,6 +1757,88 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use bytes::Bytes;
     use tower::util::ServiceExt;
+
+    #[test]
+    fn compactor_cli_diagnostics_redact_credentials() {
+        let metrics = "compactor-metrics-arg-sentinel";
+        let identity = "compactor-id-token-arg-sentinel";
+        let url_sentinel = "compactor-url-arg-password-sentinel";
+        let url = format!("https://admin:{url_sentinel}@compactor.example");
+        let args = Args::try_parse_from([
+            "arco-compactor",
+            "serve",
+            "--metrics-secret",
+            metrics,
+            "--compactor-id-token",
+            identity,
+            "--compactor-url",
+            &url,
+        ])
+        .expect("serve arguments");
+        let debug = format!("{args:?}");
+        for (field, value) in [
+            ("metrics_secret", metrics),
+            ("compactor_id_token", identity),
+            ("compactor_url", url_sentinel),
+        ] {
+            assert!(
+                !debug.contains(value),
+                "{field} leaked in compactor CLI Debug"
+            );
+        }
+    }
+
+    #[test]
+    fn compactor_help_hides_credential_environment_values() {
+        const CHILD: &str = "ARCO_COMPACTOR_HELP_REDACTION_TEST_CHILD";
+        const TEST: &str = "tests::compactor_help_hides_credential_environment_values";
+        const METRICS: &str = "compactor-help-metrics-secret-sentinel";
+        const TOKEN: &str = "compactor-help-id-token-sentinel";
+        const PASSWORD: &str = "compactor-help-url-password-sentinel";
+
+        if std::env::var_os(CHILD).is_some() {
+            for subcommand in ["serve", "anti-entropy"] {
+                let help = Args::try_parse_from(["arco-compactor", subcommand, "--help"])
+                    .expect_err("render compactor subcommand help");
+                assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+                let help = help.to_string();
+                assert!(help.contains("ARCO_COMPACTOR_ID_TOKEN"));
+                assert!(help.contains("ARCO_COMPACTOR_URL"));
+                if subcommand == "serve" {
+                    assert!(help.contains("ARCO_METRICS_SECRET"));
+                }
+                for (name, value) in [
+                    ("ARCO_METRICS_SECRET", METRICS),
+                    ("ARCO_COMPACTOR_ID_TOKEN", TOKEN),
+                    ("ARCO_COMPACTOR_URL", PASSWORD),
+                ] {
+                    assert!(
+                        !help.contains(value),
+                        "{name} value leaked in {subcommand} help"
+                    );
+                }
+            }
+            return;
+        }
+
+        // Run this parser in a child process with its own environment.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST])
+            .env(CHILD, "1")
+            .env("ARCO_METRICS_SECRET", METRICS)
+            .env("ARCO_COMPACTOR_ID_TOKEN", TOKEN)
+            .env(
+                "ARCO_COMPACTOR_URL",
+                format!("https://user:{PASSWORD}@compactor.example"),
+            )
+            .output()
+            .expect("run compactor help check in child");
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains(&format!("test {TEST} ... ok")),
+            "compactor help check child failed: {log}"
+        );
+    }
 
     fn test_state() -> Arc<ServiceState> {
         test_state_with_scope("acme", "analytics")
@@ -1824,7 +1919,7 @@ mod tests {
             NotificationConsumerConfig::default(),
         );
         let auto_anti_entropy = AutoAntiEntropyConfig {
-            compactor_url: "http://127.0.0.1:8081".to_string(),
+            compactor_url: "http://127.0.0.1:8081".into(),
             compactor_audience: None,
             compactor_id_token: None,
             max_objects_per_run: 0,
@@ -2011,10 +2106,10 @@ mod tests {
 
     #[test]
     fn test_normalize_metrics_secret_trims_empty() {
-        assert!(normalize_metrics_secret(Some("  ".to_string())).is_none());
+        assert!(normalize_metrics_secret(Some("  ".into())).is_none());
         assert_eq!(
-            normalize_metrics_secret(Some("  secret  ".to_string())),
-            Some("secret".to_string())
+            normalize_metrics_secret(Some("  secret  ".into())),
+            Some("secret".into())
         );
     }
 
@@ -2096,7 +2191,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            normalize_metrics_secret(Some("  ".to_string())),
+            normalize_metrics_secret(Some("  ".into())),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2117,7 +2212,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2139,7 +2234,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2160,7 +2255,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             Arc::clone(&state),
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2176,7 +2271,7 @@ mod tests {
 
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2198,7 +2293,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router

@@ -21,15 +21,15 @@ use crate::orchestration::controllers::{
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use crate::orchestration::flow_service::append_events_and_compact;
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
-use arco_core::{ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
+use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
 
 /// Operator-selected Flow dispatch endpoints and authentication settings.
 #[derive(Clone)]
 pub struct DispatcherServiceConfig {
     /// Optional remote Flow compactor URL.
-    pub orch_compactor_url: Option<String>,
+    pub orch_compactor_url: Option<Redacted<String>>,
     /// Headers delivered to the worker.
-    pub worker_dispatch_headers: std::collections::HashMap<String, String>,
+    pub worker_dispatch_headers: Redacted<std::collections::HashMap<String, String>>,
     /// Worker dispatch endpoint.
     pub dispatch_target_url: String,
     /// Authentication audience for worker delivery.
@@ -55,9 +55,9 @@ pub struct DispatcherServiceState {
     workspace_id: String,
     compactor: MicroCompactor,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<Redacted<String>>,
     task_queue: Arc<dyn HttpTaskEnqueuer>,
-    worker_dispatch_headers: std::collections::HashMap<String, String>,
+    worker_dispatch_headers: Redacted<std::collections::HashMap<String, String>>,
     dispatch_target_url: String,
     dispatch_target_audience: String,
     callback_base_url: String,
@@ -218,7 +218,7 @@ async fn run_handler(
     if !ready_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             ready_events,
         )
         .await?;
@@ -280,7 +280,7 @@ async fn run_handler(
                 dispatch_id: dispatch_id.clone(),
                 worker_queue: worker_queue.clone(),
                 callback_base_url: state.callback_base_url.clone(),
-                task_token: minted.token,
+                task_token: minted.token.into_inner(),
                 token_expires_at: minted.expires_at,
             },
             Some(task_row),
@@ -300,7 +300,7 @@ async fn run_handler(
             cloud_task_id,
             &state.dispatch_target_url,
             &state.dispatch_target_audience,
-            &state.worker_dispatch_headers,
+            state.worker_dispatch_headers.expose(),
             &envelope,
         )
         .await;
@@ -356,7 +356,7 @@ async fn run_handler(
     if !dispatch_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             dispatch_events,
         )
         .await?;
@@ -487,7 +487,7 @@ async fn run_handler(
     if !timer_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             timer_events,
         )
         .await?;

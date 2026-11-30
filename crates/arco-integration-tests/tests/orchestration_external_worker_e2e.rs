@@ -352,7 +352,7 @@ async fn run_dispatch_callback_path_advances_task_state() {
     };
 
     let token_config = TaskTokenConfig {
-        hs256_secret: "test-task-secret-at-least-32-bytes".to_string(),
+        hs256_secret: "test-task-secret-at-least-32-bytes".into(),
         issuer: Some("https://issuer.task".to_string()),
         audience: Some("arco-worker-callback".to_string()),
         ttl_seconds: 900,
@@ -383,7 +383,7 @@ async fn run_dispatch_callback_path_advances_task_state() {
         heartbeat_timeout_sec: Some(300),
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://api.arco.dev".to_string(),
-        task_token: minted.token.clone(),
+        task_token: minted.token.into_inner(),
         token_expires_at: minted.expires_at,
         traceparent: None,
         payload: serde_json::json!({}),

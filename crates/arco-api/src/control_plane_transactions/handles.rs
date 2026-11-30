@@ -71,20 +71,20 @@ fn parse_canonical_json(bytes: &[u8], label: &str) -> Result<serde_json::Value, 
 }
 
 /// A high-entropy review secret returned only when its handle is first created.
-pub(super) struct ReviewToken(String);
+pub(super) struct ReviewToken(arco_core::Redacted<String>);
 
 impl ReviewToken {
     fn generate() -> Self {
-        Self(format!(
+        Self(arco_core::Redacted::new(format!(
             "{REVIEW_TOKEN_PREFIX}{}{}",
             Uuid::new_v4().simple(),
             Uuid::new_v4().simple()
-        ))
+        )))
     }
 
     /// Explicitly exposes the token to the one caller that receives it.
     pub(super) fn expose(&self) -> &str {
-        self.0.as_str()
+        self.0.expose_str()
     }
 }
 

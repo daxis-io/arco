@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use arco_core::storage::StorageBackend;
-use arco_core::{ApiPaths, ScopedStorage, WritePrecondition, WriteResult};
+use arco_core::{ApiPaths, Redacted, ScopedStorage, WritePrecondition, WriteResult};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,10 +38,26 @@ pub struct NativeDeltaTarget {
     /// Scope-relative registered table root.
     pub table_root: String,
     /// Verified physical table URI for an allocated analytical placement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub analytical_location: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_analytical_location"
+    )]
+    pub analytical_location: Option<Redacted<String>>,
     /// Principal whose current write authority gates publication authorization.
     pub principal: String,
+}
+
+// Serde passes a reference to the field, including its Option wrapper.
+#[allow(clippy::ref_option)]
+fn serialize_analytical_location<S: serde::Serializer>(
+    location: &Option<Redacted<String>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    location
+        .as_ref()
+        .map(Redacted::expose_str)
+        .serialize(serializer)
 }
 
 /// Versioned plan containing the exact accepted events and worker payloads.

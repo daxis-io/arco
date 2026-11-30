@@ -7,9 +7,10 @@
 //! `ARCO_CONTROL_STORE_OPERATOR_GROUP`. The route resolves the table's root
 //! exactly as native stage and commit do, so it can bind no other root. It
 //! verifies the committed history and, with `apply`, binds the coordinator to
-//! that root. Every apply that may have written leaves a control-store
-//! mutation audit record. The operator procedure is
-//! `docs/runbooks/delta-coordinator-root-migration.md`.
+//! that root. An apply records a control-store mutation audit event before its
+//! first write and another, naming what changed or that it failed, when it
+//! returns, so every apply that may have written leaves a record. The operator
+//! procedure is `docs/runbooks/delta-coordinator-root-migration.md`.
 
 use std::sync::Arc;
 
@@ -96,9 +97,15 @@ async fn migrate_root(
         abandon_unrecoverable_inflight: request.abandon_unrecoverable_inflight,
     };
     let resource = format!("{RESOURCE}:{table_id}");
+    // Recorded before the first write starts, so a call that the platform cuts
+    // off, or that fails part-way, still leaves a record that it may have
+    // written. The outcome record follows when the call returns.
+    let announce_apply = || {
+        crate::audit::emit_control_store_mutation(&state, &ctx, &format!("{resource}:apply"));
+    };
     match bound
         .coordinator
-        .migrate_unbound_root(options, Utc::now())
+        .migrate_unbound_root_with_hook(options, Utc::now(), announce_apply)
         .await
     {
         Ok(report) => {

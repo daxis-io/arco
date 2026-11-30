@@ -142,9 +142,36 @@ pub struct RootMigrationError {
     /// Why the migration stopped. Refusals are conflicts named
     /// `delta_root_migration_*`.
     pub error: DeltaError,
-    /// Whether the call may have written objects before it stopped: relocated
-    /// logs, the root binding, or a step of reservation recovery.
+    /// Whether the call may have written objects before it stopped: it had
+    /// started a write of a relocated log, the root binding, or a step of
+    /// reservation recovery. A write that failed may still have reached
+    /// storage, so it counts.
     pub wrote: bool,
+}
+
+/// Tracks whether a migration call may have written, and announces its first
+/// write before that write starts.
+struct Writes<'a> {
+    started: bool,
+    before_first: Option<Box<dyn FnOnce() + Send + 'a>>,
+}
+
+impl<'a> Writes<'a> {
+    fn new(before_first: impl FnOnce() + Send + 'a) -> Self {
+        Self {
+            started: false,
+            before_first: Some(Box::new(before_first)),
+        }
+    }
+
+    /// Runs before every write. A write that fails, or whose call is dropped
+    /// while it is in progress, may still reach storage, so it counts from here.
+    fn begin(&mut self) {
+        self.started = true;
+        if let Some(announce) = self.before_first.take() {
+            announce();
+        }
+    }
 }
 
 /// A verified migration of unbound state, ready to apply.
@@ -231,22 +258,47 @@ impl DeltaCommitCoordinator {
         options: RootMigrationOptions,
         now: DateTime<Utc>,
     ) -> std::result::Result<RootMigrationReport, RootMigrationError> {
-        let mut wrote = false;
-        self.run_root_migration(options, now, &mut wrote)
+        self.migrate_unbound_root_with_hook(options, now, || {})
             .await
-            .map_err(|error| RootMigrationError { error, wrote })
+    }
+
+    /// Runs [`Self::migrate_unbound_root`] and calls `before_first_write` once,
+    /// immediately before the call starts its first write.
+    ///
+    /// A dry run, a refusal, and a call that finds nothing to write never call
+    /// it. A caller that records the call there, for example in an audit log,
+    /// therefore holds a record of every call that may have written, including
+    /// one that is dropped while a write is in progress or fails part-way.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::migrate_unbound_root`].
+    pub async fn migrate_unbound_root_with_hook(
+        &self,
+        options: RootMigrationOptions,
+        now: DateTime<Utc>,
+        before_first_write: impl FnOnce() + Send,
+    ) -> std::result::Result<RootMigrationReport, RootMigrationError> {
+        let mut writes = Writes::new(before_first_write);
+        let result = self.run_root_migration(options, now, &mut writes).await;
+        result.map_err(|error| RootMigrationError {
+            error,
+            wrote: writes.started,
+        })
     }
 
     async fn run_root_migration(
         &self,
         options: RootMigrationOptions,
         now: DateTime<Utc>,
-        wrote: &mut bool,
+        writes: &mut Writes<'_>,
     ) -> Result<RootMigrationReport> {
         let (state, version) = self.load_state().await?;
         if state.table_root.is_some() {
             self.require_bound_root(&state)?;
-            return self.converge_bound_state(&state, options, now, wrote).await;
+            return self
+                .converge_bound_state(&state, options, now, writes)
+                .await;
         }
         if state.core.latest_version == -1
             && state.core.inflight.is_none()
@@ -282,7 +334,7 @@ impl DeltaCommitCoordinator {
                 finalized,
             ));
         }
-        self.apply_plan(state, &version, plan, now, wrote).await
+        self.apply_plan(state, &version, plan, now, writes).await
     }
 
     async fn plan_unbound_state(
@@ -464,12 +516,12 @@ impl DeltaCommitCoordinator {
         version: &str,
         plan: MigrationPlan,
         now: DateTime<Utc>,
-        wrote: &mut bool,
+        writes: &mut Writes<'_>,
     ) -> Result<RootMigrationReport> {
         if !plan.relocations.is_empty() {
             let legacy = DeltaPaths::legacy(self.paths.table_id());
             for relocated in &plan.relocations {
-                self.relocate_log(&state, &legacy, *relocated, wrote)
+                self.relocate_log(&state, &legacy, *relocated, writes)
                     .await?;
             }
         }
@@ -484,11 +536,11 @@ impl DeltaCommitCoordinator {
                 .canonical_log_sha256
                 .truncate(committed_count(plan.latest_version));
         }
-        match self.store_state(&state, Some(version)).await? {
-            WriteResult::Success { .. } => *wrote = true,
-            WriteResult::PreconditionFailed { .. } => {
-                return Err(DeltaError::conflict(STATE_CHANGED));
-            }
+        writes.begin();
+        if let WriteResult::PreconditionFailed { .. } =
+            self.store_state(&state, Some(version)).await?
+        {
+            return Err(DeltaError::conflict(STATE_CHANGED));
         }
         if resolution == Some(InflightResolution::Finalize) {
             self.recover_inflight(now).await?;
@@ -508,22 +560,20 @@ impl DeltaCommitCoordinator {
         state: &StoredCoordinatorState,
         legacy: &DeltaPaths,
         version: i64,
-        wrote: &mut bool,
+        writes: &mut Writes<'_>,
     ) -> Result<()> {
         let bytes = self.read_log(legacy, version).await?;
         if recorded_digest(state, version).is_some_and(|digest| *digest != sha256_hex(&bytes)) {
             return Err(DeltaError::conflict(DIGEST_MISMATCH));
         }
         let path = self.paths.delta_log_json(version)?;
+        writes.begin();
         match self
             .log_storage
             .put_raw(&path, bytes.clone(), WritePrecondition::DoesNotExist)
             .await?
         {
-            WriteResult::Success { .. } => {
-                *wrote = true;
-                Ok(())
-            }
+            WriteResult::Success { .. } => Ok(()),
             WriteResult::PreconditionFailed { .. } => {
                 if self.read_log(&self.paths, version).await? == bytes {
                     Ok(())
@@ -541,7 +591,7 @@ impl DeltaCommitCoordinator {
         state: &StoredCoordinatorState,
         options: RootMigrationOptions,
         now: DateTime<Utc>,
-        wrote: &mut bool,
+        writes: &mut Writes<'_>,
     ) -> Result<RootMigrationReport> {
         let latest = state.core.latest_version;
         let mut report = RootMigrationReport {
@@ -574,7 +624,7 @@ impl DeltaCommitCoordinator {
             return Ok(report);
         }
         // Recovery may write the log, the receipt and the state.
-        *wrote = true;
+        writes.begin();
         self.recover_inflight(now).await?;
         let (recovered, _) = self.load_state().await?;
         report.outcome = RootMigrationOutcome::Recovered;

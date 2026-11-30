@@ -196,11 +196,15 @@ Two options, both off by default, widen what an apply may do:
   under either root and no commit receipt exists for its commit id. Its version
   stays free for the next commit.
 
-Every apply that may have written emits a control-store mutation audit record
-whose resource is `delta/root-migration:{table_id}:` followed by what changed
-(`relocate`, `bind`, `finalize` or `abandon`, in order), or by `failed` when an
-apply that may have written stopped. A refused caller produces a deny record for
-`delta/root-migration`.
+An apply emits a control-store mutation audit record whose resource is
+`delta/root-migration:{table_id}:apply` immediately before its first write, and
+a second record when it returns: the same table's resource followed by what
+changed (`relocate`, `bind`, `finalize` or `abandon`, in order), or by `failed`
+when it stopped after it may have written. An `apply` record without a second
+record marks a call that was cut off, for example by the request timeout or a
+client disconnect, while it may have been writing; run a dry run to see where
+the table stands. A dry run, and an apply that writes nothing, emit no mutation
+record. A refused caller produces a deny record for `delta/root-migration`.
 
 An apply that stops part-way is safe to re-run. Relocated versions verify as
 present and are skipped. A table that was bound but whose reservation did not

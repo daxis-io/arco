@@ -37,23 +37,37 @@ const OPERATOR: &str = "delta-operator";
 const WRITER: &str = "delta-writer";
 const RESOURCE: &str = "delta/root-migration";
 
-/// Memory storage that fails the next write to one exact key.
-#[derive(Debug, Default)]
-struct FailNextPut {
-    inner: MemoryBackend,
-    path: Mutex<Option<String>>,
+/// What an armed fault does to the next write of its key.
+#[derive(Debug, Clone)]
+enum Fault {
+    /// The write fails before it reaches storage.
+    Fail,
+    /// The write never completes, as when the platform gives up on the call.
+    Stall,
+    /// Another writer rewrites this scope-relative key just before the write.
+    RewriteFirst(String),
 }
 
-impl FailNextPut {
-    fn fail_next_put(&self, scoped_path: &str) {
-        *self.path.lock().expect("lock") = Some(format!(
-            "tenant={TENANT}/workspace={WORKSPACE}/{scoped_path}"
-        ));
+/// Memory storage with one armed fault for the next write of one exact key.
+#[derive(Debug, Default)]
+struct FaultyStorage {
+    inner: MemoryBackend,
+    armed: Mutex<Option<(String, Fault)>>,
+}
+
+fn scoped(path: &str) -> String {
+    format!("tenant={TENANT}/workspace={WORKSPACE}/{path}")
+}
+
+impl FaultyStorage {
+    /// Arms `fault` for the next write of the scope-relative `path`.
+    fn arm(&self, path: &str, fault: Fault) {
+        *self.armed.lock().expect("lock") = Some((scoped(path), fault));
     }
 }
 
 #[async_trait::async_trait]
-impl StorageBackend for FailNextPut {
+impl StorageBackend for FaultyStorage {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
         self.inner.get(path).await
     }
@@ -68,20 +82,29 @@ impl StorageBackend for FailNextPut {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let fail = {
-            let mut armed = self.path.lock().expect("lock");
-            let fail = armed.as_deref() == Some(path);
-            if fail {
-                *armed = None;
+        let fault = {
+            let mut armed = self.armed.lock().expect("lock");
+            if armed.as_ref().is_some_and(|(key, _)| key == path) {
+                armed.take().map(|(_, fault)| fault)
+            } else {
+                None
             }
-            fail
         };
-        if fail {
-            return Err(arco_core::Error::storage(format!(
+        match fault {
+            None => self.inner.put(path, data, precondition).await,
+            Some(Fault::Fail) => Err(arco_core::Error::storage(format!(
                 "injected write failure: {path}"
-            )));
+            ))),
+            Some(Fault::Stall) => std::future::pending().await,
+            Some(Fault::RewriteFirst(other)) => {
+                let other = scoped(&other);
+                let current = self.inner.get(&other).await?;
+                self.inner
+                    .put(&other, current, WritePrecondition::None)
+                    .await?;
+                self.inner.put(path, data, precondition).await
+            }
         }
-        self.inner.put(path, data, precondition).await
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
@@ -112,14 +135,14 @@ impl StorageBackend for FailNextPut {
 
 struct Harness {
     router: axum::Router,
-    backend: Arc<FailNextPut>,
+    backend: Arc<FaultyStorage>,
     storage: ScopedStorage,
     audit: Arc<TestAuditSink>,
 }
 
 impl Harness {
     async fn new(operator_endpoints: bool) -> Self {
-        let backend = Arc::new(FailNextPut::default());
+        let backend = Arc::new(FaultyStorage::default());
         let audit = Arc::new(TestAuditSink::new());
         let mut config = Config {
             debug: true,
@@ -413,7 +436,10 @@ async fn operator_root_migration_upgrades_a_v030_table() {
     assert_eq!(report["finalized_version"], 65);
     assert_eq!(
         harness.audits(AuditAction::ControlStoreMutate),
-        vec![format!("{RESOURCE}:{id}:bind:finalize")]
+        vec![
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:bind:finalize"),
+        ]
     );
 
     // The reservation's original request replays its finalized version.
@@ -446,7 +472,7 @@ async fn operator_root_migration_upgrades_a_v030_table() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(again["outcome"], "already_bound");
-    assert_eq!(harness.audits(AuditAction::ControlStoreMutate).len(), 1);
+    assert_eq!(harness.audits(AuditAction::ControlStoreMutate).len(), 2);
 }
 
 #[tokio::test]
@@ -492,7 +518,10 @@ async fn relocation_and_abandonment_are_named_in_the_audit_record() {
     assert_eq!(report["finalized_version"], 0);
     assert_eq!(
         harness.audits(AuditAction::ControlStoreMutate),
-        vec![format!("{RESOURCE}:{id}:relocate:bind:abandon")]
+        vec![
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:relocate:bind:abandon"),
+        ]
     );
 
     let committed = harness.stage_and_commit(table_id, 0).await;
@@ -517,16 +546,20 @@ async fn a_failed_apply_is_audited_and_a_rerun_converges() {
     let operator = Some(OPERATOR_GROUP);
 
     // The root binds, then the recovered commit's receipt write fails.
-    harness
-        .backend
-        .fail_next_put(&paths.idempotency_marker(&reservation.commit_id));
+    harness.backend.arm(
+        &paths.idempotency_marker(&reservation.commit_id),
+        Fault::Fail,
+    );
     let (status, _, _) = harness
         .migrate(&id, &json!({ "apply": true }), operator)
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         harness.audits(AuditAction::ControlStoreMutate),
-        vec![format!("{RESOURCE}:{id}:failed")]
+        vec![
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:failed"),
+        ]
     );
 
     let (status, _, report) = harness
@@ -538,11 +571,94 @@ async fn a_failed_apply_is_audited_and_a_rerun_converges() {
     assert_eq!(
         harness.audits(AuditAction::ControlStoreMutate),
         vec![
+            format!("{RESOURCE}:{id}:apply"),
             format!("{RESOURCE}:{id}:failed"),
+            format!("{RESOURCE}:{id}:apply"),
             format!("{RESOURCE}:{id}:finalize"),
         ]
     );
     assert_eq!(harness.stage_and_commit(table_id, 2).await["version"], 3);
+}
+
+#[tokio::test]
+async fn an_apply_cut_off_during_a_write_is_already_audited() {
+    let harness = Harness::new(true).await;
+    let location = "warehouse/sales/slow_orders";
+    let table_id = harness.create_table("slow_orders", Some(location)).await;
+    let paths = DeltaPaths::new(table_id, location).expect("registered root");
+    harness.seed_v030(&paths, 1, None).await;
+    let id = table_id.to_string();
+    let operator = Some(OPERATOR_GROUP);
+    let apply = json!({ "apply": true });
+
+    // The binding write never returns, and the platform gives up on the call,
+    // which drops the request while the write may still land.
+    harness
+        .backend
+        .arm(&paths.coordinator_state(), Fault::Stall);
+    let cut_off = tokio::time::timeout(
+        Duration::from_millis(200),
+        harness.migrate(&id, &apply, operator),
+    )
+    .await;
+    assert!(cut_off.is_err(), "the apply was still writing");
+    assert_eq!(
+        harness.audits(AuditAction::ControlStoreMutate),
+        vec![format!("{RESOURCE}:{id}:apply")],
+        "the apply is recorded before its first write"
+    );
+
+    let (status, _, report) = harness.migrate(&id, &apply, operator).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["outcome"], "bound");
+    assert_eq!(
+        harness.audits(AuditAction::ControlStoreMutate),
+        vec![
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:bind"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_binding_lost_after_relocation_is_audited_as_failed() {
+    let harness = Harness::new(true).await;
+    let location = "warehouse/sales/raced_orders";
+    let table_id = harness.create_table("raced_orders", Some(location)).await;
+    let paths = DeltaPaths::new(table_id, location).expect("registered root");
+    harness
+        .seed_v030(&DeltaPaths::legacy(table_id), 1, None)
+        .await;
+    let id = table_id.to_string();
+    let operator = Some(OPERATOR_GROUP);
+    let relocate = json!({ "apply": true, "relocate_legacy_logs": true });
+
+    // Another writer changes the coordinator state while the logs relocate.
+    harness.backend.arm(
+        &paths.delta_log_json(0).expect("log path"),
+        Fault::RewriteFirst(paths.coordinator_state()),
+    );
+    let (status, _, refusal) = harness.migrate(&id, &relocate, operator).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["message"], "delta_root_migration_state_changed");
+    assert_eq!(
+        harness.audits(AuditAction::ControlStoreMutate),
+        vec![
+            format!("{RESOURCE}:{id}:apply"),
+            format!("{RESOURCE}:{id}:failed"),
+        ]
+    );
+
+    // The copies verify on a re-run, which binds without copying again.
+    let (status, _, report) = harness.migrate(&id, &relocate, operator).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["outcome"], "bound");
+    assert_eq!(report["relocated_versions"], 0);
+    assert_eq!(
+        harness.audits(AuditAction::ControlStoreMutate).last(),
+        Some(&format!("{RESOURCE}:{id}:bind"))
+    );
 }
 
 #[tokio::test]

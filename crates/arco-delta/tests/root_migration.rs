@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1040,21 +1041,44 @@ async fn placed_history_is_verified_in_its_analytical_store() {
     );
 }
 
-/// Memory storage that fails the next write to one exact key.
-#[derive(Debug, Default)]
-struct FailNextPut {
-    inner: MemoryBackend,
-    path: Mutex<Option<String>>,
+/// What an armed fault does to the next write of its key.
+#[derive(Debug, Clone)]
+enum Fault {
+    /// The write fails before it reaches storage.
+    Fail,
+    /// The write reaches storage, and then the call reports a failure, as a
+    /// request that timed out after its write landed does.
+    LandThenFail,
+    /// Another writer rewrites this scope-relative key just before the write.
+    RewriteFirst(String),
 }
 
-impl FailNextPut {
-    fn fail_next_put(&self, path: String) {
-        *self.path.lock().expect("lock") = Some(path);
+/// Memory storage with one armed fault for the next write of one exact key.
+/// It counts write attempts.
+#[derive(Debug, Default)]
+struct FaultyStorage {
+    inner: MemoryBackend,
+    armed: Mutex<Option<(String, Fault)>>,
+    puts: AtomicUsize,
+}
+
+fn scoped(path: &str) -> String {
+    format!("tenant={TENANT}/workspace={WORKSPACE}/{path}")
+}
+
+impl FaultyStorage {
+    /// Arms `fault` for the next write of the scope-relative `path`.
+    fn arm(&self, path: &str, fault: Fault) {
+        *self.armed.lock().expect("lock") = Some((scoped(path), fault));
+    }
+
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
-impl StorageBackend for FailNextPut {
+impl StorageBackend for FaultyStorage {
     async fn get(&self, path: &str) -> CoreResult<Bytes> {
         self.inner.get(path).await
     }
@@ -1069,21 +1093,35 @@ impl StorageBackend for FailNextPut {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> CoreResult<WriteResult> {
-        let fail = {
-            let mut armed = self.path.lock().expect("lock");
-            if armed.as_deref() == Some(path) {
-                *armed = None;
-                true
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        let fault = {
+            let mut armed = self.armed.lock().expect("lock");
+            if armed.as_ref().is_some_and(|(key, _)| key == path) {
+                armed.take().map(|(_, fault)| fault)
             } else {
-                false
+                None
             }
         };
-        if fail {
-            return Err(CoreError::storage(format!(
+        match fault {
+            None => self.inner.put(path, data, precondition).await,
+            Some(Fault::Fail) => Err(CoreError::storage(format!(
                 "injected write failure: {path}"
-            )));
+            ))),
+            Some(Fault::LandThenFail) => {
+                self.inner.put(path, data, precondition).await?;
+                Err(CoreError::storage(format!(
+                    "injected failure after the write landed: {path}"
+                )))
+            }
+            Some(Fault::RewriteFirst(other)) => {
+                let other = scoped(&other);
+                let current = self.inner.get(&other).await?;
+                self.inner
+                    .put(&other, current, WritePrecondition::None)
+                    .await?;
+                self.inner.put(path, data, precondition).await
+            }
         }
-        self.inner.put(path, data, precondition).await
     }
 
     async fn delete(&self, path: &str) -> CoreResult<()> {
@@ -1114,7 +1152,7 @@ impl StorageBackend for FailNextPut {
 
 #[tokio::test]
 async fn bound_reservation_left_by_a_failed_finalization_converges_on_rerun() {
-    let backend = Arc::new(FailNextPut::default());
+    let backend = Arc::new(FaultyStorage::default());
     let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
     let registered = DeltaPaths::new(Uuid::now_v7(), ROOT).expect("registered root");
     let now = Utc::now();
@@ -1135,10 +1173,7 @@ async fn bound_reservation_left_by_a_failed_finalization_converges_on_rerun() {
     let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
 
     // The root binds, then writing the recovered commit's receipt fails.
-    backend.fail_next_put(format!(
-        "tenant={TENANT}/workspace={WORKSPACE}/{}",
-        registered.idempotency_marker(&key)
-    ));
+    backend.arm(&registered.idempotency_marker(&key), Fault::Fail);
     let failure = migrate(&coordinator, apply())
         .await
         .expect_err("receipt write fails");
@@ -1159,7 +1194,14 @@ async fn bound_reservation_left_by_a_failed_finalization_converges_on_rerun() {
     assert_eq!((planned.latest_version, planned.finalized_version), (1, 2));
     assert_eq!(objects(&storage).await, before);
 
-    let recovered = migrate(&coordinator, apply()).await.expect("re-run");
+    let puts = backend.puts();
+    let (recovered, announcements) = migrate_announced(&coordinator, &backend, apply()).await;
+    let recovered = recovered.expect("re-run");
+    assert_eq!(
+        announcements,
+        vec![puts],
+        "recovery announces its first write"
+    );
     assert_eq!(recovered.outcome, RootMigrationOutcome::Recovered);
     assert_eq!(recovered.inflight, Some(pending));
     assert_eq!(recovered.finalized_version, 2);
@@ -1177,4 +1219,180 @@ async fn bound_reservation_left_by_a_failed_finalization_converges_on_rerun() {
     let settled = migrate(&coordinator, apply()).await.expect("settled");
     assert_eq!(settled.outcome, RootMigrationOutcome::AlreadyBound);
     assert_eq!(settled.inflight, None);
+}
+
+/// Seeds 0.3.0 state with `latest` committed versions whose logs sit only under
+/// the default root of a table registered at its own location.
+async fn seed_split_root(
+    backend: &Arc<FaultyStorage>,
+    latest: i64,
+) -> (ScopedStorage, DeltaPaths, DeltaPaths) {
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+    let table_id = Uuid::now_v7();
+    let registered =
+        DeltaPaths::new(table_id, format!("warehouse/sales/{table_id}")).expect("registered root");
+    let legacy = DeltaPaths::legacy(table_id);
+    seed_v030_state(
+        &storage,
+        &registered,
+        &DeltaCoordinatorState {
+            latest_version: latest,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=latest {
+        put_log(&storage, &legacy, version, log(version)).await;
+    }
+    (storage, registered, legacy)
+}
+
+fn relocate() -> RootMigrationOptions {
+    RootMigrationOptions {
+        relocate_legacy_logs: true,
+        ..apply()
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_lands_before_it_fails_counts_as_written() {
+    // A relocated log reaches storage, but its create reports a failure, as a
+    // request that timed out after its write landed does.
+    let backend = Arc::new(FaultyStorage::default());
+    let (storage, registered, _) = seed_split_root(&backend, 1).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    backend.arm(
+        &registered.delta_log_json(0).expect("log path"),
+        Fault::LandThenFail,
+    );
+    let failure = migrate(&coordinator, relocate())
+        .await
+        .expect_err("the first relocated create reports a failure");
+    assert!(
+        failure.wrote,
+        "a create that reported a failure may have landed"
+    );
+    assert_eq!(get_log(&storage, &registered, 0).await, log(0));
+    let report = migrate(&coordinator, relocate()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        report.relocated_versions, 1,
+        "the landed copy verifies, and only version 1 is copied"
+    );
+
+    // The binding reaches storage, but its write reports a failure.
+    let (storage, registered, _) = seed_split_root(&backend, 1).await;
+    for version in 0..=1 {
+        put_log(&storage, &registered, version, log(version)).await;
+    }
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    backend.arm(&registered.coordinator_state(), Fault::LandThenFail);
+    let failure = migrate(&coordinator, relocate())
+        .await
+        .expect_err("the binding reports a failure");
+    assert!(
+        failure.wrote,
+        "a binding that reported a failure may have landed"
+    );
+    assert_eq!(
+        state_json(&storage, &registered).await["table_root"],
+        registered.table_root()
+    );
+    let report = migrate(&coordinator, relocate()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(commit_next(&coordinator, 1, log(2)).await.version, 2);
+}
+
+#[tokio::test]
+async fn a_binding_lost_after_relocation_reports_its_writes() {
+    let backend = Arc::new(FaultyStorage::default());
+    let (storage, registered, legacy) = seed_split_root(&backend, 1).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    // Another writer rewrites the coordinator state while the logs relocate,
+    // so the binding's compare-and-swap is lost.
+    backend.arm(
+        &registered.delta_log_json(0).expect("log path"),
+        Fault::RewriteFirst(registered.coordinator_state()),
+    );
+    let failure = migrate(&coordinator, relocate())
+        .await
+        .expect_err("the binding is lost");
+    assert!(
+        matches!(
+            &failure.error,
+            DeltaError::Conflict { message } if message == "delta_root_migration_state_changed"
+        ),
+        "{failure:?}"
+    );
+    assert!(failure.wrote, "both versions were relocated first");
+    assert!(
+        state_json(&storage, &registered)
+            .await
+            .get("table_root")
+            .is_none()
+    );
+    for version in 0..=1 {
+        assert_eq!(
+            get_log(&storage, &registered, version).await,
+            get_log(&storage, &legacy, version).await
+        );
+    }
+
+    // A re-run verifies the copies and binds.
+    let report = migrate(&coordinator, relocate()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        (report.verified_versions, report.relocated_versions),
+        (2, 0)
+    );
+}
+
+/// Runs a migration and returns its result with the number of write attempts
+/// seen at each announcement of a first write.
+async fn migrate_announced(
+    coordinator: &DeltaCommitCoordinator,
+    backend: &FaultyStorage,
+    options: RootMigrationOptions,
+) -> (Result<RootMigrationReport, RootMigrationError>, Vec<usize>) {
+    let announcements = Mutex::new(Vec::new());
+    let result = coordinator
+        .migrate_unbound_root_with_hook(options, Utc::now(), || {
+            announcements.lock().expect("lock").push(backend.puts());
+        })
+        .await;
+    (result, announcements.into_inner().expect("lock"))
+}
+
+#[tokio::test]
+async fn the_first_write_is_announced_before_it_starts() {
+    let backend = Arc::new(FaultyStorage::default());
+    let (storage, registered, _) = seed_split_root(&backend, 1).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage, registered);
+
+    // A dry run and a refusal write nothing and announce nothing.
+    for options in [
+        RootMigrationOptions {
+            relocate_legacy_logs: true,
+            ..dry_run()
+        },
+        apply(),
+    ] {
+        let (_, announcements) = migrate_announced(&coordinator, &backend, options).await;
+        assert!(announcements.is_empty(), "{options:?}");
+    }
+
+    // An apply announces once, before any write starts.
+    let puts = backend.puts();
+    let (result, announcements) = migrate_announced(&coordinator, &backend, relocate()).await;
+    assert_eq!(result.expect("apply").outcome, RootMigrationOutcome::Bound);
+    assert_eq!(announcements, vec![puts]);
+    assert!(backend.puts() > puts);
+
+    // A re-run with nothing left to write announces nothing.
+    let (result, announcements) = migrate_announced(&coordinator, &backend, relocate()).await;
+    assert_eq!(
+        result.expect("re-run").outcome,
+        RootMigrationOutcome::AlreadyBound
+    );
+    assert!(announcements.is_empty());
 }

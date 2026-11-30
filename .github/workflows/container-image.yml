@@ -113,7 +113,7 @@ jobs:
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           image: ${{ env.IMAGE }}
-          format: spdx-json
+          format: spdx-json@2.3
           output-file: arco-image-ci-linux-${{ matrix.arch }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
@@ -122,7 +122,7 @@ jobs:
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           image: ${{ env.IMAGE }}
-          format: cyclonedx-json
+          format: cyclonedx-json@1.6
           output-file: arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
           upload-artifact: false
           upload-release-assets: false
@@ -133,8 +133,9 @@ jobs:
         run: |
           spdx="arco-image-ci-linux-${ARCH}.spdx.json"
           cyclonedx="arco-image-ci-linux-${ARCH}.cyclonedx.json"
-          jq -e '.spdxVersion == "SPDX-2.3"' "$spdx"
-          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.6"' "$cyclonedx"
+          echo "SPDX: $(jq -r .spdxVersion "$spdx"); CycloneDX: $(jq -r '.bomFormat + " " + .specVersion' "$cyclonedx")"
+          jq -e '.spdxVersion == "SPDX-2.3"' "$spdx" >/dev/null
+          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.6"' "$cyclonedx" >/dev/null
           for crate in tokio axum object_store; do
             jq -e --arg crate "$crate" \
               '[.packages[].externalRefs[]?.referenceLocator | select(startswith("pkg:cargo/" + $crate + "@"))] | length > 0' \

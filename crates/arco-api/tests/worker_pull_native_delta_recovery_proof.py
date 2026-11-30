@@ -299,6 +299,7 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
             pilot.ready(origin, api)
             manifest = pilot.manifest()
             manifest["assets"] = manifest["assets"][:1]
+            manifest["assets"][0].pop("publishesOutput")
             manifest["assets"][0]["io"] = {"format": "delta", "tableId": fixture["tableId"]}
             request(pilot.BASE + "/manifests", user, manifest, 201)
             run = request(pilot.BASE + "/runs", user,

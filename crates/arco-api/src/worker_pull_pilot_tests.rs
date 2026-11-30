@@ -185,6 +185,118 @@ async fn call(
 }
 
 #[tokio::test]
+async fn pilot_requires_explicit_opt_out_at_deploy_and_trigger() {
+    let fixture = Fixture::new();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let mut old = manifest();
+    old["assets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("publishesOutput");
+    let (status, body) = call(&router, Method::POST, MANIFESTS, &user, None, old).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["message"],
+        "worker-pull pilot assets without a native Delta output must declare publishesOutput: false"
+    );
+
+    let (status, deployed) = call(&router, Method::POST, MANIFESTS, &user, None, manifest()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!(
+        "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+        arco_core::ApiPaths::manifest_path(deployed["manifestId"].as_str().unwrap())
+    );
+    let mut stored: Value =
+        serde_json::from_slice(&fixture.backend.inner.get(&path).await.unwrap()).unwrap();
+    stored["assets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("publishesOutput");
+    fixture
+        .backend
+        .inner
+        .put(
+            &path,
+            Bytes::from(serde_json::to_vec(&stored).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        RUNS,
+        &user,
+        Some("old-run"),
+        json!({"selection":["proof/alpha"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["message"],
+        "worker-pull pilot assets without a native Delta output must declare publishesOutput: false"
+    );
+}
+
+#[tokio::test]
+async fn pilot_accepts_native_asset_with_opted_out_upstream_and_rejects_conflict_on_trigger() {
+    let fixture = Fixture::new();
+    let table = "00000000-0000-4000-8000-000000000010";
+    let mut config: Value =
+        serde_json::from_slice(&std::fs::read(fixture.file.path()).unwrap()).unwrap();
+    config["nativeDeltaTableId"] = json!(table);
+    std::fs::write(fixture.file.path(), serde_json::to_vec(&config).unwrap()).unwrap();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let mut request = manifest();
+    let upstream = request["assets"][0].clone();
+    request["assets"][0]["key"]["name"] = json!("native");
+    request["assets"][0]["id"] = json!("00000000-0000-4000-8000-000000000002");
+    request["assets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("publishesOutput");
+    request["assets"][0]["io"] = json!({"format":"delta", "tableId":table});
+    request["assets"][0]["dependencies"] =
+        json!([{"upstreamKey":{"namespace":"proof","name":"alpha"}}]);
+    request["assets"].as_array_mut().unwrap().push(upstream);
+    let (status, deployed) = call(&router, Method::POST, MANIFESTS, &user, None, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{deployed}");
+    let path = format!(
+        "{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/{}",
+        arco_core::ApiPaths::manifest_path(deployed["manifestId"].as_str().unwrap())
+    );
+    let mut stored: Value =
+        serde_json::from_slice(&fixture.backend.inner.get(&path).await.unwrap()).unwrap();
+    stored["assets"][0]["publishesOutput"] = json!(false);
+    fixture
+        .backend
+        .inner
+        .put(
+            &path,
+            Bytes::from(serde_json::to_vec(&stored).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &router,
+        Method::POST,
+        RUNS,
+        &user,
+        Some("conflicting-run"),
+        json!({"selection":["proof/native"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["message"],
+        "publishesOutput=false conflicts with a native publication destination"
+    );
+}
+
+#[tokio::test]
 async fn opted_in_mount_and_scope_enforce_separate_credentials() {
     let fixture = Fixture::new();
     let legacy = fixture.router(false);

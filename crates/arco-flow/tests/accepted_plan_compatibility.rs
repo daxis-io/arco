@@ -90,3 +90,31 @@ async fn base_accepted_plan_bytes_load_with_required_output() {
         fixture.as_slice()
     );
 }
+
+#[tokio::test]
+async fn base_pilot_plan_preserves_explicit_and_absent_output_requirements() {
+    let fixture = include_bytes!("fixtures/accepted_plan_base_pilot_v1.json");
+    let raw: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+    let tasks = raw["events"][1]["data"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks[0]["requires_visible_output"], false);
+    assert!(tasks[1].get("requires_visible_output").is_none());
+    let storage =
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+    storage
+        .put_raw(
+            "accepted_plans/plan_legacy.json",
+            Bytes::from_static(fixture),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let sha = hex::encode(Sha256::digest(fixture));
+    let loaded = load_accepted_run_plan(&storage, "run_legacy", "plan_legacy", &sha)
+        .await
+        .unwrap();
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &loaded.events[1].data else {
+        panic!("missing plan")
+    };
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| !task.requires_visible_output));
+}

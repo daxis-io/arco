@@ -1,9 +1,21 @@
 name: Security Audit
 
+# Each check runs in its own job, so a failing check can never skip another.
+# Security Audit Status is the read-only consolidated check. Security Audit
+# Alert is the only job with a write permission (issues: write): on main it
+# keeps one `security-audit` issue open while a check fails or an advisory
+# exception is within 14 days of its review-by date, and closes it after a
+# clean run (docs/runbooks/advisory-exceptions.md).
 on:
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      exercise_alert:
+        description: Also open and close an [exercise] issue to prove the alert path
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -17,7 +29,7 @@ env:
   PIP_AUDIT_VERSION: "2.10.0"
 
 jobs:
-  cargo-deny:
+  cargo-deny-advisories:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -31,8 +43,34 @@ jobs:
           tool: cargo-deny@0.18.9
       - name: cargo-deny advisories
         run: cargo deny check advisories --hide-inclusion-graph
+
+  advisory-exceptions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      upcoming_lapses: ${{ steps.lifecycle.outputs.upcoming_lapses }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Fails on a lapsed exception, warns from 14 days before review-by, and
+      # exports the exceptions inside that window for Security Audit Alert.
       - name: Advisory exceptions are tracked and unexpired
-        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry
+        id: lifecycle
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry --warn-within-days 14
+
+  cargo-deny-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+        with:
+          toolchain: 1.88
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@d9be7d8cda89035c9c843f78bd44d4f72d8403d4 # v2
+        with:
+          tool: cargo-deny@0.18.9
       - name: cargo-deny policy
         run: cargo deny check bans licenses sources --hide-inclusion-graph
 
@@ -66,7 +104,9 @@ jobs:
     name: Security Audit Status
     if: ${{ always() }}
     needs:
-      - cargo-deny
+      - cargo-deny-advisories
+      - advisory-exceptions
+      - cargo-deny-policy
       - python-audit
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -75,20 +115,71 @@ jobs:
     steps:
       - name: Publish consolidated security audit status
         env:
-          CARGO_DENY_RESULT: ${{ needs.cargo-deny.result }}
-          PYTHON_AUDIT_RESULT: ${{ needs.python-audit.result }}
+          AUDIT_RESULTS: >-
+            cargo-deny-advisories=${{ needs.cargo-deny-advisories.result }}
+            advisory-exceptions=${{ needs.advisory-exceptions.result }}
+            cargo-deny-policy=${{ needs.cargo-deny-policy.result }}
+            python-audit=${{ needs.python-audit.result }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          read -r -a checks <<< "${AUDIT_RESULTS}"
+          failed=""
           {
             echo "## Security Audit Status"
             echo
-            echo "- cargo-deny: ${CARGO_DENY_RESULT}"
-            echo "- python-audit: ${PYTHON_AUDIT_RESULT}"
+            for check in "${checks[@]}"; do
+              echo "- ${check%%=*}: ${check#*=}"
+            done
             echo "- run: ${RUN_URL}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$CARGO_DENY_RESULT" != "success" ] || [ "$PYTHON_AUDIT_RESULT" != "success" ]; then
-            echo "::error title=Security Audit failed::cargo-deny=${CARGO_DENY_RESULT}, python-audit=${PYTHON_AUDIT_RESULT}; ${RUN_URL}"
+          for check in "${checks[@]}"; do
+            if [ "${check#*=}" != "success" ]; then
+              failed="${failed:+${failed}, }${check}"
+            fi
+          done
+          if [ -n "${failed}" ]; then
+            echo "::error title=Security Audit failed::${failed}; ${RUN_URL}"
             exit 1
           fi
+
+  # The only job with a write permission. It runs on main for scheduled and
+  # dispatched runs, never for a cancelled run, and never on pull requests.
+  # Its environment carries only job results, the run identity, the validated
+  # upcoming_lapses output and two repository-controlled settings.
+  audit-alert:
+    name: Security Audit Alert
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    needs:
+      - cargo-deny-advisories
+      - advisory-exceptions
+      - cargo-deny-policy
+      - python-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: security-audit-alert
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          AUDIT_RESULTS: >-
+            cargo-deny-advisories=${{ needs.cargo-deny-advisories.result }}
+            advisory-exceptions=${{ needs.advisory-exceptions.result }}
+            cargo-deny-policy=${{ needs.cargo-deny-policy.result }}
+            python-audit=${{ needs.python-audit.result }}
+          UPCOMING_LAPSES: ${{ needs.advisory-exceptions.outputs.upcoming_lapses }}
+          EXERCISE_ALERT: ${{ inputs.exercise_alert }}
+          ASSIGNEE: ${{ vars.SECURITY_AUDIT_ASSIGNEE }}
+        run: python3 .github/scripts/security_audit_alert.py

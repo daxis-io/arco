@@ -46,6 +46,11 @@ jobs:
           fetch-depth: 0
       - name: Validate changelog + release notes for release tag
         run: bash tools/check-release-tag-discipline.sh --tag "${GITHUB_REF_NAME}"
+      # Release SBOM publishes only after this job succeeds, so a tag cannot
+      # ship an advisory suppression that is past its review-by date.
+      - name: Release carries no lapsed advisory exceptions
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry
 
   gates:
     name: Gates
@@ -323,10 +328,14 @@ jobs:
       - name: cargo-deny advisories
         # SECURITY: No continue-on-error - PRs with known vulnerabilities must not merge
         run: cargo deny check advisories
+      # Runs even when the advisories step fails, so a malformed exception is
+      # still named. Review dates only warn here (from 14 days ahead and after
+      # a lapse); Release Tag Discipline and the scheduled audit fail on them.
       - name: Advisory exceptions are tracked
+        if: ${{ !cancelled() }}
         run: |
-          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_check_advisory_exceptions.py'
-          python3 .github/scripts/check_advisory_exceptions.py
+          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
+          python3 .github/scripts/check_advisory_exceptions.py --warn-within-days 14
 
   proto-check:
     name: Proto Compatibility

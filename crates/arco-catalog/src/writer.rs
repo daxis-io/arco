@@ -46,12 +46,13 @@ use arco_core::{
     ControlPlaneTxRecord, ControlPlaneTxStatus, DeltaPaths, EventId, ScopedStorage, TableFormat,
 };
 
+use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
-    IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, canonical_request_hash,
-    check_idempotency,
+    IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, ReplayBindings, canonical_request_hash,
+    check_idempotency_bound,
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
@@ -3328,13 +3329,21 @@ impl CatalogWriter {
             "storage_root": storage_root,
             "if_match": opts.if_match.map(|version| version.as_u64()),
         }))?;
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::CreateCatalog.as_str();
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::CreateCatalog,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: identity.request_binding(family, &request_hash)?,
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -3395,7 +3404,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let compactor = self.sync_compactor()?;
@@ -3442,7 +3451,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -3471,7 +3480,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(catalog)) => {
                 self.finalize_idempotency_success(marker, version, &catalog.id, &catalog.name)
                     .await?;
@@ -3483,7 +3492,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("CATALOG:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Creates a new catalog and returns visible commit metadata for transaction APIs.
@@ -3976,13 +3998,21 @@ impl CatalogWriter {
             "storage_root": storage_root,
             "if_match": opts.if_match.map(|version| version.as_u64()),
         }))?;
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::CreateSchema.as_str();
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::CreateSchema,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: identity.request_binding(family, &request_hash)?,
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -4097,7 +4127,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let event = CatalogDdlEvent::NamespaceCreated {
@@ -4110,7 +4140,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -4127,7 +4157,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(schema)) => {
                 self.finalize_idempotency_success(marker, version, &schema.id, &schema.name)
                     .await?;
@@ -4139,7 +4169,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("SCHEMA:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Creates a schema and returns visible commit metadata for transaction APIs.
@@ -5103,6 +5146,9 @@ impl CatalogWriter {
         opts: WriteOptions,
     ) -> Result<Table> {
         opts.reject_legacy_decision()?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -5197,7 +5243,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5510,13 +5556,21 @@ impl CatalogWriter {
         } else {
             Self::idempotency_request_hash(&request)?
         };
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::RegisterTableInSchema.as_str();
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::RegisterTableInSchema,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: identity.request_binding(family, &request_hash)?,
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -5704,7 +5758,7 @@ impl CatalogWriter {
                 properties: req.properties.clone(),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let columns: Vec<ColumnRecord> = req
@@ -5732,7 +5786,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -5749,7 +5803,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(table)) => {
                 self.finalize_idempotency_success(marker, version, &table.id, &table.name)
                     .await?;
@@ -5763,7 +5817,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("TABLE:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Registers a table in a catalog/schema and returns visible commit metadata.

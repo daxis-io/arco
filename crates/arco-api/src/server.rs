@@ -296,6 +296,13 @@ impl AppState {
         &self.durable_audit
     }
 
+    /// Returns the decision sink for the best-effort shadow records of
+    /// catalog writes (ADR-045 section 15.3, class D).
+    #[must_use]
+    pub fn catalog_decision_sink(&self) -> arco_catalog::write_options::DecisionSink {
+        arco_catalog::write_options::DecisionSink::new(Arc::clone(&self.durable_audit))
+    }
+
     /// Returns the validated exact-root catalog authority registry.
     #[must_use]
     pub fn catalog_authority_bindings(&self) -> Arc<CatalogAuthorityBindings> {
@@ -461,6 +468,7 @@ async fn iceberg_auth_middleware(
         workspace: ctx.workspace.clone(),
         request_id: ctx.request_id.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
+        user_id: ctx.user_id.clone(),
     };
     parts.extensions.insert(iceberg_ctx);
 
@@ -924,6 +932,7 @@ impl Server {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_audit_emitter(state.audit().clone())
+            .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot
@@ -1070,7 +1079,9 @@ impl Server {
             }
 
             // Wire audit emitter for security event logging
-            iceberg_state = iceberg_state.with_audit_emitter(state.audit().clone());
+            iceberg_state = iceberg_state
+                .with_audit_emitter(state.audit().clone())
+                .with_decision_sink(state.catalog_decision_sink());
 
             let iceberg_service = ServiceBuilder::new()
                 .layer(middleware::from_fn_with_state(

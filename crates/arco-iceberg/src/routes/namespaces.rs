@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use tracing::instrument;
 
 use arco_catalog::SchemaPatch;
-use arco_catalog::write_options::WriteOptions;
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
@@ -236,9 +235,7 @@ pub(crate) async fn create_namespace(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -398,9 +395,7 @@ pub(crate) async fn delete_namespace(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -519,9 +514,7 @@ pub(crate) async fn update_namespace_properties(
         };
 
         let catalog = authority::write(&state, &ctx).await?;
-        let mut opts = WriteOptions::default()
-            .with_actor(format!("iceberg-api:{}", ctx.tenant))
-            .with_request_id(&ctx.request_id);
+        let mut opts = authority::write_options(&state, &ctx);
         if let Some(ref key) = ctx.idempotency_key {
             opts = opts.with_idempotency_key(key);
         }

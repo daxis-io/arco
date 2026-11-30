@@ -17,10 +17,16 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use arco_catalog::CatalogAuthority;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
+use arco_catalog::authz::ownership::request_replay_bindings;
 use arco_catalog::authz::privileges::Privilege;
+use arco_catalog::delta_replay_index::{
+    DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayIndexEntryV1, load_delta_replay_index,
+    record_delta_replay_index,
+};
+use arco_catalog::idempotency::canonical_request_hash;
 use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
-use arco_catalog::{CatalogAuthority, WriteOptions};
 use arco_core::storage::WritePrecondition;
 use arco_core::{DeltaPaths, Redacted, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
@@ -180,7 +186,7 @@ pub(crate) async fn ensure_managed_delta(
         .allocate_managed_delta(
             root,
             &intent,
-            WriteOptions::default()
+            crate::context::catalog_write_options(&state, &ctx)
                 .with_actor(&intent.owner)
                 .with_request_id(&ctx.request_id),
         )
@@ -335,16 +341,35 @@ pub(crate) async fn commit_staged(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
+    let request_digest = canonical_request_hash(&serde_json::json!({
+        "read_version": req.read_version,
+        "staged_path": &req.staged_path,
+        "staged_version": req.staged_version,
+    }))
+    .map_err(|error| ApiError::internal(format!("Failed to compute request hash: {error}")))?;
     let commit_request = arco_delta::CommitDeltaRequest {
         read_version: req.read_version,
         staged_path: req.staged_path,
         staged_version: req.staged_version,
-        idempotency_key,
+        idempotency_key: idempotency_key.clone(),
     };
 
     let authority = catalog_authority::resolve_read(&state, &ctx)?;
+    let replay = DeltaReplayBinding {
+        storage: storage.clone(),
+        table_id: table_id.to_string(),
+        idempotency_key,
+        bindings: request_replay_bindings(
+            &storage,
+            ctx.catalog_caller().as_ref(),
+            DELTA_COMMIT_OPERATION_FAMILY,
+            &request_digest,
+        )
+        .await?,
+    };
     let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
         require_delta_modify(&state, &ctx, table_id).await?;
+        replay.admit().await?;
         let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
             .await?
             .coordinator;
@@ -358,6 +383,7 @@ pub(crate) async fn commit_staged(
         require_delta_modify(&state, &ctx, table_id)
             .await
             .map_err(|_| not_found())?;
+        replay.admit().await?;
         if managed_delta::has_placement(&storage, table_id).await? {
             return Err(not_found());
         }
@@ -366,6 +392,7 @@ pub(crate) async fn commit_staged(
             .await?
             .ok_or_else(not_found)?
     };
+    replay.record(committed.version).await;
 
     Ok((
         StatusCode::OK,
@@ -374,6 +401,63 @@ pub(crate) async fn commit_staged(
             delta_log_path: committed.delta_log_path,
         }),
     ))
+}
+
+/// Caller binding of one keyed native Delta commit (ADR-045 sections 7.1
+/// and 8.2), through the placement-independent replay index.
+///
+/// It changes no allow or deny decision: it runs after today's `MODIFY`
+/// check, and only refuses a replay whose key is bound to another request.
+struct DeltaReplayBinding {
+    storage: ScopedStorage,
+    table_id: String,
+    idempotency_key: String,
+    bindings: arco_catalog::ReplayBindings,
+}
+
+impl DeltaReplayBinding {
+    /// A key bound by an earlier commit answers only the same scope,
+    /// principal, operation family and request. Every mismatch is the same
+    /// conflict as a reused key with another body, and discloses no status.
+    async fn admit(&self) -> Result<(), ApiError> {
+        let entry = load_delta_replay_index(&self.storage, &self.table_id, &self.idempotency_key)
+            .await
+            .map_err(ApiError::from)?;
+        match entry {
+            Some(entry) if entry.admit_replay(self.bindings.request.as_ref()).is_err() => Err(
+                ApiError::conflict("Idempotency-Key already used with different request body"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// After the scope's format-capability marker, records the committed
+    /// version for this binding. The commit is already durable, so a failure
+    /// here is logged and never reported as a failed commit.
+    async fn record(&self, committed_version: i64) {
+        let Some(binding) = self.bindings.record.clone() else {
+            return;
+        };
+        let recorded = match DeltaReplayIndexEntryV1::new(
+            binding,
+            self.table_id.clone(),
+            &self.idempotency_key,
+            committed_version,
+            Utc::now().timestamp_millis(),
+        ) {
+            Ok(entry) => {
+                record_delta_replay_index(&self.storage, &entry, &self.idempotency_key).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(
+                table_id = %self.table_id,
+                error = %error,
+                "committed Delta commit was not recorded in the replay index"
+            );
+        }
+    }
 }
 
 async fn require_delta_modify(
@@ -606,5 +690,105 @@ impl From<arco_delta::DeltaError> for ApiError {
             arco_delta::DeltaError::Serialization { message } => Self::internal(message),
             error => Self::internal(error.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod adr045_replay_binding_tests {
+    use std::sync::Arc;
+
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+    use arco_catalog::authz::ownership::workspace_request_caller;
+    use arco_core::storage::MemoryBackend;
+
+    use super::*;
+
+    const TABLE: &str = "0190d2a0-0000-7000-8000-000000000001";
+    const KEY: &str = "0190d2a0-0000-7000-8000-0000000000d1";
+
+    fn storage() -> ScopedStorage {
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics").expect("storage")
+    }
+
+    async fn publish_marker(storage: &ScopedStorage) {
+        let marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        publish_format_marker(storage, &marker)
+            .await
+            .expect("publish");
+    }
+
+    async fn replay(storage: &ScopedStorage, principal: Option<&str>) -> DeltaReplayBinding {
+        let caller = workspace_request_caller("acme", "analytics", principal, "req");
+        DeltaReplayBinding {
+            storage: storage.clone(),
+            table_id: TABLE.to_string(),
+            idempotency_key: KEY.to_string(),
+            bindings: request_replay_bindings(
+                storage,
+                caller.as_ref(),
+                DELTA_COMMIT_OPERATION_FAMILY,
+                "digest",
+            )
+            .await
+            .expect("bindings"),
+        }
+    }
+
+    /// Contract item 4 for native Delta commits.
+    #[tokio::test]
+    async fn after_the_marker_a_replay_by_another_principal_is_a_conflict() {
+        let storage = storage();
+        publish_marker(&storage).await;
+        let alice = replay(&storage, Some("alice")).await;
+        alice.admit().await.expect("first commit");
+        alice.record(4).await;
+        let entry = load_delta_replay_index(&storage, TABLE, KEY)
+            .await
+            .expect("load")
+            .expect("entry");
+        assert_eq!(entry.binding.principal_id, "alice");
+        assert_eq!(entry.committed_version, 4);
+
+        replay(&storage, Some("alice"))
+            .await
+            .admit()
+            .await
+            .expect("same principal");
+        for principal in [Some("bob"), None] {
+            let error = replay(&storage, principal)
+                .await
+                .admit()
+                .await
+                .expect_err("binding mismatch");
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+        }
+    }
+
+    /// Contract item 2 for native Delta commits.
+    #[tokio::test]
+    async fn before_the_marker_nothing_is_recorded_and_replays_are_unchanged() {
+        let storage = storage();
+        replay(&storage, Some("alice")).await.record(4).await;
+        assert!(
+            load_delta_replay_index(&storage, TABLE, KEY)
+                .await
+                .expect("load")
+                .is_none()
+        );
+        replay(&storage, Some("bob"))
+            .await
+            .admit()
+            .await
+            .expect("no binding before the marker");
     }
 }

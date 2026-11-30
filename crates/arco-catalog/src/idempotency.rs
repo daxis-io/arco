@@ -702,6 +702,44 @@ pub async fn check_idempotency<S: StorageBackend>(
     request_hash: &str,
     stale_timeout: chrono::Duration,
 ) -> Result<IdempotencyCheck> {
+    check_idempotency_bound(
+        store,
+        idempotency_key,
+        operation,
+        request_hash,
+        stale_timeout,
+        ReplayBindings::default(),
+    )
+    .await
+}
+
+/// The caller bindings of one idempotency check (ADR-045 section 7.1).
+#[derive(Debug, Clone, Default)]
+pub struct ReplayBindings {
+    /// The binding the request would write, used to check an existing bound
+    /// marker. `None` when the request has no principal.
+    pub request: Option<arco_core::ReplayBinding>,
+    /// The binding a new marker carries: the request binding once the
+    /// scope's format-capability marker is active, otherwise `None`.
+    pub record: Option<arco_core::ReplayBinding>,
+}
+
+/// Checks idempotency for a catalog DDL request with caller bindings.
+///
+/// An existing bound marker answers only `bindings.request`; any other retry
+/// is [`IdempotencyCheck::Conflict`]. A new marker carries `bindings.record`.
+///
+/// # Errors
+///
+/// Returns an error if the idempotency key is invalid or storage operations fail.
+pub async fn check_idempotency_bound<S: StorageBackend>(
+    store: &IdempotencyStoreImpl<S>,
+    idempotency_key: Option<&str>,
+    operation: CatalogOperation,
+    request_hash: &str,
+    stale_timeout: chrono::Duration,
+    bindings: ReplayBindings,
+) -> Result<IdempotencyCheck> {
     let op_str = operation.as_str();
 
     let Some(key) = idempotency_key else {
@@ -713,11 +751,12 @@ pub async fn check_idempotency<S: StorageBackend>(
         message: e.to_string(),
     })?;
 
-    let marker = CatalogIdempotencyMarker::new_in_progress(
+    let mut marker = CatalogIdempotencyMarker::new_in_progress(
         key.to_string(),
         operation,
         request_hash.to_string(),
     );
+    marker.binding = bindings.record.map(Box::new);
 
     match store.claim(&marker).await? {
         ClaimResult::Success { version } => {
@@ -732,7 +771,7 @@ pub async fn check_idempotency<S: StorageBackend>(
                 || existing
                     .binding
                     .as_ref()
-                    .is_some_and(|binding| binding.admits(None).is_err())
+                    .is_some_and(|binding| binding.admits(bindings.request.as_ref()).is_err())
             {
                 record_idempotency_check(op_str, "conflict");
                 return Ok(IdempotencyCheck::Conflict);

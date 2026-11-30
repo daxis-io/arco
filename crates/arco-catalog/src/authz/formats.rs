@@ -63,11 +63,15 @@ impl FormatCapabilities {
     }
 }
 
-/// This binary's capabilities.
+/// This binary's capabilities: it reads and writes level 1.
 ///
-/// The reader commit decodes level 1 and writes nothing new, so a scope whose
-/// marker requires a level 1 writer refuses this binary's writes.
+/// A binary that only reads level 1 (the reader commit) refuses writes in a
+/// scope whose marker requires level 1 writers.
 pub const BINARY_FORMAT_CAPABILITIES: FormatCapabilities =
+    FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, ADR045_FORMAT_LEVEL_1);
+
+/// The capabilities of a binary that reads level 1 and writes nothing new.
+pub const READER_ONLY_FORMAT_CAPABILITIES: FormatCapabilities =
     FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, 0);
 
 /// The minimums a release 1 marker publishes: level 1 readers and writers.
@@ -467,26 +471,37 @@ mod tests {
                 supported: 0
             })
         );
-        // The reader commit decodes level 1 but writes nothing new: it reads a
-        // scope with a marker and refuses to write there.
+        // A reader-only binary decodes level 1 but writes nothing new: it reads
+        // a scope with a marker and refuses to write there.
         assert!(
             activation_check(
                 Some(marker.clone()),
                 &workspace(),
-                BINARY_FORMAT_CAPABILITIES,
+                READER_ONLY_FORMAT_CAPABILITIES,
                 FormatAccess::Read
             )
             .expect("reader")
             .is_active()
         );
         let refused = activation_check(
-            Some(marker),
+            Some(marker.clone()),
             &workspace(),
-            BINARY_FORMAT_CAPABILITIES,
+            READER_ONLY_FORMAT_CAPABILITIES,
             FormatAccess::Write,
         )
         .expect_err("writer below minimum");
         assert_eq!(refused.code(), "format_writer_capability_insufficient");
+        // This binary writes level 1.
+        assert!(
+            activation_check(
+                Some(marker),
+                &workspace(),
+                BINARY_FORMAT_CAPABILITIES,
+                FormatAccess::Write
+            )
+            .expect("writer")
+            .is_active()
+        );
     }
 
     #[test]
@@ -556,10 +571,12 @@ mod tests {
                 .expect("reader gate")
                 .is_active()
         );
-        assert!(matches!(
-            load_format_gate(&analytics, FormatAccess::Write).await,
-            Err(CatalogError::UnsupportedAuthorityFormat { .. })
-        ));
+        assert!(
+            load_format_gate(&analytics, FormatAccess::Write)
+                .await
+                .expect("writer gate")
+                .is_active()
+        );
         assert_eq!(
             load_format_gate(&other, FormatAccess::Write)
                 .await

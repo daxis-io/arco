@@ -142,6 +142,10 @@ pub struct UnityCatalogState {
     pub storage_governance_cache: Arc<PublishedStorageGovernanceCache>,
     /// Optional security audit event emitter.
     pub audit_emitter: Option<AuditEmitter>,
+    /// Optional decision sink for the best-effort shadow records of catalog
+    /// writes, such as the `would_deny` of a create without a principal
+    /// (ADR-045 sections 4.1 and 15.3).
+    pub decision_sink: Option<arco_catalog::write_options::DecisionSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     /// Arco-owned analytical storage for allocated Delta tables.
@@ -161,6 +165,7 @@ impl UnityCatalogState {
             permission_source: None,
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
             managed_root_revocation: None,
@@ -177,6 +182,7 @@ impl UnityCatalogState {
             permission_source: None,
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
             managed_root_revocation: None,
@@ -225,6 +231,13 @@ impl UnityCatalogState {
     #[must_use]
     pub fn with_audit_emitter(mut self, audit_emitter: AuditEmitter) -> Self {
         self.audit_emitter = Some(audit_emitter);
+        self
+    }
+
+    /// Adds the decision sink for the shadow records of catalog writes.
+    #[must_use]
+    pub fn with_decision_sink(mut self, sink: arco_catalog::write_options::DecisionSink) -> Self {
+        self.decision_sink = Some(sink);
         self
     }
 

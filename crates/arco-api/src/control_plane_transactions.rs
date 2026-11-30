@@ -2196,6 +2196,23 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 None
             };
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
+        // Caller binding (ADR-045 section 7.1). A request with a principal is
+        // checked against a bound claim; after the scope's format-capability
+        // marker a new claim is bound to it. Frozen handle claims stay
+        // unbound: the handle's own identity records bind them.
+        let replay_bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
+            &self.storage,
+            self.ctx.catalog_caller().as_ref(),
+            tx_kind_family(kind),
+            request_hash,
+        ))
+        .await
+        .map_err(ApiError::from)?;
+        let record_binding = if policy.is_frozen() {
+            None
+        } else {
+            replay_bindings.record.clone()
+        };
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {
                 tx_id: Ulid::new().to_string(),
@@ -2206,7 +2223,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 created_at: Utc::now(),
                 visible_at: None,
                 tx_record: None,
-                binding: None,
+                binding: record_binding.clone(),
             };
 
             let claim_write = if policy.expected_tx_id().is_some() {
@@ -2250,7 +2267,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "Idempotency-Key already used with different request body",
                         ));
                     }
-                    admit_bound_claim(&existing.value, None)?;
+                    admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?
@@ -2279,7 +2296,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                                 created_at: Utc::now(),
                                 visible_at: None,
                                 tx_record: None,
-                                binding: None,
+                                binding: record_binding.clone(),
                             };
                             match self
                                 .write_json(
@@ -3192,6 +3209,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 Ok(WriteOutcome::PreconditionFailed)
             }
         }
+    }
+}
+
+/// The operation family a transaction claim binding records.
+const fn tx_kind_family(kind: ControlPlaneTxKind) -> &'static str {
+    match kind {
+        ControlPlaneTxKind::CatalogDdl => "catalog_ddl",
+        ControlPlaneTxKind::OrchestrationBatch => "orchestration_batch",
+        ControlPlaneTxKind::RootCommit => "root_commit",
     }
 }
 

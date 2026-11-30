@@ -105,7 +105,7 @@ pub(crate) async fn create_namespace(
         "Creating namespace"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -282,7 +282,7 @@ pub(crate) async fn delete_namespace(
         "Deleting namespace"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

@@ -16,6 +16,9 @@ use uuid::Uuid;
 use arco_core::storage::StorageBackend as _;
 use arco_core::{AuthorityRoot, ScopedStorage, TableFormat, WritePrecondition, WriteResult};
 
+use crate::authz::enforce::CatalogCaller;
+use crate::authz::formats::{FormatAccess, FormatCapabilityMarkerV1, FormatGate, load_format_gate};
+use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::idempotency::validate_uuidv7;
 use crate::parquet_util::{
@@ -34,7 +37,7 @@ use crate::state_store::{
     ScanContinuationKey, ScanRequest, StateRestoreParticipant, StateScope, StateToken, TxnOptions,
 };
 use crate::tier1_snapshot;
-use crate::write_options::WriteOptions;
+use crate::write_options::{DecisionSink, WriteOptions};
 use crate::writer::{
     Catalog, CatalogPatch, CatalogWriter, Column, ColumnDefinition, RegisterTableInSchemaRequest,
     Schema, SchemaPatch, Table, TablePatch,
@@ -107,6 +110,46 @@ pub const CATALOG_PARQUET_PROJECTION_CONSUMER_ID: &str = "catalog-parquet-v1";
 /// `AlreadyExists` projection-intent conflict and commits nothing, unless the
 /// command itself fails first (for example a name conflict).
 pub const CATALOG_RECEIPT_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// How long a bound (version 3) receipt stays replayable (ADR-045 D3).
+///
+/// The default is [`CATALOG_RECEIPT_RETENTION_MS`]. An override is audited:
+/// every bound receipt records the instant it stays replayable until, and the
+/// override is logged when it is configured. It can never fall below the
+/// retry window, so an override only lengthens replayability. Like the
+/// default, it is a purge-eligibility hint, never a read filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptLifetime(i64);
+
+impl ReceiptLifetime {
+    /// A lifetime of `millis`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error below [`CATALOG_RECEIPT_RETENTION_MS`].
+    pub fn from_millis(millis: i64) -> Result<Self> {
+        if millis < CATALOG_RECEIPT_RETENTION_MS {
+            return Err(CatalogError::Validation {
+                message: format!(
+                    "receipt lifetime {millis} ms is below the {CATALOG_RECEIPT_RETENTION_MS} ms retry window"
+                ),
+            });
+        }
+        Ok(Self(millis))
+    }
+
+    /// The lifetime in milliseconds.
+    #[must_use]
+    pub const fn as_millis(self) -> i64 {
+        self.0
+    }
+}
+
+impl Default for ReceiptLifetime {
+    fn default() -> Self {
+        Self(CATALOG_RECEIPT_RETENTION_MS)
+    }
+}
 
 /// Restore key policy of the catalog domain: it excludes the idempotency
 /// receipt key prefix (key tag 3), so a catalog restore never restores a
@@ -873,6 +916,10 @@ struct FrozenMutation {
     receipt_key: Vec<u8>,
     request_id: Option<String>,
     decision_audit: Option<Box<arco_core::audit::DecisionAuditRecord>>,
+    /// The verified caller (ADR-045 section 1.1).
+    caller: Option<CatalogCaller>,
+    /// Sink for the mutation's best-effort shadow records.
+    decision_sink: Option<DecisionSink>,
     command: FrozenCommand,
 }
 
@@ -1169,6 +1216,12 @@ enum FrozenCommand {
 pub struct ControlCatalogAuthority {
     store: ControlMvpStateStore,
     authority_scope: arco_core::AuthorityScope,
+    /// The authority root's storage, for the format-capability marker.
+    storage: ScopedStorage,
+    /// The scope's active marker, once observed. A marker is forward-only, so
+    /// an observed marker stays active; absence is re-read on every write.
+    active_format_marker: Arc<std::sync::OnceLock<Box<FormatCapabilityMarkerV1>>>,
+    receipt_lifetime: ReceiptLifetime,
     continuation_key: ScanContinuationKey,
     projection_notifier: Arc<dyn CatalogProjectionNotifier>,
     projection_notifier_v2: Option<Arc<dyn CatalogProjectionNotifierV2>>,
@@ -2275,8 +2328,11 @@ impl ControlCatalogAuthority {
         }
         let authority_scope = storage.scope().clone();
         Ok(Self {
-            store: ControlMvpStateStore::new(storage, scope)?,
+            store: ControlMvpStateStore::new(storage.clone(), scope)?,
             authority_scope,
+            storage,
+            active_format_marker: Arc::default(),
+            receipt_lifetime: ReceiptLifetime::default(),
             continuation_key,
             projection_notifier,
             projection_notifier_v2: None,
@@ -2306,8 +2362,11 @@ impl ControlCatalogAuthority {
         let projection_notifier = Arc::new(CatalogProjectionDrainNotifier::new(storage.clone()));
         let authority_scope = storage.scope().clone();
         Ok(Self {
-            store: ControlMvpStateStore::new_synthetic_bounded(storage, scope)?,
+            store: ControlMvpStateStore::new_synthetic_bounded(storage.clone(), scope)?,
             authority_scope,
+            storage,
+            active_format_marker: Arc::default(),
+            receipt_lifetime: ReceiptLifetime::default(),
             continuation_key: ScanContinuationKey::generate()?,
             projection_notifier,
             projection_notifier_v2: Some(projection_notifier_v2),
@@ -2324,6 +2383,34 @@ impl ControlCatalogAuthority {
     ) -> Self {
         self.projection_notifier = projection_notifier;
         self
+    }
+
+    /// Overrides how long bound receipts stay replayable (ADR-045 D3).
+    ///
+    /// The override is logged here and recorded in every bound receipt.
+    #[must_use]
+    pub fn with_receipt_lifetime(mut self, lifetime: ReceiptLifetime) -> Self {
+        if lifetime != ReceiptLifetime::default() {
+            tracing::warn!(
+                lifetime_ms = lifetime.as_millis(),
+                default_ms = CATALOG_RECEIPT_RETENTION_MS,
+                "catalog receipt lifetime override"
+            );
+        }
+        self.receipt_lifetime = lifetime;
+        self
+    }
+
+    /// The scope's format gate for a write, caching an active marker.
+    async fn write_format_gate(&self) -> Result<FormatGate> {
+        if let Some(marker) = self.active_format_marker.get() {
+            return Ok(FormatGate::Active(marker.clone()));
+        }
+        let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
+        if let FormatGate::Active(marker) = &gate {
+            let _ = self.active_format_marker.set(marker.clone());
+        }
+        Ok(gate)
     }
 
     /// Enables atomic decision auditing for release-2 control mutations.
@@ -3755,11 +3842,18 @@ fn freeze_mutation(
         operation_id,
         family,
         digest,
-        actor: opts.actor.unwrap_or_else(|| "api".to_string()),
+        // The admitted principal replaces the service actor (ADR-045
+        // section 4.4).
+        actor: opts.caller.as_ref().map_or_else(
+            || opts.actor.unwrap_or_else(|| "api".to_string()),
+            |caller| caller.principal_id().to_string(),
+        ),
         occurred_at_ms: Utc::now().timestamp_millis(),
         receipt_key,
         request_id: opts.request_id,
         decision_audit: opts.decision_audit,
+        caller: opts.caller,
+        decision_sink: opts.decision_sink,
         command: command.clone(),
     })
 }
@@ -3972,23 +4066,51 @@ async fn stage_commit_records(
     frozen: &FrozenMutation,
     response: &MutationResponseV1,
     predicted: &StateToken,
+    binding: Option<&arco_core::ReplayBinding>,
+    lifetime: ReceiptLifetime,
 ) -> Result<()> {
-    let receipt = IdempotencyReceiptV1 {
-        version: RECORD_VERSION,
-        operation_family: frozen.family.to_string(),
-        request_digest: frozen.digest.clone(),
-        response: response.clone(),
-        authority_manifest_id: predicted.authority_manifest_id().to_string(),
-        logical_sequence: predicted.logical_sequence(),
+    // Before the scope's marker, or without a principal, the receipt keeps
+    // the version 1 format and the default retention. After it, the receipt
+    // is bound to its caller (version 3) and records its lifetime.
+    let (receipt, expires_at_ms) = match binding {
+        None => (
+            encode_json(
+                &IdempotencyReceiptV1 {
+                    version: RECORD_VERSION,
+                    operation_family: frozen.family.to_string(),
+                    request_digest: frozen.digest.clone(),
+                    response: response.clone(),
+                    authority_manifest_id: predicted.authority_manifest_id().to_string(),
+                    logical_sequence: predicted.logical_sequence(),
+                },
+                "catalog idempotency receipt",
+            )?,
+            frozen
+                .occurred_at_ms
+                .saturating_add(CATALOG_RECEIPT_RETENTION_MS),
+        ),
+        Some(binding) => {
+            let replayable_until_ms = frozen.occurred_at_ms.saturating_add(lifetime.as_millis());
+            (
+                encode_json(
+                    &IdempotencyReceiptV3 {
+                        version: BOUND_RECEIPT_VERSION,
+                        operation_family: frozen.family.to_string(),
+                        request_digest: frozen.digest.clone(),
+                        response: response.clone(),
+                        authority_manifest_id: predicted.authority_manifest_id().to_string(),
+                        logical_sequence: predicted.logical_sequence(),
+                        binding: binding.clone(),
+                        replayable_until_ms,
+                    },
+                    "bound catalog idempotency receipt",
+                )?,
+                replayable_until_ms,
+            )
+        }
     };
-    txn.put_with_expiry(
-        &frozen.receipt_key,
-        encode_json(&receipt, "catalog idempotency receipt")?,
-        frozen
-            .occurred_at_ms
-            .saturating_add(CATALOG_RECEIPT_RETENTION_MS),
-    )
-    .await?;
+    txn.put_with_expiry(&frozen.receipt_key, receipt, expires_at_ms)
+        .await?;
     let audit = CatalogAuditRecordV1 {
         version: if frozen.decision_audit.is_some() {
             2
@@ -4024,6 +4146,7 @@ async fn apply_command(
     txn: &mut ControlMvpTxn,
     command: &FrozenCommand,
     occurred_at_ms: i64,
+    owner: Option<&str>,
 ) -> Result<MutationResponseV1> {
     match command {
         FrozenCommand::CreateCatalog {
@@ -4041,6 +4164,7 @@ async fn apply_command(
                 properties.clone(),
                 storage_root.clone(),
                 occurred_at_ms,
+                owner,
             )
             .await
         }
@@ -4065,6 +4189,7 @@ async fn apply_command(
                 properties.clone(),
                 storage_root.clone(),
                 occurred_at_ms,
+                owner,
             )
             .await
         }
@@ -4093,6 +4218,7 @@ async fn apply_command(
                 schema,
                 request.clone(),
                 occurred_at_ms,
+                owner,
             )
             .await
         }
@@ -4116,6 +4242,7 @@ async fn apply_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_catalog(
     txn: &mut ControlMvpTxn,
     id: &str,
@@ -4124,12 +4251,13 @@ async fn create_catalog(
     properties: Option<BTreeMap<String, String>>,
     storage_root: Option<String>,
     occurred_at_ms: i64,
+    owner: Option<&str>,
 ) -> Result<MutationResponseV1> {
     validate_name(name, "catalog")?;
     let index_key = name_index_key(CATALOG_KIND, None, name);
     assert_name_available(txn, &index_key, "catalog", name).await?;
     let record = CatalogRecordV1 {
-        version: RECORD_VERSION,
+        version: owned_record_version(owner),
         id: id.to_string(),
         name: name.to_string(),
         description,
@@ -4137,7 +4265,7 @@ async fn create_catalog(
         storage_root,
         created_at: occurred_at_ms,
         updated_at: occurred_at_ms,
-        owner_principal_id: None,
+        owner_principal_id: owner.map(str::to_string),
     };
     txn.put(
         &object_key(CATALOG_KIND, id),
@@ -4239,13 +4367,14 @@ async fn create_schema(
     properties: Option<BTreeMap<String, String>>,
     storage_root: Option<String>,
     occurred_at_ms: i64,
+    owner: Option<&str>,
 ) -> Result<MutationResponseV1> {
     validate_name(name, "schema")?;
     let (_, catalog_record) = resolve_catalog(txn, catalog).await?;
     let index_key = name_index_key(SCHEMA_KIND, Some(&catalog_record.id), name);
     assert_name_available(txn, &index_key, "schema", name).await?;
     let record = SchemaRecordV1 {
-        version: RECORD_VERSION,
+        version: owned_record_version(owner),
         id: id.to_string(),
         catalog_id: catalog_record.id,
         name: name.to_string(),
@@ -4254,7 +4383,7 @@ async fn create_schema(
         storage_root,
         created_at: occurred_at_ms,
         updated_at: occurred_at_ms,
-        owner_principal_id: None,
+        owner_principal_id: owner.map(str::to_string),
     };
     txn.put(
         &object_key(SCHEMA_KIND, id),
@@ -4328,6 +4457,7 @@ async fn register_table(
     schema: &str,
     mut request: RegisterTableInSchemaRequest,
     occurred_at_ms: i64,
+    owner: Option<&str>,
 ) -> Result<MutationResponseV1> {
     validate_name(&request.name, "table")?;
     validate_columns(&request.columns, column_ids)?;
@@ -4337,7 +4467,7 @@ async fn register_table(
     let index_key = name_index_key(TABLE_KIND, Some(&schema_record.id), &request.name);
     assert_name_available(txn, &index_key, "table", &request.name).await?;
     let record = TableRecordV1 {
-        version: RECORD_VERSION,
+        version: owned_record_version(owner),
         id: id.to_string(),
         schema_id: schema_record.id,
         name: request.name,
@@ -4348,7 +4478,7 @@ async fn register_table(
         properties: request.properties,
         created_at: occurred_at_ms,
         updated_at: occurred_at_ms,
-        owner_principal_id: None,
+        owner_principal_id: owner.map(str::to_string),
     };
     txn.put(
         &object_key(TABLE_KIND, id),
@@ -4948,6 +5078,25 @@ fn decode_table(bytes: &[u8]) -> Result<TableRecordV1> {
     Ok(record)
 }
 
+/// The version of a created record: 2 when it is owned, otherwise 1.
+const fn owned_record_version(owner: Option<&str>) -> u32 {
+    if owner.is_some() {
+        OWNED_RECORD_VERSION
+    } else {
+        RECORD_VERSION
+    }
+}
+
+/// The created object of a create response, as a typed securable reference.
+fn created_securable(response: &MutationResponseV1) -> Option<String> {
+    match response {
+        MutationResponseV1::Catalog(record) => Some(format!("CATALOG:{}", record.id)),
+        MutationResponseV1::Schema(record) => Some(format!("SCHEMA:{}", record.id)),
+        MutationResponseV1::Table(record) => Some(format!("TABLE:{}", record.id)),
+        MutationResponseV1::Deleted => None,
+    }
+}
+
 /// Version 1 records are unowned. Version 2 records carry a non-empty owner
 /// (ADR-045 section 4.1). Any other combination fails closed.
 fn validate_owned_record_version(version: u32, owner: Option<&str>, entity: &str) -> Result<()> {
@@ -5301,6 +5450,7 @@ impl ControlCatalogAuthority {
         response_deleted(&response)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
@@ -5327,8 +5477,29 @@ impl ControlCatalogAuthority {
             });
         }
         if self.projection_notifier_v2.is_some() {
+            if frozen.caller.is_some() {
+                return Err(CatalogError::UnsupportedAuthorityFormat {
+                    message: "the synthetic bounded authority does not record callers".into(),
+                });
+            }
             return self.execute_v2(frozen).await;
         }
+        // What the mutation records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity =
+            WriteIdentity::resolve_with(&self.authority_scope, frozen.caller.as_ref(), || {
+                self.write_format_gate()
+            })
+            .await?;
+        let is_create = matches!(
+            frozen.command,
+            FrozenCommand::CreateCatalog { .. }
+                | FrozenCommand::CreateSchema { .. }
+                | FrozenCommand::RegisterTable { .. }
+        );
+        let owner = identity.owner_for_create().filter(|_| is_create);
+        let request_binding = identity.request_binding(frozen.family, &frozen.digest)?;
+        let record_binding = identity.record_binding(frozen.family, &frozen.digest)?;
         let started = Instant::now();
         let mut attempt = 0_u32;
         loop {
@@ -5356,13 +5527,26 @@ impl ControlCatalogAuthority {
                 Err(error) => return Err(error),
             };
             if let Some(receipt) = load_receipt(&mut txn, &frozen.receipt_key).await? {
-                return receipt.replay(frozen.family, &frozen.digest, None);
+                return receipt.replay(frozen.family, &frozen.digest, request_binding.as_ref());
             }
 
-            let response =
-                apply_command(&mut txn, &frozen.command, Utc::now().timestamp_millis()).await?;
+            let response = apply_command(
+                &mut txn,
+                &frozen.command,
+                Utc::now().timestamp_millis(),
+                owner.as_deref(),
+            )
+            .await?;
             let predicted = txn.predicted_state_token()?;
-            stage_commit_records(&mut txn, &frozen, &response, &predicted).await?;
+            stage_commit_records(
+                &mut txn,
+                &frozen,
+                &response,
+                &predicted,
+                record_binding.as_ref(),
+                self.receipt_lifetime,
+            )
+            .await?;
             match txn.commit().await {
                 Ok(outcome) => {
                     if outcome.state_token() != &predicted {
@@ -5379,6 +5563,19 @@ impl ControlCatalogAuthority {
                                 "catalog projection notification failed after authority commit; durable anti-entropy will retry"
                             );
                         }
+                    }
+                    if is_create
+                        && identity.principal().is_none()
+                        && let Some(securable) = created_securable(&response)
+                    {
+                        record_ownerless_create(
+                            frozen.decision_sink.as_ref(),
+                            frozen.request_id.as_deref(),
+                            &self.authority_scope,
+                            frozen.family,
+                            &securable,
+                        )
+                        .await;
                     }
                     return Ok(response);
                 }
@@ -5450,7 +5647,8 @@ impl ControlCatalogAuthority {
                 return Ok(receipt.response);
             }
 
-            let response = apply_command(&mut txn, &frozen.command, frozen.occurred_at_ms).await?;
+            let response =
+                apply_command(&mut txn, &frozen.command, frozen.occurred_at_ms, None).await?;
             let logical_commit_id = txn.logical_commit_id()?;
             let predicted = txn.predicted_state_token()?;
             stage_commit_records_v2(
@@ -5554,6 +5752,8 @@ pub fn bounded_capacity_v2_record_pair(ordinal: u64) -> Result<BoundedCapacityV2
         receipt_key: receipt_key("delete_catalog", &digest),
         request_id: None,
         decision_audit: None,
+        caller: None,
+        decision_sink: None,
         command: FrozenCommand::DeleteCatalog {
             name: "capacity".into(),
             force: false,
@@ -5610,6 +5810,8 @@ mod bounded_record_tests {
             receipt_key: b"receipt".to_vec(),
             request_id: None,
             decision_audit: None,
+            caller: None,
+            decision_sink: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -5694,6 +5896,8 @@ mod receipt_expiry_tests {
             receipt_key: receipt_key("delete_catalog", receipt_identity),
             request_id: None,
             decision_audit: None,
+            caller: None,
+            decision_sink: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
@@ -5719,9 +5923,16 @@ mod receipt_expiry_tests {
             .await
             .unwrap();
         let predicted = txn.predicted_state_token().unwrap();
-        stage_commit_records(&mut txn, &frozen, &MutationResponseV1::Deleted, &predicted)
-            .await
-            .unwrap();
+        stage_commit_records(
+            &mut txn,
+            &frozen,
+            &MutationResponseV1::Deleted,
+            &predicted,
+            None,
+            ReceiptLifetime::default(),
+        )
+        .await
+        .unwrap();
 
         // Exactly one KV write: the receipt, carrying the retention expiry.
         assert_eq!(
@@ -5996,14 +6207,23 @@ mod audit_projection_tests {
             receipt_key: receipt_key("delete_catalog", &"22".repeat(32)),
             request_id: None,
             decision_audit: None,
+            caller: None,
+            decision_sink: None,
             command: FrozenCommand::DeleteCatalog {
                 name: "catalog".into(),
                 force: false,
             },
         };
-        stage_commit_records(&mut txn, &frozen, &MutationResponseV1::Deleted, &predicted)
-            .await
-            .unwrap();
+        stage_commit_records(
+            &mut txn,
+            &frozen,
+            &MutationResponseV1::Deleted,
+            &predicted,
+            None,
+            ReceiptLifetime::default(),
+        )
+        .await
+        .unwrap();
         let outcome = txn.commit().await.unwrap();
         let intent = &outcome.projection_intents()[0];
         assert_eq!(
@@ -6823,5 +7043,328 @@ mod adr045_format_tests {
             assert!(receipt.get("binding").is_none());
             assert!(receipt.get("replayableUntilMs").is_none());
         }
+    }
+}
+
+/// ADR-045 phase P2 writer behavior on `control/v1`: owners after the marker,
+/// bound receipts, the principal actor, the receipt lifetime and the
+/// `would_deny` of a create without a principal.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod adr045_writer_tests {
+    use super::*;
+
+    use arco_core::audit::{DecisionAuditKind, DurableAuditSink};
+    use arco_core::{AuthorityScope, ControlPlaneScope, MemoryBackend};
+
+    use crate::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+    use crate::authz::ownership::OWNERLESS_CREATE_REASON;
+
+    const KEY_A: &str = "0190d2a0-0000-7000-8000-0000000000b1";
+    const KEY_B: &str = "0190d2a0-0000-7000-8000-0000000000b2";
+    const KEY_C: &str = "0190d2a0-0000-7000-8000-0000000000b3";
+
+    fn storage() -> ScopedStorage {
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap()
+    }
+
+    fn authority(storage: &ScopedStorage) -> ControlCatalogAuthority {
+        ControlCatalogAuthority::new(
+            storage.clone(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap()
+    }
+
+    async fn publish_marker(storage: &ScopedStorage) {
+        let marker = FormatCapabilityMarkerV1::new(
+            &AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .unwrap();
+        publish_format_marker(storage, &marker).await.unwrap();
+    }
+
+    fn caller(principal: &str) -> CatalogCaller {
+        CatalogCaller::new(
+            principal,
+            ControlPlaneScope::workspace_alias("tenant", "workspace").unwrap(),
+            None,
+        )
+    }
+
+    fn as_(principal: &str, key: &str) -> WriteOptions {
+        WriteOptions::default()
+            .with_idempotency_key(key)
+            .with_caller(caller(principal))
+    }
+
+    fn table_request(name: &str) -> RegisterTableInSchemaRequest {
+        RegisterTableInSchemaRequest {
+            name: name.into(),
+            description: None,
+            location: None,
+            format: None,
+            table_type: None,
+            properties: None,
+            columns: Vec::new(),
+        }
+    }
+
+    async fn values(
+        authority: &ControlCatalogAuthority,
+        prefix: Vec<u8>,
+    ) -> Vec<serde_json::Value> {
+        authority
+            .store
+            .scan(ScanRequest::new(prefix))
+            .await
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|entry| serde_json::from_slice(entry.value().bytes()).unwrap())
+            .collect()
+    }
+
+    async fn audit_actors(authority: &ControlCatalogAuthority) -> Vec<String> {
+        authority
+            .store
+            .current_projection_outbox()
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| audit_payload(record).actor)
+            .collect()
+    }
+
+    fn audit_payload(record: &ControlMvpProjectionOutboxRecord) -> CatalogAuditRecordV1 {
+        let intent: ProjectionIntentV1 = serde_json::from_slice(record.payload()).unwrap();
+        decode_json(intent.payload(), "audit").unwrap()
+    }
+
+    /// Contract items 2 and 3: after the marker a create records its owner
+    /// in the same transaction as the object and its bound receipt.
+    #[tokio::test]
+    async fn after_the_marker_creates_record_their_owner_atomically() {
+        let storage = storage();
+        let authority = authority(&storage);
+        publish_marker(&storage).await;
+
+        let catalog = authority
+            .create_catalog("sales", None, as_("alice", KEY_A))
+            .await
+            .unwrap();
+        let schema = authority
+            .create_schema("sales", "raw", None, as_("alice", KEY_B))
+            .await
+            .unwrap();
+        let table = authority
+            .register_table_in_schema("sales", "raw", table_request("events"), as_("bob", KEY_C))
+            .await
+            .unwrap();
+        assert_eq!(catalog.owner_principal_id.as_deref(), Some("alice"));
+        assert_eq!(schema.owner_principal_id.as_deref(), Some("alice"));
+        assert_eq!(table.owner_principal_id.as_deref(), Some("bob"));
+        assert_eq!(
+            authority
+                .get_table("sales", "raw", "events")
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_principal_id
+                .as_deref(),
+            Some("bob")
+        );
+
+        for (kind, owner) in [
+            (CATALOG_KIND, "alice"),
+            (SCHEMA_KIND, "alice"),
+            (TABLE_KIND, "bob"),
+        ] {
+            let records = values(&authority, object_prefix(kind)).await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["version"], 2);
+            assert_eq!(records[0]["ownerPrincipalId"], owner);
+        }
+        // Each receipt is committed by the same transaction as its object:
+        // its response is that transaction's owned record, and it is bound
+        // to the same principal.
+        let receipts = values(&authority, vec![IDEMPOTENCY_KEY_TAG]).await;
+        assert_eq!(receipts.len(), 3);
+        for receipt in &receipts {
+            assert_eq!(receipt["version"], 3);
+            let owner = &receipt["response"]["value"]["ownerPrincipalId"];
+            assert_eq!(&receipt["binding"]["principalId"], owner);
+            assert_eq!(
+                receipt["binding"]["scope"],
+                serde_json::json!({"tenantId": "tenant", "root": {"kind": "workspace", "workspaceId": "workspace"}})
+            );
+        }
+        // The principal replaces the service actor.
+        let mut actors = audit_actors(&authority).await;
+        actors.sort();
+        assert_eq!(actors, ["alice", "alice", "bob"]);
+    }
+
+    /// Contract item 2: a caller before the marker still writes only the old
+    /// formats.
+    #[tokio::test]
+    async fn before_the_marker_a_caller_writes_only_old_formats() {
+        let storage = storage();
+        let authority = authority(&storage);
+        let catalog = authority
+            .create_catalog("sales", None, as_("alice", KEY_A))
+            .await
+            .unwrap();
+        assert_eq!(catalog.owner_principal_id, None);
+        let records = values(&authority, object_prefix(CATALOG_KIND)).await;
+        assert_eq!(records[0]["version"], 1);
+        assert!(records[0].get("ownerPrincipalId").is_none());
+        let receipts = values(&authority, vec![IDEMPOTENCY_KEY_TAG]).await;
+        assert_eq!(receipts[0]["version"], 1);
+        assert!(receipts[0].get("binding").is_none());
+        // A pre-marker receipt is unbound and replays as before, whoever asks.
+        let replay = authority
+            .create_catalog("sales", None, as_("bob", KEY_A))
+            .await
+            .unwrap();
+        assert_eq!(replay.id, catalog.id);
+    }
+
+    /// Contract item 4: after the marker a replay by a different principal,
+    /// or without a principal, is `idempotency_conflict`.
+    #[tokio::test]
+    async fn a_replay_by_a_different_principal_is_an_idempotency_conflict() {
+        let storage = storage();
+        let authority = authority(&storage);
+        publish_marker(&storage).await;
+        let created = authority
+            .create_catalog("sales", None, as_("alice", KEY_A))
+            .await
+            .unwrap();
+        let replayed = authority
+            .create_catalog("sales", None, as_("alice", KEY_A))
+            .await
+            .unwrap();
+        assert_eq!(replayed.id, created.id);
+
+        let conflict = idempotency_conflict().to_string();
+        let by_bob = authority
+            .create_catalog("sales", None, as_("bob", KEY_A))
+            .await
+            .unwrap_err();
+        assert_eq!(by_bob.to_string(), conflict);
+        let anonymous = authority
+            .create_catalog(
+                "sales",
+                None,
+                WriteOptions::default().with_idempotency_key(KEY_A),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(anonymous.to_string(), conflict);
+        // A different body under the same key is the same conflict, so a
+        // mismatch never tells the caller that the original committed.
+        let different_body = authority
+            .create_catalog("other", None, as_("bob", KEY_A))
+            .await
+            .unwrap_err();
+        assert_eq!(different_body.to_string(), conflict);
+    }
+
+    /// A create without a principal stays unowned after the marker and records
+    /// a best-effort `would_deny`.
+    #[tokio::test]
+    async fn a_create_without_a_principal_stays_unowned_and_records_would_deny() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        let authority = authority(&storage);
+        publish_marker(&storage).await;
+        let sink = Arc::new(DurableAuditSink::new(backend));
+        let catalog = authority
+            .create_catalog(
+                "sales",
+                None,
+                WriteOptions::default()
+                    .with_request_id("req-1")
+                    .with_decision_sink(DecisionSink::new(sink.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalog.owner_principal_id, None);
+        let records = values(&authority, object_prefix(CATALOG_KIND)).await;
+        assert_eq!(records[0]["version"], 1);
+
+        sink.flush_best_effort().await;
+        let decisions = sink
+            .read_records(&AuthorityScope::workspace("tenant", "workspace").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].kind(), &DecisionAuditKind::WouldDeny);
+        assert_eq!(decisions[0].fields().reason, OWNERLESS_CREATE_REASON);
+        assert_eq!(decisions[0].fields().operation, "create_catalog");
+        assert_eq!(
+            decisions[0].fields().securable,
+            format!("CATALOG:{}", catalog.id)
+        );
+        assert_eq!(decisions[0].fields().request_id, "req-1");
+    }
+
+    #[tokio::test]
+    async fn the_receipt_lifetime_is_recorded_and_never_below_the_retry_window() {
+        assert!(ReceiptLifetime::from_millis(CATALOG_RECEIPT_RETENTION_MS - 1).is_err());
+        let two_days = ReceiptLifetime::from_millis(2 * CATALOG_RECEIPT_RETENTION_MS).unwrap();
+        let storage = storage();
+        let authority = authority(&storage).with_receipt_lifetime(two_days);
+        publish_marker(&storage).await;
+        authority
+            .create_catalog("sales", None, as_("alice", KEY_A))
+            .await
+            .unwrap();
+        let receipt: IdempotencyReceiptV3 = decode_json(
+            authority
+                .store
+                .scan(ScanRequest::new([IDEMPOTENCY_KEY_TAG]))
+                .await
+                .unwrap()
+                .entries()[0]
+                .value()
+                .bytes(),
+            "receipt",
+        )
+        .unwrap();
+        let audit = audit_payload(&authority.store.current_projection_outbox().await.unwrap()[0]);
+        assert_eq!(
+            receipt.replayable_until_ms,
+            audit.occurred_at_ms + 2 * CATALOG_RECEIPT_RETENTION_MS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_for_another_scope_is_refused_before_any_write() {
+        let storage = storage();
+        let authority = authority(&storage);
+        let foreign = CatalogCaller::new(
+            "alice",
+            ControlPlaneScope::workspace_alias("tenant", "other").unwrap(),
+            None,
+        );
+        let error = authority
+            .create_catalog("sales", None, WriteOptions::default().with_caller(foreign))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CatalogError::InvariantViolation { .. }));
+        assert!(
+            values(&authority, object_prefix(CATALOG_KIND))
+                .await
+                .is_empty()
+        );
     }
 }

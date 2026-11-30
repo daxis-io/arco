@@ -279,6 +279,84 @@ async fn root_request(
     (status, body)
 }
 
+/// ADR-045 P2, Delta protocol: after the scope's format-capability marker a
+/// managed allocation records the allocating principal as the table's owner,
+/// in the same ledger event as the table, and binds its identical-intent
+/// marker. The options are the ones `ensure_managed_delta` builds.
+#[tokio::test]
+async fn managed_delta_allocation_records_its_owner_after_the_marker() {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+    use arco_catalog::authz::ownership::workspace_request_caller;
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let uri = "s3://analytic-bucket/approved/managed";
+    let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
+    let root = ManagedDeltaStorage::open(uri, |_| Ok(Arc::new(MemoryBackend::new()))).unwrap();
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    let marker = FormatCapabilityMarkerV1::new(
+        catalog.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .unwrap();
+    publish_format_marker(&catalog, &marker).await.unwrap();
+    let intent = ManagedDeltaAllocation {
+        operation_id: Uuid::now_v7(),
+        owner: READER.to_string(),
+        provisioning_fingerprint: "owner-after-marker".to_string(),
+    };
+    let options_for = |principal: &str| {
+        WriteOptions::default().with_actor(principal).with_caller(
+            workspace_request_caller(TENANT, WORKSPACE, Some(principal), "req").unwrap(),
+        )
+    };
+
+    let placement = writer
+        .allocate_managed_delta(&root, &intent, options_for(READER))
+        .await
+        .unwrap();
+    let table = CatalogReader::new(catalog.clone())
+        .get_table_in_schema(CATALOG, SCHEMA, TABLE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(table.id, placement.table_id.to_string());
+    assert_eq!(table.owner_principal_id.as_deref(), Some(READER));
+
+    let path = CatalogIdempotencyMarker::storage_path(
+        CatalogOperation::RegisterTableInSchema,
+        &CatalogIdempotencyMarker::hash_key(&intent.operation_id.to_string()),
+    );
+    let marker: Value = serde_json::from_slice(&catalog.get_raw(&path).await.unwrap()).unwrap();
+    assert_eq!(marker["binding"]["principalId"], READER);
+
+    let replay = writer
+        .allocate_managed_delta(&root, &intent, options_for(READER))
+        .await
+        .unwrap();
+    assert_eq!(replay.table_id, placement.table_id);
+    let error = writer
+        .allocate_managed_delta(&root, &intent, options_for("other_owner"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CatalogError::RequestFailed {
+                http_status: 409,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn managed_delta_allocation_replay_does_not_adopt_recreated_table() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());

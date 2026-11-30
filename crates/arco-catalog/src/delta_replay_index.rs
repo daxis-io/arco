@@ -197,6 +197,54 @@ pub async fn load_delta_replay_index(
     DeltaReplayIndexEntryV1::decode(&bytes, storage.scope(), table_id, idempotency_key).map(Some)
 }
 
+/// Records a committed request's entry with `DoesNotExist`.
+///
+/// Only a write whose scope has an active format-capability marker and whose
+/// request has a principal records an entry. Recording the identical entry
+/// again is idempotent; an existing entry with another binding is never
+/// replaced.
+///
+/// # Errors
+///
+/// Returns a validation error when the entry belongs to another scope or a
+/// different entry exists, and a storage error when the write fails.
+pub async fn record_delta_replay_index(
+    storage: &ScopedStorage,
+    entry: &DeltaReplayIndexEntryV1,
+    idempotency_key: &str,
+) -> Result<()> {
+    entry.validate(storage.scope(), &entry.table_id, idempotency_key)?;
+    let path = delta_replay_index_path(&entry.table_id, idempotency_key);
+    let bytes = serde_json::to_vec(entry).map_err(|error| CatalogError::Serialization {
+        message: format!("failed to encode Delta replay index entry: {error}"),
+    })?;
+    match storage
+        .put_raw(
+            &path,
+            bytes.into(),
+            arco_core::storage::WritePrecondition::DoesNotExist,
+        )
+        .await?
+    {
+        arco_core::storage::WriteResult::Success { .. } => Ok(()),
+        arco_core::storage::WriteResult::PreconditionFailed { .. } => {
+            let existing =
+                load_delta_replay_index(storage, &entry.table_id, idempotency_key).await?;
+            match existing {
+                Some(existing)
+                    if existing.binding == entry.binding
+                        && existing.committed_version == entry.committed_version =>
+                {
+                    Ok(())
+                }
+                _ => Err(CatalogError::PreconditionFailed {
+                    message: "a different Delta replay index entry already exists".into(),
+                }),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -275,6 +323,42 @@ mod tests {
             )
             .is_err(),
             "an entry never carries a path"
+        );
+    }
+
+    #[tokio::test]
+    async fn entries_record_once_and_never_change_their_binding() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "acme", "analytics").expect("storage");
+        let entry =
+            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 2, 1).expect("entry");
+        record_delta_replay_index(&storage, &entry, KEY)
+            .await
+            .expect("record");
+        record_delta_replay_index(&storage, &entry, KEY)
+            .await
+            .expect("identical record is idempotent");
+        let other = DeltaReplayIndexEntryV1::new(binding("bob"), TABLE, KEY, 2, 1).expect("entry");
+        assert!(
+            record_delta_replay_index(&storage, &other, KEY)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            load_delta_replay_index(&storage, TABLE, KEY)
+                .await
+                .expect("load"),
+            Some(entry)
+        );
+        let foreign =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "other").expect("storage");
+        let foreign_entry =
+            DeltaReplayIndexEntryV1::new(binding("alice"), TABLE, KEY, 2, 1).expect("entry");
+        assert!(
+            record_delta_replay_index(&foreign, &foreign_entry, KEY)
+                .await
+                .is_err(),
+            "an entry is recorded only in its own scope"
         );
     }
 

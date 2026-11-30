@@ -14,6 +14,12 @@ Representative variables include:
 - Auth/JWT: `ARCO_JWT_*`
 - Storage and compaction wiring: `ARCO_STORAGE_BUCKET`, `ARCO_COMPACTOR_URL`, `ARCO_ORCH_COMPACTOR_URL`
 - Catalog feature flags: `ARCO_ICEBERG_*`, `ARCO_UNITY_CATALOG_*`
+- Task output uploads: `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES`, the largest body
+  `PUT /api/v1/tasks/{taskId}/output` accepts, from 1 byte to 268435456
+  (256 MiB). The default is 4194304 (4 MiB). Larger uploads get 413 with
+  the limit as `limitBytes` (see the
+  [Publication Contract](./publication-contract-030.md) and
+  [request size limits](../operations/deploying.md#request-size-limits)).
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
 ## Flow Services

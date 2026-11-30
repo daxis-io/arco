@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, urlunsplit
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+import httpx
 import structlog
 from rich.console import Console
 
@@ -33,6 +34,14 @@ from arco_flow.client import ApiError, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.manifest.discovery import AssetDiscovery, AssetDiscoveryError
 from arco_flow.types import AssetOut, PartitionKey
+from arco_flow.worker.output import (
+    TaskOutputError,
+    TaskOutputUploadError,
+    is_tabular,
+    missing_output_error,
+    serialize_parquet,
+    unwrap_output,
+)
 
 console = Console()
 err_console = Console(stderr=True)
@@ -114,6 +123,7 @@ def _capture_task_output(stdout: TextIO, stderr: TextIO) -> Iterator[None]:
     stdout_proxy, stderr_proxy = _install_thread_local_stream_proxies()
     with stdout_proxy.capture(stdout), stderr_proxy.capture(stderr):
         yield
+
 
 # Heartbeat timing. The control plane force-fails a RUNNING task after
 # `heartbeat_timeout_sec` (300s at the planner default) plus a 30s grace
@@ -396,6 +406,8 @@ class WorkerDispatchEnvelope:
     token_expires_at: str
     traceparent: str | None
     payload: Any
+    requires_visible_output: bool | None = None
+    """Whether success must carry a verified publication; None when unknown."""
 
     @property
     def callback_task_id(self) -> str:
@@ -420,6 +432,12 @@ class WorkerDispatchEnvelope:
         token_expires_at = _get_field(payload, "token_expires_at", "tokenExpiresAt")
         traceparent = _get_field(payload, "traceparent", "traceparent")
         worker_payload = _get_field(payload, "payload", "payload")
+        requires_visible_output = _get_field(
+            payload, "requires_visible_output", "requiresVisibleOutput"
+        )
+        if requires_visible_output is not None and not isinstance(requires_visible_output, bool):
+            msg = "dispatch payload requiresVisibleOutput must be a boolean"
+            raise ValueError(msg)
 
         required = {
             "tenant_id": tenant_id,
@@ -464,6 +482,7 @@ class WorkerDispatchEnvelope:
             token_expires_at=str(token_expires_at),
             traceparent=str(traceparent) if traceparent else None,
             payload=worker_payload,
+            requires_visible_output=requires_visible_output,
         )
 
 
@@ -631,10 +650,20 @@ class DispatchWorker:
         try:
             with _capture_task_output(stdout_buffer, stderr_buffer):
                 result = self._execute_asset(payload)
-            if isinstance(result, AssetOut):
-                output_payload = {
-                    "rowCount": result.row_count,
-                }
+            output_payload = self._task_output(payload, result, task_token)
+        except TaskOutputError as exc:
+            # Deterministic contract violation: a new attempt cannot fix it.
+            outcome = "FAILED"
+            error_payload = {"category": "USER_CODE", "message": str(exc), "retryable": False}
+            err_console.print(f"[red]✗[/red] {exc}")
+        except TaskOutputUploadError as exc:
+            outcome = "FAILED"
+            error_payload = {
+                "category": exc.category,
+                "message": str(exc),
+                "retryable": exc.retryable,
+            }
+            err_console.print(f"[red]✗[/red] {exc}")
         except Exception as exc:  # noqa: BLE001
             outcome = "FAILED"
             error_payload = {
@@ -687,6 +716,94 @@ class DispatchWorker:
                 err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
 
         return DispatchOutcome.EXECUTED
+
+    def _task_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        result: object,
+        task_token: str,
+    ) -> dict[str, Any] | None:
+        """Build the completion output, publishing tabular data through Arco.
+
+        A pyarrow Table or RecordBatch (directly or via ``ctx.output``) is
+        written as one Parquet file, uploaded through the attempt-bound output
+        route, and reported with the descriptor Arco returns. When the envelope
+        says the task requires a verified output, anything else fails the
+        attempt with an actionable error instead of leaving the run RUNNING.
+
+        Raises:
+            TaskOutputError: A required output is missing or cannot be encoded.
+            TaskOutputUploadError: Arco rejected a required output upload.
+        """
+        data = unwrap_output(result)
+        required = payload.requires_visible_output is True
+        legacy_output = {"rowCount": result.row_count} if isinstance(result, AssetOut) else None
+        if not is_tabular(data):
+            if required:
+                raise missing_output_error(payload.task_key, data)
+            return legacy_output
+
+        try:
+            serialized = serialize_parquet(data, asset_key=payload.task_key)
+            publication = self._upload_output(payload, serialized.data, task_token)
+        except (TaskOutputError, TaskOutputUploadError) as err:
+            if required:
+                raise
+            # The control plane does not require this output; keep the
+            # computation-only completion an older control plane expects.
+            logger.warning(
+                "task_output_not_published",
+                run_id=payload.run_id,
+                task_key=payload.task_key,
+                attempt=payload.attempt,
+                error=str(err),
+            )
+            err_console.print(f"[yellow]![/yellow] Task output was not published: {err}")
+            return legacy_output
+
+        return {
+            "rowCount": serialized.row_count,
+            "byteSize": len(serialized.data),
+            "publication": publication,
+        }
+
+    def _upload_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        data: bytes,
+        task_token: str,
+    ) -> dict[str, Any]:
+        """Upload one Parquet file and return Arco's publication descriptor."""
+        try:
+            response = self._client.upload_task_output(
+                task_id=payload.callback_task_id,
+                task_key=payload.task_key,
+                attempt=payload.attempt,
+                attempt_id=payload.attempt_id,
+                data=data,
+                task_token=task_token,
+                callback_base_url=payload.callback_base_url,
+            )
+        except ApiError as err:
+            limit = (err.body or {}).get("limitBytes")
+            raise TaskOutputUploadError.from_status(
+                payload.task_key,
+                err.status_code,
+                str(err),
+                output_bytes=len(data),
+                limit_bytes=limit
+                if isinstance(limit, int) and not isinstance(limit, bool)
+                else None,
+            ) from err
+        except httpx.HTTPError as err:
+            msg = f"Output upload for asset {payload.task_key} did not reach Arco: {err}"
+            raise TaskOutputUploadError(msg, category="INFRASTRUCTURE", retryable=True) from err
+
+        publication = response.payload.get("publication")
+        if not isinstance(publication, dict):
+            msg = f"Arco's output upload response for asset {payload.task_key} has no publication"
+            raise TaskOutputUploadError(msg, category="INFRASTRUCTURE", retryable=True)
+        return cast("dict[str, Any]", publication)
 
     def _start_heartbeat(
         self,

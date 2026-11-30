@@ -7,6 +7,7 @@
 //! | `/v1/tasks/{task_id}/started` | Worker began execution |
 //! | `/v1/tasks/{task_id}/heartbeat` | Worker is still alive |
 //! | `/v1/tasks/{task_id}/completed` | Task finished (success or failure) |
+//! | `/v1/tasks/{task_id}/output` | Attempt-bound task output upload |
 //!
 //! ## Design Principles
 //!
@@ -16,9 +17,11 @@
 //! 4. **Token validation**: Scoped bearer tokens for authentication
 
 mod handlers;
+mod output_upload;
 mod publication;
 mod types;
 
 pub use handlers::*;
+pub use output_upload::*;
 pub use publication::*;
 pub use types::*;

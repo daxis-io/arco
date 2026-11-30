@@ -206,12 +206,12 @@ fn record_callback_metrics<T>(handler: &str, result: &CallbackResult<T>) {
     }
 }
 
-fn finish_callback<T>(handler: &str, result: CallbackResult<T>) -> CallbackResult<T> {
+pub(super) fn finish_callback<T>(handler: &str, result: CallbackResult<T>) -> CallbackResult<T> {
     record_callback_metrics(handler, &result);
     result
 }
 
-fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
+pub(super) fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
     if error.starts_with("task_id_ambiguous:") {
         finish_callback(
             handler,
@@ -222,7 +222,7 @@ fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResul
     }
 }
 
-async fn validate_task_token_for_state<T, V>(
+pub(super) async fn validate_task_token_for_state<T, V>(
     handler: &str,
     validator: &V,
     path_task_id: &str,

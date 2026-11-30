@@ -34,6 +34,46 @@ verification without rerunning computation. Once an attempt has a descriptor,
 the replay must present the same immutable descriptor identity. A changed path,
 version, checksum, size, format, or schema reference conflicts.
 
+## Uploading an output through Arco
+
+A worker that holds no storage credentials can let Arco store its output.
+`PUT /api/v1/tasks/{taskId}/output?attempt=<n>&attemptId=<id>` takes the bytes
+of one Parquet file as the request body and is authenticated only by the
+task-scoped bearer token:
+
+- The upload is fenced exactly like the callbacks. An unknown task returns
+  404, a token for another task or a superseded attempt returns 401, a stale
+  `attempt` or `attemptId` returns 409, and a task that is no longer active
+  returns 410. These checks run before the body is read.
+- Arco chooses the key from the current attempt:
+  `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet`
+  under the workspace root. An identifier that is not plain path-safe text is
+  encoded as `~<base64url>`. The worker cannot choose the key.
+- The body must start and end with the Parquet magic bytes. A body over the
+  API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap gets 413 `payload_too_large`,
+  before it is buffered in full. The error body carries the cap as
+  `limitBytes`. The cap defaults to 4 MiB, which fits behind the narrowest
+  common serverless front door. It can be raised to 256 MiB, the
+  verification limit, but only as far as every proxy in front of the API
+  accepts (see [Deploying Arco](../operations/deploying.md#request-size-limits)).
+- Arco writes the object create-only through its own storage adapter, reads
+  the metadata back, and returns `201` with
+  `{"created": true, "publication": <version-1 descriptor>}`. The descriptor
+  carries the adapter's own `objectVersion`. Uploading identical bytes again
+  for the same attempt returns `200` with `created: false` and the same
+  descriptor. Different bytes return 409 `output_conflict`. A storage read or
+  write error returns 500 without a descriptor.
+- The worker sends `publication` unchanged in its successful completion
+  callback. Verification is the same as for any other descriptor: nothing
+  about an uploaded object is trusted until the owner verifier has checked
+  it.
+
+The dispatch envelope's optional `requiresVisibleOutput` field tells the
+worker whether the attempt needs a publication. When it is `true`, a worker
+that has no output to publish should report the attempt as failed rather than
+succeed without a descriptor, which would leave the run `RUNNING`. Envelopes
+from older control planes omit the field.
+
 `GET /api/v1/tasks/{taskId}/publication` uses the same task-scoped bearer token
 and returns a descriptor only when the current attempt is `Visible` and carries
 owner-minted evidence. Physical Parquet schema presence and content identity are

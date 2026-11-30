@@ -2597,6 +2597,157 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/output": {
+      "put": {
+        "tags": [
+          "Worker Callbacks"
+        ],
+        "summary": "Uploads the single Parquet output of the task's current attempt.",
+        "description": "Authenticated only by the task token. Arco fences the upload to the\ncurrent, active attempt exactly like the callbacks, chooses the object key\nfrom that attempt scope, writes it create-only through workspace storage,\nand returns the unverified version-1 publication descriptor with the\nstorage adapter's own object version. The worker sends the descriptor in\nits completion callback, where the owner verifier checks it unchanged.",
+        "operationId": "upload_task_output",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Opaque task ID from the dispatch envelope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Current one-indexed attempt number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "attemptId",
+            "in": "query",
+            "description": "Current attempt identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "One Parquet file, no larger than ARCO_FLOW_TASK_OUTPUT_MAX_BYTES",
+          "content": {
+            "application/vnd.apache.parquet": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "Raw bytes of the one Parquet file a task attempt uploads."
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Identical output was already stored for this attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskOutputUploadResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Output stored for this attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskOutputUploadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing attempt identity or not a Parquet file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing task token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Attempt mismatch, or different bytes already stored for this attempt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Task no longer active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Output exceeds the upload limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "taskAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/publication": {
       "get": {
         "tags": [
@@ -5621,6 +5772,15 @@
               "null"
             ],
             "description": "Expected attempt id, when relevant."
+          },
+          "limitBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Largest accepted request body in bytes, on a `payload_too_large` (413)\nrejection of a task output upload.",
+            "minimum": 0
           },
           "message": {
             "type": "string",
@@ -9273,6 +9433,24 @@
             "format": "int64",
             "description": "Number of rows produced.",
             "minimum": 0
+          }
+        }
+      },
+      "TaskOutputUploadResponse": {
+        "type": "object",
+        "description": "Response of `PUT /api/v1/tasks/{taskId}/output`.\n\nThe server chooses the object key from the task token's scope, writes the\nobject create-only through the workspace storage adapter, and reports the\nadapter's own version for it. The worker sends `publication` unchanged in\nits successful completion callback; Arco then verifies it like any other\ndescriptor.",
+        "required": [
+          "created",
+          "publication"
+        ],
+        "properties": {
+          "created": {
+            "type": "boolean",
+            "description": "`true` when this request stored the object, `false` when an identical\nobject was already stored for the same attempt."
+          },
+          "publication": {
+            "$ref": "#/components/schemas/PublicationDescriptor",
+            "description": "Unverified version-1 descriptor for the stored object."
           }
         }
       },

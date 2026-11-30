@@ -200,6 +200,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `delta-table-logs` | `table` | `_delta_log/{version:020}.json` | if-absent | - | coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log |
 | `table-data-files` | `table` | `{data_file}` | if-absent | - | event-stream and usage ingest write Parquet data files directly under the bound table's location, create-only |
 | `flow-worker-smoke-data` | `workspace` | `warehouse/pipeline_smoke/{run_id}/{task_key}/part-00000-{suffix}.parquet` | if-absent | - | the reference worker writes its smoke table's data file create-only; the API commits the table's log |
+| `flow-task-outputs` | `workspace` | `outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet` | if-absent | - | the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload |
 | `orchestration-run-key-reservations` | `workspace` | `run_keys/{hex_run_key}.json` | if-absent | if-match | run-key reservations are created once; the fingerprint backfill updates them by version match |
 | `orchestration-backfill-idempotency` | `workspace` | `orchestration/backfills/idempotency/{encoded_key}.json` | if-absent | if-match or unconditional | create_backfill claims the key create-only and finalizes it by version match, or without a precondition when it holds no version |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/{plan_id}.json` | if-absent | - | trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it |
@@ -281,6 +282,7 @@ empty prefix covers the whole root.
 | `delta-idempotency-markers` | `workspace` | `delta/idempotency/` | read, create | always |
 | `delta-table-logs` | `table` | `_delta_log/` | read, create, list | always |
 | `table-data-files` | `table` | (empty) | read, create | `event-streams` or `usage` |
+| `flow-task-outputs` | `workspace` | `outputs/` | read, create | always |
 | `orchestration-run-key-reservations` | `workspace` | `run_keys/` | read, create, overwrite | always |
 | `orchestration-backfill-idempotency` | `workspace` | `orchestration/backfills/idempotency/` | read, create, overwrite | always |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/` | read, create | always |

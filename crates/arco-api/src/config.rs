@@ -284,6 +284,15 @@ pub struct Config {
     #[serde(default = "default_idempotency_stale_timeout_secs")]
     pub idempotency_stale_timeout_secs: u64,
 
+    /// Largest task output, in bytes, that `PUT /api/v1/tasks/{taskId}/output`
+    /// accepts. Larger bodies are refused with `413` before they are buffered.
+    ///
+    /// Default: 4 MiB, which fits behind the narrowest common serverless front
+    /// door. Range: 1 byte to 256 MiB, the version-1 publication verification
+    /// limit. Raise it only as far as every proxy in front of the API accepts.
+    #[serde(default = "default_task_output_max_bytes")]
+    pub task_output_max_bytes: u64,
+
     /// Enable the operator-only control-store endpoints at
     /// `/internal/control-store/*`.
     ///
@@ -323,6 +332,20 @@ const MAX_IDEMPOTENCY_STALE_TIMEOUT_SECS: u64 = 3600; // 1 hour max
 
 fn default_idempotency_stale_timeout_secs() -> u64 {
     300 // 5 minutes, matching arco_catalog::idempotency::DEFAULT_STALE_TIMEOUT
+}
+
+const fn default_task_output_max_bytes() -> u64 {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_BYTES
+}
+
+fn validate_task_output_max_bytes(bytes: u64) -> Result<u64> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES;
+    if bytes == 0 || bytes > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_OUTPUT_MAX_BYTES must be between 1 and {max}"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Audit configuration for security event logging.
@@ -428,6 +451,7 @@ impl Default for Config {
             catalog_control_v1_cursor_key: None,
             audit: AuditConfig::default(),
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
+            task_output_max_bytes: default_task_output_max_bytes(),
             control_store_operator_endpoints: false,
             control_store_operator_group: None,
         }
@@ -657,6 +681,7 @@ impl Config {
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
     /// - `ARCO_AUDIT_ACTOR_HMAC_KEY`
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
+    /// - `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (1-268435456, default: 4194304)
     ///
     /// JWTs must include tenant/workspace/user claims. The user claim defaults
     /// to `sub` unless overridden via `ARCO_JWT_USER_CLAIM`.
@@ -906,6 +931,9 @@ impl Config {
             }
             config.idempotency_stale_timeout_secs = secs;
         }
+        if let Some(bytes) = env_u64("ARCO_FLOW_TASK_OUTPUT_MAX_BYTES")? {
+            config.task_output_max_bytes = validate_task_output_max_bytes(bytes)?;
+        }
 
         if !config.unity_catalog.mount_prefix.starts_with('/') {
             return Err(Error::InvalidInput(
@@ -950,6 +978,18 @@ impl Config {
             self.unity_catalog
                 .activity_tables
                 .resolve(tenant, workspace),
+        )
+    }
+
+    /// Returns the effective task output upload cap in bytes.
+    ///
+    /// A deserialized configuration bypasses the environment validation, so
+    /// the value is clamped into the supported range here as well.
+    #[must_use]
+    pub fn task_output_max_bytes(&self) -> u64 {
+        self.task_output_max_bytes.clamp(
+            1,
+            arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES,
         )
     }
 
@@ -1222,6 +1262,28 @@ mod tests {
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;
+
+    #[test]
+    fn task_output_cap_defaults_to_4_mib_and_is_bounded() {
+        let config = Config::default();
+        assert_eq!(config.task_output_max_bytes(), 4 * 1024 * 1024);
+        assert_eq!(validate_task_output_max_bytes(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_output_max_bytes(256 * 1024 * 1024).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert!(validate_task_output_max_bytes(0).is_err());
+        assert!(validate_task_output_max_bytes(256 * 1024 * 1024 + 1).is_err());
+
+        let oversized: Config = serde_json::from_value(serde_json::json!({
+            "http_port": 8080,
+            "grpc_port": 9090,
+            "debug": false,
+            "task_output_max_bytes": u64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(oversized.task_output_max_bytes(), 256 * 1024 * 1024);
+    }
 
     #[test]
     fn api_secret_config_diagnostics_redact_secrets() {

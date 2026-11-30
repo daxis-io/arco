@@ -1,4 +1,8 @@
 //! Opt-in conformance test against a real Google Cloud Storage bucket.
+//!
+//! fake-gcs-server cannot run this suite: it rejects the XML API uploads and
+//! ignores the list offsets the adapter relies on. `fake_gcs_emulator.rs`
+//! covers the subset it serves faithfully.
 
 #![allow(clippy::expect_used)]
 

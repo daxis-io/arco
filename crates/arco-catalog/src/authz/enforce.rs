@@ -613,9 +613,10 @@ impl CatalogAuthorizer {
     /// A new owner must be bound to this configuration (ADR-045 section 4.3).
     /// It is passed explicitly so the check never depends on how one caller
     /// was verified. The new-owner check belongs to the new evaluator: without
-    /// a configuration, it refuses every ownership transfer, which is the
-    /// decision in `Enforce` and a recorded `would_deny` in `Shadow` and
-    /// `Transition`.
+    /// a configuration, the new evaluator refuses every ownership transfer.
+    /// In `Enforce` that is the decision. In `Shadow` and `Transition` the
+    /// legacy decision stands, and a `would_deny` record is emitted only when
+    /// the legacy arm allows the transfer and the new evaluator denies it.
     #[must_use]
     pub fn with_identity_configuration(mut self, configuration: IdentityBinding) -> Self {
         self.identity_configuration = Some(configuration);
@@ -793,7 +794,7 @@ impl CatalogAuthorizer {
                     )
                 })
                 .all(|check| {
-                    self.admission(*check, request, request.path.existing())
+                    self.admission(*check, request, request.path.existing(), caller.scope())
                         .is_ok()
                 })
             && legacy(self.view.legacy())
@@ -865,13 +866,14 @@ impl CatalogAuthorizer {
             });
         }
         for check in requirements.admissions() {
-            self.admission(*check, request, &chain).map_err(|failure| {
-                Refusal::new(
-                    RefusalStatus::Forbidden,
-                    failure.code(),
-                    Some(chain.target_ref().clone()),
-                )
-            })?;
+            self.admission(*check, request, &chain, caller.scope())
+                .map_err(|failure| {
+                    Refusal::new(
+                        RefusalStatus::Forbidden,
+                        failure.code(),
+                        Some(chain.target_ref().clone()),
+                    )
+                })?;
         }
         Ok(NewAllow { chain, destination })
     }
@@ -969,6 +971,7 @@ impl CatalogAuthorizer {
         check: AdmissionCheck,
         request: &AccessRequest<'_>,
         subject: &SecurableChain,
+        request_scope: &ControlPlaneScope,
     ) -> std::result::Result<(), AdmissionFailure> {
         let inputs = &request.admissions;
         match check {
@@ -980,6 +983,7 @@ impl CatalogAuthorizer {
                     CatalogOperation::CreateTable { table_id, .. } => table_id.as_deref(),
                     _ => None,
                 },
+                request_scope,
             ),
             AdmissionCheck::Placement => inputs
                 .placement

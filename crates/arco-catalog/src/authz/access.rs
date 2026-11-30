@@ -23,6 +23,8 @@
 //! (`crates/arco-uc/src/catalog_access.rs`), rewritten for typed chains and the
 //! V2 rule.
 
+use arco_core::ControlPlaneScope;
+
 use crate::metastore::events::{LifecycleState, ManagedRootRecord};
 use crate::storage_governance::path_normalization::GovernedPath;
 
@@ -620,6 +622,14 @@ pub enum AdmissionFailure {
     /// The server-derived placement was derived for another table.
     #[error("managed_placement_table_mismatch")]
     ManagedPlacementTableMismatch,
+    /// An approved root is not the configured managed root of the schema or
+    /// catalog it is used for.
+    #[error("managed_root_not_associated")]
+    ManagedRootNotAssociated,
+    /// The placement's approved root belongs to another tenant or workspace
+    /// than the request.
+    #[error("managed_placement_scope_mismatch")]
+    ManagedPlacementScopeMismatch,
     /// No source evidence was supplied.
     #[error("source_missing")]
     SourceMissing,
@@ -654,6 +664,8 @@ impl AdmissionFailure {
             Self::ManagedPlacementSchemaMismatch => "managed_placement_schema_mismatch",
             Self::ManagedTableIdMissing => "managed_table_id_missing",
             Self::ManagedPlacementTableMismatch => "managed_placement_table_mismatch",
+            Self::ManagedRootNotAssociated => "managed_root_not_associated",
+            Self::ManagedPlacementScopeMismatch => "managed_placement_scope_mismatch",
             Self::SourceMissing => "source_missing",
             Self::SourceOutsidePlacement => "source_outside_placement",
             Self::DeclaredLocationOutsidePlacement => "declared_location_outside_placement",
@@ -734,31 +746,81 @@ pub fn admit_source(
 }
 
 /// An approved managed root, taken from authoritative storage-governance
-/// state.
+/// state and bound to its scope and to the one catalog or schema it serves.
 ///
-/// It is constructible only from a replayed managed-root record
-/// ([`ApprovedRoot::from_managed_root`]), so a caller-supplied string can never
-/// stand in for one. The adapter that loads the governance projection owns its
-/// provenance and must read it at the request's admitted cut.
+/// Its fields are private and its only constructor is
+/// [`ApprovedRoot::from_managed_root`], so a caller-supplied string can never
+/// stand in for one.
+///
+/// **Adapter contract.** The `ManagedRootRecord`, the scope and the configured
+/// root passed to the constructor must come from authoritative governance and
+/// catalog replay for the request's scope, read at the request's admitted cut.
+/// The adapter that loads them owns that provenance; this type only binds what
+/// it was given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedRoot {
+    tenant_id: String,
+    workspace_id: String,
+    bound_to: SecurableRef,
     root_id: String,
     url: String,
 }
 
 impl ApprovedRoot {
-    /// Takes an approved root from a replayed managed-root record: the record
-    /// must be active, bound to `workspace_id`, and name a governed URL.
+    /// Takes an approved root from a replayed managed-root record, for the
+    /// catalog or schema `bound_to` whose configured managed root is
+    /// `configured_root`.
+    ///
+    /// The record must be active and bound to the scope's workspace, its URL
+    /// must be governed, `bound_to` must be a catalog or a schema, and the
+    /// securable's configured root must be this root. Otherwise it returns
+    /// `None`.
     #[must_use]
-    pub fn from_managed_root(record: &ManagedRootRecord, workspace_id: &str) -> Option<Self> {
-        if record.lifecycle_state != LifecycleState::Active || record.workspace_id != workspace_id {
+    pub fn from_managed_root(
+        record: &ManagedRootRecord,
+        scope: &ControlPlaneScope,
+        bound_to: &SecurableRef,
+        configured_root: &str,
+    ) -> Option<Self> {
+        if record.lifecycle_state != LifecycleState::Active
+            || record.workspace_id != scope.workspace_id()
+            || !matches!(
+                bound_to.securable_type(),
+                SecurableType::Catalog | SecurableType::Schema
+            )
+        {
             return None;
         }
-        let url = GovernedPath::parse(&record.url).ok()?.canonical_uri();
+        let url = GovernedPath::parse(&record.url).ok()?;
+        let configured = GovernedPath::parse(configured_root).ok()?;
+        if url != configured {
+            return None;
+        }
         Some(Self {
+            tenant_id: scope.tenant_id().to_string(),
+            workspace_id: scope.workspace_id().to_string(),
+            bound_to: bound_to.clone(),
             root_id: record.root_id.clone(),
-            url,
+            url: url.canonical_uri(),
         })
+    }
+
+    /// The tenant the root was approved for.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// The workspace the root was approved for.
+    #[must_use]
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// The catalog or schema the root is the configured managed root of.
+    #[must_use]
+    pub const fn bound_to(&self) -> &SecurableRef {
+        &self.bound_to
     }
 
     /// The managed root's stable ID.
@@ -772,6 +834,10 @@ impl ApprovedRoot {
     pub fn url(&self) -> &str {
         &self.url
     }
+
+    fn same_scope(&self, tenant_id: &str, workspace_id: &str) -> bool {
+        self.tenant_id == tenant_id && self.workspace_id == workspace_id
+    }
 }
 
 /// A placement the server derived for one pre-minted table in one schema
@@ -781,13 +847,28 @@ impl ApprovedRoot {
 /// never stand in for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedPlacement {
+    tenant_id: String,
+    workspace_id: String,
     schema: SecurableRef,
     table_id: String,
     root_id: String,
+    root_bound_to: SecurableRef,
     evidence: PlacementEvidence,
 }
 
 impl ManagedPlacement {
+    /// The tenant of the approved root.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        &self.tenant_id
+    }
+
+    /// The workspace of the approved root.
+    #[must_use]
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
     /// The schema the placement was derived for.
     #[must_use]
     pub const fn schema(&self) -> &SecurableRef {
@@ -806,6 +887,12 @@ impl ManagedPlacement {
         &self.root_id
     }
 
+    /// The schema or catalog whose configured managed root was used.
+    #[must_use]
+    pub const fn root_bound_to(&self) -> &SecurableRef {
+        &self.root_bound_to
+    }
+
     /// The bound location and the approved managed root it lies under.
     #[must_use]
     pub const fn evidence(&self) -> &PlacementEvidence {
@@ -813,28 +900,48 @@ impl ManagedPlacement {
     }
 }
 
-/// Server-managed placement: the schema's approved managed root, or else the
-/// catalog's, with the pre-minted table's own directory below it. The caller
-/// supplies no location.
+/// Server-managed placement for a new table in the schema `schema` resolves.
 ///
-/// The roots MUST come from authoritative storage-governance state. The
-/// [`ApprovedRoot`] type enforces that they were taken from a replayed
-/// managed-root record. The adapter that loads that projection owns its
+/// It uses the schema's approved managed root, or else its catalog's, with the
+/// pre-minted table's own directory below it. The caller supplies no location.
+///
+/// `schema_managed_root` must be bound to the resolved schema and
+/// `catalog_managed_root` to its catalog ([`ApprovedRoot::bound_to`]). Both
+/// must belong to one scope. The roots MUST come from authoritative
+/// storage-governance state ([`ApprovedRoot`]); the adapter owns that
 /// provenance.
 ///
 /// # Errors
 ///
-/// Returns [`AdmissionFailure::ManagedRootUnavailable`] without a root, and a
-/// placement failure when the derived location is not governed or is not
-/// exactly one segment below the root.
+/// Returns [`AdmissionFailure::ManagedRootUnavailable`] without a root,
+/// [`AdmissionFailure::ManagedRootNotAssociated`] for a root that belongs to
+/// another securable, [`AdmissionFailure::ManagedPlacementScopeMismatch`]
+/// when the roots come from different scopes, and a placement failure when the
+/// derived location is not governed or is not exactly one segment below the
+/// root.
 pub fn managed_placement(
-    schema: &SecurableRef,
+    schema: &SecurableChain,
     schema_managed_root: Option<&ApprovedRoot>,
     catalog_managed_root: Option<&ApprovedRoot>,
     table_id: &str,
 ) -> Result<ManagedPlacement, AdmissionFailure> {
-    if schema.securable_type() != SecurableType::Schema {
+    if schema.target_type() != SecurableType::Schema {
         return Err(AdmissionFailure::ManagedPlacementSchemaMismatch);
+    }
+    let schema_ref = schema.target_ref();
+    let catalog_ref = schema
+        .element(SecurableType::Catalog)
+        .map(super::securable::ChainElement::securable)
+        .ok_or(AdmissionFailure::ManagedPlacementSchemaMismatch)?;
+    if schema_managed_root.is_some_and(|root| root.bound_to() != schema_ref)
+        || catalog_managed_root.is_some_and(|root| root.bound_to() != catalog_ref)
+    {
+        return Err(AdmissionFailure::ManagedRootNotAssociated);
+    }
+    if let (Some(schema_root), Some(catalog_root)) = (schema_managed_root, catalog_managed_root) {
+        if !schema_root.same_scope(catalog_root.tenant_id(), catalog_root.workspace_id()) {
+            return Err(AdmissionFailure::ManagedPlacementScopeMismatch);
+        }
     }
     let root = schema_managed_root
         .or(catalog_managed_root)
@@ -852,16 +959,25 @@ pub fn managed_placement(
         return Err(AdmissionFailure::LocationOutsidePlacement);
     }
     Ok(ManagedPlacement {
-        schema: schema.clone(),
+        tenant_id: root.tenant_id().to_string(),
+        workspace_id: root.workspace_id().to_string(),
+        schema: schema_ref.clone(),
         table_id: table_id.to_string(),
         root_id: root.root_id().to_string(),
+        root_bound_to: root.bound_to().clone(),
         evidence,
     })
 }
 
-/// Server-managed placement admission: a server-derived placement for the
-/// subject's schema and for exactly the pre-minted table being created,
-/// re-verified, and no caller-supplied placement.
+/// Server-managed placement admission. It requires a server-derived
+/// placement:
+///
+/// - whose approved root belongs to the request's scope;
+/// - for the subject's schema, through the schema's or its catalog's own
+///   configured root;
+/// - for exactly the pre-minted table being created.
+///
+/// The placement is re-verified, and any caller-supplied placement is refused.
 ///
 /// # Errors
 ///
@@ -871,16 +987,28 @@ pub fn admit_managed_placement(
     client_placement: Option<&PlacementEvidence>,
     subject: &SecurableChain,
     table_id: Option<&str>,
+    scope: &ControlPlaneScope,
 ) -> Result<(), AdmissionFailure> {
     if client_placement.is_some() {
         return Err(AdmissionFailure::ClientPlacementOnManagedCreate);
     }
     let managed = managed.ok_or(AdmissionFailure::ManagedPlacementMissing)?;
-    let schema = subject
-        .element(SecurableType::Schema)
-        .map(super::securable::ChainElement::securable);
-    if schema != Some(managed.schema()) {
+    if managed.tenant_id() != scope.tenant_id() || managed.workspace_id() != scope.workspace_id() {
+        return Err(AdmissionFailure::ManagedPlacementScopeMismatch);
+    }
+    let element = |securable_type| {
+        subject
+            .element(securable_type)
+            .map(super::securable::ChainElement::securable)
+    };
+    if element(SecurableType::Schema) != Some(managed.schema()) {
         return Err(AdmissionFailure::ManagedPlacementSchemaMismatch);
+    }
+    let associated = [SecurableType::Schema, SecurableType::Catalog]
+        .into_iter()
+        .any(|securable_type| element(securable_type) == Some(managed.root_bound_to()));
+    if !associated {
+        return Err(AdmissionFailure::ManagedRootNotAssociated);
     }
     let table_id = table_id.ok_or(AdmissionFailure::ManagedTableIdMissing)?;
     if table_id != managed.table_id() {
@@ -960,51 +1088,140 @@ mod tests {
         }
     }
 
-    #[test]
-    fn approved_roots_come_only_from_active_records_of_the_workspace() {
-        let record = root("r1", "s3://b/root");
-        let approved = ApprovedRoot::from_managed_root(&record, "ws").expect("approved");
-        assert_eq!(approved.root_id(), "r1");
-        assert_eq!(approved.url(), "s3://b/root/");
-        assert_eq!(ApprovedRoot::from_managed_root(&record, "other"), None);
-        let disabled = ManagedRootRecord {
-            lifecycle_state: LifecycleState::Disabled,
-            ..record.clone()
-        };
-        assert_eq!(ApprovedRoot::from_managed_root(&disabled, "ws"), None);
-        let ungoverned = ManagedRootRecord {
-            url: "ftp://b/root".to_string(),
-            ..record
-        };
-        assert_eq!(ApprovedRoot::from_managed_root(&ungoverned, "ws"), None);
+    fn scope(tenant: &str, workspace: &str) -> ControlPlaneScope {
+        ControlPlaneScope::workspace_alias(tenant, workspace).expect("scope")
+    }
+
+    fn schema_chain(catalog: &str, schema: &str) -> SecurableChain {
+        SecurableChain::from_elements([
+            super::super::securable::ChainElement::unowned(SecurableRef::metastore("ws")),
+            super::super::securable::ChainElement::unowned(SecurableRef::catalog(catalog)),
+            super::super::securable::ChainElement::unowned(SecurableRef::schema(schema)),
+        ])
+        .expect("schema chain")
     }
 
     #[test]
-    fn managed_placement_prefers_the_schema_root() {
+    fn approved_roots_bind_their_scope_and_securable() {
+        let record = root("r1", "s3://b/root");
         let schema = SecurableRef::schema("s");
-        let schema_root =
-            ApprovedRoot::from_managed_root(&root("rs", "s3://b/schema"), "ws").expect("root");
-        let catalog_root =
-            ApprovedRoot::from_managed_root(&root("rc", "s3://b/catalog/"), "ws").expect("root");
-        let placement = managed_placement(&schema, Some(&schema_root), Some(&catalog_root), "t1")
+        let approved =
+            ApprovedRoot::from_managed_root(&record, &scope("t", "ws"), &schema, "s3://b/root/")
+                .expect("approved");
+        assert_eq!(approved.root_id(), "r1");
+        assert_eq!(approved.url(), "s3://b/root/");
+        assert_eq!(approved.tenant_id(), "t");
+        assert_eq!(approved.workspace_id(), "ws");
+        assert_eq!(approved.bound_to(), &schema);
+        // Another workspace, a configured root that is a different root, a
+        // securable that cannot have a managed root, an inactive record and an
+        // ungoverned URL are all refused.
+        let refused = [
+            ApprovedRoot::from_managed_root(&record, &scope("t", "other"), &schema, "s3://b/root"),
+            ApprovedRoot::from_managed_root(
+                &record,
+                &scope("t", "ws"),
+                &schema,
+                "s3://b/elsewhere",
+            ),
+            ApprovedRoot::from_managed_root(
+                &record,
+                &scope("t", "ws"),
+                &SecurableRef::table("x"),
+                "s3://b/root",
+            ),
+            ApprovedRoot::from_managed_root(
+                &ManagedRootRecord {
+                    lifecycle_state: LifecycleState::Disabled,
+                    ..record.clone()
+                },
+                &scope("t", "ws"),
+                &schema,
+                "s3://b/root",
+            ),
+            ApprovedRoot::from_managed_root(
+                &ManagedRootRecord {
+                    url: "ftp://b/root".to_string(),
+                    ..record
+                },
+                &scope("t", "ws"),
+                &schema,
+                "ftp://b/root",
+            ),
+        ];
+        assert!(refused.iter().all(Option::is_none), "{refused:?}");
+    }
+
+    #[test]
+    fn managed_placement_uses_only_roots_associated_with_the_schema_or_its_catalog() {
+        let chain = schema_chain("c", "s");
+        let at = |root_id: &str, url: &str, bound_to: SecurableRef| {
+            ApprovedRoot::from_managed_root(&root(root_id, url), &scope("t", "ws"), &bound_to, url)
+                .expect("approved")
+        };
+        let schema_root = at("rs", "s3://b/schema", SecurableRef::schema("s"));
+        let catalog_root = at("rc", "s3://b/catalog/", SecurableRef::catalog("c"));
+        let placement = managed_placement(&chain, Some(&schema_root), Some(&catalog_root), "t1")
             .expect("placement");
-        assert_eq!(placement.schema(), &schema);
+        assert_eq!(placement.schema(), &SecurableRef::schema("s"));
         assert_eq!(placement.table_id(), "t1");
         assert_eq!(placement.root_id(), "rs");
+        assert_eq!(placement.root_bound_to(), &SecurableRef::schema("s"));
+        assert_eq!(
+            (placement.tenant_id(), placement.workspace_id()),
+            ("t", "ws")
+        );
         assert_eq!(placement.evidence().approved_placement, "s3://b/schema/");
         assert_eq!(placement.evidence().location, "s3://b/schema/t1/");
         let catalog =
-            managed_placement(&schema, None, Some(&catalog_root), "t1").expect("placement");
+            managed_placement(&chain, None, Some(&catalog_root), "t1").expect("placement");
         assert_eq!(catalog.evidence().location, "s3://b/catalog/t1/");
-        assert_eq!(catalog.root_id(), "rc");
+        assert_eq!(catalog.root_bound_to(), &SecurableRef::catalog("c"));
+
+        // A different root in the same workspace, associated with another schema
+        // or catalog, is refused in either slot.
+        let other_schema_root = at("ro", "s3://b/other", SecurableRef::schema("other"));
+        let other_catalog_root = at("rx", "s3://b/x", SecurableRef::catalog("x"));
+        for (schema_slot, catalog_slot) in [
+            (Some(&other_schema_root), None),
+            (None, Some(&other_catalog_root)),
+            (Some(&schema_root), Some(&other_catalog_root)),
+            (Some(&catalog_root), None),
+        ] {
+            assert_eq!(
+                managed_placement(&chain, schema_slot, catalog_slot, "t1"),
+                Err(AdmissionFailure::ManagedRootNotAssociated)
+            );
+        }
+        let foreign_catalog_root = ApprovedRoot::from_managed_root(
+            &root("rc", "s3://b/catalog"),
+            &scope("other_tenant", "ws"),
+            &SecurableRef::catalog("c"),
+            "s3://b/catalog",
+        )
+        .expect("approved");
         assert_eq!(
-            managed_placement(&schema, None, None, "t1"),
+            managed_placement(
+                &chain,
+                Some(&schema_root),
+                Some(&foreign_catalog_root),
+                "t1"
+            ),
+            Err(AdmissionFailure::ManagedPlacementScopeMismatch)
+        );
+        assert_eq!(
+            managed_placement(&chain, None, None, "t1"),
             Err(AdmissionFailure::ManagedRootUnavailable)
         );
-        assert!(managed_placement(&schema, Some(&schema_root), None, "a/b").is_err());
-        assert!(managed_placement(&schema, Some(&schema_root), None, "..").is_err());
+        assert!(managed_placement(&chain, Some(&schema_root), None, "a/b").is_err());
+        assert!(managed_placement(&chain, Some(&schema_root), None, "..").is_err());
         assert_eq!(
-            managed_placement(&SecurableRef::catalog("c"), Some(&schema_root), None, "t1"),
+            managed_placement(
+                &chain.parent().expect("catalog chain"),
+                Some(&schema_root),
+                None,
+                "t1"
+            ),
             Err(AdmissionFailure::ManagedPlacementSchemaMismatch)
         );
     }

@@ -319,31 +319,53 @@ fn decide_with(
     )
 }
 
-/// An approved managed root, as the governance projection records it for the
-/// scope's workspace.
-fn approved_root(root_id: &str, url: &str) -> ApprovedRoot {
+/// An approved managed root, as the governance projection records it for
+/// `scope`, configured as the managed root of `bound_to`.
+fn approved_root_in(
+    scope: &ControlPlaneScope,
+    root_id: &str,
+    url: &str,
+    bound_to: &SecurableRef,
+) -> ApprovedRoot {
     let record = ManagedRootRecord {
         root_id: root_id.to_string(),
         name: root_id.to_string(),
-        workspace_id: METASTORE.to_string(),
+        workspace_id: scope.workspace_id().to_string(),
         url: url.to_string(),
         owner: "admin".to_string(),
         lifecycle_state: LifecycleState::Active,
         updated_at_ms: 0,
         properties: BTreeMap::new(),
     };
-    ApprovedRoot::from_managed_root(&record, METASTORE).expect("approved root")
+    ApprovedRoot::from_managed_root(&record, scope, bound_to, url).expect("approved root")
+}
+
+/// An approved managed root of the request scope.
+fn approved_root(root_id: &str, url: &str, bound_to: &SecurableRef) -> ApprovedRoot {
+    approved_root_in(&scope(), root_id, url, bound_to)
+}
+
+fn schema_chain() -> SecurableChain {
+    level(&table(), SecurableType::Schema)
 }
 
 /// The placement the server derives for the pre-minted table `table_id` in
-/// `sch`.
+/// `sch`, from the roots configured on `sch` and `cat`.
 fn derived_placement_for(table_id: &str) -> AdmissionInputs {
     AdmissionInputs {
         managed_placement: Some(
             managed_placement(
-                &schema_ref(),
-                Some(&approved_root("root_sch", "s3://bucket/managed/sch")),
-                Some(&approved_root("root_cat", "s3://bucket/managed")),
+                &schema_chain(),
+                Some(&approved_root(
+                    "root_sch",
+                    "s3://bucket/managed/sch",
+                    &schema_ref(),
+                )),
+                Some(&approved_root(
+                    "root_cat",
+                    "s3://bucket/managed",
+                    &catalog_ref(),
+                )),
                 table_id,
             )
             .expect("derived placement"),
@@ -1978,9 +2000,16 @@ fn server_managed_creation_requires_a_server_derived_placement_for_the_same_tabl
         location: "s3://bucket/managed/sch/t_new/".into(),
         approved_placement: "s3://bucket/managed/sch/".into(),
     };
+    let other = SecurableRef::schema("other");
     let other_schema = managed_placement(
-        &SecurableRef::schema("other"),
-        Some(&approved_root("root_other", "s3://bucket/managed/other")),
+        &level(&table(), SecurableType::Catalog)
+            .child(ChainElement::unowned(other.clone()))
+            .expect("other schema"),
+        Some(&approved_root(
+            "root_other",
+            "s3://bucket/managed/other",
+            &other,
+        )),
         None,
         "t_new",
     )
@@ -2043,7 +2072,7 @@ fn server_managed_creation_requires_a_server_derived_placement_for_the_same_tabl
         assert_eq!(refusal_reason(&decision).as_deref(), Some(reason.code()));
     }
     assert_eq!(
-        managed_placement(&schema_ref(), None, None, "t_new"),
+        managed_placement(&schema_chain(), None, None, "t_new"),
         Err(AdmissionFailure::ManagedRootUnavailable)
     );
 }
@@ -2234,4 +2263,101 @@ fn the_default_provenance_and_binding_readers_fail_closed() {
             CatalogAuthorizer::new(view.clone(), mode, false).authorize(&caller("alice"), &request);
         assert!(!decision.is_allowed(), "{mode:?}");
     }
+}
+
+#[test]
+fn managed_placement_roots_are_bound_to_the_request_scope_and_the_schema_or_catalog() {
+    let schema = schema_chain();
+    let creator = World::new()
+        .grant("alice", &catalog_ref(), "USE_CATALOG")
+        .grant("alice", &schema_ref(), "USE_SCHEMA")
+        .grant("alice", &schema_ref(), "CREATE_TABLE");
+    let create = |placement| {
+        decide_with(
+            &creator,
+            "alice",
+            managed_create(),
+            &schema,
+            AdmissionInputs {
+                managed_placement: Some(placement),
+                ..AdmissionInputs::default()
+            },
+        )
+    };
+    let derive = |schema_root: Option<&ApprovedRoot>, catalog_root: Option<&ApprovedRoot>| {
+        managed_placement(&schema, schema_root, catalog_root, "t_new")
+    };
+
+    // Positive: the schema's own configured root, or its catalog's.
+    let schema_root = approved_root("root_sch", "s3://bucket/managed/sch", &schema_ref());
+    let catalog_root = approved_root("root_cat", "s3://bucket/managed", &catalog_ref());
+    for (schema_slot, catalog_slot, bound_to) in [
+        (Some(&schema_root), Some(&catalog_root), schema_ref()),
+        (None, Some(&catalog_root), catalog_ref()),
+    ] {
+        let placement = derive(schema_slot, catalog_slot).expect("associated root");
+        assert_eq!(placement.root_bound_to(), &bound_to);
+        assert!(create(placement).is_allowed(), "{bound_to}");
+    }
+
+    // A root approved for another workspace, or for another tenant, yields
+    // placement evidence the request's scope refuses.
+    for foreign in [
+        ControlPlaneScope::workspace_alias("acme", "other_workspace").expect("scope"),
+        ControlPlaneScope::workspace_alias("other_tenant", METASTORE).expect("scope"),
+    ] {
+        let root = approved_root_in(
+            &foreign,
+            "root_sch",
+            "s3://bucket/managed/sch",
+            &schema_ref(),
+        );
+        let placement = derive(Some(&root), None).expect("consistent foreign roots");
+        let decision = create(placement);
+        assert_eq!(
+            refusal_reason(&decision).as_deref(),
+            Some(AdmissionFailure::ManagedPlacementScopeMismatch.code()),
+            "{foreign:?}"
+        );
+    }
+
+    // A different root in the same workspace that is not configured on this
+    // schema or its catalog cannot derive a placement for it.
+    let unrelated_schema_root = approved_root(
+        "root_other",
+        "s3://bucket/managed/other",
+        &SecurableRef::schema("other"),
+    );
+    let unrelated_catalog_root =
+        approved_root("root_x", "s3://bucket/x", &SecurableRef::catalog("x"));
+    for (schema_slot, catalog_slot) in [
+        (Some(&unrelated_schema_root), None),
+        (None, Some(&unrelated_catalog_root)),
+        (Some(&catalog_root), None),
+    ] {
+        assert_eq!(
+            derive(schema_slot, catalog_slot),
+            Err(AdmissionFailure::ManagedRootNotAssociated)
+        );
+    }
+    // A root cannot be approved for a securable whose configured root differs.
+    let record = ManagedRootRecord {
+        root_id: "root_other".to_string(),
+        name: "root_other".to_string(),
+        workspace_id: METASTORE.to_string(),
+        url: "s3://bucket/managed/other".to_string(),
+        owner: "admin".to_string(),
+        lifecycle_state: LifecycleState::Active,
+        updated_at_ms: 0,
+        properties: BTreeMap::new(),
+    };
+    assert_eq!(
+        ApprovedRoot::from_managed_root(
+            &record,
+            &scope(),
+            &schema_ref(),
+            "s3://bucket/managed/sch"
+        ),
+        None
+    );
 }

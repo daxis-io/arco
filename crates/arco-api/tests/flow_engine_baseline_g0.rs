@@ -14,14 +14,22 @@
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
 //! A deterministic in-process worker receives dispatch envelopes from the
-//! queue seam and answers through the API task callbacks. The cases state
-//! what the orchestration engine must decide, not how it decides, so the same
-//! cases apply to the current engine and to any replacement behind these
-//! surfaces.
+//! queue seam, records the definition identity and code entry point named by
+//! each envelope's payload into its Parquet output, and answers through the
+//! API task callbacks. The cases state what the orchestration engine must
+//! decide, not how it decides, so the same cases apply to the current engine
+//! and to any replacement behind these surfaces.
 //!
-//! Every case asserts the correct behaviour. A case that fails on the current
-//! engine is `#[ignore]`d with a `G0 known gap <id>` reason; run it with
-//! `--ignored` to reproduce the observation recorded in
+//! Ignored cases fall into three labelled groups:
+//!
+//! - `G0 known gap <id>`: established required behaviour the current engine
+//!   does not meet;
+//! - `G0 entry-point limitation <id>`: an entry point cannot express the
+//!   representative workflow; the case states the required behaviour;
+//! - `G0 proposed requirement <id> (owner decision pending)`: behaviour no
+//!   current contract establishes, recorded for a contract decision.
+//!
+//! Run them with `--ignored` to reproduce the observations recorded in
 //! `docs/reports/2026-11-30-flow-engine-adoption-baseline.md`.
 
 // Test-target lint scope (#331): tests and their helpers signal failure by
@@ -40,7 +48,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use axum::body::Body;
@@ -48,6 +56,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
 use chrono::Utc;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
@@ -91,8 +100,9 @@ const PARTITION_DIMENSION: &str = "region";
 const REGIONS: [&str; 3] = ["east", "north", "west"];
 const SCHEDULE_ID: &str = "g0-hourly";
 
-/// Deployed definition version. A is the representative workflow; B is a
-/// later deployment that changes the graph and the aggregate's code.
+/// Deployed definition version. A is the representative workflow. B is a
+/// later deployment that drops the `src_b -> joined` edge and gives every
+/// asset a different code entry point, which the worker records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Definition {
     A,
@@ -107,15 +117,24 @@ impl Definition {
         }
     }
 
-    const fn totals_entrypoint(self) -> &'static str {
-        match self {
-            Self::A => "region_totals_v1",
-            Self::B => "region_totals_v2",
-        }
+    /// Code entry point the definition declares for an asset.
+    fn entrypoint(self, asset_key: &str) -> String {
+        let version = match self {
+            Self::A => "v1",
+            Self::B => "v2",
+        };
+        format!("{}_{version}", short_name(asset_key))
     }
 }
 
-fn asset_entry(name: &str, upstreams: &[&str], partitioned: bool, entrypoint: &str) -> Value {
+fn short_name(asset_key: &str) -> &str {
+    asset_key
+        .strip_prefix(NAMESPACE)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .unwrap_or(asset_key)
+}
+
+fn asset_entry(definition: Definition, name: &str, upstreams: &[&str], partitioned: bool) -> Value {
     let partitioning = if partitioned {
         json!({
             "is_partitioned": true,
@@ -138,6 +157,7 @@ fn asset_entry(name: &str, upstreams: &[&str], partitioned: bool, entrypoint: &s
             })
         })
         .collect();
+    let entrypoint = definition.entrypoint(name);
     json!({
         "key": {"namespace": NAMESPACE, "name": name},
         "id": format!("g0-asset-{name}"),
@@ -170,10 +190,10 @@ fn representative_manifest(definition: Definition, with_schedule: bool) -> Value
         "manifestVersion": "1.0",
         "codeVersionId": format!("g0-definition-{definition:?}"),
         "assets": [
-            asset_entry("src_a", &[], false, "src_a_v1"),
-            asset_entry("src_b", &[], false, "src_b_v1"),
-            asset_entry("joined", definition.joined_upstreams(), false, "joined_v1"),
-            asset_entry("region_totals", &["joined"], true, definition.totals_entrypoint()),
+            asset_entry(definition, "src_a", &[], false),
+            asset_entry(definition, "src_b", &[], false),
+            asset_entry(definition, "joined", definition.joined_upstreams(), false),
+            asset_entry(definition, "region_totals", &["joined"], true),
         ],
         "schedules": schedules,
         "deployedBy": "flow-g0",
@@ -181,8 +201,8 @@ fn representative_manifest(definition: Definition, with_schedule: bool) -> Value
     })
 }
 
-/// Expected task graph for the representative workflow: task key to sorted
-/// upstream task keys.
+/// Expected dependency graph of the representative workflow: asset key to
+/// sorted upstream asset keys.
 fn expected_graph() -> BTreeMap<String, Vec<String>> {
     BTreeMap::from([
         (SRC_A.to_string(), Vec::new()),
@@ -204,6 +224,21 @@ fn partition_key(region: &str) -> String {
 
 fn expected_partition_keys() -> BTreeSet<String> {
     REGIONS.iter().map(|region| partition_key(region)).collect()
+}
+
+/// One planned aggregate task: its partition key, and the dependency graph
+/// (by asset key) of the aggregate and everything upstream of it in its run.
+type PlannedAggregate = (Option<String>, BTreeMap<String, Vec<String>>);
+
+/// The representative workflow over its three partitions, independent of how
+/// an engine splits the work into runs.
+fn expected_shape() -> Vec<PlannedAggregate> {
+    let mut shape: Vec<_> = REGIONS
+        .iter()
+        .map(|region| (Some(partition_key(region)), expected_graph()))
+        .collect();
+    shape.sort();
+    shape
 }
 
 // ============================================================================
@@ -239,12 +274,23 @@ enum TraceEvent {
     },
 }
 
+/// Definition identity and code entry point the worker executed for one
+/// attempt, taken from the attempt's dispatch payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Execution {
+    run_id: String,
+    task_key: String,
+    manifest_id: Option<String>,
+    entrypoint: Option<String>,
+}
+
 #[derive(Default)]
 struct QueueState {
     queue_task_ids: BTreeSet<String>,
     pending: VecDeque<WorkerDispatchEnvelope>,
     delivered: Vec<WorkerDispatchEnvelope>,
     trace: Vec<TraceEvent>,
+    executions: Vec<Execution>,
 }
 
 /// Operator queue seam: receives the dispatcher's worker envelopes and holds
@@ -293,6 +339,20 @@ struct WorkerScript {
     held: BTreeSet<String>,
 }
 
+/// The identity a dispatch payload names: the accepted manifest and the
+/// asset's declared code entry point. Absent fields mean the payload carries
+/// no accepted declaration.
+fn payload_identity(payload: &Value) -> (Option<String>, Option<String>) {
+    (
+        payload["manifest"]["manifestId"]
+            .as_str()
+            .map(ToString::to_string),
+        payload["asset"]["code"]["entrypoint"]
+            .as_str()
+            .map(ToString::to_string),
+    )
+}
+
 // ============================================================================
 // Harness
 // ============================================================================
@@ -304,11 +364,11 @@ struct Harness {
     script: Mutex<WorkerScript>,
 }
 
+/// Mirrors the resolver packaged with the automation reconciler, which
+/// resolves explicit partition lists only.
 #[derive(Debug)]
 struct NoRangeResolver;
 
-/// Mirrors the resolver packaged with the automation reconciler, which
-/// resolves explicit partition lists only.
 impl PartitionResolver for NoRangeResolver {
     fn count_range(&self, _asset_key: &str, _start: &str, _end: &str) -> u32 {
         0
@@ -438,6 +498,21 @@ impl Harness {
         body["runId"].as_str().expect("run id").to_string()
     }
 
+    async fn create_backfill(&self, assets: &[&str], request_id: &str) -> (StatusCode, Value) {
+        let partitions: Vec<_> = REGIONS.iter().map(|region| partition_key(region)).collect();
+        self.request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills"),
+            Some(json!({
+                "assetSelection": assets,
+                "partitionSelector": {"type": "explicit", "partitions": partitions},
+                "clientRequestId": request_id,
+            })),
+            &[],
+        )
+        .await
+    }
+
     async fn api_run(&self, run_id: &str) -> Value {
         let (status, body) = self
             .request(
@@ -451,12 +526,28 @@ impl Harness {
         body
     }
 
+    async fn run_states(&self, run_ids: &BTreeSet<String>) -> BTreeMap<String, String> {
+        let mut states = BTreeMap::new();
+        for run_id in run_ids {
+            let run = self.api_run(run_id).await;
+            states.insert(
+                run_id.clone(),
+                run["state"].as_str().unwrap_or_default().to_string(),
+            );
+        }
+        states
+    }
+
     async fn fold(&self) -> FoldState {
         MicroCompactor::new(self.storage.clone())
             .load_state()
             .await
             .expect("load orchestration state")
             .1
+    }
+
+    async fn run_ids(&self) -> BTreeSet<String> {
+        self.fold().await.runs.keys().cloned().collect()
     }
 
     // ---- Packaged controller routes ----------------------------------------
@@ -542,6 +633,37 @@ impl Harness {
                 .expect("append automation events");
         }
         emitted
+    }
+
+    /// Alternates automation activations with dispatch and delivery until the
+    /// automation controllers emit nothing. Used for backfills only: a
+    /// schedule would keep draining its catch-up window.
+    async fn run_automation(&self) {
+        for _ in 0..8 {
+            let emitted = self.automation_activation().await;
+            self.drive().await;
+            if emitted == 0 {
+                return;
+            }
+        }
+        panic!("automation did not quiesce within eight activations");
+    }
+
+    /// Runs automation activations until the first schedule tick becomes one
+    /// or more runs, and returns those runs.
+    ///
+    /// A newly deployed schedule drains its catch-up window one tick per
+    /// activation, oldest first, so activations stop at the first created run.
+    async fn scheduled_runs(&self) -> BTreeSet<String> {
+        let before = self.run_ids().await;
+        for _ in 0..3 {
+            self.automation_activation().await;
+            let created = runs_since(&self.fold().await, &before);
+            if !created.is_empty() {
+                return created;
+            }
+        }
+        panic!("no schedule tick became a run within three automation activations");
     }
 
     // ---- Deterministic worker ----------------------------------------------
@@ -631,6 +753,21 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "started callback: {body}");
+
+        // The worker executes the entry point its payload names, under the
+        // definition identity its payload names, and records both.
+        let (manifest_id, entrypoint) = payload_identity(&envelope.payload);
+        self.queue
+            .state
+            .lock()
+            .expect("queue lock")
+            .executions
+            .push(Execution {
+                run_id: envelope.run_id.clone(),
+                task_key: envelope.task_key.clone(),
+                manifest_id,
+                entrypoint,
+            });
 
         let (outcome, output, error) = match behavior {
             Behavior::Succeed => (
@@ -773,6 +910,62 @@ impl Harness {
             .delivered
             .clone()
     }
+
+    fn executions(&self, run_id: &str, task_key: &str) -> Vec<Execution> {
+        self.queue
+            .state
+            .lock()
+            .expect("queue lock")
+            .executions
+            .iter()
+            .filter(|execution| execution.run_id == run_id && execution.task_key == task_key)
+            .cloned()
+            .collect()
+    }
+
+    /// Reads back the verified output the worker published for a task, and
+    /// returns the definition identity and entry point recorded in it.
+    async fn published_identity(
+        &self,
+        run_id: &str,
+        task_key: &str,
+    ) -> (Option<String>, Option<String>) {
+        let run = self.api_run(run_id).await;
+        assert_eq!(
+            api_task(&run, task_key)["outputVisibilityState"],
+            "VISIBLE",
+            "{task_key} output must be owner-verified before it is read"
+        );
+        let fold = self.fold().await;
+        let publication = fold.tasks[&(run_id.to_string(), task_key.to_string())]
+            .publication
+            .clone()
+            .expect("verified publication descriptor");
+        let bytes = self
+            .storage
+            .get_raw(&publication.object_path)
+            .await
+            .expect("read published output");
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            publication.checksum_sha256
+        );
+        let batch = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("parquet reader")
+            .build()
+            .expect("record batch reader")
+            .next()
+            .expect("one record batch")
+            .expect("record batch");
+        let column = |name: &str| {
+            let values = batch
+                .column_by_name(name)
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                .unwrap_or_else(|| panic!("{name} column"));
+            (!values.is_null(0)).then(|| values.value(0).to_string())
+        };
+        (column("manifest_id"), column("entrypoint"))
+    }
 }
 
 async fn post_run(router: axum::Router) -> Value {
@@ -795,11 +988,15 @@ async fn post_run(router: axum::Router) -> Value {
     summary
 }
 
+/// The worker's output: one row recording what it executed.
 fn output_parquet(envelope: &WorkerDispatchEnvelope) -> Vec<u8> {
+    let (manifest_id, entrypoint) = payload_identity(&envelope.payload);
     let schema = Arc::new(Schema::new(vec![
         Field::new("task_key", DataType::Utf8, false),
         Field::new("partition_key", DataType::Utf8, true),
         Field::new("attempt", DataType::Int64, false),
+        Field::new("manifest_id", DataType::Utf8, true),
+        Field::new("entrypoint", DataType::Utf8, true),
     ]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -807,6 +1004,8 @@ fn output_parquet(envelope: &WorkerDispatchEnvelope) -> Vec<u8> {
             Arc::new(StringArray::from(vec![envelope.task_key.as_str()])),
             Arc::new(StringArray::from(vec![envelope.partition_key.as_deref()])),
             Arc::new(Int64Array::from(vec![i64::from(envelope.attempt)])),
+            Arc::new(StringArray::from(vec![manifest_id.as_deref()])),
+            Arc::new(StringArray::from(vec![entrypoint.as_deref()])),
         ],
     )
     .expect("record batch");
@@ -837,6 +1036,63 @@ fn run_graph(fold: &FoldState, run_id: &str) -> BTreeMap<String, Vec<String>> {
     graph
 }
 
+/// Asset key a run's task materializes; the task key when none is recorded.
+fn asset_of(fold: &FoldState, run_id: &str, task_key: &str) -> String {
+    fold.tasks
+        .get(&(run_id.to_string(), task_key.to_string()))
+        .and_then(|task| task.asset_key.clone())
+        .unwrap_or_else(|| task_key.to_string())
+}
+
+/// A run's dependency graph by asset key.
+fn asset_graph(fold: &FoldState, run_id: &str) -> BTreeMap<String, Vec<String>> {
+    run_graph(fold, run_id)
+        .into_iter()
+        .map(|(task_key, upstreams)| {
+            let mut upstream_assets: Vec<_> = upstreams
+                .iter()
+                .map(|upstream| asset_of(fold, run_id, upstream))
+                .collect();
+            upstream_assets.sort();
+            (asset_of(fold, run_id, &task_key), upstream_assets)
+        })
+        .collect()
+}
+
+/// Every aggregate task planned across `run_ids`, with its partition key and
+/// the asset graph of the aggregate and its upstream closure in its run.
+fn workflow_shape(fold: &FoldState, run_ids: &BTreeSet<String>) -> Vec<PlannedAggregate> {
+    let mut shape = Vec::new();
+    for run_id in run_ids {
+        let graph = run_graph(fold, run_id);
+        for task in fold
+            .tasks
+            .values()
+            .filter(|task| &task.run_id == run_id && task.asset_key.as_deref() == Some(TOTALS))
+        {
+            let mut closure = BTreeMap::new();
+            let mut visited = BTreeSet::new();
+            let mut pending = vec![task.task_key.clone()];
+            while let Some(current) = pending.pop() {
+                if !visited.insert(current.clone()) {
+                    continue;
+                }
+                let upstreams = graph.get(&current).cloned().unwrap_or_default();
+                let mut upstream_assets: Vec<_> = upstreams
+                    .iter()
+                    .map(|upstream| asset_of(fold, run_id, upstream))
+                    .collect();
+                upstream_assets.sort();
+                closure.insert(asset_of(fold, run_id, &current), upstream_assets);
+                pending.extend(upstreams);
+            }
+            shape.push((task.partition_key.clone(), closure));
+        }
+    }
+    shape.sort();
+    shape
+}
+
 fn api_task<'a>(run: &'a Value, task_key: &str) -> &'a Value {
     run["tasks"]
         .as_array()
@@ -857,13 +1113,11 @@ fn keys(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(ToString::to_string).collect()
 }
 
-/// Asserts no task of `run_id` was handed to the queue before every upstream
-/// in `graph` had a successful completion acknowledged.
-fn assert_dispatch_order(
-    trace: &[TraceEvent],
-    run_id: &str,
-    graph: &BTreeMap<String, Vec<String>>,
-) {
+/// Dispatches of `run_id` that reached the queue before every upstream the
+/// representative graph requires had a successful completion acknowledged.
+fn dispatch_order_violations(trace: &[TraceEvent], fold: &FoldState, run_id: &str) -> Vec<String> {
+    let required = expected_graph();
+    let mut violations = Vec::new();
     for (seq, event) in trace.iter().enumerate() {
         let TraceEvent::Dispatched {
             run_id: dispatched_run,
@@ -875,20 +1129,29 @@ fn assert_dispatch_order(
         if dispatched_run != run_id {
             continue;
         }
-        for upstream in graph.get(task_key).map_or(&[][..], Vec::as_slice) {
+        let asset = asset_of(fold, run_id, task_key);
+        for upstream in required.get(&asset).map_or(&[][..], Vec::as_slice) {
             let upstream_succeeded = trace[..seq].iter().any(|earlier| {
                 matches!(
                     earlier,
                     TraceEvent::Completed { run_id: r, task_key: t, succeeded: true }
-                        if r == run_id && t == upstream
+                        if r == run_id && asset_of(fold, run_id, t) == *upstream
                 )
             });
-            assert!(
-                upstream_succeeded,
-                "{task_key} was dispatched (trace #{seq}) before upstream {upstream} succeeded; trace: {trace:#?}"
-            );
+            if !upstream_succeeded {
+                violations.push(format!(
+                    "{asset} dispatched (trace #{seq}) before {upstream} succeeded"
+                ));
+            }
         }
     }
+    violations
+}
+
+async fn assert_dispatch_order(h: &Harness, run_id: &str) {
+    let trace = h.trace();
+    let violations = dispatch_order_violations(&trace, &h.fold().await, run_id);
+    assert!(violations.is_empty(), "{violations:?}; trace: {trace:#?}");
 }
 
 fn runs_since(fold: &FoldState, before: &BTreeSet<String>) -> BTreeSet<String> {
@@ -897,6 +1160,25 @@ fn runs_since(fold: &FoldState, before: &BTreeSet<String>) -> BTreeSet<String> {
         .filter(|run_id| !before.contains(*run_id))
         .cloned()
         .collect()
+}
+
+/// Manual partitioned baseline: one manual run per region, each planning the
+/// aggregate with its upstreams. Checks that the manual path plans the
+/// representative shape and returns the runs.
+async fn manual_partitioned_baseline(h: &Harness, label: &str) -> BTreeSet<String> {
+    let mut runs = BTreeSet::new();
+    for region in REGIONS {
+        runs.insert(
+            h.trigger_region_run(region, &format!("{label}-{region}"))
+                .await,
+        );
+    }
+    assert_eq!(
+        workflow_shape(&h.fold().await, &runs),
+        expected_shape(),
+        "manual partitioned baseline"
+    );
+    runs
 }
 
 // ============================================================================
@@ -912,7 +1194,7 @@ async fn g0_a_dependency_order_join_waits_for_both_sources() {
     let run_id = h.trigger_region_run("east", "g0-a-east").await;
 
     let fold = h.fold().await;
-    assert_eq!(run_graph(&fold, &run_id), expected_graph());
+    assert_eq!(asset_graph(&fold, &run_id), expected_graph());
 
     let first = h.dispatch_pass().await;
     assert_eq!(dispatched_keys(&first), keys(&[SRC_A, SRC_B]));
@@ -940,7 +1222,7 @@ async fn g0_a_dependency_order_join_waits_for_both_sources() {
     assert_eq!(h.deliver().await, 1);
     assert!(h.dispatch_pass().await.is_empty());
 
-    assert_dispatch_order(&h.trace(), &run_id, &expected_graph());
+    assert_dispatch_order(&h, &run_id).await;
     let run = h.api_run(&run_id).await;
     assert_eq!(run["state"], "SUCCEEDED", "run: {run}");
     for task_key in ALL_ASSETS {
@@ -963,40 +1245,14 @@ async fn g0_a_dependency_order_join_waits_for_both_sources() {
 async fn g0_b_partition_runs_plan_one_aggregate_task_per_key() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
-    let mut run_ids = Vec::new();
-    for region in REGIONS {
-        run_ids.push(
-            h.trigger_region_run(region, &format!("g0-b-{region}"))
-                .await,
-        );
-    }
+    let runs = manual_partitioned_baseline(&h, "g0-b").await;
     h.drive().await;
 
-    let fold = h.fold().await;
-    let mut planned = BTreeMap::<String, usize>::new();
-    for run_id in &run_ids {
-        let graph = run_graph(&fold, run_id);
-        assert_eq!(
-            graph.get(TOTALS),
-            Some(&vec![JOINED.to_string()]),
-            "run {run_id}"
-        );
-        for task in fold.tasks.values() {
-            if &task.run_id == run_id && task.task_key == TOTALS {
-                *planned
-                    .entry(task.partition_key.clone().expect("aggregate partition"))
-                    .or_default() += 1;
-            }
-        }
-        assert_eq!(h.api_run(run_id).await["state"], "SUCCEEDED");
+    assert_eq!(workflow_shape(&h.fold().await, &runs), expected_shape());
+    for state in h.run_states(&runs).await.values() {
+        assert_eq!(state, "SUCCEEDED");
     }
-    assert_eq!(
-        planned.keys().cloned().collect::<BTreeSet<_>>(),
-        expected_partition_keys()
-    );
-    assert!(planned.values().all(|count| *count == 1), "{planned:?}");
-
-    let aggregate_keys: BTreeSet<_> = h
+    let mut aggregate_keys: Vec<_> = h
         .delivered()
         .into_iter()
         .filter(|envelope| envelope.task_key == TOTALS)
@@ -1006,16 +1262,22 @@ async fn g0_b_partition_runs_plan_one_aggregate_task_per_key() {
                 .expect("aggregate envelope partition")
         })
         .collect();
-    assert_eq!(aggregate_keys, expected_partition_keys());
+    aggregate_keys.sort();
+    assert_eq!(
+        aggregate_keys,
+        expected_partition_keys().into_iter().collect::<Vec<_>>()
+    );
 }
 
 /// One run selecting the three partitions plans three aggregate tasks, one
 /// per key, under a single join.
 ///
-/// The run API exposes no partition-set selector, so the harness submits the
-/// set through the only multi-valued partition input the request accepts.
+/// The run API exposes no partition-set selector. The request below is only
+/// today's probe: it submits the set through the one multi-valued partition
+/// input the request schema accepts. The required interface is whatever
+/// supported set selector gets defined; replace the probe with it.
 #[tokio::test]
-#[ignore = "G0 known gap G0-PARTITION-SET: a manual run carries at most one partition key"]
+#[ignore = "G0 known gap G0-PARTITION-SET: a manual run carries at most one partition key (request encoding is a probe; the required interface is the set selector still to be defined)"]
 async fn g0_b_one_run_selects_the_partition_set() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
@@ -1038,28 +1300,18 @@ async fn g0_b_one_run_selects_the_partition_set() {
         StatusCode::CREATED,
         "observed: one run cannot select a partition set: {body}"
     );
-    let run_id = body["runId"].as_str().expect("run id");
-    let fold = h.fold().await;
-    let aggregate_keys: Vec<_> = fold
-        .tasks
-        .values()
-        .filter(|task| task.run_id == run_id && task.asset_key.as_deref() == Some(TOTALS))
-        .map(|task| task.partition_key.clone())
-        .collect();
-    assert_eq!(aggregate_keys.len(), REGIONS.len(), "{aggregate_keys:?}");
+    let run_id = body["runId"].as_str().expect("run id").to_string();
     assert_eq!(
-        aggregate_keys
-            .into_iter()
-            .flatten()
-            .collect::<BTreeSet<_>>(),
-        expected_partition_keys()
+        workflow_shape(&h.fold().await, &BTreeSet::from([run_id])),
+        expected_shape()
     );
 }
 
-/// Unpartitioned upstream assets are planned, dispatched and recorded without
-/// a partition key when a downstream partition is selected.
+/// Proposed: unpartitioned upstream assets are planned, dispatched and
+/// recorded without the downstream partition key. No current contract
+/// defines how a selected partition applies to unpartitioned upstreams.
 #[tokio::test]
-#[ignore = "G0 known gap G0-UPSTREAM-PARTITION-STAMP: the selected partition key is stamped on unpartitioned upstream tasks"]
+#[ignore = "G0 proposed requirement G0-PROPOSED-UPSTREAM-PARTITION (owner decision pending): the selected partition key is stamped on unpartitioned upstream tasks"]
 async fn g0_b_unpartitioned_upstreams_carry_no_partition_key() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
@@ -1133,10 +1385,11 @@ async fn g0_c_failing_source_leaves_downstream_not_run() {
 // ============================================================================
 
 /// One injected retryable failure is retried exactly once and the run
-/// succeeds. Records which code decides: the accepted plan carries no Rivers
-/// retry profile and the workspace is not worker-pull, so the legacy fold
-/// policy schedules the retry and the sweeper's anti-entropy pass creates the
-/// next attempt once the durable deadline passes.
+/// succeeds. Records which code decides on the current engine: the accepted
+/// plan carries no Rivers retry profile and the workspace is not
+/// worker-pull, so the legacy fold policy schedules the retry and the
+/// sweeper's anti-entropy pass creates the next attempt once the durable
+/// deadline passes. Update the ownership assertions when ownership moves.
 #[tokio::test]
 async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     let h = Harness::new();
@@ -1159,13 +1412,17 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     assert_eq!(src_b.state, TaskState::RetryWait);
     assert_eq!(src_b.attempt, 1);
     let deadline = src_b.retry_not_before.expect("durable retry deadline");
+    assert!(
+        deadline - failure_acknowledged_at <= chrono::Duration::seconds(31),
+        "deadline {deadline}"
+    );
     println!(
         "observed: src_b RETRY_WAIT attempt 1, retry deadline {} ms after the failure \
          callback was acknowledged",
         (deadline - failure_acknowledged_at).num_milliseconds()
     );
 
-    // Retry ownership evidence.
+    // Retry ownership evidence for the current engine.
     let run_row = &fold.runs[&run_id];
     assert!(!manifest.uses_worker_pull(), "push workspace");
     assert!(
@@ -1183,31 +1440,40 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     .expect("accepted plan");
     assert_eq!(plan.version, 1, "legacy accepted-plan descriptor");
 
-    // Nothing retries early: neither the dispatcher nor the sweeper.
-    assert!(h.dispatch_pass().await.is_empty());
-    let early = h.sweeper_activation().await;
-    assert_eq!(
-        early["repairs_created"], 0,
-        "sweeper before deadline: {early}"
-    );
-    assert!(h.dispatch_pass().await.is_empty());
+    // Nothing retries before the durable deadline. An activation is judged
+    // only when it finished before the deadline, so a stalled runner that
+    // crosses the deadline cannot fail a correct engine.
+    let early_dispatch = h.dispatch_pass().await;
+    if Utc::now() < deadline {
+        assert!(early_dispatch.is_empty(), "dispatched before the deadline");
+    }
+    let early_sweep = h.sweeper_activation().await;
+    if Utc::now() < deadline {
+        assert_eq!(
+            early_sweep["repairs_created"], 0,
+            "sweeper before deadline: {early_sweep}"
+        );
+    }
+    let early_redispatch = h.dispatch_pass().await;
+    if Utc::now() < deadline {
+        assert!(
+            early_redispatch.is_empty(),
+            "dispatched before the deadline"
+        );
+    }
 
     let wait = (deadline - Utc::now()).to_std().unwrap_or_default();
-    assert!(
-        wait <= std::time::Duration::from_secs(31),
-        "deadline {deadline}"
-    );
     tokio::time::sleep(wait + std::time::Duration::from_millis(1500)).await;
     let due = h.sweeper_activation().await;
-    assert_eq!(due["repairs_created"], 1, "sweeper after deadline: {due}");
-    let retried = h.dispatch_pass().await;
-    assert_eq!(retried.len(), 1);
-    assert_eq!(retried[0].task_key, SRC_B);
-    assert_eq!(retried[0].attempt, 2);
-    h.deliver().await;
+    let repairs = early_sweep["repairs_created"].as_u64().expect("repairs")
+        + due["repairs_created"].as_u64().expect("repairs");
+    assert_eq!(
+        repairs, 1,
+        "one retry repair: early {early_sweep}, due {due}"
+    );
     h.drive().await;
 
-    let attempts: Vec<_> = h
+    let mut observed: Vec<_> = h
         .delivered()
         .into_iter()
         .map(|envelope| (envelope.task_key, envelope.attempt))
@@ -1219,11 +1485,10 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
         (JOINED.to_string(), 1),
         (TOTALS.to_string(), 1),
     ];
-    let mut observed = attempts;
     expected.sort();
     observed.sort();
     assert_eq!(observed, expected, "exactly one retry");
-    assert_dispatch_order(&h.trace(), &run_id, &expected_graph());
+    assert_dispatch_order(&h, &run_id).await;
 
     let run = h.api_run(&run_id).await;
     assert_eq!(run["state"], "SUCCEEDED", "run: {run}");
@@ -1237,8 +1502,8 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
 // ============================================================================
 
 /// A task that reports success without a publication cannot complete the
-/// run: its required output never becomes visible and the run never reads
-/// SUCCEEDED.
+/// run: read after the workflow quiesces, its required output is not
+/// visible and the run is not SUCCEEDED.
 #[tokio::test]
 async fn g0_e_missing_publication_cannot_complete_run() {
     let h = Harness::new();
@@ -1283,21 +1548,46 @@ async fn g0_e_forged_publication_cannot_complete_run() {
     );
 }
 
-/// Unverified upstream output cannot advance the workflow: the join must not
-/// dispatch while a source's required output is missing or failed
-/// verification.
-#[tokio::test]
-#[ignore = "G0 known gap G0-PUB-GATE: downstream dispatches on unverified upstream output"]
-async fn g0_e_unverified_upstream_output_does_not_release_downstream() {
+/// Runs the representative workflow with one publication condition on
+/// `g0.src_a` (`g0.src_b` publishes normally) and returns what reached the
+/// worker and the run as read after the workflow quiesced.
+async fn upstream_publication_probe(
+    behavior: Behavior,
+    run_key: &str,
+) -> (BTreeSet<String>, Value) {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
-    let run_id = h.trigger_region_run("east", "g0-e-gate").await;
-    h.script(SRC_A, 1, Behavior::SucceedWithForgedPublication);
-    h.script(SRC_B, 1, Behavior::SucceedWithoutPublication);
+    let run_id = h.trigger_region_run("east", run_key).await;
+    h.script(SRC_A, 1, behavior);
     h.drive().await;
+    (dispatched_keys(&h.delivered()), h.api_run(&run_id).await)
+}
 
-    let run = h.api_run(&run_id).await;
-    let dispatched = dispatched_keys(&h.delivered());
+/// Proposed: a forged upstream publication holds downstream dispatch. The
+/// publication contract separates computation from readable publication but
+/// does not define downstream scheduling.
+#[tokio::test]
+#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a forged upstream publication does not hold downstream dispatch"]
+async fn g0_e_forged_upstream_publication_holds_downstream() {
+    let (dispatched, run) =
+        upstream_publication_probe(Behavior::SucceedWithForgedPublication, "g0-e-gate-forged")
+            .await;
+    assert_eq!(
+        dispatched,
+        keys(&[SRC_A, SRC_B]),
+        "observed: dispatched {dispatched:?} with src_a visibility {} and src_b visibility {}; run {}",
+        api_task(&run, SRC_A)["outputVisibilityState"],
+        api_task(&run, SRC_B)["outputVisibilityState"],
+        run["state"],
+    );
+}
+
+/// Proposed: a missing upstream publication holds downstream dispatch.
+#[tokio::test]
+#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a missing upstream publication does not hold downstream dispatch"]
+async fn g0_e_missing_upstream_publication_holds_downstream() {
+    let (dispatched, run) =
+        upstream_publication_probe(Behavior::SucceedWithoutPublication, "g0-e-gate-missing").await;
     assert_eq!(
         dispatched,
         keys(&[SRC_A, SRC_B]),
@@ -1312,62 +1602,83 @@ async fn g0_e_unverified_upstream_output_does_not_release_downstream() {
 // (f) Automation entry points
 // ============================================================================
 
-/// Manual run over the same asset selection the schedule targets.
-async fn manual_graph_for_all_assets(h: &Harness) -> BTreeMap<String, Vec<String>> {
-    let (status, body) = h
-        .trigger(json!({
-            "selection": ALL_ASSETS,
-            "includeUpstream": false,
-            "includeDownstream": false,
-            "partitions": [],
-            "runKey": "g0-f-manual-all",
-            "labels": {},
-        }))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "manual run: {body}");
-    let run_id = body["runId"].as_str().expect("run id").to_string();
-    let graph = run_graph(&h.fold().await, &run_id);
-    assert_eq!(graph, expected_graph(), "manual planning baseline");
-    graph
+/// Summary of automation-created runs after they were driven: the planned
+/// workflow shape, dispatch-order violations against the representative
+/// graph, and the API run states.
+async fn automation_outcome(
+    h: &Harness,
+    runs: &BTreeSet<String>,
+) -> (Vec<PlannedAggregate>, Vec<String>, BTreeMap<String, String>) {
+    let fold = h.fold().await;
+    let trace = h.trace();
+    let violations = runs
+        .iter()
+        .flat_map(|run_id| dispatch_order_violations(&trace, &fold, run_id))
+        .collect();
+    (
+        workflow_shape(&fold, runs),
+        violations,
+        h.run_states(runs).await,
+    )
 }
 
-/// Runs automation activations until the first schedule tick becomes a run,
-/// and returns that run.
+/// The schedule entry point runs the representative workflow: the same
+/// dependency graph and the same three aggregate partitions as the manual
+/// partitioned baseline, executed in dependency order to success.
 ///
-/// A newly deployed schedule drains its catch-up window one tick per
-/// activation, oldest first, so activations stop at the first created run.
-async fn scheduled_run(h: &Harness) -> String {
-    let before: BTreeSet<_> = h.fold().await.runs.keys().cloned().collect();
-    for _ in 0..3 {
-        h.automation_activation().await;
-        let created = runs_since(&h.fold().await, &before);
-        if !created.is_empty() {
-            assert_eq!(created.len(), 1, "one scheduled run: {created:?}");
-            return created.into_iter().next().expect("scheduled run");
-        }
-    }
-    panic!("no schedule tick became a run within three automation activations");
-}
-
-/// A schedule tick plans the same dependency graph as the manual path.
+/// Schedule ticks carry no partition selection, so a schedule cannot express
+/// the partitioned workflow; this case states the required behaviour.
 #[tokio::test]
-#[ignore = "G0 known gap G0-AUTO-DEPS: automation-planned runs have no dependency edges"]
-async fn g0_f_schedule_tick_plans_the_manual_dependency_graph() {
+#[ignore = "G0 entry-point limitation G0-LIMIT-SCHEDULE-PARTITIONS: schedule ticks cannot select partitions"]
+async fn g0_f_schedule_tick_runs_the_representative_workflow() {
     let h = Harness::new();
     h.deploy(Definition::A, true).await;
-    let manual = manual_graph_for_all_assets(&h).await;
-    let run_id = scheduled_run(&h).await;
-    let scheduled = run_graph(&h.fold().await, &run_id);
-    let first_wave: BTreeSet<_> = h
-        .dispatch_pass()
-        .await
-        .into_iter()
-        .filter(|envelope| envelope.run_id == run_id)
-        .map(|envelope| envelope.task_key)
+    let baseline = manual_partitioned_baseline(&h, "g0-f-schedule-baseline").await;
+    let scheduled = h.scheduled_runs().await;
+    h.drive().await;
+
+    let baseline_shape = workflow_shape(&h.fold().await, &baseline);
+    let (shape, violations, states) = automation_outcome(&h, &scheduled).await;
+    assert!(
+        shape == baseline_shape
+            && violations.is_empty()
+            && states.values().all(|state| state == "SUCCEEDED"),
+        "observed: scheduled shape {shape:?}; dispatch-order violations {violations:?}; \
+         run states {states:?}; baseline shape {baseline_shape:?}"
+    );
+}
+
+/// Within what a schedule can express (an asset selection), a scheduled run
+/// plans the dependency graph of the manual partitioned baseline and
+/// executes in that order to success.
+#[tokio::test]
+#[ignore = "G0 known gap G0-AUTO-DEPS: automation-planned runs have no dependency edges"]
+async fn g0_f_schedule_tick_plans_and_runs_the_representative_graph() {
+    let h = Harness::new();
+    h.deploy(Definition::A, true).await;
+    let baseline = manual_partitioned_baseline(&h, "g0-f-deps-baseline").await;
+    let scheduled = h.scheduled_runs().await;
+    h.drive().await;
+
+    let fold = h.fold().await;
+    let baseline_graphs: BTreeSet<_> = baseline
+        .iter()
+        .map(|run_id| asset_graph(&fold, run_id))
         .collect();
-    assert_eq!(
-        scheduled, manual,
-        "observed scheduled graph {scheduled:?}; first dispatch wave of the scheduled run {first_wave:?}"
+    assert_eq!(baseline_graphs, BTreeSet::from([expected_graph()]));
+    let scheduled_graphs: BTreeMap<_, _> = scheduled
+        .iter()
+        .map(|run_id| (run_id.clone(), asset_graph(&fold, run_id)))
+        .collect();
+    let (_, violations, states) = automation_outcome(&h, &scheduled).await;
+    assert!(
+        scheduled_graphs
+            .values()
+            .all(|graph| baseline_graphs.contains(graph))
+            && violations.is_empty()
+            && states.values().all(|state| state == "SUCCEEDED"),
+        "observed: scheduled graphs {scheduled_graphs:?}; dispatch-order violations \
+         {violations:?}; run states {states:?}"
     );
 }
 
@@ -1378,104 +1689,149 @@ async fn g0_f_schedule_tick_plans_the_manual_dependency_graph() {
 async fn g0_f_schedule_tick_run_binds_an_accepted_plan() {
     let h = Harness::new();
     let manifest_id = h.deploy(Definition::A, true).await;
-    let run_id = scheduled_run(&h).await;
+    let scheduled = h.scheduled_runs().await;
     h.drive().await;
 
     let fold = h.fold().await;
-    let labels = &fold.runs[&run_id].labels;
+    let labels: BTreeMap<_, _> = scheduled
+        .iter()
+        .map(|run_id| (run_id.clone(), fold.runs[run_id].labels.clone()))
+        .collect();
     let payload_manifests: BTreeSet<_> = h
         .delivered()
         .into_iter()
-        .filter(|envelope| envelope.run_id == run_id)
-        .map(|envelope| {
-            envelope.payload["manifest"]["manifestId"]
-                .as_str()
-                .map(ToString::to_string)
-        })
+        .filter(|envelope| scheduled.contains(&envelope.run_id))
+        .map(|envelope| payload_identity(&envelope.payload).0)
         .collect();
     assert!(
-        labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL)
+        labels
+            .values()
+            .all(|labels| labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL))
             && payload_manifests == BTreeSet::from([Some(manifest_id.clone())]),
-        "observed: run labels {labels:?}; dispatch payload manifests {payload_manifests:?}; deployed {manifest_id}"
+        "observed: run labels {labels:?}; dispatch payload manifests {payload_manifests:?}; \
+         deployed {manifest_id}"
     );
 }
 
-/// A backfill of the aggregate over the three partitions plans exactly three
-/// aggregate tasks, one per selected key.
+/// The backfill entry point runs the representative workflow over its three
+/// partitions: the same shape as the manual partitioned baseline, executed
+/// in dependency order to success.
+///
+/// A backfill selects exactly one asset, so it cannot plan the aggregate
+/// together with its upstreams; this case states the required behaviour.
 #[tokio::test]
-#[ignore = "G0 known gap G0-BACKFILL-PARTITIONS: a multi-partition backfill chunk plans one task with no partition key"]
-async fn g0_f_backfill_plans_one_aggregate_task_per_partition() {
+#[ignore = "G0 entry-point limitation G0-LIMIT-BACKFILL-ASSETS: a backfill selects one asset, so it cannot plan the aggregate with its upstreams"]
+async fn g0_f_backfill_runs_the_representative_workflow() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
-    let before: BTreeSet<_> = h.fold().await.runs.keys().cloned().collect();
-    let partitions: Vec<_> = REGIONS.iter().map(|region| partition_key(region)).collect();
-    let (status, body) = h
-        .request(
-            Method::POST,
-            &format!("/api/v1/workspaces/{WORKSPACE}/backfills"),
-            Some(json!({
-                "assetSelection": [TOTALS],
-                "partitionSelector": {"type": "explicit", "partitions": partitions},
-                "clientRequestId": "g0-f-backfill",
-            })),
-            &[],
-        )
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "create backfill: {body}");
-    for _ in 0..4 {
-        if h.automation_activation().await == 0 {
-            break;
-        }
+    let baseline = manual_partitioned_baseline(&h, "g0-f-backfill-baseline").await;
+    h.drive().await;
+    let baseline_shape = workflow_shape(&h.fold().await, &baseline);
+    let before = h.run_ids().await;
+
+    let (status, body) = h.create_backfill(&ALL_ASSETS, "g0-f-backfill-all").await;
+    if status == StatusCode::ACCEPTED {
+        h.run_automation().await;
     }
+    let created = runs_since(&h.fold().await, &before);
+    let (shape, violations, states) = automation_outcome(&h, &created).await;
+    assert!(
+        status == StatusCode::ACCEPTED
+            && shape == baseline_shape
+            && violations.is_empty()
+            && states.values().all(|state| state == "SUCCEEDED"),
+        "observed: create backfill {status} {body}; backfill shape {shape:?}; \
+         dispatch-order violations {violations:?}; run states {states:?}"
+    );
+}
+
+/// Within what a backfill can express (one asset), a backfill of the
+/// aggregate over the three partitions plans and executes exactly one
+/// aggregate task per selected key. Dependency parity is the entry-point
+/// limitation case above.
+#[tokio::test]
+#[ignore = "G0 known gap G0-BACKFILL-PARTITIONS: a multi-partition backfill chunk plans one task with no partition key"]
+async fn g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition() {
+    let h = Harness::new();
+    h.deploy(Definition::A, false).await;
+    let before = h.run_ids().await;
+    let (status, body) = h.create_backfill(&[TOTALS], "g0-f-backfill-totals").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "create backfill: {body}");
+    h.run_automation().await;
 
     let fold = h.fold().await;
     let created = runs_since(&fold, &before);
-    let aggregate_tasks: Vec<_> = fold
+    let mut planned: Vec<_> = fold
         .tasks
         .values()
-        .filter(|task| created.contains(&task.run_id) && task.task_key == TOTALS)
-        .map(|task| (task.run_id.clone(), task.partition_key.clone()))
+        .filter(|task| created.contains(&task.run_id) && task.asset_key.as_deref() == Some(TOTALS))
+        .map(|task| task.partition_key.clone())
         .collect();
-    let planned_keys: Vec<_> = aggregate_tasks
-        .iter()
-        .filter_map(|(_, key)| key.clone())
+    planned.sort();
+    let mut executed: Vec<_> = h
+        .delivered()
+        .into_iter()
+        .filter(|envelope| created.contains(&envelope.run_id))
+        .map(|envelope| envelope.partition_key)
         .collect();
+    executed.sort();
+    let states = h.run_states(&created).await;
+    let expected: Vec<_> = expected_partition_keys().into_iter().map(Some).collect();
     assert!(
-        aggregate_tasks.len() == REGIONS.len()
-            && planned_keys.iter().cloned().collect::<BTreeSet<_>>() == expected_partition_keys(),
-        "observed: {} backfill run(s), aggregate tasks (run, partition) {aggregate_tasks:?}",
+        planned == expected
+            && executed == expected
+            && states.values().all(|state| state == "SUCCEEDED"),
+        "observed: {} backfill run(s); planned aggregate partitions {planned:?}; \
+         partitions delivered to the worker {executed:?}; run states {states:?}",
         created.len()
     );
 }
 
-/// Multi-asset backfills are an unsupported shape; admission must refuse
-/// them rather than drop assets or dependencies.
+/// A multi-asset backfill is never silently narrowed: admission either
+/// refuses it and records nothing, or plans every selected asset.
 #[tokio::test]
-async fn g0_f_unsupported_multi_asset_backfill_is_refused() {
+async fn g0_f_multi_asset_backfill_is_refused_or_fully_planned() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
+    let before = h.run_ids().await;
     let (status, body) = h
-        .request(
-            Method::POST,
-            &format!("/api/v1/workspaces/{WORKSPACE}/backfills"),
-            Some(json!({
-                "assetSelection": [JOINED, TOTALS],
-                "partitionSelector": {"type": "explicit", "partitions": [partition_key("east")]},
-                "clientRequestId": "g0-f-multi-asset",
-            })),
-            &[],
-        )
+        .create_backfill(&[JOINED, TOTALS], "g0-f-multi-asset")
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(h.fold().await.backfills.is_empty());
+    if status == StatusCode::BAD_REQUEST {
+        let fold = h.fold().await;
+        assert!(fold.backfills.is_empty(), "refused backfill was recorded");
+        assert!(
+            runs_since(&fold, &before).is_empty(),
+            "refused backfill ran"
+        );
+        println!("observed: refused {status} {body}");
+        return;
+    }
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    h.run_automation().await;
+    let fold = h.fold().await;
+    let created = runs_since(&fold, &before);
+    let planned: BTreeSet<_> = fold
+        .tasks
+        .values()
+        .filter(|task| created.contains(&task.run_id))
+        .filter_map(|task| task.asset_key.clone())
+        .collect();
+    assert!(
+        planned.is_superset(&keys(&[JOINED, TOTALS])),
+        "accepted backfill dropped assets: {planned:?}"
+    );
 }
 
 // ============================================================================
 // (g) Accepted-plan immutability
 // ============================================================================
 
-/// A run accepted under definition A still executes A after definition B is
-/// deployed, through freshly constructed dispatcher activations.
+/// A run accepted under definition A, driven through fresh dispatcher
+/// activations after definition B is deployed, follows A's graph, and every
+/// task's worker executed A's declared entry point under A's manifest
+/// identity, as recorded in its verified output. A run accepted after B
+/// records B's.
 #[tokio::test]
 async fn g0_g_accepted_run_executes_definition_a_after_b_is_deployed() {
     let h = Harness::new();
@@ -1498,29 +1854,45 @@ async fn g0_g_accepted_run_executes_definition_a_after_b_is_deployed() {
     h.release(SRC_B);
     h.drive().await;
 
-    let fold = h.fold().await;
-    assert_eq!(run_graph(&fold, &run_a), expected_graph());
-    assert_dispatch_order(&h.trace(), &run_a, &expected_graph());
-    for envelope in h.delivered() {
+    assert_eq!(asset_graph(&h.fold().await, &run_a), expected_graph());
+    assert_dispatch_order(&h, &run_a).await;
+    assert_eq!(h.api_run(&run_a).await["state"], "SUCCEEDED");
+    for asset in ALL_ASSETS {
+        let expected = (
+            Some(manifest_a.clone()),
+            Some(Definition::A.entrypoint(asset)),
+        );
         assert_eq!(
-            envelope.payload["manifest"]["manifestId"], manifest_a,
-            "{} dispatched with {}",
-            envelope.task_key, envelope.payload
+            h.published_identity(&run_a, asset).await,
+            expected,
+            "{asset} output of the run accepted under A"
+        );
+        let executions = h.executions(&run_a, asset);
+        assert_eq!(executions.len(), 1, "{asset} executed once");
+        for execution in executions {
+            assert_eq!(
+                (execution.manifest_id, execution.entrypoint),
+                expected,
+                "{asset} execution of the run accepted under A"
+            );
+        }
+    }
+
+    // B is live for new runs, and the recorded observable tells A from B.
+    let run_b = h.trigger_region_run("east", "g0-g-accepted-under-b").await;
+    h.drive().await;
+    assert_eq!(
+        asset_graph(&h.fold().await, &run_b).get(JOINED),
+        Some(&vec![SRC_A.to_string()])
+    );
+    for asset in [SRC_A, JOINED, TOTALS] {
+        assert_eq!(
+            h.published_identity(&run_b, asset).await,
+            (
+                Some(manifest_b.clone()),
+                Some(Definition::B.entrypoint(asset))
+            ),
+            "{asset} output of the run accepted under B"
         );
     }
-    let totals = h
-        .delivered()
-        .into_iter()
-        .find(|envelope| envelope.task_key == TOTALS)
-        .expect("aggregate dispatched");
-    assert_eq!(
-        totals.payload["asset"]["code"]["entrypoint"],
-        Definition::A.totals_entrypoint()
-    );
-    assert_eq!(h.api_run(&run_a).await["state"], "SUCCEEDED");
-
-    // Definition B is live for new runs.
-    let run_b = h.trigger_region_run("east", "g0-g-accepted-under-b").await;
-    let graph_b = run_graph(&h.fold().await, &run_b);
-    assert_eq!(graph_b.get(JOINED), Some(&vec![SRC_A.to_string()]));
 }

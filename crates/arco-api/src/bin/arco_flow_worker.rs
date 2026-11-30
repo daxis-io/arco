@@ -1431,7 +1431,9 @@ mod tests {
         let watchdog = {
             let lifecycle = lifecycle.clone();
             std::thread::spawn(move || {
-                let verdict = lifecycle.wait_for_deadline();
+                let verdict = lifecycle
+                    .resolve_deadline()
+                    .expect("the deadline passed with work in flight");
                 (verdict, std::time::Instant::now())
             })
         };

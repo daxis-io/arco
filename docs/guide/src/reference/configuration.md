@@ -41,7 +41,7 @@ an invalid value stops the process before any listener binds.
 | Variable | Default | Meaning |
 |---|---|---|
 | `ARCO_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Drain deadline after `SIGTERM` or `SIGINT`, in whole seconds from 1 to 3600. |
-| `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` | `60` | Hard cap, in whole seconds from 1 to 3600 after the signal, on how long the exit waits for durable-write critical sections (worker dispatches). |
+| `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` | `60` | Whole seconds from 1 to 3600 after the signal. The exit waits for durable-write critical sections (worker dispatches) until `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)` after the signal. A value below the drain timeout adds nothing. |
 | `ARCO_METRICS_ADDR` | unset (off) | `IP:PORT` of the internal operations listener, for example `127.0.0.1:9464` or `[::1]:9464`. Host names are rejected. Port 0 binds an ephemeral port, which is logged as `ops_addr`. |
 
 Shutdown sequence on `SIGTERM` or `SIGINT`:
@@ -59,25 +59,35 @@ Shutdown sequence on `SIGTERM` or `SIGINT`:
    was answered 202, finish first. New `POST /compact` and worker
    `/dispatch` requests get 503.
 4. When everything has drained, the process exits 0.
-5. If work is still in flight at the deadline, the process exits 1. Before
-   exiting it writes one best-effort line to stderr. The line counts what was
-   still running: in-flight requests per listener, background tasks and
-   critical sections. Commit and publication paths use compare-and-swap and
+5. If the deadline passes before the drain completes, that is a failure,
+   and the outcome is fixed there: the process exits 1. That stays true when
+   a critical section finishes during the grace wait below; it only
+   shortens the wait. Before exiting, the process writes one best-effort
+   line to stderr, waiting at most 100 ms. The line counts what was still
+   running: in-flight requests per listener, background tasks and critical
+   sections. Commit and publication paths use compare-and-swap and
    idempotent replay, so an interrupted request is safe to retry.
 6. A second signal exits immediately with status 1.
 
 A watchdog on its own OS thread enforces the deadline, so the deadline still
 applies if the async runtime stalls after the signal. The clean exit and the
 forced exit are settled by a single atomic claim, so exactly one of them ends
-the process with one status. The forced path does no structured logging,
-because a blocked stdout must not hold up the exit.
+the process with one status. A clean exit can claim only before the
+deadline.
+
+Neither path does structured logging. A clean exit with an error and the
+forced exit each write one best-effort stderr line with a bounded wait, and
+the first signal's log line is written off the signal path. A blocked stdout
+or stderr therefore never holds up an exit. Both paths end with
+`std::process::exit`, so runtime teardown and destructors are skipped once
+the drain is over.
 
 When critical sections are active at the deadline, the exit waits for them.
 The effective cap is therefore
 `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
-after the signal. During that extension, other work in the process keeps
-running too, for example other in-flight requests and background cycles. A
-critical grace shorter than the drain timeout adds nothing.
+after the signal, plus up to 100 ms for the stderr report. During that
+extension, other work in the process keeps running too, for example other
+in-flight requests and background cycles.
 
 Set both values below your platform's grace period, which is the time between
 `SIGTERM` and a forced kill. Otherwise the platform kills the process before
@@ -95,7 +105,7 @@ cleanly is not killed later, and a second signal does not exit it.
 | Exit status | Meaning |
 |---|---|
 | 0 | Drained, or a signal arrived during startup. |
-| 1 | Drain deadline or critical-section cap reached, a second signal, or a startup or listener error. |
+| 1 | The drain deadline passed before the drain completed, even if a critical section then finished within the grace; a second signal; or a startup or listener error. |
 
 ### Worker dispatches
 

@@ -13,13 +13,16 @@
 //!    ends through exactly one of two paths, settled by a single atomic
 //!    claim:
 //!    - **clean**: the drain completed and `main` calls
-//!      [`ProcessExit::finish`], which exits with `main`'s status;
+//!      [`ProcessExit::finish`] before the deadline, which exits with
+//!      `main`'s status;
 //!    - **forced**: the deadline watchdog, on its own OS thread, reaches the
-//!      deadline first and exits with [`DEADLINE_EXIT_CODE`]. It first waits
-//!      for active durable-write critical sections
-//!      ([`Lifecycle::enter_critical`]), but never past
+//!      deadline first. Crossing the deadline is a failure, so the outcome is
+//!      fixed there as [`DEADLINE_EXIT_CODE`]. The watchdog then waits for
+//!      active durable-write critical sections ([`Lifecycle::enter_critical`])
+//!      but never past
 //!      `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
-//!      after the signal. Its only output is one best-effort line on stderr.
+//!      after the signal, and exits. Its only output is one best-effort line
+//!      on stderr (at most 100 ms of waiting).
 //! 4. A second signal takes the forced path immediately.
 //!
 //! Library entry points (for example `arco_api::server::Server::serve`)
@@ -427,10 +430,6 @@ impl ExitArbiter {
             .compare_exchange(EXIT_UNCLAIMED, outcome, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
-
-    fn is_claimed(&self) -> bool {
-        self.state.load(Ordering::Acquire) != EXIT_UNCLAIMED
-    }
 }
 
 /// The armed process exit of a service binary.
@@ -444,12 +443,19 @@ pub struct ProcessExit {
 }
 
 impl ProcessExit {
-    /// Ends the process with `result`: status 0 for `Ok`, status 1 for `Err`
-    /// (printed to stderr as `main` would).
+    /// Ends the process with `result`: status 0 for `Ok`, status 1 for `Err`.
+    /// An `Err` is reported as `main` would (`Error: {error:?}`), as one
+    /// best-effort stderr line written with the same bounded wait as the
+    /// forced exit, so a blocked stderr never keeps the process alive.
     ///
-    /// When the deadline watchdog already claimed the forced exit, this
-    /// never returns and does nothing, and the watchdog exits with
-    /// [`DEADLINE_EXIT_CODE`]. Exactly one of the two exits the process.
+    /// The clean claim succeeds only before the drain deadline. Once the
+    /// deadline watchdog claimed the forced exit, this never returns and
+    /// does nothing, and the watchdog exits with [`DEADLINE_EXIT_CODE`].
+    /// Exactly one of the two exits the process.
+    ///
+    /// Both outcomes end with [`std::process::exit`]: the explicit drain has
+    /// already finished, so runtime teardown and destructors are skipped on
+    /// purpose. Nothing that remains can then hold the exit up.
     pub fn finish<E: fmt::Debug>(self, result: std::result::Result<(), E>) -> ! {
         if !self.lifecycle.claim_clean_exit() {
             loop {
@@ -459,7 +465,7 @@ impl ProcessExit {
         match result {
             Ok(()) => std::process::exit(0),
             Err(error) => {
-                let _ = writeln!(io::stderr(), "Error: {error:?}");
+                report_best_effort(format!("Error: {error:?}"));
                 std::process::exit(1)
             }
         }
@@ -529,9 +535,11 @@ impl Lifecycle {
     ///
     /// The handlers are registered before this returns, so a signal that
     /// arrives right after is not lost. On the first signal the token is
-    /// triggered, which starts the deadline clock, before anything is
-    /// logged. A second signal takes the forced exit at once (status 1, no
-    /// logging) when the process exit is armed; otherwise it is ignored.
+    /// triggered, which starts the deadline clock, and the signal is logged
+    /// from a separate OS thread, so a blocked stdout never delays the wait
+    /// for a second signal. A second signal takes the forced exit at once
+    /// (status 1, no logging) when the process exit is armed; otherwise it
+    /// is ignored.
     ///
     /// Must be called from within a Tokio runtime. The handler runs as a
     /// Tokio task, so a runtime already stalled when the signal arrives
@@ -546,10 +554,16 @@ impl Lifecycle {
         tokio::spawn(async move {
             let first = signals.recv().await;
             lifecycle.shutdown.trigger();
-            tracing::info!(
-                signal = first,
-                "shutdown signal received; refusing new work and draining in-flight work"
-            );
+            // Off the signal task: a blocked stdout must not delay the
+            // second-signal exit below.
+            let _ = std::thread::Builder::new()
+                .name("arco-shutdown-log".to_string())
+                .spawn(move || {
+                    tracing::info!(
+                        signal = first,
+                        "shutdown signal received; refusing new work and draining in-flight work"
+                    );
+                });
             loop {
                 let _second = signals.recv().await;
                 if lifecycle.exit.armed.load(Ordering::Acquire) && lifecycle.claim_forced_exit() {
@@ -565,11 +579,11 @@ impl Lifecycle {
     /// never call it.
     ///
     /// Starts the deadline watchdog on its own OS thread. Once the shutdown
-    /// token fires it waits for the drain deadline and for active critical
-    /// sections (up to the cap), then claims the forced exit. If `main`
-    /// claimed the clean exit first, the watchdog stands down; otherwise it
-    /// writes one best-effort line to stderr and exits with
-    /// [`DEADLINE_EXIT_CODE`].
+    /// token fires it waits for the drain deadline and claims the forced
+    /// exit there. If `main` claimed the clean exit before the deadline, the
+    /// watchdog stands down. Otherwise the outcome is fixed at status 1: the
+    /// watchdog waits for active critical sections (up to the cap), writes
+    /// one best-effort line to stderr and exits with [`DEADLINE_EXIT_CODE`].
     ///
     /// # Errors
     ///
@@ -604,16 +618,26 @@ impl Lifecycle {
         self.exit.claim(EXIT_FORCED)
     }
 
-    /// The watchdog's decision: blocks until the deadline (and the critical
-    /// sections, up to the cap), then claims the forced exit. Returns the
-    /// verdict when the forced exit won, `None` when the clean exit was
-    /// claimed first. Performs no I/O.
+    /// The watchdog's decision. Blocks until the shutdown token fires and
+    /// the drain deadline passes, then claims the forced exit.
+    ///
+    /// Returns `None` when `main` claimed the clean exit before the deadline.
+    /// Otherwise crossing the deadline is a failure, and the outcome is fixed:
+    /// the forced claim is taken *at* the deadline, before the wait for
+    /// critical sections. A critical section that finishes during the grace
+    /// window shortens that wait but cannot turn the exit into a clean one.
+    /// Returns the verdict after the wait. Performs no I/O.
     ///
     /// Must not be called from an async task.
     #[must_use]
     pub fn resolve_deadline(&self) -> Option<DeadlineVerdict> {
-        let verdict = self.wait_for_deadline();
-        self.claim_forced_exit().then_some(verdict)
+        futures::executor::block_on(self.shutdown.wait());
+        let triggered = self.shutdown.triggered_at().unwrap_or_else(Instant::now);
+        sleep_until(triggered + self.config.shutdown_timeout);
+        if !self.claim_forced_exit() {
+            return None;
+        }
+        Some(self.drain_after_deadline(triggered))
     }
 
     /// The drain deadline: `ARCO_SHUTDOWN_TIMEOUT_SECONDS` after the first
@@ -757,18 +781,9 @@ impl Lifecycle {
         result
     }
 
-    /// Blocks the calling OS thread until the shutdown token fires and the
-    /// drain deadline passes, snapshots what is still in flight, waits for
-    /// active critical sections up to [`Self::critical_deadline_at`], and
-    /// returns the verdict. Performs no I/O: no tracing, no stdout.
-    ///
-    /// Must not be called from an async task.
-    #[must_use]
-    pub fn wait_for_deadline(&self) -> DeadlineVerdict {
-        futures::executor::block_on(self.shutdown.wait());
-        let triggered = self.shutdown.triggered_at().unwrap_or_else(Instant::now);
-        sleep_until(triggered + self.config.shutdown_timeout);
-
+    /// After the deadline: snapshots what is still in flight and waits for
+    /// active critical sections up to [`Self::critical_deadline_at`].
+    fn drain_after_deadline(&self, triggered: Instant) -> DeadlineVerdict {
         let in_flight = self.in_flight_snapshot();
         let background = self.background.len();
         let critical_at_deadline = self.critical_sections();
@@ -792,12 +807,11 @@ impl Lifecycle {
         loop {
             let active = self.critical_sections();
             if active == 0 {
-                // Let the finished handler's response reach its caller, and
-                // give `main` the chance to claim the clean exit.
+                // Let the finished handler's response reach its caller.
                 sleep_until((Instant::now() + CRITICAL_RESPONSE_LINGER).min(cap));
                 return 0;
             }
-            if self.exit.is_claimed() || Instant::now() >= cap {
+            if Instant::now() >= cap {
                 return active;
             }
             std::thread::sleep(WATCHDOG_POLL.min(cap.saturating_duration_since(Instant::now())));

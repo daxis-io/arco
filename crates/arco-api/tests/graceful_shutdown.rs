@@ -128,7 +128,9 @@ async fn deadline_watchdog_exits_with_a_stuck_request_in_flight() {
     let watchdog = {
         let lifecycle = lifecycle.clone();
         std::thread::spawn(move || {
-            let verdict = lifecycle.wait_for_deadline();
+            let verdict = lifecycle
+                .resolve_deadline()
+                .expect("the deadline passed with work in flight");
             (verdict, Instant::now())
         })
     };
@@ -416,6 +418,17 @@ fn strip_ansi(text: &str) -> String {
     plain
 }
 
+/// Whether `logs` hold a `started processing request` event for `path`.
+fn request_started(logs: &str, path: &str) -> bool {
+    logs.match_indices(REQUEST_START_EVENT).any(|(start, _)| {
+        logs.get(start..)
+            .is_some_and(|rest| rest.lines().take(6).any(|line| line.contains(path)))
+    })
+}
+
+/// The event `tower_http`'s `TraceLayer` logs when it admits a request.
+const REQUEST_START_EVENT: &str = "started processing request";
+
 /// The port of the first socket address logged after `key`.
 fn logged_port(logs: &str, key: &str) -> Option<u16> {
     let after = logs.get(logs.find(key)? + key.len()..)?;
@@ -495,11 +508,12 @@ impl ApiProcess {
         }
     }
 
-    /// Waits until the logs contain `needle`.
-    fn wait_for_log(&mut self, needle: &str) {
+    /// Waits until the logs contain a `tower_http` request-start event whose
+    /// span (printed within the next few lines) names `path`.
+    fn wait_for_request_start(&mut self, path: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if self.logs().contains(needle) {
+            if request_started(&self.logs(), path) {
                 return;
             }
             if let Some(status) = self.child.try_wait().expect("poll child") {
@@ -507,7 +521,7 @@ impl ApiProcess {
             }
             assert!(
                 Instant::now() < deadline,
-                "arco-api never logged {needle:?}: {}",
+                "arco-api never logged the start of {path:?}: {}",
                 self.logs()
             );
             std::thread::sleep(Duration::from_millis(20));
@@ -621,7 +635,7 @@ fn stuck_request_makes_the_process_exit_at_the_deadline() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(!api.logs().contains(STUCK_PATH));
+    assert!(!request_started(&api.logs(), STUCK_PATH));
 
     // A request whose body never finishes: the handler waits for it forever.
     let mut stuck = StdTcpStream::connect(("127.0.0.1", http)).expect("connect");
@@ -632,7 +646,7 @@ fn stuck_request_makes_the_process_exit_at_the_deadline() {
     .expect("write partial request");
     // Synchronize on admission: the request's trace span is logged once the
     // router has it, which is after the in-flight counter counted it.
-    api.wait_for_log(STUCK_PATH);
+    api.wait_for_request_start(STUCK_PATH);
 
     let signalled = Instant::now();
     api.signal("TERM");
@@ -700,6 +714,17 @@ fn healthcheck_exit_codes_cover_healthy_unhealthy_unreachable_and_usage() {
     // Invalid arguments exit 2, like clap.
     assert_eq!(healthcheck(&["--bogus"]), 2);
     assert_eq!(healthcheck(&["--addr", &healthy, "--port", "1"]), 2);
+}
+
+#[test]
+fn request_start_needs_the_event_and_the_path() {
+    let pretty = "  DEBUG tower_http::trace::on_request: started processing request\n    at src/on_request.rs:80\n    in tower_http::trace::make_span::request with method: POST, uri: /api/v1/catalogs, version: HTTP/1.1\n";
+    assert!(request_started(pretty, "/api/v1/catalogs"));
+    assert!(!request_started(pretty, "/api/v1/other"));
+    assert!(!request_started(
+        "in request with uri: /api/v1/catalogs",
+        "/api/v1/catalogs"
+    ));
 }
 
 #[test]

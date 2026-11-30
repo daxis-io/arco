@@ -10,11 +10,14 @@ fn lifecycle(timeout: Duration, grace: Duration) -> Lifecycle {
     })
 }
 
-/// Runs the deadline watchdog on its own OS thread, as the process does.
+/// Runs the deadline watchdog on its own OS thread, as the process does,
+/// expecting it to take the forced exit.
 fn watchdog(lifecycle: &Lifecycle) -> std::thread::JoinHandle<(DeadlineVerdict, Instant)> {
     let lifecycle = lifecycle.clone();
     std::thread::spawn(move || {
-        let verdict = lifecycle.wait_for_deadline();
+        let verdict = lifecycle
+            .resolve_deadline()
+            .expect("nothing claimed the clean exit before the deadline");
         (verdict, Instant::now())
     })
 }
@@ -498,23 +501,54 @@ async fn forced_exit_claimed_first_makes_the_clean_exit_lose() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_clean_exit_during_the_critical_wait_ends_it_early() {
-    let lifecycle = lifecycle(Duration::from_millis(50), Duration::from_secs(30));
-    let _critical = lifecycle.enter_critical().expect("admitted");
+async fn crossing_the_deadline_fixes_the_forced_outcome_through_the_grace_wait() {
+    let lifecycle = lifecycle(Duration::from_millis(100), Duration::from_secs(30));
+    let critical = lifecycle.enter_critical().expect("admitted");
     let watchdog = {
         let lifecycle = lifecycle.clone();
         std::thread::spawn(move || lifecycle.resolve_deadline())
     };
     lifecycle.shutdown().trigger();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(lifecycle.claim_clean_exit());
-    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The deadline passed with a critical section still active: the outcome
+    // is already forced. `main` finishing now (as after the dispatch
+    // completes) cannot turn it into a clean exit.
+    assert!(!lifecycle.claim_clean_exit());
+    assert!(
+        !watchdog.is_finished(),
+        "the watchdog still waits for the dispatch"
+    );
+
+    // The dispatch finishes inside the grace window: the wait ends early,
+    // long before the 30 s cap, but the status stays 1.
+    let released = Instant::now();
+    drop(critical);
     let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
         .await
         .unwrap();
-    assert_eq!(resolved, None);
+    let verdict = resolved.expect("the forced exit is sticky once the deadline passed");
+    assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
+    assert_eq!(verdict.critical_at_deadline, 1);
+    assert_eq!(verdict.critical_abandoned, 0);
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the watchdog stops waiting once the clean exit is claimed"
+        released.elapsed() < Duration::from_secs(2),
+        "a finished critical section shortens the wait"
     );
+    assert!(!lifecycle.claim_clean_exit());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_claim_is_possible_only_before_the_deadline() {
+    let lifecycle = lifecycle(Duration::from_millis(100), Duration::from_secs(5));
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.resolve_deadline())
+    };
+    lifecycle.shutdown().trigger();
+    let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
+        .await
+        .unwrap();
+    // Nothing was in flight, but the deadline passed before `main` claimed.
+    assert!(resolved.is_some());
+    assert!(!lifecycle.claim_clean_exit());
 }

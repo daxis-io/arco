@@ -30,13 +30,13 @@ fn make_state() -> Arc<AppState> {
         debug: false,
         posture: Posture::Private,
         jwt: JwtConfig {
-            hs256_secret: Some("user-jwt-secret".to_string()),
+            hs256_secret: Some("user-jwt-secret".into()),
             issuer: Some("https://issuer.user".to_string()),
             audience: Some("arco-api-user".to_string()),
             ..JwtConfig::default()
         },
         task_token: TaskTokenConfig {
-            hs256_secret: TEST_TASK_TOKEN_SECRET.to_string(),
+            hs256_secret: TEST_TASK_TOKEN_SECRET.into(),
             issuer: Some("https://issuer.task".to_string()),
             audience: Some("arco-worker-callback".to_string()),
             ttl_seconds: 900,
@@ -192,7 +192,10 @@ fn config_deserializes_task_token_block() -> Result<()> {
 
     let config: Config = serde_json::from_value(json)?;
 
-    assert_eq!(config.task_token.hs256_secret, "env-task-secret");
+    assert_eq!(
+        config.task_token.hs256_secret.expose_str(),
+        "env-task-secret"
+    );
     assert_eq!(
         config.task_token.issuer.as_deref(),
         Some("https://issuer.task")

@@ -50,6 +50,23 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Compiled permissions match a grant to a securable by object type as well as object ID (ports #481). A grant recorded for one securable type no longer compiles into an allow on a securable of another type that shares its ID, for example a schema and an external location. Parent references resolve over the typed chain, and missing, ambiguous or cyclic parents are rejected. The UC permission source always synthesizes the typed `METASTORE` root, so a catalog object that shares the metastore's ID no longer makes metastore grants inert.
 - The vendored object_store, which parses S3, R2, Azure, GCS and HTTP storage XML, now resolves quick-xml 0.41.0, the release RustSec lists as patched for RUSTSEC-2026-0194 and RUSTSEC-2026-0195. A provider response with a start tag that declares more than 256 namespaces now fails as an invalid response. The duplicate-attribute check is much cheaper, but it is not resistant to attribute names crafted to collide, so a hostile provider can still make one start tag cost quadratic CPU; that residual RUSTSEC-2026-0194 risk stays open on #327. The older quick-xml copies remain only in the Iceberg REST test client. PR CI rejects any other dependency path to them: `cargo deny check bans` checks the edges cargo-deny resolves, and `.github/scripts/check_locked_bans.py` checks every edge in Cargo.lock, including ones that cargo-deny 0.18.9 leaves out.
 
+### Fixed
+
+- Redact authentication secrets in configuration, service state, and the debug output of credential and worker wire types.
+- Redact worker-pull callback URLs, signing keys, bearer credentials, and managed Delta destination URLs in diagnostics.
+- Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and recognized credential fields masked, including dotted keys in compact and escaped JSON.
+
+### Breaking (Rust API)
+
+- `Config` wraps `metrics_secret`, `compactor_url`, and `orchestration_compactor_url`. `JwtConfig` wraps `hs256_secret` and `rs256_public_key_pem`. `CompactorAuthConfig` wraps `static_bearer_token` and `metadata_url`. `AuditConfig` wraps `actor_hmac_key`. `ControlV1CursorKeyConfig` no longer implements `Serialize`.
+- `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
+- `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.
+- `AntiEntropyConfig` wraps `compactor_id_token` and `compactor_url`. `arco_cli::{Cli, Config}` wrap `api_url` and `api_token`.
+- `WorkerPullConfig` wraps `callback_base_url`, `claim_key`, `control_token`, and each session credential. `NativeDeltaTarget` wraps `analytical_location` and preserves its persisted JSON representation.
+- `Config`, `JwtConfig`, `CompactorAuthConfig`, `AuditConfig`, `TaskTokenConfig`, and `AntiEntropyConfig` omit their wrapped credential and URL fields when serialized. Supply those fields again when restoring a configuration from JSON.
+- `CompactorClient::new_with_auth` and `OrchestrationStateService::with_orchestration_compactor_url` accept their URL as `impl Into<Redacted<String>>`. Use `.into()` or `Redacted::new` for wrapped struct fields.
+- The native API conversion from `CoreError::Storage` returns HTTP 500 with the message `Storage operation failed`.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

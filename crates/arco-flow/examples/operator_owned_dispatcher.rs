@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
         DEFAULT_DISPATCH_TASK_TIMEOUT_SECONDS,
     )?;
     let task_token_config = TaskTokenConfig {
-        hs256_secret: required("ARCO_FLOW_TASK_TOKEN_SECRET")?,
+        hs256_secret: required("ARCO_FLOW_TASK_TOKEN_SECRET")?.into(),
         issuer: Some(required("ARCO_FLOW_TASK_TOKEN_ISSUER")?),
         audience: Some(required("ARCO_FLOW_TASK_TOKEN_AUDIENCE")?),
         ttl_seconds: seconds(
@@ -95,10 +95,11 @@ async fn main() -> Result<()> {
     let backend = from_bucket(&bucket)?;
     let storage = ScopedStorage::new(backend, tenant.clone(), workspace.clone())?;
     let dispatch_config = DispatcherServiceConfig {
-        orch_compactor_url: optional("ARCO_FLOW_COMPACTOR_URL"),
+        orch_compactor_url: optional("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new),
         worker_dispatch_headers: worker_dispatch_headers(&required(
             "ARCO_FLOW_WORKER_DISPATCH_SECRET",
-        )?)?,
+        )?)?
+        .into(),
         dispatch_target_url: target.clone(),
         dispatch_target_audience: optional("ARCO_FLOW_DISPATCH_TARGET_AUDIENCE").unwrap_or(target),
         callback_base_url,
@@ -267,7 +268,7 @@ mod tests {
             queue.clone(),
             DispatcherServiceConfig {
                 orch_compactor_url: None,
-                worker_dispatch_headers: HashMap::new(),
+                worker_dispatch_headers: arco_core::Redacted::default(),
                 dispatch_target_url: "https://worker.example/dispatch".into(),
                 dispatch_target_audience: "https://worker.example".into(),
                 callback_base_url: "https://api.example".into(),
@@ -284,7 +285,7 @@ mod tests {
             queue,
             SweeperServiceConfig {
                 orch_compactor_url: None,
-                worker_dispatch_headers: HashMap::new(),
+                worker_dispatch_headers: arco_core::Redacted::default(),
                 dispatch_target_url: "https://worker.example/dispatch".into(),
                 dispatch_target_audience: "https://worker.example".into(),
                 callback_base_url: "https://api.example".into(),
@@ -558,7 +559,9 @@ mod tests {
             lost_acceptance.clone(),
             DispatcherServiceConfig {
                 orch_compactor_url: None,
-                worker_dispatch_headers: worker_dispatch_headers("local-secret").expect("headers"),
+                worker_dispatch_headers: worker_dispatch_headers("local-secret")
+                    .expect("headers")
+                    .into(),
                 dispatch_target_url: target.clone(),
                 dispatch_target_audience: target.clone(),
                 callback_base_url: "https://api.example".into(),
@@ -673,7 +676,7 @@ mod tests {
                 .expect("queue JSON");
         let body: Vec<u8> = serde_json::from_value(record["body"].clone()).expect("queue body");
         let mut envelope: serde_json::Value = serde_json::from_slice(&body).expect("envelope");
-        envelope["taskToken"] = expired.token.into();
+        envelope["taskToken"] = expired.token.into_inner().into();
         envelope["tokenExpiresAt"] = serde_json::to_value(expired.expires_at).expect("expiry");
         record["body"] =
             serde_json::to_value(serde_json::to_vec(&envelope).expect("body")).expect("bytes");
@@ -731,7 +734,9 @@ mod tests {
             ),
             SweeperServiceConfig {
                 orch_compactor_url: None,
-                worker_dispatch_headers: worker_dispatch_headers("local-secret").expect("headers"),
+                worker_dispatch_headers: worker_dispatch_headers("local-secret")
+                    .expect("headers")
+                    .into(),
                 dispatch_target_url: target.clone(),
                 dispatch_target_audience: target,
                 callback_base_url: "https://api.example".into(),
@@ -1091,7 +1096,9 @@ mod tests {
             queue.clone(),
             DispatcherServiceConfig {
                 orch_compactor_url: None,
-                worker_dispatch_headers: worker_dispatch_headers("local-secret").expect("headers"),
+                worker_dispatch_headers: worker_dispatch_headers("local-secret")
+                    .expect("headers")
+                    .into(),
                 dispatch_target_url: target.clone(),
                 dispatch_target_audience: target,
                 callback_base_url: "https://api.example".into(),

@@ -5,12 +5,92 @@
     clippy::indexing_slicing
 )]
 
+use super::callbacks::Callback;
 use super::*;
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
 };
 use arco_core::storage::MemoryBackend;
 use std::sync::Arc;
+
+#[test]
+fn worker_pull_credentials_are_redacted_in_diagnostics() {
+    let key = *b"worker-pull-claim-key-sentinel!!";
+    let url =
+        "https://user:url-password-sentinel@worker.example/worker-pull?sig=url-query-sentinel";
+    let control = "operator-control-token-sentinel-0000";
+    let session = "worker-session-token-sentinel-0000";
+    let callback_token = "worker-callback-token-sentinel";
+    let config: WorkerPullConfig = serde_json::from_value(serde_json::json!({
+        "permits": 1,
+        "callbackBaseUrl": url,
+        "claimKey": key,
+        "controlToken": control,
+        "sessions": {"left": session},
+    }))
+    .unwrap();
+    assert_eq!(config.claim_key.expose(), &key);
+    assert_eq!(config.callback_base_url.expose_str(), url);
+    assert_eq!(config.control_token.expose_str(), control);
+    assert_eq!(config.sessions["left"].expose_str(), session);
+    let callback = Callback {
+        task_id: "test-task",
+        session: "left",
+        attempt: 1,
+        attempt_id: "test-attempt",
+        token: callback_token.into(),
+    };
+    let debug = format!("{config:?} {callback:?}");
+    let key_debug = format!("{key:?}");
+    let display = format!(
+        "{} {} {} {} {}",
+        config.claim_key,
+        config.callback_base_url,
+        config.control_token,
+        config.sessions["left"],
+        callback.token,
+    );
+    let error = WorkerPull::new(storage(), config)
+        .err()
+        .unwrap()
+        .to_string();
+    for (field, sentinel) in [
+        ("claim_key", key_debug.as_str()),
+        ("callback_base_url password", "url-password-sentinel"),
+        ("callback_base_url query", "url-query-sentinel"),
+        ("control_token", control),
+        ("sessions", session),
+        ("callback token", callback_token),
+    ] {
+        for (format, text) in [
+            ("Debug", &debug),
+            ("Display", &display),
+            ("validation", &error),
+        ] {
+            assert!(!text.contains(sentinel), "{field} leaked in {format}");
+        }
+    }
+    assert!(debug.contains("[REDACTED]"));
+    assert_eq!(error, "invalid worker-pull host configuration");
+}
+
+#[test]
+fn worker_pull_analytical_location_stays_opaque_in_debug_and_round_trips() {
+    let location = "s3://warehouse/tables/demo?sig=analytical-location-sentinel";
+    let raw = serde_json::json!({
+        "tableId": "demo",
+        "tableRoot": "tables/demo",
+        "analyticalLocation": location,
+        "principal": "operator",
+    });
+    let target: NativeDeltaTarget = serde_json::from_value(raw.clone()).unwrap();
+    assert!(!format!("{target:?}").contains("analytical-location-sentinel"));
+    assert_eq!(
+        target.analytical_location.as_ref().unwrap().to_string(),
+        "[REDACTED]"
+    );
+    assert_eq!(serde_json::to_value(&target).unwrap(), raw);
+}
 
 fn storage() -> ScopedStorage {
     ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "pull").unwrap()
@@ -70,7 +150,7 @@ fn config() -> WorkerPullConfig {
     WorkerPullConfig {
         permits: 1,
         callback_base_url: "http://127.0.0.1:8090".into(),
-        claim_key: [42; 32],
+        claim_key: [42; 32].into(),
         control_token: "operator-control-credential-123456".into(),
         sessions: BTreeMap::from([
             (
@@ -94,9 +174,9 @@ fn native_plan(run: &str, table: &str) -> AcceptedRunPlan {
     accepted.native_delta = Some(NativeDeltaTarget {
         table_id: table.into(),
         table_root: format!("tables/{table}"),
-        analytical_location: Some(format!(
-            "s3://analytical/approved/tenant=proof/workspace=wake/tables/{table}/"
-        )),
+        analytical_location: Some(
+            format!("s3://analytical/approved/tenant=proof/workspace=wake/tables/{table}/").into(),
+        ),
         principal: "operator".into(),
     });
     accepted.with_rivers_retry_policy().unwrap()
@@ -634,7 +714,7 @@ async fn due_wake_requires_selected_readback_even_with_the_folded_successor() {
     let (status, _) = post(
         &host.router(),
         "/run",
-        &config().control_token,
+        config().control_token.expose_str(),
         &Value::Null,
     )
     .await;
@@ -762,7 +842,7 @@ async fn manual_advance(host: &WorkerPull) -> AdvanceReply {
     let (status, body) = post(
         &host.router(),
         "/run",
-        &config().control_token,
+        config().control_token.expose_str(),
         &Value::Null,
     )
     .await;
@@ -782,7 +862,7 @@ async fn prepared_claim_carries_no_authority_and_retry_skips_its_manifest_slot()
     let (status, _) = post(
         &host.router(),
         "/api/v1/tasks/claim",
-        &config().sessions["left"],
+        config().sessions["left"].expose_str(),
         &serde_json::json!({"requestId": "first"}),
     )
     .await;
@@ -922,7 +1002,7 @@ async fn accepted_callbacks_win_over_expiry_after_response_loss() {
     let (status, _) = post(
         &host.router(),
         "/api/v1/tasks/claim",
-        &config().sessions["left"],
+        config().sessions["left"].expose_str(),
         &serde_json::json!({"requestId": "first"}),
     )
     .await;
@@ -1432,7 +1512,7 @@ async fn manual_wake_bounds_backlog_and_uncertain_authority_is_retryable() {
     let reply = post(
         &host.router(),
         "/run",
-        &config().control_token,
+        config().control_token.expose_str(),
         &Value::Null,
     )
     .await;
@@ -1441,7 +1521,7 @@ async fn manual_wake_bounds_backlog_and_uncertain_authority_is_retryable() {
     let reply = post(
         &host.router(),
         "/api/v1/tasks/claim",
-        &config().sessions["left"],
+        config().sessions["left"].expose_str(),
         &serde_json::json!({"requestId": "first"}),
     )
     .await;
@@ -1907,7 +1987,7 @@ async fn timeout_awaits_fenced_release_then_replays_the_selected_grant() {
     let call = post(
         &router,
         "/api/v1/tasks/claim",
-        &config.sessions["left"],
+        config.sessions["left"].expose_str(),
         &payload,
     );
     tokio::pin!(call);

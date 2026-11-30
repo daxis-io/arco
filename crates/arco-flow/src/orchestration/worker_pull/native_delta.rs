@@ -355,7 +355,7 @@ fn native_callback<'a>(
 ) -> Callback<'a> {
     Callback {
         task_id,
-        token,
+        token: token.into(),
         session: &request.worker_id,
         attempt: request.attempt,
         attempt_id: &request.attempt_id,

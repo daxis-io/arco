@@ -21,6 +21,8 @@
 //! ```
 
 use std::sync::Once;
+
+use serde::Deserialize;
 use tracing::Span;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -40,7 +42,12 @@ pub enum LogFormat {
 // Log Redaction
 // ============================================================================
 
-/// Wrapper for sensitive data that redacts output in Debug/Display.
+/// Wrapper for sensitive data that redacts Debug and Display.
+///
+/// Accepts the inner value on deserialization. Types that serialize must omit
+/// secret fields or expose them explicitly at an intended delivery boundary.
+///
+/// `PartialEq` is not constant-time. Use `constant_time_eq` for authentication comparisons.
 ///
 /// Use this wrapper for any data that should not appear in logs:
 /// - Signed URLs
@@ -62,7 +69,8 @@ pub enum LogFormat {
 /// // Access the actual value when needed
 /// assert!(signed_url.expose().contains("secret123"));
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
 pub struct Redacted<T>(T);
 
 impl<T> Redacted<T> {
@@ -86,6 +94,26 @@ impl<T> Redacted<T> {
     #[must_use]
     pub fn into_inner(self) -> T {
         self.0
+    }
+}
+
+impl Redacted<String> {
+    /// Exposes the secret string as a borrowed slice.
+    #[must_use]
+    pub fn expose_str(&self) -> &str {
+        self.expose()
+    }
+}
+
+impl<T> From<T> for Redacted<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for Redacted<String> {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
     }
 }
 

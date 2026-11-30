@@ -1971,7 +1971,7 @@ impl CatalogProjectionMaterializer {
                 token.logical_sequence(),
                 &directory,
                 &state,
-                permit,
+                permit.as_ref(),
             )
             .await?;
             // The immutable audit artifact lands after the snapshot files and
@@ -5505,8 +5505,11 @@ impl ControlCatalogAuthority {
         // higher reader or writer level than this binary refuses the mutation
         // before anything is read or written. Without an active marker the
         // mutation writes, and rewrites, only old formats.
-        let owners_allowed =
-            crate::authz::formats::new_format_permit(&self.write_format_gate().await?).is_some();
+        let owners_allowed = crate::authz::formats::new_format_permit(
+            &self.write_format_gate().await?,
+            &self.authority_scope,
+        )
+        .is_some();
         let started = Instant::now();
         let mut attempt = 0_u32;
         loop {

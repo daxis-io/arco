@@ -20,11 +20,9 @@
 //! (ADR-045 D12), a scope with a marker must not be served by a binary that
 //! predates this module.
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use arco_core::storage::{WritePrecondition, WriteResult};
-use arco_core::{AuthorityScope, BoundScope, ScopedStorage};
+use arco_core::{AuthorityScope, BoundScope, ReplayBinding, ScopedStorage};
 
 use crate::error::{CatalogError, Result};
 
@@ -198,9 +196,10 @@ impl FormatCapabilityMarkerV1 {
         Ok(marker)
     }
 
-    fn encode(&self) -> Result<Bytes> {
+    #[cfg(any(test, feature = "format-marker-admin"))]
+    fn encode(&self) -> Result<bytes::Bytes> {
         serde_json::to_vec(self)
-            .map(Bytes::from)
+            .map(bytes::Bytes::from)
             .map_err(|error| CatalogError::Serialization {
                 message: format!("failed to encode format marker: {error}"),
             })
@@ -390,34 +389,175 @@ pub async fn load_format_gate(storage: &ScopedStorage, access: FormatAccess) -> 
 /// an owner, a binding, or any other field of format level 1.
 ///
 /// It takes BOTH an active marker binding the write's exact scope AND this
-/// binary's own advertised writer level reaching format level 1
+/// binary's own compiled-in writer level reaching format level 1
 /// ([`BINARY_FORMAT_CAPABILITIES`]). A marker alone is never enough: a
 /// marker whose minimums a reader-only binary meets does not let that binary
-/// write formats it does not advertise. Only [`new_format_permit`] and
-/// [`require_new_format_writes`] create one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// write formats it does not advertise.
+///
+/// A permit records the exact scope it was issued for, and every consumer
+/// checks it against the scope it writes into ([`Self::covers`]). Only the
+/// activation check issues one ([`require_new_format_writes`], and crate
+/// writers that ran it); it has no public constructor and no `Default`,
+/// `Deserialize` or `From` impl, so code outside this crate cannot build
+/// one:
+///
+/// ```compile_fail,E0451
+/// use arco_catalog::authz::formats::NewFormatPermit;
+/// let scope = arco_core::AuthorityScope::workspace("acme", "analytics").unwrap();
+/// let _forged = NewFormatPermit { scope };
+/// ```
+///
+/// ```compile_fail,E0425
+/// use arco_catalog::authz::formats::{FormatCapabilities, FormatGate};
+/// let scope = arco_core::AuthorityScope::workspace("acme", "analytics").unwrap();
+/// // Caller-supplied capabilities exist only in this crate's own tests.
+/// let _forged = arco_catalog::authz::formats::new_format_permit_with(
+///     &FormatGate::PreMarker,
+///     &scope,
+///     FormatCapabilities::new(1, 1),
+/// );
+/// ```
+///
+/// ```compile_fail,E0603
+/// use arco_catalog::authz::formats::FormatGate;
+/// let scope = arco_core::AuthorityScope::workspace("acme", "analytics").unwrap();
+/// // A gate is constructible, but only crate writers turn one into a permit.
+/// let _forged = arco_catalog::authz::formats::new_format_permit(&FormatGate::PreMarker, &scope);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFormatPermit {
-    _private: (),
+    scope: AuthorityScope,
 }
 
-/// The permit for a write in a scope with `gate`, for a binary with
-/// `binary` capabilities.
-#[must_use]
-pub const fn new_format_permit_with(
-    gate: &FormatGate,
-    binary: FormatCapabilities,
-) -> Option<NewFormatPermit> {
-    if gate.is_active() && binary.writer >= ADR045_FORMAT_LEVEL_1 {
-        Some(NewFormatPermit { _private: () })
-    } else {
-        None
+impl NewFormatPermit {
+    /// The exact scope the permit was issued for.
+    #[must_use]
+    pub const fn scope(&self) -> &AuthorityScope {
+        &self.scope
+    }
+
+    /// Whether the permit covers a write into `scope`.
+    #[must_use]
+    pub fn covers(&self, scope: &AuthorityScope) -> bool {
+        &self.scope == scope
+    }
+
+    /// Whether the permit covers a write into the scope `bound` names.
+    #[must_use]
+    pub fn covers_bound(&self, bound: &BoundScope) -> bool {
+        BoundScope::from_authority_scope(&self.scope).is_ok_and(|scope| &scope == bound)
+    }
+
+    /// Requires the permit to cover a write into `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-format error for a permit issued for another
+    /// scope.
+    pub fn require_covers(&self, scope: &AuthorityScope) -> Result<()> {
+        if self.covers(scope) {
+            Ok(())
+        } else {
+            Err(foreign_permit())
+        }
     }
 }
 
-/// The permit for a write by this binary in a scope with `gate`.
-#[must_use]
-pub const fn new_format_permit(gate: &FormatGate) -> Option<NewFormatPermit> {
-    new_format_permit_with(gate, BINARY_FORMAT_CAPABILITIES)
+fn foreign_permit() -> CatalogError {
+    CatalogError::UnsupportedAuthorityFormat {
+        message: "a new-format permit covers only the scope it was issued for".into(),
+    }
+}
+
+/// Issues the permit for a write into `scope`, whose activation check gave
+/// `gate`, by a binary with `binary` capabilities: the marker must be active
+/// and bind `scope` exactly, and the binary must write format level 1.
+fn issue_permit_with(
+    gate: &FormatGate,
+    scope: &AuthorityScope,
+    binary: FormatCapabilities,
+) -> Option<NewFormatPermit> {
+    if binary.writer < ADR045_FORMAT_LEVEL_1 {
+        return None;
+    }
+    let FormatGate::Active(marker) = gate else {
+        return None;
+    };
+    let bound = BoundScope::from_authority_scope(scope).ok()?;
+    (marker.scope == bound).then(|| NewFormatPermit {
+        scope: scope.clone(),
+    })
+}
+
+/// The permit for a write into `scope` by this binary, from the gate the
+/// activation check returned for that scope. Crate-private: only writers
+/// that ran the activation check themselves call it.
+pub(crate) fn new_format_permit(
+    gate: &FormatGate,
+    scope: &AuthorityScope,
+) -> Option<NewFormatPermit> {
+    issue_permit_with(gate, scope, BINARY_FORMAT_CAPABILITIES)
+}
+
+/// Test-only: the permit a binary with `binary` capabilities would get.
+#[cfg(test)]
+pub(crate) fn new_format_permit_with(
+    gate: &FormatGate,
+    scope: &AuthorityScope,
+    binary: FormatCapabilities,
+) -> Option<NewFormatPermit> {
+    issue_permit_with(gate, scope, binary)
+}
+
+/// Test-only: a permit for `scope`, as if the activation check passed there.
+#[cfg(test)]
+pub(crate) fn test_permit(scope: &AuthorityScope) -> NewFormatPermit {
+    NewFormatPermit {
+        scope: scope.clone(),
+    }
+}
+
+/// A replay binding that a new-format write may persist: built only with a
+/// [`NewFormatPermit`] for the binding's own scope.
+///
+/// Every store that persists a binding (legacy catalog idempotency markers,
+/// Iceberg multi-table transaction records) takes one of these, never a bare
+/// [`ReplayBinding`], so a binding never reaches storage without the
+/// activation check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermittedBinding {
+    binding: ReplayBinding,
+    permit: NewFormatPermit,
+}
+
+impl PermittedBinding {
+    /// Pairs `binding` with `permit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-format error when the permit was issued for
+    /// another scope than the binding's.
+    pub fn new(binding: ReplayBinding, permit: &NewFormatPermit) -> Result<Self> {
+        if !permit.covers_bound(&binding.scope) {
+            return Err(foreign_permit());
+        }
+        Ok(Self {
+            binding,
+            permit: permit.clone(),
+        })
+    }
+
+    /// The binding.
+    #[must_use]
+    pub const fn binding(&self) -> &ReplayBinding {
+        &self.binding
+    }
+
+    /// The permit the binding was admitted with.
+    #[must_use]
+    pub const fn permit(&self) -> &NewFormatPermit {
+        &self.permit
+    }
 }
 
 /// Requires a [`NewFormatPermit`] for a write that emits new-format state.
@@ -438,8 +578,11 @@ pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<NewFor
         });
     }
     let gate = load_format_gate(storage, FormatAccess::Write).await?;
-    new_format_permit(&gate).ok_or_else(|| CatalogError::UnsupportedAuthorityFormat {
-        message: "new-format catalog state requires the scope's format-capability marker".into(),
+    new_format_permit(&gate, storage.scope()).ok_or_else(|| {
+        CatalogError::UnsupportedAuthorityFormat {
+            message: "new-format catalog state requires the scope's format-capability marker"
+                .into(),
+        }
     })
 }
 
@@ -455,7 +598,7 @@ pub async fn admit_write_payload(
     payload: &serde_json::Value,
 ) -> Result<()> {
     let gate = load_format_gate(storage, FormatAccess::Write).await?;
-    if json_carries_owner(payload) && new_format_permit(&gate).is_none() {
+    if json_carries_owner(payload) && new_format_permit(&gate, storage.scope()).is_none() {
         return Err(CatalogError::UnsupportedAuthorityFormat {
             message: "an owned catalog record needs the scope's format-capability marker and a binary that writes format level 1".into(),
         });
@@ -478,19 +621,24 @@ pub fn json_carries_owner(value: &serde_json::Value) -> bool {
 
 /// Publishes a marker with `DoesNotExist`.
 ///
-/// Only the offline cutover command calls this; no request path does.
-/// Republishing the identical marker is idempotent. A different existing
-/// marker is never replaced.
+/// Only the offline bootstrap and cutover tooling calls this; no request
+/// path does. It exists only with the `format-marker-admin` feature (or in
+/// this crate's tests), which no runtime binary enables, so runtime binaries
+/// contain no code path that writes the marker. Republishing the identical
+/// marker is idempotent. A different existing marker is never replaced.
 ///
 /// # Errors
 ///
 /// Returns a validation error when the marker binds another scope than the
 /// storage, or when a different marker already exists, and a storage error
 /// when the write fails.
+#[cfg(any(test, feature = "format-marker-admin"))]
 pub async fn publish_format_marker(
     storage: &ScopedStorage,
     marker: &FormatCapabilityMarkerV1,
 ) -> Result<()> {
+    use arco_core::storage::{WritePrecondition, WriteResult};
+
     let bytes = marker.encode()?;
     FormatCapabilityMarkerV1::decode(&bytes)?;
     if !marker.scope.is(storage.scope()) {
@@ -521,7 +669,8 @@ pub async fn publish_format_marker(
 mod tests {
     use std::sync::Arc;
 
-    use arco_core::storage::MemoryBackend;
+    use arco_core::storage::{MemoryBackend, WritePrecondition, WriteResult};
+    use bytes::Bytes;
 
     use super::*;
 
@@ -709,13 +858,68 @@ mod tests {
         )
         .expect("a reader-only binary meets (1, 0)");
         assert!(permissive.is_active());
-        assert!(new_format_permit_with(&permissive, READER_ONLY_FORMAT_CAPABILITIES).is_none());
         assert!(
-            new_format_permit_with(&permissive, FormatCapabilities::new(1, 1)).is_some(),
-            "a level 1 writer gets a permit under the same marker"
+            new_format_permit_with(&permissive, &workspace(), READER_ONLY_FORMAT_CAPABILITIES)
+                .is_none()
         );
+        let permit =
+            new_format_permit_with(&permissive, &workspace(), FormatCapabilities::new(1, 1))
+                .expect("a level 1 writer gets a permit under the same marker");
+        assert_eq!(permit.scope(), &workspace());
         assert!(
-            new_format_permit_with(&FormatGate::PreMarker, FormatCapabilities::new(1, 1)).is_none()
+            new_format_permit_with(
+                &FormatGate::PreMarker,
+                &workspace(),
+                FormatCapabilities::new(1, 1)
+            )
+            .is_none()
+        );
+    }
+
+    /// P2a review round 3 (blocker 1): a permit records the exact scope it
+    /// was issued for. A gate whose marker binds scope A issues nothing for
+    /// scope B, and a permit for A is refused wherever B is written: the
+    /// snapshot writer, a binding, and `require_covers`.
+    #[tokio::test]
+    async fn a_permit_for_one_scope_is_refused_for_another() {
+        let other = AuthorityScope::workspace("acme", "other").expect("scope");
+        let gate = FormatGate::Active(Box::new(
+            FormatCapabilityMarkerV1::new(&workspace(), attestation()).expect("marker"),
+        ));
+        assert!(new_format_permit_with(&gate, &other, FormatCapabilities::new(1, 1)).is_none());
+        let permit = new_format_permit_with(&gate, &workspace(), FormatCapabilities::new(1, 1))
+            .expect("permit");
+        assert!(permit.covers(&workspace()));
+        assert!(!permit.covers(&other));
+        assert!(permit.require_covers(&other).is_err());
+
+        let binding =
+            ReplayBinding::new(&other, "alice", "create_catalog", "digest").expect("binding");
+        assert!(PermittedBinding::new(binding, &permit).is_err());
+
+        let other_storage = storage(Arc::new(MemoryBackend::new()), "other");
+        let state = crate::state::CatalogState {
+            namespaces: vec![crate::parquet_util::NamespaceRecord {
+                id: "ns".into(),
+                catalog_id: None,
+                name: "owned".into(),
+                description: None,
+                storage_root: None,
+                properties_json: None,
+                created_at: 1,
+                updated_at: 1,
+                owner_principal_id: Some("alice".into()),
+            }],
+            ..crate::state::CatalogState::default()
+        };
+        assert!(matches!(
+            crate::tier1_snapshot::write_catalog_snapshot(&other_storage, 1, &state, Some(&permit))
+                .await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        assert!(
+            other_storage.list("").await.expect("list").is_empty(),
+            "nothing is written"
         );
     }
 
@@ -736,7 +940,7 @@ mod tests {
             .await
             .expect("this binary meets (1, 0)");
         assert!(gate.is_active());
-        assert!(new_format_permit(&gate).is_none());
+        assert!(new_format_permit(&gate, analytics.scope()).is_none());
         let error = require_new_format_writes(&analytics)
             .await
             .expect_err("no permit");

@@ -272,10 +272,10 @@ empty prefix covers the whole root.
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | create | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
-| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
+| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json` | always |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/` | read, create | always |
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | read, create, overwrite | always |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/` | read, create, overwrite | always |
@@ -335,9 +335,9 @@ empty prefix covers the whole root.
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | read, create, overwrite | `catalog-repair` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, overwrite | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | `catalog-repair` |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, list | `catalog-repair` |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | `catalog-repair` |
@@ -511,6 +511,36 @@ builders outside the files that own the unreached writer.
 
 <!-- generated:storage-access-contract:unreached:end -->
 
+## Protected keys
+
+A protected key sits under a prefix that some runtime component may write, yet
+no runtime component may create, overwrite or delete it: only the named
+offline tooling writes it. Every grant whose prefix covers a protected key says
+so in its Operations cell ("no write to ..."), and the contract test fails when
+a grant that can write under such a prefix does not exclude the key.
+
+<!-- generated:storage-access-contract:write-exclusions:begin -->
+
+| Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
+|---|---|---|---|---|---|
+| `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+
+<!-- generated:storage-access-contract:write-exclusions:end -->
+
+Express each exclusion as a write deny on the exact key in your object store's
+access policy: deny the create, overwrite and delete permissions of the
+runtime components' identities on that one object key, or give their write
+grants a condition on the object name that leaves the key out. Read access
+stays as granted, because runtime components read the key on every catalog
+request.
+
+If your provider cannot deny a single key under a granted prefix, the runtime
+components keep write access to it, and that is a residual risk. Arco limits
+it in code: no runtime binary contains a code path that writes a protected key
+(the format-capability marker writer is compiled only for the offline tooling
+and tests, and a test fails if a runtime crate enables it), so only a
+compromised component could use that access.
+
 ## Deriving least-privilege access
 
 1. Give each component its own identity.
@@ -519,7 +549,8 @@ builders outside the files that own the unreached writer.
    gates your deployment enables.
 3. Turn each row into a grant on keys that start with the root template
    followed by the prefix. For the workspace and table roots, the grant covers
-   the tenants and workspaces the component serves.
+   the tenants and workspaces the component serves. Leave out the write
+   operations on every key in [Protected keys](#protected-keys).
 4. Allow listing only for the rows in [Listing](#listing), restricted to the
    prefix where your provider supports that.
 5. Add read access to every root and prefix the component uses, because read

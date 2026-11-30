@@ -3,10 +3,10 @@
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use arco_core::CatalogDomain;
 use arco_core::storage::WriteResult;
 use arco_core::storage_keys::StateKey;
 use arco_core::storage_traits::{ReadStore, StatePutStore};
+use arco_core::{CatalogDomain, ScopedStorage};
 
 use crate::authz::formats::NewFormatPermit;
 use crate::error::{CatalogError, Result};
@@ -18,17 +18,18 @@ use crate::state::{CatalogState, LineageState, SearchState};
 /// Writes a catalog snapshot (namespaces/tables/columns) to storage.
 ///
 /// A snapshot with owned rows is new-format state (ADR-045 section 14.3):
-/// it is written only with a [`NewFormatPermit`].
+/// it is written only with a [`NewFormatPermit`] issued for `storage`'s
+/// scope.
 ///
 /// # Errors
 ///
 /// Returns an unsupported-format error for owned rows without a permit, and
 /// an error if Parquet serialization or storage writes fail.
-pub async fn write_catalog_snapshot<S: ReadStore + StatePutStore + ?Sized>(
-    storage: &S,
+pub async fn write_catalog_snapshot(
+    storage: &ScopedStorage,
     version: u64,
     state: &CatalogState,
-    permit: Option<NewFormatPermit>,
+    permit: Option<&NewFormatPermit>,
 ) -> Result<SnapshotInfo> {
     let snapshot_dir = StateKey::snapshot_dir(CatalogDomain::Catalog, version);
     write_catalog_snapshot_in_dir(storage, version, snapshot_dir.as_ref(), state, permit).await
@@ -37,22 +38,24 @@ pub async fn write_catalog_snapshot<S: ReadStore + StatePutStore + ?Sized>(
 /// Writes a catalog snapshot to a caller-selected snapshot directory.
 ///
 /// A snapshot with owned rows is new-format state (ADR-045 section 14.3):
-/// it is written only with a [`NewFormatPermit`].
+/// it is written only with a [`NewFormatPermit`] issued for `storage`'s
+/// scope.
 ///
 /// # Errors
 ///
 /// Returns an unsupported-format error for owned rows without a permit, and
 /// an error if Parquet serialization or storage writes fail.
-pub async fn write_catalog_snapshot_in_dir<S: ReadStore + StatePutStore + ?Sized>(
-    storage: &S,
+pub async fn write_catalog_snapshot_in_dir(
+    storage: &ScopedStorage,
     version: u64,
     snapshot_dir: &str,
     state: &CatalogState,
-    permit: Option<NewFormatPermit>,
+    permit: Option<&NewFormatPermit>,
 ) -> Result<SnapshotInfo> {
-    if state.has_owned_rows() && permit.is_none() {
+    if state.has_owned_rows() && !permit.is_some_and(|permit| permit.covers(storage.scope())) {
         return Err(CatalogError::UnsupportedAuthorityFormat {
-            message: "a catalog snapshot with owned rows needs a new-format permit".into(),
+            message: "a catalog snapshot with owned rows needs a new-format permit for its scope"
+                .into(),
         });
     }
     let catalogs_bytes = parquet_util::write_catalogs(&state.catalogs)?;

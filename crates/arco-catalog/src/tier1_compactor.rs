@@ -479,7 +479,7 @@ impl Tier1Compactor {
                 next_version,
                 snapshot_dir.as_ref(),
                 &state,
-                permit,
+                permit.as_ref(),
             )
             .await
             .map_err(map_processing_error)?;

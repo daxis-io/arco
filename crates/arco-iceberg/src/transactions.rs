@@ -42,6 +42,8 @@ use uuid::Uuid;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
+use arco_catalog::authz::formats::{NewFormatPermit, PermittedBinding};
+
 use crate::error::{IcebergError, IcebergResult};
 use crate::paths::iceberg_transaction_record_path;
 use crate::types::ObjectVersion;
@@ -146,8 +148,26 @@ pub struct TransactionRecord {
     /// without a binding was written before the marker and replays as before.
     /// A bound record answers a replay only for the same scope, principal,
     /// operation family and request hash.
+    ///
+    /// Private: a binding is set only through [`Self::bind`], from a
+    /// [`PermittedBinding`], and the store writes a bound record only with a
+    /// new-format permit for the binding's scope (ADR-045 section 14.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<arco_core::ReplayBinding>,
+    binding: Option<arco_core::ReplayBinding>,
+
+    /// The new-format permit this process holds for writing `binding`; never
+    /// persisted. A record decoded from storage has none until
+    /// [`Self::authorize_binding`].
+    #[serde(skip)]
+    binding_permit: Option<NewFormatPermit>,
+}
+
+fn unpermitted_binding() -> IcebergError {
+    IcebergError::from(arco_catalog::CatalogError::UnsupportedAuthorityFormat {
+        message:
+            "a bound transaction record is written only with a new-format permit for its scope"
+                .into(),
+    })
 }
 
 impl TransactionRecord {
@@ -164,6 +184,49 @@ impl TransactionRecord {
             aborted_at: None,
             abort_reason: None,
             binding: None,
+            binding_permit: None,
+        }
+    }
+
+    /// The caller binding, if the record is bound.
+    #[must_use]
+    pub const fn binding(&self) -> Option<&arco_core::ReplayBinding> {
+        self.binding.as_ref()
+    }
+
+    /// Binds the record to a caller. Only a [`PermittedBinding`] can do this:
+    /// the binding is new-format state (ADR-045 section 14.3).
+    #[must_use]
+    pub fn bind(mut self, binding: PermittedBinding) -> Self {
+        self.binding_permit = Some(binding.permit().clone());
+        self.binding = Some(binding.binding().clone());
+        self
+    }
+
+    /// Admits a bound record decoded from storage for a rewrite by this
+    /// process, with a permit for the binding's scope. An unbound record
+    /// needs no permit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-format error for a permit of another scope.
+    pub fn authorize_binding(&mut self, permit: &NewFormatPermit) -> IcebergResult<()> {
+        if let Some(binding) = &self.binding {
+            if !permit.covers_bound(&binding.scope) {
+                return Err(unpermitted_binding());
+            }
+            self.binding_permit = Some(permit.clone());
+        }
+        Ok(())
+    }
+
+    /// Refuses to persist a bound record without a new-format permit for
+    /// its binding's scope.
+    fn require_write_permit(&self) -> IcebergResult<()> {
+        match (&self.binding, &self.binding_permit) {
+            (None, _) => Ok(()),
+            (Some(binding), Some(permit)) if permit.covers_bound(&binding.scope) => Ok(()),
+            (Some(_), _) => Err(unpermitted_binding()),
         }
     }
 
@@ -327,6 +390,7 @@ impl<S: StorageBackend> TransactionStoreImpl<S> {
 #[async_trait]
 impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
     async fn create(&self, record: &TransactionRecord) -> IcebergResult<CreateTransactionResult> {
+        record.require_write_permit()?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -395,6 +459,7 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
         record: &TransactionRecord,
         expected_version: &ObjectVersion,
     ) -> IcebergResult<TransactionCasResult> {
+        record.require_write_permit()?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -454,7 +519,7 @@ mod tests {
     #[test]
     fn pre_p2_transaction_records_decode_unbound_and_replay_as_before() {
         let record: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
-        assert_eq!(record.binding, None);
+        assert_eq!(record.binding(), None);
         assert_eq!(record.admit_replay(None), Ok(()));
         let json = serde_json::to_value(&record).expect("encode");
         assert!(
@@ -479,6 +544,32 @@ mod tests {
             record.admit_replay(Some(&bob)),
             Err(arco_core::ReplayBindingMismatch::Principal)
         );
+    }
+
+    /// ADR-045 P2a review round 3 (blocker 2): the store writes a bound
+    /// record only with a new-format permit for the binding's scope. This
+    /// reader binary never holds one, so a bound record decoded from storage
+    /// is refused on create and on compare-and-swap, and nothing is written.
+    #[tokio::test]
+    async fn bound_records_are_never_written_without_a_permit() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = TransactionStoreImpl::new(Arc::clone(&storage));
+        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
+        value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
+        let record: TransactionRecord = serde_json::from_value(value).expect("decode");
+        assert!(store.create(&record).await.is_err());
+        assert!(
+            store
+                .compare_and_swap(&record, &ObjectVersion::new("1"))
+                .await
+                .is_err()
+        );
+        assert!(storage.list("").await.expect("list").is_empty());
+        let unbound: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
+        assert!(matches!(
+            store.create(&unbound).await.expect("create"),
+            CreateTransactionResult::Success { .. }
+        ));
     }
 
     #[test]

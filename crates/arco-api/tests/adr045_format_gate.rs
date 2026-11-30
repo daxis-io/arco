@@ -499,3 +499,34 @@ async fn iceberg_refusals_carry_the_stable_code() {
         "{body}"
     );
 }
+
+/// P2a review round 3 (blocker 3): the lineage route checks the scope's
+/// marker before it initializes the catalog writer (which writes manifests),
+/// and its refusal is the same 503 as every other write path. Storage stays
+/// byte for byte unchanged, on a fresh scope too.
+#[tokio::test]
+async fn lineage_writes_are_refused_before_the_writer_initializes() {
+    for case in ["higher-writer", "invalid", "foreign"] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let router = router(&backend);
+        place_refusing_marker(&backend, case).await;
+        let before = objects(&backend).await;
+        let (status, body) = call(
+            &router,
+            Method::POST,
+            "/api/v1/lineage/edges",
+            Some(json!({"edges": [{
+                "source_id": "table-a",
+                "target_id": "table-b",
+                "edge_type": "derives_from",
+            }]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+        assert_eq!(
+            objects(&backend).await,
+            before,
+            "{case}: nothing is written"
+        );
+    }
+}

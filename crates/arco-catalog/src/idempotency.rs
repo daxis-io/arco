@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
+use crate::authz::formats::{NewFormatPermit, PermittedBinding};
 use crate::error::{CatalogError, Result};
 use crate::metrics::{record_idempotency_check, record_idempotency_takeover};
 
@@ -178,8 +179,18 @@ pub struct CatalogIdempotencyMarker {
     /// operation and request hash; every other retry is
     /// [`IdempotencyCheck::Conflict`], which discloses nothing about the
     /// original request.
+    ///
+    /// Private: a binding is set only through [`Self::bind`], from a
+    /// [`PermittedBinding`], and a store writes a bound marker only with a
+    /// new-format permit for the binding's scope (ADR-045 section 14.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binding: Option<Box<arco_core::ReplayBinding>>,
+    binding: Option<Box<arco_core::ReplayBinding>>,
+
+    /// The new-format permit this process holds for writing `binding`; never
+    /// persisted. A marker decoded from storage has none until
+    /// [`Self::authorize_binding`].
+    #[serde(skip)]
+    binding_permit: Option<NewFormatPermit>,
 }
 
 impl CatalogIdempotencyMarker {
@@ -228,6 +239,53 @@ impl CatalogIdempotencyMarker {
             entity_id: None,
             entity_name: None,
             binding: None,
+            binding_permit: None,
+        }
+    }
+
+    /// The caller binding, if the marker is bound.
+    #[must_use]
+    pub fn binding(&self) -> Option<&arco_core::ReplayBinding> {
+        self.binding.as_deref()
+    }
+
+    /// Binds the marker to a caller. Only a [`PermittedBinding`] can do
+    /// this: the binding is new-format state (ADR-045 section 14.3).
+    #[must_use]
+    pub fn bind(mut self, binding: PermittedBinding) -> Self {
+        self.binding_permit = Some(binding.permit().clone());
+        self.binding = Some(Box::new(binding.binding().clone()));
+        self
+    }
+
+    /// Admits a bound marker decoded from storage for a rewrite by this
+    /// process, with a permit for the binding's scope. An unbound marker
+    /// needs no permit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-format error for a permit of another scope.
+    pub fn authorize_binding(&mut self, permit: &NewFormatPermit) -> Result<()> {
+        if let Some(binding) = self.binding.as_deref() {
+            if !permit.covers_bound(&binding.scope) {
+                return Err(CatalogError::UnsupportedAuthorityFormat {
+                    message: "a new-format permit covers only the scope it was issued for".into(),
+                });
+            }
+            self.binding_permit = Some(permit.clone());
+        }
+        Ok(())
+    }
+
+    /// Refuses to persist a bound marker without a new-format permit for
+    /// its binding's scope.
+    fn require_write_permit(&self) -> Result<()> {
+        match (self.binding.as_deref(), &self.binding_permit) {
+            (None, _) => Ok(()),
+            (Some(binding), Some(permit)) if permit.covers_bound(&binding.scope) => Ok(()),
+            (Some(_), _) => Err(CatalogError::UnsupportedAuthorityFormat {
+                message: "a bound idempotency marker is written only with a new-format permit for its scope".into(),
+            }),
         }
     }
 
@@ -492,6 +550,7 @@ impl<S: StorageBackend> IdempotencyStoreImpl<S> {
 #[async_trait]
 impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
     async fn claim(&self, marker: &CatalogIdempotencyMarker) -> Result<ClaimResult> {
+        marker.require_write_permit()?;
         let path = marker.path();
         let bytes = serde_json::to_vec(marker).map_err(|e| CatalogError::InvariantViolation {
             message: format!("Failed to serialize idempotency marker: {e}"),
@@ -569,6 +628,7 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
         marker: &CatalogIdempotencyMarker,
         expected_version: &ObjectVersion,
     ) -> Result<FinalizeResult> {
+        marker.require_write_permit()?;
         let path = marker.path();
         let bytes = serde_json::to_vec(marker).map_err(|e| CatalogError::InvariantViolation {
             message: format!("Failed to serialize idempotency marker: {e}"),
@@ -610,6 +670,7 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
             stale_marker.entity_name.clone(),
         );
 
+        refreshed.require_write_permit()?;
         let path = refreshed.path();
         let bytes =
             serde_json::to_vec(&refreshed).map_err(|e| CatalogError::InvariantViolation {
@@ -730,8 +791,7 @@ pub async fn check_idempotency<S: StorageBackend>(
         } => {
             if existing.request_hash != request_hash
                 || existing
-                    .binding
-                    .as_ref()
+                    .binding()
                     .is_some_and(|binding| binding.admits(None).is_err())
             {
                 record_idempotency_check(op_str, "conflict");
@@ -1115,7 +1175,7 @@ mod tests {
     #[test]
     fn pre_p2_marker_fixtures_decode_unbound_and_re_encode_unchanged() {
         let marker: CatalogIdempotencyMarker = serde_json::from_str(PRE_P2_MARKER).expect("decode");
-        assert_eq!(marker.binding, None);
+        assert_eq!(marker.binding(), None);
         let reencoded: serde_json::Value = serde_json::to_value(&marker).expect("encode");
         assert!(reencoded.get("binding").is_none());
         assert_eq!(
@@ -1136,7 +1196,58 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(PRE_P2_MARKER).expect("fixture");
         value["binding"] = serde_json::to_value(&binding).expect("binding");
         let marker: CatalogIdempotencyMarker = serde_json::from_value(value).expect("decode");
-        assert_eq!(marker.binding, Some(Box::new(binding)));
+        assert_eq!(marker.binding(), Some(&binding));
+    }
+
+    /// ADR-045 P2a review round 3 (blocker 2): the store persists a bound
+    /// marker only with a new-format permit for the binding's scope. A
+    /// binding decoded from storage, or one admitted with another scope's
+    /// permit, is refused; nothing is written.
+    #[tokio::test]
+    async fn bound_markers_are_written_only_with_a_permit_for_their_scope() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = IdempotencyStoreImpl::new(Arc::clone(&storage));
+        let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
+        let other = arco_core::AuthorityScope::workspace("acme", "other").expect("scope");
+        let binding = arco_core::ReplayBinding::new(&analytics, "alice", "create_catalog", "rh")
+            .expect("binding");
+        assert!(
+            PermittedBinding::new(binding.clone(), &crate::authz::formats::test_permit(&other))
+                .is_err(),
+            "a permit for another scope never admits the binding"
+        );
+
+        // A bound marker decoded from storage carries no permit.
+        let mut value = serde_json::to_value(CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-000000000002".into(),
+            CatalogOperation::CreateCatalog,
+            "rh".into(),
+        ))
+        .expect("encode");
+        value["binding"] = serde_json::to_value(&binding).expect("binding");
+        let mut decoded: CatalogIdempotencyMarker = serde_json::from_value(value).expect("decode");
+        assert!(matches!(
+            store.claim(&decoded).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        assert!(
+            decoded
+                .authorize_binding(&crate::authz::formats::test_permit(&other))
+                .is_err()
+        );
+        assert!(
+            storage.list("").await.expect("list").is_empty(),
+            "nothing is written"
+        );
+
+        // With a permit for its own scope it is written.
+        decoded
+            .authorize_binding(&crate::authz::formats::test_permit(&analytics))
+            .expect("authorize");
+        assert!(matches!(
+            store.claim(&decoded).await.expect("claim"),
+            ClaimResult::Success { .. }
+        ));
     }
 
     /// ADR-045 section 7.1: a bound marker never answers a retry that cannot
@@ -1151,15 +1262,15 @@ mod tests {
             CatalogOperation::CreateCatalog,
             "rh".to_string(),
         );
-        marker.binding = Some(Box::new(
-            arco_core::ReplayBinding::new(
-                &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
-                "alice",
-                "create_catalog",
-                "rh",
+        let scope = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
+        marker = marker.bind(
+            PermittedBinding::new(
+                arco_core::ReplayBinding::new(&scope, "alice", "create_catalog", "rh")
+                    .expect("binding"),
+                &crate::authz::formats::test_permit(&scope),
             )
-            .expect("binding"),
-        ));
+            .expect("permitted"),
+        );
         let ClaimResult::Success { version } = store.claim(&marker).await.expect("claim") else {
             panic!("expected success");
         };

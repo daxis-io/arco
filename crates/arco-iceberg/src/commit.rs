@@ -146,6 +146,11 @@ const MAX_TAKEOVER_ATTEMPTS: usize = 3;
 /// separate concern from [`MAX_TAKEOVER_ATTEMPTS`], which bounds whole commit
 /// attempts.
 const MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS: usize = 4;
+/// Bound on a stale takeover's pointer fence attempts. A takeover fences
+/// again only after its fence lost to a write that kept the table state, such
+/// as another attempt's fence, while it still owned the key, so every retry
+/// follows a pointer write by another writer.
+const MAX_TAKEOVER_FENCE_ATTEMPTS: usize = 3;
 const COMMIT_ENDPOINT: &str = "/v1/{prefix}/namespaces/{namespace}/tables/{table}";
 const COMMIT_METHOD: &str = "POST";
 
@@ -212,6 +217,16 @@ enum FenceOutcome {
     Fenced(ObjectVersion),
     /// The superseded attempt landed before the fence; the key now records it.
     Reconciled(CommitTableResponse),
+}
+
+/// How a stale takeover settled a fence that lost to another pointer write.
+enum FenceConflict {
+    /// The superseded attempt landed before the fence; the key now records it.
+    Reconciled(CommitTableResponse),
+    /// Only writes that kept the table state, such as another attempt's
+    /// fence, moved the pointer, and this takeover still owns the key. It
+    /// fences again from this pointer, at this version.
+    Refence(Box<IcebergTablePointer>, ObjectVersion),
 }
 
 /// Error returned from commit operations that may carry cached failure state.
@@ -873,68 +888,151 @@ impl<S: StorageBackend> CommitService<S> {
     /// the stored bytes: where a store derives the version token from the
     /// content, an identical rewrite would leave the old token valid and
     /// fence nothing.
+    ///
+    /// An earlier attempt's own fence can still land after this takeover
+    /// loaded the pointer, if that attempt stalled between its marker CAS and
+    /// its fence. That attempt then holds the newest version and could commit
+    /// under the key, so the takeover fences again from the reloaded pointer
+    /// while it still owns the key (see [`Self::reconcile_fence_conflict`]).
     async fn fence_stale_takeover(
         &self,
         context: TakeoverFenceContext<'_>,
     ) -> Result<FenceOutcome, CommitError> {
         let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
-        let mut fenced_pointer = context.pointer.clone();
-        // Strictly later than the stored stamp, even if this clock is behind.
-        fenced_pointer.updated_at =
-            Utc::now().max(context.pointer.updated_at + Duration::nanoseconds(1));
-        match pointer_store
-            .compare_and_swap(
-                &context.table_uuid,
-                context.pointer_version,
-                &fenced_pointer,
-            )
-            .await?
-        {
-            CasResult::Success { new_version } => Ok(FenceOutcome::Fenced(new_version)),
-            CasResult::Conflict { .. } => {
-                metrics::record_cas_conflict(COMMIT_ENDPOINT, COMMIT_METHOD, "takeover_fence");
-                self.reconcile_fence_conflict(&pointer_store, context)
-                    .await
-                    .map(FenceOutcome::Reconciled)
+        let mut base = context.pointer.clone();
+        let mut base_version = context.pointer_version.clone();
+        for _ in 0..MAX_TAKEOVER_FENCE_ATTEMPTS {
+            let mut fenced_pointer = base.clone();
+            // Strictly later than the stored stamp, even if this clock is behind.
+            fenced_pointer.updated_at = Utc::now().max(base.updated_at + Duration::nanoseconds(1));
+            match pointer_store
+                .compare_and_swap(&context.table_uuid, &base_version, &fenced_pointer)
+                .await?
+            {
+                CasResult::Success { new_version } => return Ok(FenceOutcome::Fenced(new_version)),
+                CasResult::Conflict { .. } => {
+                    metrics::record_cas_conflict(COMMIT_ENDPOINT, COMMIT_METHOD, "takeover_fence");
+                    match self
+                        .reconcile_fence_conflict(&pointer_store, &context)
+                        .await?
+                    {
+                        FenceConflict::Reconciled(response) => {
+                            return Ok(FenceOutcome::Reconciled(response));
+                        }
+                        FenceConflict::Refence(pointer, version) => {
+                            base = *pointer;
+                            base_version = version;
+                        }
+                    }
+                }
             }
         }
+        // Other fences kept winning. This takeover holds no fenced version, so
+        // it cannot commit, and it caches no verdict: the attempt whose fence
+        // won may still land and record the key itself.
+        Err(CommitError::RetryAfter {
+            seconds: self.retry_after_seconds(),
+        })
     }
 
-    /// Settles a takeover whose pointer fence lost to another write.
+    /// Settles a takeover whose pointer fence lost to another write (#360).
     ///
-    /// If the pointer now names the superseded attempt's exact metadata
-    /// location, that attempt landed before the fence. The takeover then
-    /// records the key as `Committed` to it and returns its committed
-    /// response instead of a conflict. The location comes from the superseded
-    /// marker this takeover replaced, and the response is read from the
-    /// metadata file it names, so the proof is marker-owned provenance plus
-    /// readable metadata. Otherwise the pointer moved for an unrelated reason,
-    /// and the takeover caches the conflict its commit CAS would have hit.
+    /// - The pointer names the superseded attempt's exact metadata location:
+    ///   that attempt landed before the fence, and the takeover records it
+    ///   (see [`Self::record_superseded_commit`]).
+    /// - The pointer keeps the table state this takeover loaded: only writes
+    ///   that change nothing else, such as another attempt's fence, moved it.
+    ///   No commit landed, but an attempt whose fence won could still commit.
+    ///   While this takeover owns the key it fences again from the reloaded
+    ///   pointer, which shuts that attempt out. Once a later takeover owns the
+    ///   key, this one answers 503 and leaves the key to it.
+    /// - A newer metadata location carries this key's hash: an attempt under
+    ///   this key may have landed. Only the superseded location is
+    ///   marker-owned provenance, so this is no proof of a commit, but it
+    ///   rules out caching a failure. The takeover answers 503 and leaves its
+    ///   in-progress marker for the landed attempt to overwrite when it
+    ///   records its commit.
+    /// - Otherwise an unrelated commit landed, and the takeover caches the
+    ///   conflict its commit CAS would have hit.
     async fn reconcile_fence_conflict(
         &self,
         pointer_store: &PointerStoreImpl<S>,
-        context: TakeoverFenceContext<'_>,
-    ) -> Result<CommitTableResponse, CommitError> {
+        context: &TakeoverFenceContext<'_>,
+    ) -> Result<FenceConflict, CommitError> {
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
-        let (current_pointer, _) = pointer_store
+        let (current_pointer, current_version) = pointer_store
             .load(&context.table_uuid)
             .await?
             .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
         let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
         let superseded = context.superseded_marker;
-        if effective.metadata_location != superseded.metadata_location {
-            let err = IcebergError::commit_conflict("Table pointer was updated by another writer");
-            self.finalize_failed_marker(
-                &idempotency_store,
-                context.takeover_marker,
-                context.takeover_marker_version,
-                &err,
+        if effective.metadata_location == superseded.metadata_location {
+            return self
+                .record_superseded_commit(
+                    &idempotency_store,
+                    context,
+                    current_pointer.previous_metadata_location,
+                    effective.snapshot_id,
+                )
+                .await
+                .map(FenceConflict::Reconciled);
+        }
+        if keeps_table_state(context.pointer, &current_pointer) {
+            if Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
+                tracing::info!(
+                    table_uuid = %context.table_uuid,
+                    "Stale takeover lost its fence to a write that kept the table state; fencing again"
+                );
+                return Ok(FenceConflict::Refence(
+                    Box::new(current_pointer),
+                    current_version,
+                ));
+            }
+            return Err(CommitError::RetryAfter {
+                seconds: self.retry_after_seconds(),
+            });
+        }
+        if effective.metadata_location != context.pointer.current_metadata_location
+            && names_attempt_for_key(
+                &effective.metadata_location,
+                &superseded.idempotency_key_hash,
             )
-            .await?;
-            return Err(err.into());
+        {
+            tracing::warn!(
+                table_uuid = %context.table_uuid,
+                metadata_location = %effective.metadata_location,
+                "Stale takeover lost its fence to a commit under its idempotency key that it cannot attribute; leaving the key for that attempt to record"
+            );
+            return Err(CommitError::RetryAfter {
+                seconds: self.retry_after_seconds(),
+            });
         }
 
+        let err = IcebergError::commit_conflict("Table pointer was updated by another writer");
+        self.finalize_failed_marker(
+            &idempotency_store,
+            context.takeover_marker,
+            context.takeover_marker_version,
+            &err,
+        )
+        .await?;
+        Err(err.into())
+    }
+
+    /// Records the superseded attempt's landed commit for the key (#360).
+    ///
+    /// The location comes from the superseded marker this takeover replaced,
+    /// and the response is read from the metadata file it names, so the proof
+    /// is marker-owned provenance plus readable metadata.
+    async fn record_superseded_commit(
+        &self,
+        store: &IdempotencyStoreImpl<S>,
+        context: &TakeoverFenceContext<'_>,
+        previous_metadata_location: Option<String>,
+        snapshot_id: Option<i64>,
+    ) -> Result<CommitTableResponse, CommitError> {
+        let superseded = context.superseded_marker;
         let response = self
             .response_from_location(
                 &superseded.metadata_location,
@@ -945,12 +1043,8 @@ impl<S: StorageBackend> CommitService<S> {
         let finalized = superseded
             .clone()
             .finalize_committed(response.metadata_location.clone());
-        self.finalize_committed_marker(
-            &idempotency_store,
-            &finalized,
-            context.takeover_marker_version,
-        )
-        .await?;
+        self.finalize_committed_marker(store, &finalized, context.takeover_marker_version)
+            .await?;
         tracing::warn!(
             table_uuid = %context.table_uuid,
             metadata_location = %response.metadata_location,
@@ -960,12 +1054,30 @@ impl<S: StorageBackend> CommitService<S> {
             .write_committed_receipt(
                 &finalized,
                 &response.metadata_location,
-                current_pointer.previous_metadata_location,
-                effective.snapshot_id,
-                context.source,
+                previous_metadata_location,
+                snapshot_id,
+                context.source.clone(),
             )
             .await;
         Ok(response)
+    }
+
+    /// Whether the key's marker is still `takeover_marker`'s in-progress
+    /// attempt, rather than a later takeover's or a verdict.
+    async fn still_owns_marker(
+        store: &IdempotencyStoreImpl<S>,
+        takeover_marker: &IdempotencyMarker,
+    ) -> Result<bool, CommitError> {
+        let current = store
+            .load(
+                &takeover_marker.table_uuid,
+                &takeover_marker.idempotency_key_hash,
+            )
+            .await?;
+        Ok(current.is_some_and(|(marker, _)| {
+            marker.status == IdempotencyStatus::InProgress
+                && marker.event_id == takeover_marker.event_id
+        }))
     }
 
     /// Records `marker` as `Committed`, starting from `marker_version`.
@@ -1041,6 +1153,39 @@ fn build_takeover_metadata_location(
     Ok(format!(
         "{base}/metadata/{sequence_number}-{idempotency_key_hash}-{event_id}.metadata.json"
     ))
+}
+
+/// Whether `current` holds the table state of `loaded`: every field but
+/// `updated_at` matches, as after a fence. No commit landed in between,
+/// because every commit publishes a metadata location that is new.
+fn keeps_table_state(loaded: &IcebergTablePointer, current: &IcebergTablePointer) -> bool {
+    IcebergTablePointer {
+        updated_at: loaded.updated_at,
+        ..current.clone()
+    } == *loaded
+}
+
+/// Whether `location` names a metadata file that an attempt under the
+/// idempotency key hashed to `idempotency_key_hash` writes:
+/// `{seq}-{key_hash}.metadata.json` for the attempt that claimed the key (see
+/// [`build_metadata_location`]), or `{seq}-{key_hash}-{event_id}.metadata.json`
+/// for a takeover (see [`build_takeover_metadata_location`]).
+fn names_attempt_for_key(location: &str, idempotency_key_hash: &str) -> bool {
+    if idempotency_key_hash.is_empty() {
+        return false;
+    }
+    let file_name = location.rsplit_once('/').map_or(location, |(_, name)| name);
+    let Some((sequence, rest)) = file_name
+        .strip_suffix(".metadata.json")
+        .and_then(|stem| stem.split_once('-'))
+    else {
+        return false;
+    };
+    !sequence.is_empty()
+        && sequence.bytes().all(|byte| byte.is_ascii_digit())
+        && rest
+            .strip_prefix(idempotency_key_hash)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
 }
 
 pub(crate) fn apply_updates(
@@ -1495,5 +1640,62 @@ mod tests {
             },
         ];
         assert!(validate_requirements(&metadata, &requirements).is_err());
+    }
+
+    #[test]
+    fn test_names_attempt_for_key_matches_only_that_keys_attempt_locations() {
+        let key_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000001");
+        let other_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000002");
+        let claimed =
+            build_metadata_location("gs://bucket/table/", 7, &key_hash).expect("location");
+        let taken_over =
+            build_takeover_metadata_location("gs://bucket/table", 7, &key_hash, &ulid::Ulid::new())
+                .expect("location");
+        assert!(names_attempt_for_key(&claimed, &key_hash));
+        assert!(names_attempt_for_key(&taken_over, &key_hash));
+        assert!(!names_attempt_for_key(&claimed, &other_hash));
+        assert!(!names_attempt_for_key(&taken_over, &other_hash));
+        assert!(!names_attempt_for_key(&claimed, ""));
+        for unrelated in [
+            "gs://bucket/table/metadata/00000.metadata.json".to_string(),
+            // A multi-table transaction's metadata file.
+            format!(
+                "gs://bucket/table/metadata/00007-{}-{}.metadata.json",
+                ulid::Ulid::new(),
+                Uuid::nil()
+            ),
+            format!("gs://bucket/table/metadata/7-{key_hash}0.metadata.json"),
+            format!("gs://bucket/table/metadata/v7-{key_hash}.metadata.json"),
+            format!("gs://bucket/table/metadata/7-{key_hash}.json"),
+        ] {
+            assert!(
+                !names_attempt_for_key(&unrelated, &key_hash),
+                "{unrelated} must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keeps_table_state_ignores_only_updated_at() {
+        let loaded = IcebergTablePointer::new(
+            Uuid::new_v4(),
+            "gs://bucket/table/metadata/00000.metadata.json".to_string(),
+        );
+        let fenced = IcebergTablePointer {
+            updated_at: loaded.updated_at + Duration::seconds(1),
+            ..loaded.clone()
+        };
+        assert!(keeps_table_state(&loaded, &fenced));
+        let committed = IcebergTablePointer {
+            current_metadata_location: "gs://bucket/table/metadata/1-k.metadata.json".to_string(),
+            previous_metadata_location: Some(loaded.current_metadata_location.clone()),
+            ..fenced.clone()
+        };
+        assert!(!keeps_table_state(&loaded, &committed));
+        let pending_cleared = IcebergTablePointer {
+            version: 2,
+            ..fenced
+        };
+        assert!(!keeps_table_state(&loaded, &pending_cleared));
     }
 }

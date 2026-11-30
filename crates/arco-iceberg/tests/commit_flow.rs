@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
@@ -20,6 +20,7 @@ use arco_core::ScopedStorage;
 use arco_core::error::{Error as CoreError, Result as CoreResult};
 use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
 use arco_iceberg::commit::{CommitError, CommitService};
+use arco_iceberg::events::CommittedReceipt;
 use arco_iceberg::governance::TableLocationGovernance;
 use arco_iceberg::idempotency::{
     IdempotencyMarker, IdempotencyStatus, IdempotencyStore, IdempotencyStoreImpl,
@@ -31,8 +32,8 @@ use arco_iceberg::types::commit::{
     CommitTableRequest, CommitTableResponse, SnapshotRefType, TableUpdate, UpdateRequirement,
 };
 use arco_iceberg::types::{
-    CommitKey, PartitionSpec, Schema, SchemaField, Snapshot, SnapshotLogEntry, SnapshotRefMetadata,
-    SortOrder, TableMetadata, TableUuid,
+    CommitKey, ObjectVersion, PartitionSpec, Schema, SchemaField, Snapshot, SnapshotLogEntry,
+    SnapshotRefMetadata, SortOrder, TableMetadata, TableUuid,
 };
 use arco_test_utils::storage::TracingMemoryBackend;
 use axum::Router;
@@ -691,19 +692,22 @@ async fn test_stale_marker_takeover_uses_fresh_metadata_location_when_orphan_exi
 
 // Stale-marker takeover races (#360).
 //
-// Two `CommitService` attempts share idempotency key K. The original attempt
-// claims K and stalls past the in-progress timeout (the backend backdates its
-// claim), so a retry with K takes the marker over. A `RaceMode` then releases
-// the remaining writes in one interleaving. Writes are classified by key and
-// by the metadata location a pointer publishes, so a layout change makes these
-// tests fail at a named wait instead of passing silently.
+// Attempts share idempotency key K. The original attempt claims K and stalls
+// past the in-progress timeout (the backend backdates its claim), so a retry
+// with K takes the marker over; some modes chain a second takeover the same
+// way. A `RaceMode` then releases the remaining writes in one interleaving.
+// Writes are classified by key and by the metadata location a pointer
+// publishes, so a layout change makes these tests fail at a named wait instead
+// of passing silently.
 
 /// Bound on every wait in the takeover race tests.
 const TAKEOVER_RACE_TIMEOUT: StdDuration = StdDuration::from_secs(30);
-/// Snapshot both racing attempts commit under K.
+/// Snapshot every racing attempt commits under K.
 const TAKEOVER_RACE_SNAPSHOT_ID: i64 = 707;
 /// Snapshot the unrelated writer commits under its own key.
 const UNRELATED_WRITER_SNAPSHOT_ID: i64 = 808;
+/// Client the original attempt reports as its update source.
+const ORIGINAL_CLIENT: &str = "original-writer";
 
 type CommitOutcome = Result<CommitTableResponse, CommitError>;
 
@@ -713,15 +717,52 @@ enum RaceMode {
     /// The original attempt's pointer CAS lands while the takeover's first
     /// pointer write, and any takeover metadata write, is held.
     OriginalWinsBeforeFence,
+    /// As `OriginalWinsBeforeFence`, but the original attempt stalls after its
+    /// pointer CAS lands, before it records its commit, until the test
+    /// releases it.
+    OriginalStallsAfterPointerCas,
     /// The takeover's fence lands first. The takeover then waits at its
     /// commit CAS until the original attempt's pointer CAS has run.
     FenceLandsFirst,
     /// An unrelated writer commits while the takeover's first pointer write is
     /// held; the original attempt's pointer CAS runs after it.
     UnrelatedWriterWinsBeforeFence,
+    /// The original attempt's pointer CAS lands and the attempt stalls as in
+    /// `OriginalStallsAfterPointerCas`. An unrelated writer then commits on
+    /// top of it while the takeover's first pointer write is held.
+    UnrelatedWriterLandsOnOriginal,
     /// The takeover's first write after it wins the marker fails with an
     /// injected storage error; only then does the original attempt resume.
     TakeoverFailsBeforeFence,
+    /// Three attempts. The first takeover's fence is held until a second
+    /// takeover has loaded the pointer and won K's marker, then lands before
+    /// the second takeover's fence. The first takeover's commit CAS and the
+    /// original attempt's metadata write are held until the test releases
+    /// them.
+    SupersededTakeoverFencesLate,
+    /// Three attempts. The first takeover's fence is held until the second
+    /// takeover's fence has landed, and then loses to it. The second
+    /// takeover's commit CAS and the original attempt's metadata write are
+    /// held until the test releases them.
+    NewerTakeoverFencesFirst,
+    /// Three attempts. The original attempt's pointer CAS lands after a second
+    /// takeover has loaded the pointer and won K's marker, and before that
+    /// takeover's fence, while the first takeover's fence is held until the
+    /// test releases it. The original attempt then stalls before it records
+    /// its commit, until the test releases it.
+    OriginalLandsMidChain,
+}
+
+impl RaceMode {
+    /// Whether a second takeover replaces the first one's marker.
+    const fn chains_takeovers(self) -> bool {
+        matches!(
+            self,
+            Self::SupersededTakeoverFencesLate
+                | Self::NewerTakeoverFencesFirst
+                | Self::OriginalLandsMidChain
+        )
+    }
 }
 
 /// A metadata-file write, classified by its key.
@@ -740,10 +781,12 @@ enum MetadataWrite {
 enum PointerWrite {
     /// Publishes the original attempt's metadata location.
     Original,
-    /// Republishes the base location: the takeover's fence.
-    Fence,
-    /// Publishes a takeover attempt's metadata location.
-    Takeover,
+    /// Republishes the base location: a takeover's fence. `nth` counts the
+    /// fence writes before this one.
+    Fence { nth: usize },
+    /// Publishes the metadata location of the `nth` takeover of K, counted
+    /// from 0 in the order the takeovers won the marker.
+    Takeover { nth: usize },
     /// Publishes any other location, such as an unrelated writer's commit.
     Other,
 }
@@ -796,15 +839,27 @@ impl Latch {
     }
 }
 
-/// Signals the backend raises as a race advances.
+/// Signals the backend raises as a race advances, and holds the test opens.
 #[derive(Debug, Default)]
 struct RaceLatches {
     /// The original attempt claimed K.
     claimed: Latch,
-    /// A takeover attempt won K's marker.
+    /// A takeover attempt won K's marker from the original attempt.
     taken_over: Latch,
-    /// `OriginalWinsBeforeFence`: the original attempt's pointer CAS landed.
+    /// A second takeover won K's marker from the first.
+    second_takeover: Latch,
+    /// The original attempt's pointer CAS landed.
     original_committed: Latch,
+    /// Opened by the test: the original attempt may continue past its hold.
+    original_released: Latch,
+    /// Opened by the test: the first takeover may continue past its hold.
+    superseded_released: Latch,
+    /// Opened by the test: the second takeover may continue past its hold.
+    second_takeover_released: Latch,
+    /// `SupersededTakeoverFencesLate`: the first takeover's fence landed.
+    first_fence_applied: Latch,
+    /// `NewerTakeoverFencesFirst`: the second takeover's fence landed.
+    second_fence_applied: Latch,
     /// `FenceLandsFirst`: the takeover reached its commit CAS.
     takeover_cas_entered: Latch,
     /// `FenceLandsFirst`: the original attempt's pointer CAS ran.
@@ -812,8 +867,7 @@ struct RaceLatches {
     /// `UnrelatedWriterWinsBeforeFence`: the takeover reached its first
     /// pointer write.
     takeover_pointer_entered: Latch,
-    /// `UnrelatedWriterWinsBeforeFence`: the unrelated writer's pointer CAS
-    /// landed.
+    /// The unrelated writer's pointer CAS landed.
     unrelated_landed: Latch,
     /// `TakeoverFailsBeforeFence`: the takeover's injected failure fired.
     takeover_failed: Latch,
@@ -863,6 +917,10 @@ struct TakeoverRaceBackend {
     enabled: Arc<AtomicBool>,
     latches: Arc<RaceLatches>,
     fence_attempts: Arc<Mutex<Vec<FenceAttempt>>>,
+    /// Fence writes seen so far, whatever their outcome.
+    fence_writes: Arc<AtomicUsize>,
+    /// Metadata location of each takeover that won K's marker, in order.
+    takeover_locations: Arc<Mutex<Vec<String>>>,
 }
 
 impl TakeoverRaceBackend {
@@ -873,6 +931,8 @@ impl TakeoverRaceBackend {
             enabled: Arc::new(AtomicBool::new(false)),
             latches: Arc::new(RaceLatches::default()),
             fence_attempts: Arc::new(Mutex::new(Vec::new())),
+            fence_writes: Arc::new(AtomicUsize::new(0)),
+            takeover_locations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -885,6 +945,13 @@ impl TakeoverRaceBackend {
         self.fence_attempts
             .lock()
             .expect("fence attempt log")
+            .clone()
+    }
+
+    fn takeover_locations(&self) -> Vec<String> {
+        self.takeover_locations
+            .lock()
+            .expect("takeover location log")
             .clone()
     }
 
@@ -901,14 +968,22 @@ impl TakeoverRaceBackend {
         })
     }
 
+    /// Classifies a pointer write. Counts it when it is a fence.
     fn classify_pointer(&self, pointer: &IcebergTablePointer) -> PointerWrite {
         let location = pointer.current_metadata_location.as_str();
         if location == self.setup.original_metadata_location {
             PointerWrite::Original
         } else if location == self.setup.base_pointer.current_metadata_location {
-            PointerWrite::Fence
+            PointerWrite::Fence {
+                nth: self.fence_writes.fetch_add(1, Ordering::SeqCst),
+            }
         } else if location.starts_with(&self.setup.takeover_metadata_location_prefix) {
-            PointerWrite::Takeover
+            let nth = self
+                .takeover_locations()
+                .iter()
+                .position(|taken_over| taken_over == location)
+                .unwrap_or(usize::MAX);
+            PointerWrite::Takeover { nth }
         } else {
             PointerWrite::Other
         }
@@ -921,12 +996,30 @@ impl TakeoverRaceBackend {
                 wait_for: Some(&latches.takeover_failed),
                 ..Gate::default()
             },
+            (
+                RaceMode::SupersededTakeoverFencesLate | RaceMode::NewerTakeoverFencesFirst,
+                MetadataWrite::Original,
+            ) => Gate {
+                wait_for: Some(&latches.original_released),
+                ..Gate::default()
+            },
+            (RaceMode::OriginalLandsMidChain, MetadataWrite::Original) => Gate {
+                wait_for: Some(&latches.second_takeover),
+                ..Gate::default()
+            },
             (_, MetadataWrite::Original) => Gate {
                 wait_for: Some(&latches.taken_over),
                 ..Gate::default()
             },
-            (RaceMode::OriginalWinsBeforeFence, MetadataWrite::Takeover) => Gate {
+            (
+                RaceMode::OriginalWinsBeforeFence | RaceMode::OriginalStallsAfterPointerCas,
+                MetadataWrite::Takeover,
+            ) => Gate {
                 wait_for: Some(&latches.original_committed),
+                ..Gate::default()
+            },
+            (RaceMode::UnrelatedWriterLandsOnOriginal, MetadataWrite::Takeover) => Gate {
+                wait_for: Some(&latches.unrelated_landed),
                 ..Gate::default()
             },
             (RaceMode::TakeoverFailsBeforeFence, MetadataWrite::Takeover) => Gate {
@@ -940,48 +1033,119 @@ impl TakeoverRaceBackend {
     fn pointer_gate(&self, write: PointerWrite) -> Gate<'_> {
         let latches = &*self.latches;
         match (self.setup.mode, write) {
-            (RaceMode::OriginalWinsBeforeFence, PointerWrite::Original) => Gate {
+            (
+                RaceMode::OriginalWinsBeforeFence
+                | RaceMode::OriginalStallsAfterPointerCas
+                | RaceMode::UnrelatedWriterLandsOnOriginal
+                | RaceMode::OriginalLandsMidChain,
+                PointerWrite::Original,
+            ) => Gate {
                 on_success: Some(&latches.original_committed),
                 ..Gate::default()
             },
-            (RaceMode::OriginalWinsBeforeFence, PointerWrite::Fence | PointerWrite::Takeover) => {
-                Gate {
-                    wait_for: Some(&latches.original_committed),
-                    ..Gate::default()
-                }
-            }
+            (
+                RaceMode::OriginalWinsBeforeFence | RaceMode::OriginalStallsAfterPointerCas,
+                PointerWrite::Fence { .. } | PointerWrite::Takeover { .. },
+            )
+            | (RaceMode::OriginalLandsMidChain, PointerWrite::Fence { nth: 1 }) => Gate {
+                wait_for: Some(&latches.original_committed),
+                ..Gate::default()
+            },
             (RaceMode::FenceLandsFirst, PointerWrite::Original) => Gate {
                 wait_for: Some(&latches.takeover_cas_entered),
                 on_attempt: Some(&latches.original_attempted),
                 ..Gate::default()
             },
-            (RaceMode::FenceLandsFirst, PointerWrite::Takeover) => Gate {
+            (RaceMode::FenceLandsFirst, PointerWrite::Takeover { .. }) => Gate {
                 announce: Some(&latches.takeover_cas_entered),
                 wait_for: Some(&latches.original_attempted),
                 ..Gate::default()
             },
-            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Original) => Gate {
-                wait_for: Some(&latches.unrelated_landed),
-                ..Gate::default()
-            },
             (
                 RaceMode::UnrelatedWriterWinsBeforeFence,
-                PointerWrite::Fence | PointerWrite::Takeover,
+                PointerWrite::Fence { .. } | PointerWrite::Takeover { .. },
             ) => Gate {
                 announce: Some(&latches.takeover_pointer_entered),
                 wait_for: Some(&latches.unrelated_landed),
                 ..Gate::default()
             },
-            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Other) => Gate {
+            (RaceMode::UnrelatedWriterWinsBeforeFence, PointerWrite::Original)
+            | (
+                RaceMode::UnrelatedWriterLandsOnOriginal,
+                PointerWrite::Fence { .. } | PointerWrite::Takeover { .. },
+            ) => Gate {
+                wait_for: Some(&latches.unrelated_landed),
+                ..Gate::default()
+            },
+            (
+                RaceMode::UnrelatedWriterWinsBeforeFence | RaceMode::UnrelatedWriterLandsOnOriginal,
+                PointerWrite::Other,
+            ) => Gate {
                 on_success: Some(&latches.unrelated_landed),
                 ..Gate::default()
             },
-            (RaceMode::TakeoverFailsBeforeFence, PointerWrite::Fence) => Gate {
+            (RaceMode::TakeoverFailsBeforeFence, PointerWrite::Fence { .. }) => Gate {
                 fail_after_opening: Some(&latches.takeover_failed),
+                ..Gate::default()
+            },
+            (RaceMode::SupersededTakeoverFencesLate, PointerWrite::Fence { nth: 0 }) => Gate {
+                wait_for: Some(&latches.second_takeover),
+                on_success: Some(&latches.first_fence_applied),
+                ..Gate::default()
+            },
+            (RaceMode::SupersededTakeoverFencesLate, PointerWrite::Fence { nth: 1 }) => Gate {
+                wait_for: Some(&latches.first_fence_applied),
+                ..Gate::default()
+            },
+            (RaceMode::SupersededTakeoverFencesLate, PointerWrite::Takeover { nth: 0 })
+            | (RaceMode::OriginalLandsMidChain, PointerWrite::Fence { nth: 0 }) => Gate {
+                wait_for: Some(&latches.superseded_released),
+                ..Gate::default()
+            },
+            (RaceMode::NewerTakeoverFencesFirst, PointerWrite::Fence { nth: 0 }) => Gate {
+                wait_for: Some(&latches.second_fence_applied),
+                ..Gate::default()
+            },
+            (RaceMode::NewerTakeoverFencesFirst, PointerWrite::Fence { nth: 1 }) => Gate {
+                on_success: Some(&latches.second_fence_applied),
+                ..Gate::default()
+            },
+            (RaceMode::NewerTakeoverFencesFirst, PointerWrite::Takeover { nth: 1 }) => Gate {
+                wait_for: Some(&latches.second_takeover_released),
                 ..Gate::default()
             },
             _ => Gate::default(),
         }
+    }
+
+    /// Holds the original attempt's committed receipt, the first write after
+    /// its pointer CAS lands, in the modes where it stalls there.
+    fn original_receipt_gate(&self) -> Gate<'_> {
+        match self.setup.mode {
+            RaceMode::OriginalStallsAfterPointerCas
+            | RaceMode::UnrelatedWriterLandsOnOriginal
+            | RaceMode::OriginalLandsMidChain => Gate {
+                wait_for: Some(&self.latches.original_released),
+                ..Gate::default()
+            },
+            _ => Gate::default(),
+        }
+    }
+
+    /// Whether `data` is a committed receipt the original attempt writes.
+    fn is_original_receipt(path: &str, data: &[u8]) -> bool {
+        if !path.contains("/iceberg/committed/") {
+            return false;
+        }
+        let receipt: CommittedReceipt =
+            serde_json::from_slice(data).expect("decode intercepted committed receipt");
+        matches!(
+            receipt.source,
+            UpdateSource::IcebergRest {
+                client_info: Some(ref client),
+                ..
+            } if client == ORIGINAL_CLIENT
+        )
     }
 
     async fn put_gated(
@@ -1025,9 +1189,11 @@ impl TakeoverRaceBackend {
         let is_takeover = matches!(precondition, WritePrecondition::MatchesVersion(_))
             && marker.status == IdempotencyStatus::InProgress
             && marker.metadata_location != self.setup.original_metadata_location;
-        let data = if is_claim {
-            // Backdate the claim so the next attempt finds it stale without
-            // waiting out the in-progress timeout.
+        let is_first_takeover = is_takeover && self.takeover_locations().is_empty();
+        // Backdate the claim, and in a chain the first takeover too, so the
+        // next attempt finds the marker stale without waiting out the
+        // in-progress timeout.
+        let data = if is_claim || (is_first_takeover && self.setup.mode.chains_takeovers()) {
             marker.started_at = chrono::Utc::now() - chrono::Duration::minutes(20);
             Bytes::from(serde_json::to_vec(&marker).expect("encode intercepted marker"))
         } else {
@@ -1039,7 +1205,15 @@ impl TakeoverRaceBackend {
                 self.latches.claimed.open();
             }
             if is_takeover {
-                self.latches.taken_over.open();
+                self.takeover_locations
+                    .lock()
+                    .expect("takeover location log")
+                    .push(marker.metadata_location.clone());
+                if is_first_takeover {
+                    self.latches.taken_over.open();
+                } else {
+                    self.latches.second_takeover.open();
+                }
             }
         }
         Ok(result)
@@ -1057,7 +1231,7 @@ impl TakeoverRaceBackend {
         let result = self
             .put_gated(self.pointer_gate(write), path, data, precondition)
             .await;
-        if write == PointerWrite::Fence {
+        if matches!(write, PointerWrite::Fence { .. }) {
             self.record_fence(&pointer, &result);
         }
         result
@@ -1109,6 +1283,11 @@ impl StorageBackend for TakeoverRaceBackend {
         }
         if path.ends_with(&self.setup.pointer_path) {
             return self.put_pointer(path, data, precondition).await;
+        }
+        if Self::is_original_receipt(path, &data) {
+            return self
+                .put_gated(self.original_receipt_gate(), path, data, precondition)
+                .await;
         }
         if let Some(write) = self.classify_metadata(path) {
             return self
@@ -1269,7 +1448,7 @@ impl TakeoverRaceFixture {
     /// Starts the original attempt, waits until it has claimed K, then starts
     /// the takeover attempt. Returns `(original, takeover)`.
     async fn start_race(&self) -> (JoinHandle<CommitOutcome>, JoinHandle<CommitOutcome>) {
-        let original = self.spawn_attempt("original-writer");
+        let original = self.spawn_attempt(ORIGINAL_CLIENT);
         within(
             "original attempt should claim the marker",
             self.backend.latches.claimed.wait(),
@@ -1277,6 +1456,25 @@ impl TakeoverRaceFixture {
         .await;
         let takeover = self.spawn_attempt("takeover-writer");
         (original, takeover)
+    }
+
+    /// Starts the race, waits until the takeover has won K's marker, then
+    /// starts a second takeover. Returns `(original, first, second)`.
+    async fn start_chain(
+        &self,
+    ) -> (
+        JoinHandle<CommitOutcome>,
+        JoinHandle<CommitOutcome>,
+        JoinHandle<CommitOutcome>,
+    ) {
+        let (original, first) = self.start_race().await;
+        within(
+            "first takeover should win the marker",
+            self.backend.latches.taken_over.wait(),
+        )
+        .await;
+        let second = self.spawn_attempt("second-takeover-writer");
+        (original, first, second)
     }
 
     /// Replays K after the race has settled.
@@ -1298,12 +1496,15 @@ impl TakeoverRaceFixture {
     }
 
     async fn marker(&self) -> IdempotencyMarker {
+        self.marker_with_version().await.0
+    }
+
+    async fn marker_with_version(&self) -> (IdempotencyMarker, ObjectVersion) {
         IdempotencyStoreImpl::new(Arc::clone(&self.storage))
             .load(&self.table_uuid, &self.key_hash)
             .await
             .expect("load marker")
             .expect("marker exists")
-            .0
     }
 
     /// Stored metadata files written by takeover attempts for K.
@@ -1348,6 +1549,15 @@ async fn join(what: &str, task: JoinHandle<CommitOutcome>) -> CommitOutcome {
     within(what, task).await.expect(what)
 }
 
+/// A fence write that advanced `updated_at` and kept every other field.
+const fn state_preserving_fence(outcome: FenceWriteResult) -> FenceAttempt {
+    FenceAttempt {
+        timestamp_advanced: true,
+        content_preserved: true,
+        outcome,
+    }
+}
+
 /// #360: the original attempt's pointer CAS lands after a takeover won K's
 /// marker but before the takeover fenced the pointer. The takeover must
 /// reconcile K to the landed commit instead of caching a 409.
@@ -1388,6 +1598,56 @@ async fn test_stale_takeover_reconciles_original_writer_that_wins_pointer_race()
     fixture
         .assert_committed_at(&fixture.original_metadata_location)
         .await;
+}
+
+/// #360: when the original attempt's pointer CAS lands and the attempt then
+/// stalls before it records its commit (or never comes back), the takeover's
+/// fence-conflict reconcile is the only writer left to record K. It must
+/// finalize K as `Committed` itself, so replays return the landed commit while
+/// the original attempt is still held.
+#[tokio::test]
+async fn test_stale_takeover_records_landed_commit_while_original_writer_stalls() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalStallsAfterPointerCas).await;
+    let (original, takeover) = fixture.start_race().await;
+    let takeover_response = join("takeover attempt", takeover)
+        .await
+        .expect("takeover should reconcile the landed original commit");
+    assert_eq!(
+        takeover_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    assert!(
+        !original.is_finished(),
+        "the original attempt must still be held after its pointer CAS"
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![state_preserving_fence(FenceWriteResult::Rejected)],
+        "the takeover's fence must lose to the landed commit"
+    );
+    // Only the takeover can have written K's marker so far.
+    fixture
+        .assert_committed_at(&fixture.original_metadata_location)
+        .await;
+    let (_, recorded_version) = fixture.marker_with_version().await;
+
+    fixture.backend.latches.original_released.open();
+    let original_response = join("original attempt", original)
+        .await
+        .expect("the released original attempt should find its commit recorded");
+    assert_eq!(
+        original_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    let (marker, version) = fixture.marker_with_version().await;
+    assert_eq!(
+        version, recorded_version,
+        "the released original attempt must leave the recorded marker alone"
+    );
+    assert_eq!(
+        marker.response_metadata_location.as_deref(),
+        Some(fixture.original_metadata_location.as_str())
+    );
 }
 
 /// #360: once the takeover's fence lands, the original attempt's pointer CAS
@@ -1483,6 +1743,79 @@ async fn test_stale_takeover_keeps_conflict_when_unrelated_writer_wins_pointer()
     );
 }
 
+/// #360: an attempt whose own pointer CAS landed must replace a conflict that
+/// a takeover cached for the same request. Here an unrelated commit lands on
+/// top of the original attempt's commit before the takeover fences, so the
+/// pointer no longer names the superseded location and the takeover keeps the
+/// conflict (a residual risk the design note records). The original attempt
+/// then records its landed commit over that cached failure.
+#[tokio::test]
+async fn test_stale_takeover_cached_conflict_is_replaced_by_landed_original_writer() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::UnrelatedWriterLandsOnOriginal).await;
+    let (original, takeover) = fixture.start_race().await;
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let unrelated_key = Uuid::now_v7().to_string();
+    let unrelated_response = join(
+        "unrelated writer",
+        fixture.spawn_commit(
+            "unrelated-writer",
+            &unrelated_key,
+            UNRELATED_WRITER_SNAPSHOT_ID,
+        ),
+    )
+    .await
+    .expect("unrelated writer should commit on top of the original commit");
+    let takeover_result = join("takeover attempt", takeover).await;
+    assert!(
+        matches!(
+            takeover_result,
+            Err(CommitError::Iceberg(
+                arco_iceberg::error::IcebergError::Conflict { .. }
+            ))
+        ),
+        "the takeover cannot see the covered commit and keeps the conflict, \
+         got {takeover_result:?}"
+    );
+    let cached = fixture.marker().await;
+    assert_eq!(cached.status, IdempotencyStatus::Failed);
+    assert_eq!(
+        cached.error_http_status,
+        Some(StatusCode::CONFLICT.as_u16())
+    );
+
+    fixture.backend.latches.original_released.open();
+    let original_response = join("original attempt", original)
+        .await
+        .expect("the original attempt should replace the cached conflict with its commit");
+    assert_eq!(
+        original_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    let marker = fixture.marker().await;
+    assert_eq!(marker.status, IdempotencyStatus::Committed);
+    assert_eq!(
+        marker.response_metadata_location.as_deref(),
+        Some(fixture.original_metadata_location.as_str())
+    );
+    let replay = fixture
+        .replay()
+        .await
+        .expect("a replay must return the original commit");
+    assert_eq!(replay.metadata_location, fixture.original_metadata_location);
+    assert_eq!(
+        fixture.pointer().await.current_metadata_location,
+        unrelated_response.metadata_location
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![state_preserving_fence(FenceWriteResult::Rejected)]
+    );
+}
+
 /// #360: a takeover that wins K's marker and then fails before it fences the
 /// pointer must not hide the original attempt's commit. The original attempt
 /// reconciles the marker once its own pointer CAS has landed.
@@ -1517,6 +1850,153 @@ async fn test_stale_takeover_original_writer_reconciles_when_takeover_fails_befo
             outcome: FenceWriteResult::Failed,
         }],
         "the injected failure should hit the takeover's fence"
+    );
+    fixture
+        .assert_committed_at(&fixture.original_metadata_location)
+        .await;
+}
+
+/// #360, three attempts: the first takeover's fence lands late, after a
+/// second takeover loaded the pointer and won K's marker. The second takeover
+/// then loses its fence to a write that kept the table state, while the first
+/// takeover now holds the pointer version and could still commit under K. The
+/// second takeover must fence again and commit, not cache a conflict.
+#[tokio::test]
+async fn test_stale_takeover_fences_again_when_superseded_takeover_fences_late() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::SupersededTakeoverFencesLate).await;
+    let (original, first, second) = fixture.start_chain().await;
+    let second_response = join("second takeover", second)
+        .await
+        .expect("the second takeover should fence again and commit instead of caching 409");
+    let takeover_locations = fixture.backend.takeover_locations();
+    assert_eq!(
+        takeover_locations.len(),
+        2,
+        "two takeovers should have won K's marker, got {takeover_locations:?}"
+    );
+    assert_eq!(
+        takeover_locations.last(),
+        Some(&second_response.metadata_location),
+        "the second takeover should publish its own attempt-unique location"
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![
+            state_preserving_fence(FenceWriteResult::Applied),
+            state_preserving_fence(FenceWriteResult::Rejected),
+            state_preserving_fence(FenceWriteResult::Applied),
+        ],
+        "the first takeover's late fence lands, and the second takeover fences again"
+    );
+
+    fixture.backend.latches.superseded_released.open();
+    let first_result = join("first takeover", first).await;
+    assert!(
+        matches!(first_result, Err(CommitError::RetryAfter { .. })),
+        "the fenced-out first takeover must not cache a verdict, got {first_result:?}"
+    );
+    fixture.backend.latches.original_released.open();
+    let original_result = join("original attempt", original).await;
+    assert!(
+        matches!(original_result, Err(CommitError::RetryAfter { .. })),
+        "the fenced-out original attempt must not cache a verdict, got {original_result:?}"
+    );
+    fixture
+        .assert_committed_at(&second_response.metadata_location)
+        .await;
+}
+
+/// #360, three attempts: the second takeover's fence lands before the first
+/// takeover's. The first takeover then loses its fence to a write that kept
+/// the table state, but a later takeover owns K, so it must not fence again:
+/// that would shut out the key's owner and let a superseded attempt commit.
+#[tokio::test]
+async fn test_superseded_stale_takeover_does_not_fence_again_after_losing_the_key() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::NewerTakeoverFencesFirst).await;
+    let (original, first, second) = fixture.start_chain().await;
+    let first_result = join("first takeover", first).await;
+    assert!(
+        matches!(first_result, Err(CommitError::RetryAfter { .. })),
+        "the superseded first takeover must give up without fencing again, got {first_result:?}"
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![
+            state_preserving_fence(FenceWriteResult::Applied),
+            state_preserving_fence(FenceWriteResult::Rejected),
+        ],
+        "only the second takeover's fence may land"
+    );
+
+    fixture.backend.latches.second_takeover_released.open();
+    let second_response = join("second takeover", second)
+        .await
+        .expect("the second takeover should commit against its fence");
+    assert_eq!(
+        fixture.backend.takeover_locations().last(),
+        Some(&second_response.metadata_location)
+    );
+    fixture.backend.latches.original_released.open();
+    let original_result = join("original attempt", original).await;
+    assert!(
+        matches!(original_result, Err(CommitError::RetryAfter { .. })),
+        "the fenced-out original attempt must not cache a verdict, got {original_result:?}"
+    );
+    fixture
+        .assert_committed_at(&second_response.metadata_location)
+        .await;
+}
+
+/// #360, three attempts: the original attempt's commit lands after a second
+/// takeover loaded the pointer, while the first takeover's fence is still
+/// held. The second takeover only holds the first takeover's location, so it
+/// cannot prove which attempt landed, but the landed location carries K's key
+/// hash. It must answer 503 without caching a conflict, and the original
+/// attempt and the first takeover then record the landed commit.
+#[tokio::test]
+async fn test_stale_takeover_does_not_cache_conflict_when_original_lands_mid_chain() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::OriginalLandsMidChain).await;
+    let (original, first, second) = fixture.start_chain().await;
+    let second_result = join("second takeover", second).await;
+    assert!(
+        matches!(second_result, Err(CommitError::RetryAfter { .. })),
+        "the second takeover must not cache a conflict for a commit under its key, \
+         got {second_result:?}"
+    );
+    let open_marker = fixture.marker().await;
+    assert_eq!(
+        open_marker.status,
+        IdempotencyStatus::InProgress,
+        "K must stay open for the landed attempt to record"
+    );
+    assert_eq!(
+        fixture.pointer().await.current_metadata_location,
+        fixture.original_metadata_location
+    );
+
+    fixture.backend.latches.original_released.open();
+    let original_response = join("original attempt", original)
+        .await
+        .expect("the original attempt should record its landed commit");
+    assert_eq!(
+        original_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    fixture.backend.latches.superseded_released.open();
+    let first_response = join("first takeover", first)
+        .await
+        .expect("the first takeover should reconcile the landed original commit");
+    assert_eq!(
+        first_response.metadata_location,
+        fixture.original_metadata_location
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![
+            state_preserving_fence(FenceWriteResult::Rejected),
+            state_preserving_fence(FenceWriteResult::Rejected),
+        ],
+        "both takeovers' fences should lose to the landed commit"
     );
     fixture
         .assert_committed_at(&fixture.original_metadata_location)

@@ -2354,6 +2354,54 @@
       ]
     },
     {
+      "id": "flow-task-outputs",
+      "root": "workspace",
+      "prefix": "outputs/",
+      "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn task_output_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn store",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
+          "item": "fn stored_output_matches",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
       "id": "orchestration-run-key-reservations",
       "root": "workspace",
       "prefix": "run_keys/",

@@ -346,6 +346,7 @@ impl IntoResponse for ApiError {
 impl From<CatalogError> for ApiError {
     fn from(value: CatalogError) -> Self {
         match value {
+            CatalogError::AuditUnavailable => Self::audit_unavailable(),
             CatalogError::Validation { message } => Self::bad_request(message),
             CatalogError::AlreadyExists { entity, name } => {
                 Self::conflict(format!("{entity} already exists: {name}"))

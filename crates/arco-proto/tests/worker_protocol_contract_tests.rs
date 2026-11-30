@@ -44,6 +44,7 @@ fn worker_dispatch_envelope_proto_roundtrips_wire_format() {
         execution_location_id: Some("local-dev".to_string()),
         partition_key: Some("date=d:2026-01-01".to_string()),
         heartbeat_timeout_sec: Some(300),
+        requires_visible_output: Some(true),
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://callbacks.example".to_string(),
         task_token: "token".to_string(),
@@ -58,6 +59,7 @@ fn worker_dispatch_envelope_proto_roundtrips_wire_format() {
     assert_eq!(decoded.task_id, envelope.task_id);
     assert_eq!(decoded.task_key, "analytics.daily_sales");
     assert_eq!(decoded.execution_location_id.as_deref(), Some("local-dev"));
+    assert_eq!(decoded.requires_visible_output, Some(true));
     let partition = decoded
         .payload
         .and_then(|payload| payload.fields.get("partition").cloned())
@@ -205,6 +207,7 @@ fn completed_and_error_messages_roundtrip_wire_format() {
         received_attempt: Some(1),
         expected_attempt_id: Some("att-123".to_string()),
         received_attempt_id: Some("att-456".to_string()),
+        limit_bytes: None,
     };
     let decoded =
         WorkerCallbackError::decode(error.encode_to_vec().as_slice()).expect("callback error");

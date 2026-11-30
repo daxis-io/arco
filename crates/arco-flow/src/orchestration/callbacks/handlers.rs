@@ -206,12 +206,12 @@ fn record_callback_metrics<T>(handler: &str, result: &CallbackResult<T>) {
     }
 }
 
-fn finish_callback<T>(handler: &str, result: CallbackResult<T>) -> CallbackResult<T> {
+pub(super) fn finish_callback<T>(handler: &str, result: CallbackResult<T>) -> CallbackResult<T> {
     record_callback_metrics(handler, &result);
     result
 }
 
-fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
+pub(super) fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResult<T> {
     if error.starts_with("task_id_ambiguous:") {
         finish_callback(
             handler,
@@ -222,7 +222,7 @@ fn lookup_error<T>(handler: &str, task_id: &str, error: String) -> CallbackResul
     }
 }
 
-async fn validate_task_token_for_state<T, V>(
+pub(super) async fn validate_task_token_for_state<T, V>(
     handler: &str,
     validator: &V,
     path_task_id: &str,
@@ -794,6 +794,23 @@ where
                 &attempt_id,
             )),
         );
+    }
+
+    // Only a descriptor path whose object_store-resolved form falls in the
+    // reserved task output keys is constrained: it must be written canonically
+    // and be exactly this attempt's own key, so an object left by an attempt
+    // that can no longer publish (issue #532 collects those orphans) is never
+    // bound to a different attempt, even through an alias spelling. Every
+    // other path keeps the existing behaviour. This runs before verification.
+    if worker_outcome == WorkerOutcome::Succeeded
+        && let Some(refusal) = request_output
+            .as_ref()
+            .and_then(|output| output.publication.as_ref())
+            .and_then(|publication| {
+                super::output_upload::publication_path_refusal(publication, &state)
+            })
+    {
+        return finish_callback("task_completed", refusal);
     }
 
     // A lost response after successful computation may replay the exact
@@ -2257,6 +2274,270 @@ mod tests {
             assert_eq!(code_version.as_deref(), Some("v1.2.3"));
         } else {
             panic!("Expected TaskCompletionRecorded event");
+        }
+    }
+
+    fn publication_request(publication: PublicationDescriptor) -> TaskCompletedRequest {
+        TaskCompletedRequest {
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            worker_id: "worker-abc".to_string(),
+            traceparent: None,
+            outcome: WorkerOutcome::Succeeded,
+            completed_at: Some(Utc::now()),
+            output: Some(super::super::types::TaskOutput {
+                materialization_id: None,
+                row_count: Some(3),
+                byte_size: Some(publication.byte_size),
+                output_path: None,
+                delta_table: None,
+                delta_version: None,
+                delta_partition: None,
+                output_visibility_state: None,
+                published_at: None,
+                publish_error: None,
+                publication: Some(publication),
+            }),
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress: None,
+        }
+    }
+
+    fn upload_task_state(state: &str) -> TaskState {
+        TaskState {
+            state: state.to_string(),
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            run_id: "run-1".to_string(),
+            task_key: "analytics.daily".to_string(),
+            asset_key: Some("analytics.daily".to_string()),
+            partition_key: None,
+            code_version: None,
+            cancel_requested: false,
+            requires_visible_output: true,
+        }
+    }
+
+    /// What the completion callback does with a successful completion
+    /// carrying `descriptor`: whether it accepted, verified and bound it.
+    async fn completion_binds(
+        state: TaskState,
+        bound: Option<&PublicationDescriptor>,
+        descriptor: &PublicationDescriptor,
+    ) -> (u16, bool) {
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(MockPublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            ledger.clone(),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", state);
+        if let Some(bound) = bound {
+            lookup.bind_publication("task-1", bound.clone());
+        }
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            publication_request(descriptor.clone()),
+            &lookup,
+        )
+        .await;
+        let events = ledger.events.lock().expect("events");
+        let verified_and_bound = verifier.calls.load(Ordering::SeqCst) == 1
+            && events.iter().any(|event| {
+                matches!(
+                    &event.data,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        visibility_state: OutputVisibilityState::Visible,
+                        publication: Some(publication),
+                        ..
+                    } if publication.same_immutable_claim(descriptor)
+                )
+            });
+        (result.status_code(), verified_and_bound)
+    }
+
+    /// Upload authority against the completion callback, state by state: in
+    /// every state the upload rule and completion give the same answer for
+    /// the uploaded descriptor, except the documented subset (`RETRY_WAIT` and
+    /// states with no executing attempt), where completion records the
+    /// completion and the upload rule refuses.
+    #[tokio::test]
+    async fn upload_authority_matches_completion_publication_acceptance() {
+        let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        let uploaded = PublicationDescriptor::parquet_v1(&own_key, "7", "ab".repeat(32), 10);
+        let other_claim = PublicationDescriptor::parquet_v1(&own_key, "6", "cd".repeat(32), 12);
+        let elsewhere = PublicationDescriptor::parquet_v1(
+            "outputs/run-1/result.parquet",
+            "5",
+            "ef".repeat(32),
+            14,
+        );
+        let mut subset = Vec::new();
+        for (state_name, bound) in [
+            ("DISPATCHED", None),
+            ("RUNNING", None),
+            ("SUCCEEDED", None),
+            ("SUCCEEDED", Some(&uploaded)),
+            ("SUCCEEDED", Some(&other_claim)),
+            ("SUCCEEDED", Some(&elsewhere)),
+            ("FAILED", None),
+            ("CANCELLED", None),
+            ("SKIPPED", None),
+            ("RETRY_WAIT", None),
+            ("READY", None),
+            ("PLANNED", None),
+            ("BLOCKED", None),
+        ] {
+            let state = upload_task_state(state_name);
+            let upload = super::super::task_output_publication_authority(
+                &state,
+                1,
+                "att-1",
+                bound,
+                Some(&uploaded),
+            );
+            let (status, binds) = completion_binds(state, bound, &uploaded).await;
+            let label = format!("{state_name} bound={:?}", bound.map(|b| &b.object_version));
+            match upload {
+                Ok(_) => {
+                    assert_eq!(status, 200, "{label}");
+                    assert!(binds, "{label}: completion must verify and bind it");
+                }
+                Err(_) if status == 200 => subset.push(state_name),
+                Err(refusal) => {
+                    assert_eq!(status, 409, "{label}: {refusal:?}");
+                    assert!(!binds, "{label}: nothing may bind");
+                }
+            }
+        }
+        assert_eq!(subset, ["RETRY_WAIT", "READY", "PLANNED", "BLOCKED"]);
+    }
+
+    async fn complete_with_path(state_name: &str, path: &str, bound: bool) -> (u16, usize) {
+        let descriptor = PublicationDescriptor::parquet_v1(path, "7", "ab".repeat(32), 10);
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(MockPublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            ledger.clone(),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", upload_task_state(state_name));
+        if bound {
+            lookup.bind_publication("task-1", descriptor.clone());
+        }
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            publication_request(descriptor),
+            &lookup,
+        )
+        .await;
+        (result.status_code(), verifier.calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn completion_refuses_aliases_of_the_reserved_keys_before_verification() {
+        let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        // Each of these resolves, through the object-store adapter, into the
+        // reserved task output keys without being written canonically.
+        let aliases = [
+            own_key.replacen("outputs/", "outputs//", 1),
+            format!("/{own_key}"),
+            format!("{own_key}/"),
+            own_key.replacen("/attempt-", "//attempt-", 1),
+            own_key.replacen("run-1", "~run-1", 1),
+            own_key.replacen("run-1", "r\u{fc}n-1", 1),
+        ];
+        for state_name in ["RUNNING", "SUCCEEDED"] {
+            for alias in &aliases {
+                let (status, verified) = complete_with_path(state_name, alias, false).await;
+                assert_eq!(status, 400, "{state_name} {alias}");
+                assert_eq!(verified, 0, "{state_name} {alias}");
+            }
+        }
+    }
+
+    /// Publications that do not resolve into the reserved task output keys
+    /// keep the completion callback's behaviour from before the upload route:
+    /// accepted and verified, including a terminal replay of a bound claim.
+    #[tokio::test]
+    async fn completion_accepts_paths_outside_the_reserved_keys_as_before() {
+        let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        let external = [
+            "outputs/caf\u{e9}/result.parquet".to_string(),
+            "outputs/~customer/result.parquet".to_string(),
+            "outputs/with space/result.parquet".to_string(),
+            "outputs//external/result.parquet".to_string(),
+            // Dot segments are kept by the adapter as literal `%2E` segments,
+            // so these name other objects, outside the reserved keys.
+            own_key.replacen("outputs/", "outputs/./", 1),
+            own_key.replacen("outputs/", "outputs/x/../", 1),
+        ];
+        for path in &external {
+            assert_eq!(
+                complete_with_path("RUNNING", path, false).await,
+                (200, 1),
+                "{path}"
+            );
+            assert_eq!(
+                complete_with_path("SUCCEEDED", path, true).await,
+                (200, 1),
+                "terminal replay of a bound {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_refuses_another_attempts_uploaded_output() {
+        let earlier_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-0");
+        for state_name in ["RUNNING", "SUCCEEDED"] {
+            let ledger = Arc::new(MockLedger::default());
+            let verifier = Arc::new(MockPublicationVerifier::default());
+            let ctx = CallbackContext::new(
+                ledger.clone(),
+                Arc::new(MockTokenValidator::allow_all()),
+                "tenant-1",
+                "workspace-1",
+            )
+            .with_publication_verifier(verifier.clone());
+            let mut lookup = MockTaskLookup::new();
+            lookup.add_task("task-1", upload_task_state(state_name));
+
+            let result = handle_task_completed(
+                &ctx,
+                "task-1",
+                "token",
+                publication_request(PublicationDescriptor::parquet_v1(
+                    &earlier_key,
+                    "7",
+                    "ab".repeat(32),
+                    10,
+                )),
+                &lookup,
+            )
+            .await;
+            let CallbackResult::Conflict(error) = result else {
+                panic!("{state_name}: expected a conflict");
+            };
+            assert!(error.message.contains("another attempt"), "{state_name}");
+            assert_eq!(verifier.calls.load(Ordering::SeqCst), 0, "{state_name}");
+            assert!(
+                ledger.events.lock().expect("events").is_empty(),
+                "{state_name}"
+            );
         }
     }
 

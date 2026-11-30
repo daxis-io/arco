@@ -127,13 +127,42 @@ Coverage gaps:
 - A head read that fails before settlement starts (a watermark marker that
   cannot be read or parsed, or a latest watermark that names a missing event)
   records no ledger refusal. Only `ArcoAuthzPermissionViewUnavailable` sees it,
-  on Unity Catalog routes and at warning severity.
+  on Unity Catalog routes, at warning severity, and only while the denials
+  continue for 15 minutes at most about 4 minutes apart. A rarely read
+  workspace with such a failure raises no alert, even when the failure never
+  clears, such as a watermark marker that does not parse.
 - The native routes deny closed without counting a permission view failure:
   Delta stage, commit and managed table creation log
   `Delta write permissions unavailable`, and the managed-root routes log
   `storage governance permissions unavailable`. Both logs carry `request_id`
   but not the tenant or workspace. On a deployment without the Unity Catalog
   facade, no alert fires for a head read that fails before settlement.
+
+#### Confirming recovery
+
+`ArcoMetastoreLedgerHeadBlocked` keeps firing for about 90 minutes after the
+last refusal, also once the head is repaired, and no endpoint reports a
+head's state. To confirm a repair, wait at least 10 minutes after it and until
+a request in the workspace has read the head again (every Unity Catalog or
+native Delta request that checks authorization does). Then check that:
+
+- the API has logged no `metastore ledger head is blocked` or
+  `metastore ledger head could not be settled` for the workspace since the
+  repair; and
+- this query returns no result:
+
+  ```promql
+  sum by (reason) (
+    increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[10m])
+  ) > 0
+  ```
+
+The query covers every workspace, because the metric has no workspace label,
+and misses a refusal made before Prometheus first scraped a replica. The logs
+name the workspace and record every refusal. Once both checks hold, silencing
+the page for the rest of its 90 minutes is expected. Vending and managed Delta
+checks can still deny as stale until the projection is republished; see
+[Republish after settlement](#republish-after-settlement).
 
 ## Automatic settlement
 
@@ -204,7 +233,8 @@ governed table-location checks keep denying with
 watermark and how settlement treats it, and `MetastoreLedger::repair_head`
 settles them. A ledger built with `MetastoreLedger::with_abandon_after` can
 fence an append inside the default bounds. No operator endpoint exposes these
-yet.
+yet. After a repair, follow [Confirming recovery](#confirming-recovery) before
+silencing the page.
 
 ## Do not edit ledger objects by hand
 

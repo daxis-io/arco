@@ -118,12 +118,29 @@ tests:
 
   # The page keeps firing until the refusal leaves the 90-minute range, then
   # resolves. The checks stay clear of that boundary, so the result does not
-  # depend on whether a range selector includes its left edge.
+  # depend on whether a range selector includes its left edge. The runbook's
+  # recovery query returns nothing from 10 minutes after the last refusal,
+  # while the page still fires.
   - name: metastore_ledger_head_blocked_resolves_ninety_minutes_after_the_last_refusal
     interval: 1m
     input_series:
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
         values: "0 1x100"
+    promql_expr_test:
+      - expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[10m])
+          ) > 0
+        eval_time: 5m
+        exp_samples:
+          - labels: '{reason="slot_mismatch"}'
+            value: 1
+      - expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[10m])
+          ) > 0
+        eval_time: 15m
+        exp_samples: []
     alert_rule_test:
       - eval_time: 85m
         alertname: ArcoMetastoreLedgerHeadBlocked

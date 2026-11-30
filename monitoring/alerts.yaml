@@ -565,8 +565,11 @@ groups:
   # Coverage gap: a head read that fails before settlement starts (a
   # watermark marker that cannot be read or parsed, or a latest watermark
   # that names a missing event) records no ledger refusal. Only
-  # ArcoAuthzPermissionViewUnavailable sees it, on Unity Catalog routes and at
-  # warning severity. Native Delta writes, managed Delta table creation and
+  # ArcoAuthzPermissionViewUnavailable sees it, on Unity Catalog routes, at
+  # warning severity, and only while the denials continue for 15 minutes at
+  # most about 4 minutes apart: a rarely read workspace with such a failure,
+  # even one that never clears, such as an unparseable watermark marker,
+  # raises no alert. Native Delta writes, managed Delta table creation and
   # the native managed-root routes deny closed without counting it, so a
   # deployment without the Unity Catalog facade has no alert for it.
   - name: arco.metastore
@@ -656,7 +659,8 @@ groups:
       # shows here as invariant_violation too, so this rule firing alone does
       # not place the failure outside settlement. In-flight appends deny views
       # too, so it holds for 15 minutes with the same continuity as the
-      # in_flight rule.
+      # in_flight rule. These series are created at a replica's first denial,
+      # which increase() cannot see, so that denial does not start the hold.
       - alert: ArcoAuthzPermissionViewUnavailable
         expr: |
           sum by (surface, reason) (

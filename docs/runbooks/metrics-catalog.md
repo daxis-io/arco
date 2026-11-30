@@ -537,7 +537,8 @@ series created at startup are what let a replica's first refusal page. Only a
 refusal before Prometheus first scrapes a replica is missed; the page then
 fires on that replica's next refusal. The drill samples every minute, and its
 gap figures follow Prometheus 3 range selectors, which exclude their left
-edge.
+edge. The runbook's "Confirming recovery" section gives the query that shows
+a repaired head while the page still fires.
 
 `operation="append"` counts a governance write that the head refused; the
 request fails. No alert uses these reasons.
@@ -595,12 +596,17 @@ view unavailable; denying closed` with `reason`, `tenant`, `workspace` and
 **Alert:** `ArcoAuthzPermissionViewUnavailable` (warning) when denials
 continue for 15 minutes at most the 5-minute window less one scrape interval
 apart, summed by `surface` and `reason` across workspaces and API replicas.
-Every blocked or in-flight head also shows here as `invariant_violation`, so
-the alert alone does not say whether settlement failed: search the API logs
-for `metastore ledger head is blocked` or `metastore ledger head could not be
-settled` in the workspace that the denial log names. It is the only alert for
-a head read that fails before settlement starts, and it covers those reads
-only on Unity Catalog routes and only at warning severity.
+These series appear at a replica's first denial, which `increase()` cannot
+see, so that denial does not start the hold. Every blocked or in-flight head
+also shows here as `invariant_violation`, so the alert alone does not say
+whether settlement failed: search the API logs for `metastore ledger head is
+blocked` or `metastore ledger head could not be settled` in the workspace that
+the denial log names. It is the only alert for a head read that fails before
+settlement starts, and it covers those reads only on Unity Catalog routes,
+only at warning severity and only while the denials continue at that rate. A
+rarely read workspace with such a failure raises no alert, even when the
+failure never clears, such as a watermark marker that does not parse
+(`serialization`).
 
 ---
 

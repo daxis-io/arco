@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Redact authentication secrets in configuration, service state, and the debug output of credential and worker wire types.
 - Redact worker-pull callback URLs, signing keys, bearer credentials, and managed Delta destination URLs in diagnostics.
-- Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and recognized credential fields masked, including in compact and escaped JSON.
+- Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and recognized credential fields masked, including dotted keys in compact and escaped JSON.
 
 ### Breaking (Rust API)
 

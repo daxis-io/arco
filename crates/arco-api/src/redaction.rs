@@ -95,23 +95,37 @@ fn credential_assignment<'a>(
     let unquoted = tail.trim_start_matches(['"', '\'', '\\']);
     let quoted = unquoted.len() != tail.len();
     let after_key = unquoted.trim_start();
-    let (separator, value) = after_key.split_at_checked(1)?;
+    let (separator, mut value) = after_key.split_at_checked(1)?;
     match separator {
         ":" if key.eq_ignore_ascii_case("token") && !quoted => {
             // A bare "token:" in prose can introduce a failure reason, not a field value.
             let context = before_word.trim_end();
             if !context.is_empty() && !context.ends_with([':', ',', ';', '{', '[', '(']) {
-                return None;
+                let candidate = value.trim_start();
+                let (start, end) = value_span(candidate);
+                if !looks_like_prose_token(&candidate[start..end]) {
+                    return None;
+                }
             }
         }
-        ":" | "=" => {}
+        ":" => {}
+        "=" => value = value.strip_prefix('>').unwrap_or(value),
         "," if quoted => {} // A debug-formatted (key, value) pair.
         _ => return None,
     }
-    credential_field(key).map(|field| (field, value))
+    credential_field(key)
+        .or_else(|| {
+            key.rsplit_once('.')
+                .and_then(|(_, segment)| credential_field(segment))
+        })
+        .map(|field| (field, value))
 }
 
 fn value_span(value: &str) -> (usize, usize) {
+    // The worker-pull claim key is a flat byte array.
+    if value.starts_with('[') {
+        return (0, value.find(']').map_or(value.len(), |end| end + 1));
+    }
     for quote in ["\\\"", "\\'", "\"", "'"] {
         if let Some(content) = value.strip_prefix(quote) {
             let escapes = quote.len() - 1;
@@ -158,6 +172,18 @@ fn looks_like_auth_token(token: &str) -> bool {
             || token
                 .bytes()
                 .any(|b| b.is_ascii_digit() || punctuation.contains(&b)))
+}
+
+fn looks_like_prose_token(token: &str) -> bool {
+    let mut segments = token.split('.');
+    (segments.clone().count() == 3
+        && segments.all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }))
+        || (token.len() >= 20 && looks_like_auth_token(token))
 }
 
 fn redact_absolute_url(url: &str) -> Option<String> {
@@ -253,18 +279,34 @@ fn credential_field(name: &str) -> Option<CredentialField> {
         "sig"
         | "signature"
         | "sas"
+        | "sastoken"
         | "token"
         | "accesstoken"
         | "refreshtoken"
         | "sessiontoken"
         | "idtoken"
         | "tasktoken"
+        | "controltoken"
+        | "apitoken"
+        | "staticbearertoken"
+        | "compactoridtoken"
+        | "bearertoken"
+        | "authtoken"
         | "apikey"
         | "password"
         | "passwd"
         | "secret"
+        | "metricssecret"
+        | "arcojwtsecret"
+        | "arcotasktokensecret"
         | "clientsecret"
+        | "passphrase"
         | "privatekey"
+        | "claimkey"
+        | "actorhmackey"
+        | "cursorkey"
+        | "secretmaterialref"
+        | "encryptedpayload"
         | "secretaccesskey"
         | "awssecretaccesskey"
         | "awssessiontoken"
@@ -283,6 +325,12 @@ fn credential_field(name: &str) -> Option<CredentialField> {
         | "xgoogapikey"
         | "xmssignature"
         | "xmscredential" => CredentialField::Value,
+        _ if ["secret", "password", "passwd"]
+            .iter()
+            .any(|&suffix| normalized.ends_with(suffix)) =>
+        {
+            CredentialField::Value
+        }
         _ => return None,
     };
     Some(field)
@@ -453,13 +501,84 @@ mod tests {
             "sharedAccessKey",
             "taskToken",
             "hs256Secret",
+            "claimKey",
+            "claim_key",
+            "controlToken",
+            "control_token",
+            "api_token",
+            "metrics_secret",
+            "static_bearer_token",
+            "compactor_id_token",
+            "actor_hmac_key",
+            "cursor_key",
+            "secret_material_ref",
+            "encrypted_payload",
+            "sas_token",
+            "bearer_token",
+            "auth_token",
+            "passphrase",
+            "ARCO_JWT_SECRET",
+            "ARCO_TASK_TOKEN_SECRET",
+            "provider-secret",
+            "databasePassword",
+            "legacy_passwd",
         ] {
             let input = format!(r#"{{"{key}":"camel-case-sentinel","status":401}}"#);
             let expected = format!(r#"{{"{key}":"[REDACTED]","status":401}}"#);
             assert_eq!(redact_diagnostic(&input), expected, "failed to mask {key}");
         }
-        let input = r#"{"fencing_token":"f1","readToken":"r2","page_token":"p3"}"#;
+        let input =
+            r#"{"fencing_token":"f1","read_token":"r2","page_token":"p3","readToken":"r4"}"#;
         assert_eq!(redact_diagnostic(input), input);
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_dotted_credential_keys() {
+        for key in [
+            "gcs.oauth2.token",
+            "s3.secret-access-key",
+            "s3.session-token",
+            "adls.sas-token",
+            "db.password",
+            "spring.datasource.password",
+        ] {
+            for input in [
+                format!(r#"{{"{key}":"ya29.abc","status":401}}"#),
+                format!(r#""{key}": "ya29.abc""#),
+            ] {
+                assert_eq!(
+                    redact_diagnostic(&input),
+                    input.replace("ya29.abc", "[REDACTED]"),
+                    "failed to mask {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_hash_rockets_and_claim_key_bytes() {
+        assert_eq!(
+            redact_diagnostic(r#"password => "hash-rocket-sentinel", status=401"#),
+            r#"password => "[REDACTED]", status=401"#
+        );
+        assert_eq!(
+            redact_diagnostic(r#"{"claimKey":[67,68,69],"status":401}"#),
+            r#"{"claimKey":[REDACTED],"status":401}"#
+        );
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_token_shaped_values_in_prose() {
+        for token in [
+            "eyJhbGciOiJub25lIn0.e30.abc",
+            "abc.def.ghi",
+            "a-long-opaque-credential-1",
+        ] {
+            assert_eq!(
+                redact_diagnostic(&format!("rejected token: {token}")),
+                "rejected token: [REDACTED]"
+            );
+        }
     }
 
     #[test]

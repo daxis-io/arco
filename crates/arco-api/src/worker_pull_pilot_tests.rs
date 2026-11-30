@@ -124,7 +124,15 @@ impl Fixture {
         config.task_token.hs256_secret = TASK_KEY.into();
         config.storage.bucket = Some("s3://test-pilot".into());
         if pilot {
+            let mut input = serde_json::to_value(&config).unwrap();
+            input["worker_pull_pilot_path"] = json!(self.file.path());
             config.worker_pull_pilot_path = Some(self.file.path().to_path_buf());
+            assert_eq!(
+                serde_json::from_value::<Config>(input)
+                    .unwrap()
+                    .worker_pull_pilot_path,
+                config.worker_pull_pilot_path
+            );
         }
         Server::with_storage_backend(config, self.backend.clone()).test_router()
     }

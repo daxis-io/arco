@@ -1,6 +1,6 @@
 # Catalog authorization groundwork (2026-11-29)
 
-Status: proposed, revision 6. None of this plan is implemented yet.
+Status: proposed, revision 7. None of this plan is implemented yet.
 
 The design record is
 [ADR-045: Catalog Authorization Enforcement](../adr/adr-045-catalog-authorization-enforcement.md).
@@ -293,14 +293,24 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
   - `--recover`, including for an unbound recorded principal;
   - `--recover-orphaned-slot` (ADR §5.5), an offline, audited, recovery-only
     transition. It needs a fresh attested drain, a closed scope and an
-    explicit forward-only acceptance. Under one recovery receipt it writes, in
-    order:
-    1. a recovery-mode marker that records the reason;
-    2. the dedicated filler;
-    3. the bootstrap receipt;
-    4. the binding of the bootstrap admins.
-
-    The scope stays closed until all four steps commit and verify passes;
+    explicit forward-only acceptance.
+    - It looks up an existing receipt first, and resumes from it under the
+      resume contract.
+    - On initiation it checks the unresolved-orphan predicate, then persists a
+      prepared recovery receipt with its fixed inputs **before** it writes the
+      marker.
+    - Under that receipt it writes, in order:
+      1. a recovery-mode marker that records the reason;
+      2. the dedicated filler;
+      3. the bootstrap receipt;
+      4. the binding of the bootstrap admins.
+    - Each boundary resumes as the ADR §5.5 resume table describes.
+    - The scope stays closed until the **recovery exit check** passes. That
+      check covers the exact marker and filler, a resolved watermark, a
+      committed and projected bootstrap, a current binding with a non-empty
+      admin set, and ordinary eligibility.
+    - The scope then enters stage 5. Full `--verify` stays at the release-2
+      gates;
   - the pilot-only rule for creating principals.
 - **`admin/declarative.rs` (new):** break-glass principals, starter grants and
   probe principals.
@@ -377,9 +387,17 @@ Every privileged command uses the class A write-ahead from P1b.
       - a fresh drain has been attested;
       - the scope is closed;
       - the operator has accepted the forward-only boundary.
-    - It resumes at the first step that has not committed.
-    - The scope stays closed until the marker, filler, bootstrap and binding
-      have all committed and verify passes.
+    - A restart looks up the recovery receipt first. The orphan predicate is
+      checked only on initiation.
+    - A resume checks the receipt's scope, its deployment and the exact
+      effect expected next. A mismatch stops the run, and the scope stays
+      closed.
+    - Each of the four boundaries adopts the exact effect and continues, as
+      the ADR §5.5 table describes.
+    - The scope stays closed until the recovery exit check passes. It then
+      enters stage 5, where migration, including reparenting, can run.
+    - `--verify` is not part of the recovery exit. It is enforced at the
+      release-2 gates.
     - The recovery-mode exception is the only way to publish a marker while
       the slot is unresolved.
 6c. **Re-upgrade.** After a whole-scope rollback, the old activation record
@@ -408,9 +426,27 @@ Every privileged command uses the class A write-ahead from P1b.
 
 - **mixed-writer rejection**, a highest-value check;
 - **the empty-ledger orphan**: the first slot is reserved but has no intent
-  and no event. Tests cover the fail-closed default, the recovery transition
-  end to end, and a loss at each of its four boundaries. Run this next to the
-  successful compatible-filler test;
+  and no event. Tests cover:
+  - the fail-closed default;
+  - the recovery transition, end to end;
+  - a loss at each of its four boundaries, both before and after each
+    effect's receipt checkpoint. This includes a loss after the filler is
+    written but before the watermark advances, and a partial bootstrap or
+    binding batch.
+
+  Run these next to the successful compatible-filler test;
+- **an empty metastore ledger with a populated legacy catalog** that still has
+  a null-parent namespace. Run it alongside the four crash-boundary tests.
+  - Recovery passes its exit check and enters stage 5.
+  - Reparenting then runs in stage 5.
+  - The scope serves nothing while recovery is incomplete.
+  - The ordinary release-2 `--verify` gates are still enforced;
+- **recovery rejections**:
+  - a recovery receipt whose deployment or expected event has changed;
+  - a slot that a compatible filler could repair;
+  - an existing event or intent;
+  - a missing current drain, closed-scope fence, forward-only approval or
+    audit acknowledgement;
 - **a fresh drain after rollback and re-upgrade**: an activation record from
   the earlier deployment is rejected;
 - **revocation during staged migration**: a revoke while rows are staged

@@ -8,10 +8,14 @@ This ADR is the design record. Nothing in it is implemented yet. The phased
 implementation plan is
 [Catalog authorization groundwork](../plans/2026-11-29-catalog-authorization-groundwork.md).
 
-This is revision 6. It resolves the last blocker from the re-review of
-revision 5 by adding an audited, offline recovery-only transition for an
-orphaned ledger slot (section 5.5), plus its narrow exception to marker
-publication (section 14.3).
+This is revision 7. It resolves the last blocker from the re-review of
+revision 6. The recovery-only transition for an orphaned ledger slot
+(section 5.5) now ends with a recovery-specific exit check, not with
+migration verification. Section 5.5 also records the resume contract for
+that transition.
+
+Revision 6 added the transition itself, together with its narrow exception to
+marker publication (section 14.3).
 
 Revision 5 recorded four activation decisions:
 
@@ -654,8 +658,23 @@ the state, and nothing repairs it automatically.
     event, and no compatible filler possible.
 - **Command.** `arco-api bootstrap-metastore --recover-orphaned-slot`, run
   offline. It requires an explicit acceptance of the forward-only boundary.
-  It writes four steps, in order, under **one recovery receipt** whose state
-  changes are conditional writes:
+- **Start of a run.**
+  - The command first looks up an existing recovery receipt for the scope. If
+    one exists, the run resumes it, under the resume contract below.
+  - With no receipt, initiation checks the unresolved-orphan predicate: the
+    slot holds a reservation, no intent, no event, and no compatible filler is
+    possible.
+  - Initiation then persists a **prepared recovery receipt** with
+    `DoesNotExist`, **before** it writes the marker. The receipt records:
+    - the exact scope;
+    - the current deployment and its activation record;
+    - the orphaned slot and its reserved event ID;
+    - the fixed inputs: the bootstrap principals, the binding configuration
+      and the attestation;
+    - the operator's forward-only acceptance.
+- **Steps.** The run then writes four steps, in order. The state changes of
+  that one recovery receipt are conditional writes, and each step is a class A
+  operation, so its `attempt` is acknowledged before its effect.
   1. **A recovery-mode format marker.** This is the ordinary marker (exact
      scope, minimum capabilities, attestation), plus the recovery reason and
      the orphaned slot. Writing it is the forward-only boundary.
@@ -665,15 +684,45 @@ the state, and nothing repairs it automatically.
      the slot.
   4. **The post-marker binding** of the bootstrap and break-glass admins
      (section 14.3, stage 4).
-- **Resumption.** After a crash, the recovery receipt resumes at the first
-  step that has not committed. A step whose exact effect already exists is
-  adopted.
-- **Closed until verified.** The scope stays closed until:
-  - all four steps have committed;
-  - the eligibility checks pass;
-  - the pre-activation checks in `authz-migrate --verify` pass.
+- **The resume contract.** A resumed run checks the receipt, not the orphan
+  predicate. Once the filler commits, the slot is resolved by design. The run
+  verifies all of the following:
+  - the receipt's exact scope;
+  - its deployment, which must still be current, with the drain still valid;
+  - that the scope is still closed;
+  - the exact effect expected at its next step.
 
-  The scope then continues at section 14.3, stage 5.
+  Any mismatch stops the run, and the scope stays closed. After a durable
+  effect, a failed audit outcome or receipt checkpoint is resolved by adoption
+  or reconciliation. It never turns a completed effect into a fresh write.
+
+  | Crash boundary | Resume behavior |
+  |---|---|
+  | After the marker | Adopt only the exact recovery marker that the prepared receipt and the reserved event ID name. An ordinary marker, or any mismatch, stops the run. Continue to the filler. |
+  | After the filler | Adopt only the exact filler at the reserved event ID. Reconcile the latest watermark if publication was interrupted. Continue to bootstrap once the slot is resolved. |
+  | After bootstrap | If the bootstrap receipt is incomplete, resume it through its exact events and projection. Once it has committed, adopt it, then bind the principals it names. |
+  | After the binding | Adopt the exact completed binding, or finish an interrupted binding batch. Verify the admin set against the bound issuer and claim configuration. Complete the recovery receipt, then run the recovery exit check. |
+
+- **The recovery exit check.** This check replaces migration verification at
+  the recovery exit. The scope stays closed until it passes:
+  - the exact recovery marker and the exact filler are present;
+  - the latest watermark is resolved past the orphaned slot;
+  - the bootstrap receipt has committed, and its storage-governance
+    projection has been published;
+  - the bootstrap admins are bound under the current identity configuration,
+    and the admin set is not empty;
+  - ordinary cutover eligibility holds (section 14.3, stage 2), apart from
+    the two conditions the recovery-mode exception waived. Recovery has
+    since satisfied both of them.
+
+  The scope then enters the ordinary section 14.3, stage 5. Migration,
+  including reparenting, runs there.
+
+  `authz-migrate --verify` is **not** part of the recovery exit. An empty
+  metastore ledger can sit alongside a populated legacy catalog that still has
+  null-parent namespaces, and only stage 5 can reparent them. Full migration
+  verification stays at the release 2 gates in section 14.4: before
+  activation, and again after it, before the scope is served.
 - **Forward-only.** After step 1, rolling the scope back below release 1 is
   unsupported, as for any scope that has a marker. The command says this
   before it proceeds, and the recovery receipt records the operator's
@@ -1274,8 +1323,9 @@ before the marker** apart from the compatible writes listed below.
      - it is written only while the scope is closed.
 
      Every other stage 2 precondition still applies. The scope then completes
-     stages 2 to 4 inside that recovery receipt, and serves nothing until the
-     receipt commits.
+     stages 2 to 4 inside that recovery receipt. It serves nothing until the
+     recovery exit check passes (section 5.5), and then it enters stage 5
+     normally. The full `authz-migrate --verify` stays at the release 2 gates.
 4. **The binding step. This is decided.** The first governance writes after
    the marker bind the bootstrap admins and the break-glass principals to the
    current identity configuration, through the slot protocol and class A

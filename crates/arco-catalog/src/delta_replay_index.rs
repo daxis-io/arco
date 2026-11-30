@@ -23,23 +23,28 @@
 //! An entry is in exactly one of three states ([`DeltaReplayEntryState`]):
 //!
 //! - **Pending:** the key is bound, and the outcome is not recorded. A pending
-//!   entry never reports a completion. It stays pending until the bound
-//!   request settles it; it is **never reclaimed because of its age**,
-//!   because a pending entry can stand for a commit whose response was lost.
-//!   An identical retry by the same principal re-drives the commit, which is
-//!   idempotent by key, and settles the entry.
+//!   entry never reports a completion. It is **never reclaimed because of its
+//!   age**: it can stand for a commit whose response was lost, or for an
+//!   attempt that is still writing or recovering the Delta log. A refusal
+//!   observed by one attempt is no proof either, since another attempt with
+//!   the same key can still be publishing, so a refused request also leaves
+//!   the entry pending. An identical retry by the same principal re-drives
+//!   the commit, which is idempotent by key, and completes the entry once it
+//!   commits; a request that must change (for example a stale
+//!   `read_version`) is sent again under a new idempotency key. Fenced
+//!   cleanup of pending entries is follow-up work for ADR-045 P3 maintenance.
 //! - **Completed:** the commit is durable, with its committed version. This is
 //!   terminal: no later write replaces it, and a completion always wins over
 //!   a pending or aborted state, because a commit is proof.
-//! - **Aborted:** the commit failed *definitively* before anything committed,
-//!   with a stable `abortCode`. A writer aborts only on proof: a refusal of
-//!   the request itself, confirmed by finding no commit receipt for the key.
-//!   An ambiguous failure (a timeout, a storage error, an unknown outcome)
-//!   leaves the entry pending. An aborted entry keeps its binding: an
-//!   identical retry by the same principal re-reserves it (back to pending)
-//!   and re-drives the commit, so the key is never wedged, while any other
-//!   request, including a different payload under the same key, is still an
-//!   idempotency conflict.
+//! - **Aborted:** reserved for a *fenced* terminal failure, with a stable
+//!   `abortCode`: a durable per-key state, written under the Delta
+//!   coordinator's own lock or version match, that proves no attempt holding
+//!   the key can still publish. The coordinator has no such state yet, so no
+//!   writer in this release aborts an entry; readers decode the state so a
+//!   later writer can add it. An aborted entry keeps its binding: an
+//!   identical retry by the same principal re-reserves it (back to pending),
+//!   while any other request, including a different payload under the same
+//!   key, is still an idempotency conflict.
 //!
 //! The binding of an entry never changes.
 //!
@@ -99,11 +104,12 @@ pub struct DeltaReplayIndexEntryV1 {
     /// When the commit was recorded; present exactly with the version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_at_ms: Option<i64>,
-    /// When the reservation was aborted after a definitive pre-commit
-    /// failure; present exactly with [`Self::abort_code`].
+    /// When the reservation was aborted under a fenced terminal failure (see
+    /// the module's entry lifecycle); present exactly with
+    /// [`Self::abort_code`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aborted_at_ms: Option<i64>,
-    /// The stable code of the definitive pre-commit failure.
+    /// The stable code of the fenced terminal failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_code: Option<String>,
 }
@@ -118,7 +124,8 @@ pub enum DeltaReplayEntryState {
         /// The committed Delta version.
         committed_version: i64,
     },
-    /// The commit failed definitively before anything committed.
+    /// A fenced terminal failure proved that nothing with this key commits.
+    /// No writer in this release produces it (see the module docs).
     Aborted {
         /// The stable code of the failure.
         code: String,
@@ -190,8 +197,9 @@ impl DeltaReplayIndexEntryV1 {
         Ok(entry)
     }
 
-    /// This entry, aborted after a definitive pre-commit failure with the
-    /// stable `code`.
+    /// This entry, aborted under a fenced terminal failure with the stable
+    /// `code`. Only a writer holding such a fence may persist the result (see
+    /// the module's entry lifecycle).
     ///
     /// # Errors
     ///

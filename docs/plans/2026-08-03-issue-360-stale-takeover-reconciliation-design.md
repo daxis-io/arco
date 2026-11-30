@@ -31,18 +31,23 @@ If the pointer fence succeeds, its new object version becomes the takeover's
 expected version for the eventual commit CAS. Every older writer still holds
 the pre-fence version and is therefore fenced out.
 
-If the pointer fence conflicts, reload and resolve the pointer:
+If the pointer fence conflicts, reload and resolve the pointer, and settle the
+first of these that holds:
 
-- Its history includes the superseded marker attempt's exact metadata
-  location: the pointer names it, or the metadata log of the metadata file it
-  names lists it (#526). That attempt landed before the fence. Reconcile the
-  key to `Committed` and return that committed response.
+- It names the superseded marker attempt's exact metadata location. That
+  attempt landed before the fence. Reconcile the key to `Committed` and return
+  that committed response.
 - It names a newer metadata location whose file name carries K's hash
   (`{seq}-{key_hash}.metadata.json` or
   `{seq}-{key_hash}-{event_id}.metadata.json`): an attempt under K may have
   landed, but not one whose location the takeover holds. The takeover answers
   503 without caching a verdict and leaves its in-progress marker for that
   attempt to overwrite.
+- The metadata log of the metadata file it names lists the superseded
+  location exactly (#526). Newer commits cover that attempt's commit, which
+  landed before the fence. Reconcile the key as above. This comes after the
+  key-hash check, so a later attempt under K that committed on top keeps the
+  key (see "Covered commits (#526)").
 - A later takeover owns K's marker, or K was settled: the takeover answers
   503 and leaves the key alone. A fence now would shut out the key's owner.
   See "Takeover chains".
@@ -73,7 +78,11 @@ marker records the same request and is not `Committed` (an in-progress marker
 left by a takeover, or a failure a takeover cached), the attempt retries the
 finalize at the reloaded version, recording its own landed location, for a
 bounded number of attempts. A `Committed` marker is never replaced, and a
-marker for a different request is left alone.
+marker for a different request is left alone. A marker that is gone, as after
+idempotency GC removed it, is created again, create-only, as `Committed`, so
+that replays return the commit instead of applying the request again; if
+another request claims K first, the attempt reads that marker and treats it
+as above (#526).
 
 This finalize may only run once the commit is proven live: after the
 attempt's own pointer CAS succeeded, or from a reconcile that found the
@@ -109,6 +118,12 @@ W2's location, and its own fence can lose to a write that W2 or W1 makes:
   unchanged, but K's marker belongs to W3, so W2 gives up with 503 instead of
   fencing again. Fencing again would shut out the key's owner and let a
   superseded attempt commit.
+- W1 lands while W2's fence is held, and W3 loads the pointer only after
+  that. W3 holds only W2's location, so it takes K over and commits on top of
+  W1's commit, applying the request again (residual risk 1). W2's late fence
+  then loses to a pointer that names W3's location, which carries K's hash,
+  so W2 answers 503 and leaves K to W3, although the metadata log of W3's
+  metadata file lists W1's location (see "Covered commits (#526)").
 
 Only an attempt that still owns the marker fences again, and it does so after
 every lost fence that it does not settle by recording the superseded commit
@@ -156,15 +171,25 @@ location the marker records counts.
 - Pre-takeover reconcile. Before the staleness check and the marker CAS, an
   attempt that finds K's marker `InProgress` for its own request reloads the
   pointer. If the pointer's history includes the marker's location, it records
-  that commit for K and returns it. It reuses the base metadata it already
-  loaded when the reloaded pointer names the same file, and otherwise reads
-  the one file the reloaded pointer names.
-- Fence-conflict reconcile. After a lost fence, the takeover checks the
-  reloaded pointer's history for the superseded location, with the same reuse
-  rule, before the key-hash check, the ownership check and a second fence.
-  This also covers a third commit that lands on top of W1's between W2's
+  that commit for K and returns it. A client that retries within seconds of a
+  failed request, while the marker is still fresh, therefore gets the commit
+  instead of a 503. The reconcile reuses the base metadata it already loaded
+  when the reloaded pointer names the same file, and otherwise reads the one
+  file the reloaded pointer names. The reload matters: a commit that lands
+  between the attempt's pointer load and its claim is recognized here, before
+  any marker CAS or fence.
+- Fence-conflict reconcile. After a lost fence, the takeover checks whether
+  the reloaded pointer names the superseded location, then whether it names a
+  newer location that carries K's hash, and only then the metadata log, with
+  the same reuse rule, before the ownership check and a second fence. The
+  metadata log covers a third commit that lands on top of W1's between W2's
   pointer load and its fence, which used to make W2 fence that commit and
-  cache a 409.
+  cache a 409. The key-hash check comes before it because a newer location
+  that carries K's hash on top of W1's commit is a later attempt under K, so
+  the request has landed twice (see residual risk 1). That attempt records
+  its own location for K, and W2 recording W1's location as well would answer
+  the request with two locations: W2 would overwrite the later attempt's
+  in-progress marker, or return W1's location while K names the later one.
 
 Ordering against the marker CAS and the fence:
 
@@ -189,16 +214,27 @@ Ordering against the marker CAS and the fence:
 Recording: both reconciles record through one path. The response is read from
 the metadata file at the marker's location, and the key is finalized
 `Committed` to it with the bounded retry of the original-writer reconcile: a
-`Committed` marker is kept, a marker for another request is left alone, and
-an in-progress or failed marker for the same request is replaced. The commit
-is proven live, so the replacement cannot report a commit that did not happen.
-The pre-takeover reconcile used to ignore a conflicting finalize and return
-200; it now retries, and answers 503 without a verdict when another request
-holds the key, as the original writer does. The claim has already rejected a
-marker that records another request before any reconcile runs. For a covered
-commit, the committed receipt takes the previous location from the marker's
-base location, which is the pointer W1's CAS replaced, and the snapshot from
-W1's metadata file.
+`Committed` marker is kept, a marker for another request is left alone, an
+in-progress or failed marker for the same request is replaced, and a marker
+that is gone is created again, create-only. The commit is proven live, so
+neither the replacement nor the new marker can report a commit that did not
+happen. The pre-takeover reconcile used to ignore a conflicting finalize and
+return 200; it now retries, and answers 503 without a verdict when another
+request holds the key, as the original writer does. When the marker was gone,
+as after idempotency GC removed it, it used to return 200 and leave K without
+a marker, and the original writer and the fence-conflict reconcile answered
+503, so the client's next retry claimed K afresh and applied the request
+again; all three now create the marker again. The claim has already rejected
+a marker that records another request before any reconcile runs.
+
+The committed receipt names the location the commit's pointer CAS replaced as
+its previous location, and the commit's snapshot. For a commit on the pointer
+both come from the pointer, and for a covered commit the previous location is
+the marker's base location, which is the pointer W1's CAS replaced, and the
+snapshot comes from W1's metadata file. W1's own receipt (step 10) names the
+same previous location, so whichever is written first stands, since receipts
+are create-only. Step 10 used to name the location before that one, so a
+receipt W1 wrote before it died was wrong.
 
 Cost: a retry whose pointer did not move since it loaded it reuses that base
 metadata, so the check reads nothing extra. It reads one metadata file when
@@ -220,10 +256,10 @@ marker-owned candidate provenance plus readable metadata.
   `metadata_location` of the superseded marker that the takeover read and
   then replaced with its marker CAS. It is held in memory from that marker,
   never derived from the key hash. The resolved pointer must name exactly that
-  location, or the metadata log of the metadata file it names must list
-  exactly that location (#526). The takeover reads the metadata file at the
-  candidate location to build the committed response before it finalizes the
-  marker.
+  location, or, when it names no newer location that carries K's hash, the
+  metadata log of the metadata file it names must list exactly that location
+  (#526). The takeover reads the metadata file at the candidate location to
+  build the committed response before it finalizes the marker.
 - Original-writer reconcile. The candidate is the writer's own marker
   location, proven live by the writer's own successful pointer CAS. The writer
   wrote that metadata file create-only before the CAS, and returns the
@@ -295,7 +331,9 @@ as before, which covers the ledger's old-marker decode criterion.
 2. If the superseded writer wins before the fence, the takeover recognizes its
    exact metadata location, on the pointer or in the metadata log of the
    pointer's metadata file, and finalizes the shared idempotency key as
-   `Committed`, never `Failed`.
+   `Committed`, never `Failed`. The one exception is a pointer that names a
+   newer location carrying K's hash: a later attempt under K committed on top,
+   and the takeover answers 503 and leaves K to that attempt.
 3. The marker-ownership CAS happens before the pointer fence. Therefore an old
    writer fenced at the pointer cannot cache `Failed` with its stale marker
    version.
@@ -305,7 +343,8 @@ as before, which covers the ledger's old-marker decode criterion.
    `updated_at`, a fence does not change table metadata, snapshots, refs,
    pending state, or update source.
 5. An attempt whose pointer CAS landed records `Committed` for its request,
-   unless the marker is already `Committed`.
+   unless the marker is already `Committed` or records another request. A
+   marker that is gone is created again, create-only.
 6. Replays of the idempotency key return the committed metadata response after
    any attempt under the key wins.
 7. A takeover never caches `Failed` on a lost fence. It caches the conflict
@@ -315,8 +354,10 @@ as before, which covers the ledger's old-marker decode criterion.
    after a later takeover won K, and running out of fence attempts answer 503
    and cache nothing.
 8. An attempt that finds K's marker in progress for its own request records
-   that marker's commit, before any marker CAS, when the pointer's history
-   includes the marker's location. A takeover commits its own attempt or
+   that marker's commit, before the staleness check and any marker CAS, when
+   the pointer it reloads after its claim, or the metadata log of the
+   metadata file that pointer names, includes the marker's location. A
+   takeover commits its own attempt or
    caches a conflict only against a pointer state its fence landed on and
    whose history it checked for the superseded location (#526).
 
@@ -324,8 +365,10 @@ as before, which covers the ledger's old-marker decode criterion.
 
 The tests drive `CommitService` calls through a gated memory backend that
 backdates the original claim (and, for a chain, the first takeover's marker),
-holds and releases writes (and, in one mode, the takeover's base-metadata
-read) in a fixed order, and records each fence write with its outcome. A
+holds and releases writes (and, in three modes, the takeover's base-metadata
+read) in a fixed order, and records each fence write with its outcome. The
+fresh-marker tests rewrite the claim with a current start time, so the retry
+finds it within the in-progress timeout. A
 pointer write that republishes a location the table already held is a fence,
 and it is compared with the pointer state stored at the version it expects.
 Every wait is bounded, so a regression fails with a named step instead of
@@ -345,13 +388,19 @@ hanging. Each row names the `RaceMode` and the test.
 | A takeover does not cache a conflict while a superseded attempt that holds a newer pointer can still land | `OriginalHoldsNewerVersion`, `test_stale_takeover_fences_reloaded_pointer_before_caching_conflict`: W2's fence at the version it loaded loses to the unrelated commit, its fence of the reloaded pointer lands, and it caches 409; W1's pointer CAS then fails, W1 returns 503, and a replay returns the cached 409 |
 | A takeover that keeps losing its fence while it owns K caches no verdict | `OwnerKeepsLosingFences`, `test_stale_takeover_caches_no_verdict_after_losing_every_fence`: three fences lose to writes that keep the table state, W2 returns 503, and K stays in progress under W2's marker |
 | An attempt whose commit landed records it only for its own request | `OtherRequestReclaimsKey`, `test_landed_attempt_leaves_another_requests_marker_alone`: while W1 is held at its pointer CAS, K's marker is removed and a different request claims and settles K; W1's commit lands, W1 returns 503, and the other request's marker is unchanged |
+| (#526) W1 lands and dies before it records K, nothing lands on top, and a retry after the timeout returns W1's commit without applying the request again | `OriginalCoveredBeforeRetry` with no unrelated write, `test_retry_records_original_commit_still_on_the_pointer`: the retry returns W1's location and metadata, writes no fence, no marker of its own and no metadata file, and K records W1's attempt. The committed receipt links W1's commit to the base commit and carries W1's snapshot, and a replay returns W1's location |
+| (#526) The pre-takeover reconcile runs before the staleness check | `OriginalCoveredBeforeRetry`, `test_retry_records_original_commit_on_the_pointer_before_the_marker_is_stale` and `test_retry_records_covered_original_commit_before_the_marker_is_stale`: the retry finds the refreshed claim within the in-progress timeout, with the pointer on W1's commit and with an unrelated commit on top, and returns W1's commit instead of 503 |
+| (#526) The pre-takeover reconcile reloads the pointer after the claim | `OriginalLandsWhileRetryLoads`, `test_retry_reloads_the_pointer_after_claiming_the_key`: the retry loads the pointer while W1 is held at its pointer CAS, and W1's commit lands before the retry claims K. The retry records W1's commit with no takeover and no fence |
 | (#526) W1 lands and dies before it records K, an unrelated commit lands on top, and a retry after the timeout returns W1's commit without applying the request again | `OriginalCoveredBeforeRetry`, `test_retry_records_original_commit_covered_by_a_later_commit`: the retry returns W1's location and metadata, and K records W1's attempt. The committed receipt links W1's commit to the base commit. The retry writes no fence, no marker of its own and no metadata file, and a replay returns W1's location |
 | (#526) The same retry returns the committed response instead of 409 when the request's requirements no longer hold | `OriginalCoveredBeforeRetry`, `test_retry_returns_covered_original_commit_when_requirements_no_longer_hold`: the request asserts that `main` has no snapshot, which holds only at the base commit |
-| (#526) The pre-takeover check reads the metadata file the reloaded pointer names | `OriginalCoveredWhileRetryLoads`, `test_retry_checks_the_reloaded_pointers_metadata_log`: the retry loads the pointer while it names W1's commit, and the unrelated commit lands before the retry claims K |
+| (#526) The pre-takeover check reads the metadata file the reloaded pointer names, rather than reuse the base metadata it loaded | `OriginalCoveredWhileRetryLoads`, `test_retry_checks_the_reloaded_pointers_metadata_log`: the retry loads the pointer while it names W1's commit, and the unrelated commit lands before the retry claims K. The log of the file the retry loaded does not list W1's location |
 | (#526) A takeover whose fence loses to a commit on top of the superseded commit records the superseded commit | `UnrelatedWriterLandsOnOriginal`, `test_stale_takeover_reconciles_original_commit_covered_before_its_fence`: one rejected fence and no second fence. K is `Committed` to W1's location while W1 is still held after its pointer CAS, and the released W1 leaves the marker alone |
 | (#526 control) A location the metadata log does not list leaves the takeover as it was | `OriginalDiesBeforePointerCas`, `test_retry_takes_over_when_original_location_is_not_in_the_metadata_log`: W1 dies at its pointer CAS and an unrelated commit lands on the base commit. The retry takes K over, its fence lands, and it commits its own attempt, whose metadata log does not list W1's location |
 | (#526) A listed location whose metadata file cannot be read records nothing and applies nothing | `OriginalCoveredBeforeRetry`, `test_retry_records_nothing_when_covered_original_metadata_is_unreadable`: W1's metadata file is removed before the retry, which fails with an internal error; K's marker, the pointer and the metadata files are unchanged |
-| (#526) Recording a covered commit leaves another request's marker alone | `OriginalCoveredKeyReclaimed`, `test_retry_leaves_another_requests_marker_alone_when_recording_a_covered_commit`: while the retry's record is held, a different request reclaims and settles K; the retry answers 503 and the other request's marker is unchanged |
+| (#526) Recording a covered commit leaves another request's marker alone | `OriginalLandsRecordHeld`, `test_retry_leaves_another_requests_marker_alone_when_recording_a_covered_commit`: while the retry's record is held, a different request reclaims and settles K; the retry answers 503 and the other request's marker is unchanged |
+| (#526) Recording a landed commit creates a removed marker again | `OriginalLandsRecordHeld`, `test_retry_creates_a_removed_marker_again_when_recording_a_landed_commit`: K's marker is removed while the retry's record of W1's commit, still on the pointer, is held. The retry returns W1's location, K is `Committed` to it with W1's event ID, and a replay returns it without a new metadata file |
+| (#526) A takeover whose fence loses to a later commit under K on top of the superseded commit leaves K to that commit | `LaterTakeoverCommitsOnOriginal`, `test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it`: W1 lands while W2's fence is held, and W3 then loads the pointer, takes K over from W2 and commits on top of W1's commit (residual risk 1). W2's late fence loses, W2 answers 503 and leaves K's marker as W3 recorded it, and a replay returns W3's location |
+| Each committed receipt names the location its commit's pointer CAS replaced, so a receipt W1 wrote before it died agrees with a reconcile's | No race mode, `test_committed_receipts_link_each_commit_to_the_location_it_replaced`: two commits, each receipt naming the location the commit replaced |
 
 Before the fix, `OriginalWinsBeforeFence`, `FenceLandsFirst` and
 `TakeoverFailsBeforeFence` fail and `UnrelatedWriterWinsBeforeFence` passes.
@@ -370,29 +419,61 @@ records its request (`OtherRequestReclaimsKey`).
 `test_landed_attempt_replaces_a_conflict_cached_for_its_request` fails if the
 original writer stops replacing a `Failed` marker for its request.
 
-Before the #526 change, the six #526 tests other than the control fail: the
-retry applies the request again in three of them, returning a takeover
-location, and answers 409 in the other three. Without the pre-takeover check,
-the five `test_retry_*` tests other than the control fail. Without the
-fence-conflict check,
+Before the #526 change, the six covered-commit tests that came with it fail:
+the retry applies the request again in three of them, returning a takeover
+location, and answers 409 in the other three. Without the pre-takeover check
+of the metadata log, the six covered-commit `test_retry_*` tests fail.
+Without the fence-conflict check of the log,
 `test_stale_takeover_reconciles_original_commit_covered_before_its_fence`
 fails. Reusing the loaded base metadata whatever file the reloaded pointer
 names fails that test and `test_retry_checks_the_reloaded_pointers_metadata_log`.
 Recording with a finalize that ignores a conflict, as the pre-takeover
 reconcile did before, fails
-`test_retry_leaves_another_requests_marker_alone_when_recording_a_covered_commit`.
-The control passes before and after.
+`test_retry_leaves_another_requests_marker_alone_when_recording_a_covered_commit`
+and the removed-marker test. The control passes before and after.
+
+The tests added in review fail when the path they cover is removed. Skipping
+the pre-takeover check of the pointer fails the four tests that find W1's
+commit on the pointer: the stale retry and the removed-marker retry apply the
+request again, the fresh retry answers 503, and the reloading retry takes K
+over and loses a fence. Running the pre-takeover reconcile only for stale
+markers fails both fresh-marker tests with 503, and running only its
+metadata-log check for stale markers fails the covered one. Using the pointer
+loaded before the claim fails
+`test_retry_reloads_the_pointer_after_claiming_the_key` with a rejected
+fence. Blanking the receipt fields of a commit found on the pointer fails the
+same four pointer tests, and dropping a covered receipt's previous location
+fails four covered-commit tests. Not creating a removed marker again fails
+the removed-marker test with 503. Checking the metadata log before the key
+hash after a lost fence fails
+`test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it`: W2
+returns W1's location while K records W3's. Naming the loaded pointer's
+previous location at step 10 again fails
+`test_committed_receipts_link_each_commit_to_the_location_it_replaced`.
 
 ## Residual risk
 
 1. Double-failure window. W1's pointer CAS lands after W2's pre-takeover
-   reload, W1 dies before it records K, and W2 dies or errors between its
-   marker CAS and its fence. Nothing then records W1's landed location: W2's
-   marker replaced W1's, so a later takeover holds only W2's location and may
-   apply the request again or cache a failure. While W2 survives, a third
+   reload, W1 dies before it records K, and W2 dies, errors or stalls past
+   the in-progress timeout between its marker CAS and its fence. Nothing then
+   records W1's landed location while W2 is gone: W2's marker replaced W1's,
+   so a later takeover (W3) holds only W2's location. W3's pre-takeover
+   reconcile looks for W2's location only, so a W3 that loads the pointer
+   after W1's commit landed applies the request again, or caches a failure
+   when the request's requirements no longer hold
+   (`LaterTakeoverCommitsOnOriginal`). It does not answer 503 for a location
+   that carries K's hash either: with no surviving attempt that holds the
+   location, K would answer 503 until idempotency GC removed the marker, and
+   the request would then be applied again anyway. If W2 resumes, its late
+   fence loses. When W3 committed, the pointer names a location that carries
+   K's hash, so W2 answers 503 and leaves K to W3, and K, W3 and every replay
+   agree on W3's location. When W3 cached a failure, W2 finds W1's location
+   on the pointer or in its metadata log and records W1's commit over that
+   failure. While W2 survives and nothing takes K over from it, a third
    commit on top of W1's in that window no longer matters: W2 finds W1's
-   location in the reloaded pointer's metadata log and records it (#526). In a
-   takeover chain, a landed location that carries K's hash leaves K in
+   location in the reloaded pointer's metadata log and records it (#526). In
+   a takeover chain, a takeover whose fence loses to a location that carries
+   K's hash, which landed after the takeover loaded the pointer, leaves K in
    progress until an attempt that holds the location records it: the landed
    attempt itself, or the takeover that superseded it once its late fence
    loses. If all of them die, a later takeover applies the request again.
@@ -457,8 +538,8 @@ unchanged too.
 ## Verification
 
 - `cargo test -p arco-iceberg --all-features --test commit_flow -- takeover
-  landed_attempt retry` runs the #360 and #526 interleavings and the existing
-  orphan takeover test.
+  landed_attempt retry receipts` runs the #360 and #526 interleavings, the
+  existing orphan takeover test and the committed-receipt test.
 - `cargo test -p arco-iceberg --all-features --lib -- commit::` covers the
   key-hash file-name match, the exact metadata-log match and the table-state
   comparison.

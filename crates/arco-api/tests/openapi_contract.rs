@@ -53,3 +53,23 @@ fn event_stream_contract_uses_native_camel_case() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn asset_output_default_and_task_requirement_are_documented() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    let output = &spec["components"]["schemas"]["AssetEntry"]["properties"]["publishesOutput"];
+    anyhow::ensure!(output["default"] == true);
+    anyhow::ensure!(
+        output["description"]
+            .as_str()
+            .is_some_and(|value| value.contains("only to manual runs and reruns"))
+    );
+    let task = &spec["components"]["schemas"]["TaskSummary"];
+    anyhow::ensure!(task["properties"]["requiresVisibleOutput"]["type"] == "boolean");
+    anyhow::ensure!(
+        task["required"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "requiresVisibleOutput"))
+    );
+    Ok(())
+}

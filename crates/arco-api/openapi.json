@@ -5145,6 +5145,119 @@
       }
     },
     "/api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}": {
+      "put": {
+        "tags": [
+          "Storage Governance"
+        ],
+        "operationId": "create_managed_root",
+        "parameters": [
+          {
+            "name": "workspace",
+            "in": "path",
+            "description": "Authenticated workspace ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "root_id",
+            "in": "path",
+            "description": "Canonical UUIDv7 managed root ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Identical replay of the active managed root",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Configured managed root registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid managed root ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid authentication",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Metastore MANAGE permission required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Managed root conflicts with current catalog state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Managed root configuration or catalog state unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
       "delete": {
         "tags": [
           "Storage Governance"
@@ -5390,6 +5503,11 @@
           },
           "partitioning": {
             "description": "Partitioning configuration."
+          },
+          "publishesOutput": {
+            "type": "boolean",
+            "description": "Whether an Arco-verified output is required. Applies only to manual runs and reruns; defaults to true.",
+            "default": true
           },
           "resources": {
             "description": "Resource requirements."
@@ -9463,6 +9581,7 @@
         "required": [
           "taskKey",
           "state",
+          "requiresVisibleOutput",
           "attempt"
         ],
         "properties": {
@@ -9548,6 +9667,10 @@
             ],
             "format": "date-time",
             "description": "When output became visible."
+          },
+          "requiresVisibleOutput": {
+            "type": "boolean",
+            "description": "Whether successful completion requires a visible output."
           },
           "retryAttribution": {
             "oneOf": [

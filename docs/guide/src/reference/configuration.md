@@ -14,6 +14,7 @@ Representative variables include:
 - Auth/JWT: `ARCO_JWT_*`
 - Storage and compaction wiring: `ARCO_STORAGE_BUCKET`, `ARCO_COMPACTOR_URL`, `ARCO_ORCH_COMPACTOR_URL`
 - Catalog feature flags: `ARCO_ICEBERG_*`, `ARCO_UNITY_CATALOG_*`
+- Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
 ## Flow Services
 
@@ -24,6 +25,185 @@ Dispatcher/sweeper/compactor binaries consume environment-driven configuration u
 - `crates/arco-flow/src/bin/arco_flow_compactor.rs`
 
 Common required values include tenant/workspace IDs, storage bucket, target URLs, and cloud queue settings.
+
+The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
+`disabled`, so it starts no periodic repair loop. Set it explicitly to
+`dry_run` for periodic diagnostic checks, or `enforce` for the existing repair
+attempts. `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS` sets the
+interval (default 300 seconds); `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE`
+selects `full` (default) or `current_head_only`. Startup logs the effective mode.
+See [deployment guidance](../operations/deploying.md#flow-compactor-reconciliation)
+for the current orphan cleanup limitation and on-demand reporting.
+
+## Service Lifecycle
+
+Canonical config source:
+
+- `crates/arco-core/src/lifecycle.rs`
+
+These variables apply to every long-running service binary: `arco-api`,
+`arco-compactor serve`, `arco_flow_dispatcher`, `arco_flow_sweeper`,
+`arco_flow_timer_ingest`, `arco_flow_automation_reconciler`,
+`arco_flow_compactor` and `arco_flow_worker`. All are validated at startup;
+an invalid value stops the process before any listener binds.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARCO_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Drain deadline after `SIGTERM` or `SIGINT`, in whole seconds from 1 to 3600. |
+| `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` | `60` | Whole seconds from 1 to 3600 after the signal. The exit waits for durable-write critical sections (worker dispatches) until `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)` after the signal. A value below the drain timeout adds nothing. |
+| `ARCO_METRICS_ADDR` | unset (off) | `IP:PORT` of the internal operations listener, for example `127.0.0.1:9464` or `[::1]:9464`. Host names are rejected. Port 0 binds an ephemeral port, which is logged as `ops_addr`. |
+
+Shutdown sequence on `SIGTERM` or `SIGINT`:
+
+1. One drain deadline starts when the signal arrives:
+   `ARCO_SHUTDOWN_TIMEOUT_SECONDS` later. A signal during startup, for
+   example while cloud credentials are being discovered, abandons the startup
+   and the process exits 0 without serving.
+2. The service listeners stop accepting connections, so new connections are
+   refused. This covers the API's HTTP and gRPC listeners. In-flight HTTP
+   requests and gRPC calls finish; idle keep-alive connections close.
+3. Background loops start no new cycle, even when a tick is due at the same
+   moment or a tick is already queued on the compaction lock. A compaction
+   cycle or repair pass that is already running, and a `POST /compact` that
+   was answered 202, finish first. New `POST /compact` and worker
+   `/dispatch` requests get 503.
+4. When everything has drained, the process exits 0.
+5. If the deadline passes before the drain completes, that is a failure,
+   and the outcome is fixed there: the process exits 1. That stays true when
+   a critical section finishes during the grace wait below; it only
+   shortens the wait. Before exiting, the process writes one best-effort
+   line to stderr, waiting at most 100 ms. The line counts what was still
+   running: in-flight requests per listener, background tasks and critical
+   sections. Commit and publication paths use compare-and-swap and
+   idempotent replay, so an interrupted request is safe to retry.
+6. A second signal exits immediately with status 1, including during the
+   wait for critical sections and the response linger that follows it.
+
+A watchdog on its own OS thread enforces the deadline, so the deadline still
+applies if the async runtime stalls after the signal. The clean exit and the
+forced exit are settled by a single atomic claim, so exactly one of them ends
+the process with one status. A clean exit can claim only before the
+deadline. A `main` that finishes after the deadline exits 1 itself, even
+when the watchdog has not acted yet.
+
+Neither path does structured logging. A clean exit with an error and the
+forced exit each write one best-effort stderr line with a bounded wait, and
+the first signal's log line is written off the signal path. A blocked stdout
+or stderr therefore never holds up an exit. Both paths end with
+`std::process::exit`, so runtime teardown and destructors are skipped once
+the drain is over.
+
+When critical sections are active at the deadline, the exit waits for them.
+The effective cap is therefore
+`max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
+after the signal, plus up to 100 ms for the stderr report. During that
+extension, other work in the process keeps running too, for example other
+in-flight requests and background cycles.
+
+Set both values below your platform's grace period, which is the time between
+`SIGTERM` and a forced kill. Otherwise the platform kills the process before
+the drain finishes.
+
+The deadline clock starts when the service's async runtime handles the
+signal. A runtime that is already stalled before the signal arrives never
+starts it, and relies on the platform's forced kill after its grace period.
+
+The service binaries arm this process exit. The library entry points
+(`arco_api::server::Server::serve`, `arco_flow::service`) install the signal
+handlers and drain, but never exit the process. An embedder that drains
+cleanly is not killed later, and a second signal does not exit it.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Drained, or a signal arrived during startup. |
+| 1 | The drain deadline passed before the drain completed, even if a critical section then finished within the grace; a second signal; or a startup or listener error. |
+
+### Worker dispatches
+
+`arco_flow_worker` treats an admitted `/dispatch` as a durable-write critical
+section from before its `started` callback through its completion callback.
+The `started` callback (`TaskStarted`) marks the attempt Running and prunes
+its outbox row. From then on, the attempt must reach its completion callback
+or it is stranded.
+
+- Once shutdown begins, new dispatches are refused with 503 before anything
+  durable happens, so the dispatcher redelivers them.
+- An admitted dispatch runs in its own task, so a dropped connection does not
+  cancel it. It is counted before its admission is decided, so the deadline
+  watchdog never misses it. The exit waits for it, up to
+  `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
+  after the signal, and then gives its response a moment to reach the
+  dispatcher.
+- Inside it, each API request has a 60-second timeout. The data-file write is
+  bounded by the storage adapter's own request limits.
+
+The critical-grace cap, `SIGKILL`, or the platform's grace period expiring can
+still interrupt a dispatch. This hazard predates graceful shutdown. A
+redelivered dispatch then fails at its `DoesNotExist` data write, and its
+Delta commit would use a fresh idempotency key. Making redelivery resume the
+interrupted dispatch is separate, tracked work.
+
+### Control-store worker
+
+`arco_control_store_worker` honours the same deadline. A run that finishes
+before the deadline exits with its normal status. A run still going at the
+deadline exits 1, so the scheduler records an incomplete run. This is safe
+because the worker persists a maintenance job's identity under `locks/`
+before it activates the job. The next run therefore resumes that exact job
+first, or recovers it when it cannot resume directly, as it does after a kill
+(`docs/runbooks/control-store-worker.md`). The job serves no listener and
+ignores `ARCO_METRICS_ADDR`.
+
+### Internal operations listener
+
+When `ARCO_METRICS_ADDR` is set, each service also serves these routes on that
+address:
+
+- `GET /metrics`: Prometheus text. `arco-api` serves it in every posture,
+  including `Posture::Public`, where the API listener keeps returning 404.
+  Every service applies the `ARCO_METRICS_SECRET` gate when it is set, and
+  accepts `X-Metrics-Secret: <secret>` or `Authorization: Bearer <secret>`.
+  `arco-api` and the Flow binaries answer 401 without the secret, and
+  `arco-compactor` keeps its existing 403.
+- `GET /health`: liveness, always 200.
+- `GET /ready`: the service's readiness check. It returns
+  `503 {"ready":false,"message":"shutting down"}` once a shutdown signal has
+  arrived. This listener never stops accepting, so probes and scrapes keep
+  working until the process exits.
+
+Bind it to an internal interface only: loopback, a pod or private network
+address, or a port your ingress and load balancer do not expose. `/metrics` is
+a high-cardinality, scrape-amplifiable surface. See
+`docs/runbooks/metrics-access.md`.
+
+The Flow service binaries also serve `GET /ready` on their main listener. It
+returns 200 while serving and does not probe storage. During a drain the main
+listener is closed, so readiness probes against it fail to connect. Point
+readiness probes at the operations listener if they should see an explicit
+`503 shutting down` for the whole drain.
+
+### Container healthcheck
+
+`arco-api` and `arco-compactor` include a `healthcheck` subcommand, so images
+need no `curl`:
+
+```bash
+arco-api healthcheck [--ready] [--addr HOST:PORT | --port PORT] [--timeout-secs N]
+arco-compactor healthcheck [--ready] [--addr HOST:PORT | --port PORT] [--timeout-secs N]
+```
+
+It probes `GET /health`, or `GET /ready` with `--ready`. With neither
+`--addr` nor `--port`, it targets `127.0.0.1` at the service port:
+`ARCO_HTTP_PORT` (default 8080) for the API and `ARCO_COMPACTOR_PORT`
+(default 8081) for the compactor. `--addr` and `--port` are mutually
+exclusive. The default timeout is 3 seconds and may be 1 to 60. It reads no
+other configuration.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The endpoint answered 2xx. |
+| 1 | Any other status, an unreachable endpoint, or a probe timeout. |
+| 2 | Invalid arguments, the same code `clap` uses. |
 
 ## CLI
 
@@ -43,7 +223,7 @@ Canonical config source:
 
 - `crates/arco-compactor/src/main.rs`
 
-Service mode and one-shot mode both support environment-based defaults for tenant/workspace scope, storage, cadence, and health thresholds.
+Service mode and one-shot mode both support environment-based defaults for tenant/workspace scope, storage, cadence, and health thresholds. Service mode also honours the [service lifecycle](#service-lifecycle) variables.
 
 ## Repository Automation
 

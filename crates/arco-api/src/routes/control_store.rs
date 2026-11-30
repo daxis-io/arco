@@ -550,8 +550,9 @@ pub struct ControlStoreOutboxRequest {
 /// group is refused, and so is *every* principal when no group is configured.
 /// The refusal never falls back to "authenticated is good enough", because the
 /// operations behind it (materialization/drain, binding transfer, source trim)
-/// can silently destroy projection data for the legitimate consumer.
-fn authorize_operator(
+/// can silently destroy projection data for the legitimate consumer. The Delta
+/// root migration under the same mount reuses this check.
+pub(super) fn authorize_operator(
     state: &AppState,
     ctx: &RequestContext,
     resource: &str,

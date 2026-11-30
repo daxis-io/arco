@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from urllib.error import URLError
 from urllib.parse import quote, unquote, urlparse
@@ -28,6 +29,8 @@ ANALYTICAL_PREFIX = "approved/managed"
 MANAGED_ROOT = f"s3://{ANALYTICAL_BUCKET}/{ANALYTICAL_PREFIX}"
 SCOPE = f"tenant={pilot.TENANT}/workspace={pilot.WORKSPACE}/"
 POINTER = SCOPE + "state/orchestration/manifest.pointer.json"
+NATIVE_ROOTS = pilot.BASE + "/storage-governance/managed-roots/"
+UC_ROOTS = "/api/2.1/unity-catalog/storage-governance/managed-roots/"
 
 
 @contextmanager
@@ -149,19 +152,95 @@ def api_environment(root, env, bucket, table, prefix):
     return origin, pilot.jwt(secret), host, api_env
 
 
-def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix=""):
+def fixture_uuid7():
+    timestamp = f"{int(datetime.now(timezone.utc).timestamp() * 1000):012x}"
+    random = secrets.token_hex(9)
+    return f"{timestamp[:8]}-{timestamp[8:]}-7{random[:3]}-8{random[3:6]}-{random[6:]}"
+
+
+def provision_with_native_api(root, binary, seeder, env, bucket):
+    def seed_authorization(mode, *arguments):
+        seed = subprocess.run(
+            [str(seeder), str(root), mode, *arguments], env=env,
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        (root / f"{mode[2:]}.stderr.log").write_text(seed.stderr)
+        seed.check_returncode()
+
+    seed_authorization("--prepare-native-authorization")
+    with TemporaryDirectory(prefix="arco-native-provision-") as config:
+        origin, admin, _, settings = api_environment(Path(config), env, bucket, None, "")
+        del settings["ARCO_FLOW_WORKER_PULL_PILOT_PATH"]
+        with (root / "provision-api.log").open("xb") as output:
+            process = subprocess.Popen([str(binary)], env=settings, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            pilot.ready(origin, process)
+
+            def request(path, body=None, expected=200, method=None, idem=None):
+                return pilot.request(
+                    origin, path, admin, body, expected, root / "provision-client.jsonl",
+                    method, idempotency_key=idem,
+                )[0]
+
+            root_id = fixture_uuid7()
+            path = NATIVE_ROOTS + root_id
+            request(UC_ROOTS + root_id, expected=404, method="PUT")
+            request(path, expected=404, method="DELETE")
+            created = request(path, expected=201, method="PUT")
+            assert created["root_id"] == root_id and created["lifecycle_state"] == "active"
+            assert created["owner"] == "worker-pull-proof" and created["url"] == f"{MANAGED_ROOT}/{SCOPE}"
+            assert request(path, method="PUT") == created
+            request("/api/v1/catalogs", {"name": "turntable"}, 201)
+            request("/api/v1/catalogs/turntable/schemas", {"name": "verification"}, 201)
+            table_path = "/api/v1/catalogs/turntable/schemas/verification/tables/managed_delta_fixture"
+            request(table_path, expected=404)
+            intent = {
+                "operation_id": fixture_uuid7(), "owner": "worker-pull-proof",
+                "provisioning_fingerprint": "fresh-native-flow-root-lifecycle",
+            }
+            allocation = request("/api/v1/managed-delta/ensure", intent)
+            assert request("/api/v1/managed-delta/ensure", intent) == allocation
+            table = allocation["id"]
+            seed_authorization("--grant-native-table", table)
+
+            fields = [{"name": name, "type": "long", "nullable": False, "metadata": {}}
+                      for name in ("id", "amount")]
+            protocol = {"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}
+            metadata = {"metaData": {
+                "id": table, "format": {"provider": "parquet", "options": {}},
+                "schemaString": json.dumps({"type": "struct", "fields": fields}),
+                "partitionColumns": [], "configuration": {},
+            }}
+            payload = f"{json.dumps(protocol)}\n{json.dumps(metadata)}\n"
+            commits = f"/api/v1/delta/tables/{table}/commits"
+            staged = request(commits + "/stage", {"payload": payload})
+            committed = request(commits, {"read_version": -1, **staged}, idem=fixture_uuid7())
+            assert committed["version"] == 0
+            table_root = f"tables/{table}"
+            assert committed["delta_log_path"] == table_root + "/_delta_log/00000000000000000000.json"
+        finally:
+            pilot.stop(process)
+    return {"tableId": table, "tableRoot": table_root, "seedVersion": committed["version"],
+            "location": allocation["location"], "managedRootId": root_id}
+
+
+def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", native_provision=False):
     hosted = bool(prefix)
     if hosted:
         env = {**env, "ARCO_MANAGED_DELTA_ROOT": f"s3://{bucket}/{prefix}/analytical",
                "ARCO_NATIVE_DELTA_QUALIFICATION_PREFIX": prefix}
     elif placed:
         env = {**env, "ARCO_MANAGED_DELTA_ROOT": MANAGED_ROOT,
-               "ARCO_UNITY_CATALOG_ENABLED": "true"}
-    seed = subprocess.run([str(seeder), str(root)], env=env, capture_output=True,
-                          text=True, check=False, timeout=75 if hosted else 30)
-    (root / "seeder.stderr.log").write_text(pilot.redact(seed.stderr, env) if hosted else seed.stderr)
-    seed.check_returncode()
-    fixture = json.loads(seed.stdout)
+               "ARCO_UNITY_CATALOG_ENABLED": "false" if native_provision else "true"}
+    if native_provision:
+        assert placed and not hosted
+        fixture = provision_with_native_api(root, binary, seeder, env, bucket)
+    else:
+        seed = subprocess.run([str(seeder), str(root)], env=env, capture_output=True,
+                              text=True, check=False, timeout=75 if hosted else 30)
+        (root / "seeder.stderr.log").write_text(pilot.redact(seed.stderr, env) if hosted else seed.stderr)
+        seed.check_returncode()
+        fixture = json.loads(seed.stdout)
     pilot.save(root / "fixture.json", fixture)
     origin, user, host, api_env = api_environment(root, env, bucket, fixture["tableId"], prefix)
     catalog_prefix = f"{prefix}/" if hosted else ""
@@ -220,6 +299,7 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix=""):
             pilot.ready(origin, api)
             manifest = pilot.manifest()
             manifest["assets"] = manifest["assets"][:1]
+            manifest["assets"][0].pop("publishesOutput")
             manifest["assets"][0]["io"] = {"format": "delta", "tableId": fixture["tableId"]}
             request(pilot.BASE + "/manifests", user, manifest, 201)
             run = request(pilot.BASE + "/runs", user,
@@ -305,7 +385,9 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix=""):
         if placed:
             assert intent["target"]["analyticalLocation"] == fixture["location"]
             if not hosted:
-                denial = check_revocation(root, origin, user, host, fixture, request, selected, log_versions)
+                denial = check_revocation(
+                    root, origin, user, host, fixture, request, selected, log_versions, native_provision,
+                )
     finally:
         (root / "stop").touch()
         try:
@@ -316,7 +398,7 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix=""):
 
     after = selected("after-recovery")["worker_pull"]
     receipt = after["receipts"]["append"]["native_delta_receipt"]
-    if denial:
+    if denial and not native_provision:
         assert after["permits"] == [denial["generation"]]
     else:
         assert after["permits"] == [None]
@@ -349,14 +431,15 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix=""):
             "heldLeaseAfterCrash": held_after_crash, "mode": "hosted" if hosted else "minio",
             "placed": placed, "physicalTablePrefix": table_root, "runPrefix": catalog_prefix,
             "deferredWake": deferred, "recoveryWake": recovered, "idleWake": idle,
-            "deltaLogVersions": original, "receipt": receipt, "rootRevocation": denial}
+            "deltaLogVersions": original, "receipt": receipt, "rootRevocation": denial,
+            "nativeProvisioned": native_provision, "finalPermits": after["permits"]}
 
 
-def check_revocation(root, origin, user, host, fixture, request, selected, log_versions):
+def check_revocation(root, origin, user, host, fixture, request, selected, log_versions, native_provision):
     before = selected("before-revocation-run")["worker_pull"]
     assert before["permits"] == [None]
-    request(pilot.BASE + "/runs", user,
-            {"selection": ["proof/alpha"], "runKey": "native-delta-revoked"}, 201)
+    run = request(pilot.BASE + "/runs", user,
+                  {"selection": ["proof/alpha"], "runKey": "native-delta-revoked"}, 201)
 
     def ready_grant():
         reply = request(pilot.CLAIM, host["sessions"]["worker"], {"requestId": "revoked"})
@@ -373,8 +456,8 @@ def check_revocation(root, origin, user, host, fixture, request, selected, log_v
     staged = request(path + "/delta/stage", token, {**claim, "dataBase64": base64.b64encode(data).decode()})
     before = selected("before-revoked-commit")
     versions = log_versions("before-revoked-commit")
-    revoke = "/api/2.1/unity-catalog/storage-governance/managed-roots/" + fixture["managedRootId"]
-    pilot.request(origin, revoke, user, expected=200, log=root / "client.jsonl", method="DELETE")
+    revoke = (NATIVE_ROOTS if native_provision else UC_ROOTS) + fixture["managedRootId"]
+    revoked, _ = pilot.request(origin, revoke, user, expected=200, log=root / "client.jsonl", method="DELETE")
     closed = selected("after-root-revocation")
     assert closed["revision_ulid"] != before["revision_ulid"]
     assert closed["worker_pull"]["native_delta_admission_closed"]
@@ -384,6 +467,14 @@ def check_revocation(root, origin, user, host, fixture, request, selected, log_v
     assert closed == after and after["worker_pull"]["permits"] == [grant["generation"]]
     assert not after["worker_pull"]["receipts"]["revoked"].get("native_delta_intent")
     assert log_versions("after-revoked-commit") == versions
+    if native_provision:
+        assert revoked["lifecycle_state"] == "deleted" and revoked["root_id"] == fixture["managedRootId"]
+        assert pilot.request(origin, revoke, user, log=root / "client.jsonl", method="DELETE")[0] == revoked
+        pilot.request(origin, revoke, user, expected=409, log=root / "client.jsonl", method="PUT")
+        request(pilot.BASE + "/runs/" + run["runId"] + "/cancel", user, {})
+        completed = request(path + "/completed", token, {**claim, "outcome": "CANCELLED"})
+        assert completed["acknowledged"] and completed["finalState"] == "CANCELLED"
+        assert selected("after-revocation-cancel")["worker_pull"]["permits"] == [None]
     return {"httpStatus": 409, "generation": grant["generation"], "flowRevisionUnchanged": True,
             "closureRevision": closed["revision_ulid"], "deltaVersionsUnchanged": True}
 
@@ -397,8 +488,14 @@ def main():
     parser.add_argument("--api-sha256", required=True)
     parser.add_argument("--seeder-sha256", required=True)
     parser.add_argument("--placed", action="store_true")
+    parser.add_argument("--native-provision", action="store_true",
+                        help="create the managed root and table by API with UC disabled on loopback MinIO")
     parser.add_argument("--hosted-run")
     args = parser.parse_args()
+    if args.native_provision:
+        if args.hosted_run:
+            parser.error("--native-provision requires a loopback MinIO fixture")
+        args.placed = True
     api, seeder = args.api.resolve(strict=True), args.seeder.resolve(strict=True)
     assert pilot.sha256(api) == args.api_sha256 and pilot.sha256(seeder) == args.seeder_sha256
     root = args.output.resolve()
@@ -424,7 +521,8 @@ def main():
             pilot.aws_call(aws, env, "put-bucket-versioning", "--bucket", ANALYTICAL_BUCKET,
                            "--versioning-configuration", "Status=Enabled")
             assert pilot.aws_call(aws, env, "get-bucket-versioning", "--bucket", ANALYTICAL_BUCKET)["Status"] == "Enabled"
-        receipt = exercise(root, api, seeder, aws, env, bucket, placed=args.placed)
+        receipt = exercise(root, api, seeder, aws, env, bucket, placed=args.placed,
+                           native_provision=args.native_provision)
     save_receipt(root, {**receipt, "versioning": versioning}, args)
 
 

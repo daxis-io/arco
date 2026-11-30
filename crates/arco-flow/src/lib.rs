@@ -120,6 +120,7 @@ pub mod run;
 pub mod runner;
 #[cfg(feature = "legacy-scheduler")]
 pub mod scheduler;
+pub mod service;
 #[cfg(feature = "legacy-scheduler")]
 pub mod store;
 pub mod task;

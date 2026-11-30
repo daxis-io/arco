@@ -655,6 +655,74 @@ async fn abort_completes_a_partial_native_append_without_an_event() {
     );
 }
 
+/// The ledger fences an abandoned append's slot with its own no-op, either
+/// from the failing writer or from a read once the slot is idle past its
+/// bound. A prepared grant whose slot the ledger fenced never landed, so it
+/// cannot be completed, and aborting it clears it.
+#[tokio::test]
+async fn abort_clears_a_prepared_grant_whose_slot_the_ledger_fenced() {
+    let backend = Arc::new(MemoryBackend::new());
+    let identity =
+        PrincipalIdentityStore::new(IdentityStorage::new(backend.clone(), "tenant-a").unwrap())
+            .unwrap();
+    let (principal, _) = identity
+        .commit(
+            IdentityMutation::Create {
+                name: "alice".into(),
+                kind: PrincipalKind::User,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let storage = metastore_storage(backend, "first");
+    let table_id = seed_table_and_object(&storage).await;
+    let probe = TenantCatalogProbe::new(&identity, storage.clone()).unwrap();
+    let prepared = probe
+        .prepare_grant("fenced-grant", 2, grant(&principal.principal_id, &table_id))
+        .await
+        .unwrap();
+    storage
+        .put_raw(
+            "ledger/metastore-sequences/00000000000000000002.event_id",
+            Bytes::from_static(b"fenced-grant"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    storage
+        .put_raw(
+            "ledger/metastore-latest/pending.json",
+            Bytes::from_static(br#"{"event_id":"fenced-grant","sequence":2}"#),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let fenced = MetastoreLedger::new(storage.clone())
+        .unwrap()
+        .with_abandon_after(std::time::Duration::ZERO)
+        .latest_watermark()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (fenced.event_id.as_str(), fenced.sequence),
+        ("fenced-grant", 2)
+    );
+
+    assert!(probe.reconcile_prepared_grant().await.is_err());
+    assert!(probe.compile_current().await.is_err());
+    let aborted = probe.abort_prepared_grant().await.unwrap();
+    assert_eq!(
+        (aborted.event_id.as_str(), aborted.sequence),
+        ("fenced-grant", 2)
+    );
+    assert!(probe.compile_current().await.is_ok());
+    let ledger = MetastoreLedger::new(storage).unwrap();
+    assert!(ledger.append_event(&prepared).await.is_err());
+    assert!(ledger.replay().await.unwrap().grants.is_empty());
+}
+
 #[tokio::test]
 async fn racing_late_grant_and_abort_leave_one_replayable_winner() {
     let backend = Arc::new(MemoryBackend::new());

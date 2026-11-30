@@ -27,6 +27,8 @@ jwt-aws-lc = ["jsonwebtoken/aws_lc_rs", "jsonwebtoken/use_pem"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["dep:proptest", "dep:tempfile"]
 sync-compaction = []
+# `arco_core::lifecycle::InFlight` as a tower layer, for axum and tonic.
+tower = ["dep:tower-layer", "dep:tower-service"]
 
 [dependencies]
 # Serialization
@@ -57,10 +59,14 @@ hex = { workspace = true }
 # Hashing
 sha2 = { workspace = true }
 
+# Metrics
+metrics = { workspace = true }
+
 # Async
 async-trait = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
 reqwest = { workspace = true }
 jsonwebtoken = { version = "10", default-features = false }
 
@@ -69,6 +75,8 @@ proptest = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 http = { workspace = true }
+tower-layer = { version = "0.3", optional = true }
+tower-service = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

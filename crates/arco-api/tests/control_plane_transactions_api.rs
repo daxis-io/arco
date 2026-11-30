@@ -1740,6 +1740,150 @@ async fn commit_orchestration_batch_marks_ambiguous_remote_compaction_repair_pen
 }
 
 #[tokio::test]
+async fn commit_orchestration_batch_rejects_repair_pending_replay_with_different_body() -> Result<()>
+{
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let url = spawn_compacts_then_errors_server(backend.clone()).await;
+    let mut config = arco_api::config::Config {
+        orchestration_compactor_url: Some(url.into()),
+        ..arco_api::config::Config::default()
+    };
+    config.idempotency_stale_timeout_secs = 0;
+    let router = test_router_with_config_backend(config, backend.clone());
+
+    let request = orchestration_request_with_event_id(
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-01",
+        "run-orch-repair-body-mismatch",
+        "01JTXORCHREPAIRBODY000000001",
+    );
+    let (status, error) = post_error_json(
+        router,
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &request,
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-01",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error["code"], "INTERNAL");
+
+    let idempotency = load_idempotency_record(
+        backend.clone(),
+        ControlPlaneTxDomain::Orchestration,
+        "idem-orch-repair-body-mismatch",
+    )
+    .await?;
+    let record = load_orchestration_tx_record(backend.clone(), &idempotency.tx_id).await?;
+    assert_eq!(record.status, ControlPlaneTxStatus::Prepared);
+    assert!(record.repair_pending);
+
+    let repair_router = test_router_with_config_backend(
+        arco_api::config::Config {
+            idempotency_stale_timeout_secs: 0,
+            ..arco_api::config::Config::default()
+        },
+        backend.clone(),
+    );
+    let replay = orchestration_request_with_event_id(
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-02",
+        "run-orch-repair-body-mismatch",
+        "01JTXORCHREPAIRBODY000000002",
+    );
+    let (replay_status, replay_error) = post_error_json(
+        repair_router.clone(),
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &replay,
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-02",
+    )
+    .await?;
+    assert_eq!(replay_status, StatusCode::CONFLICT);
+    assert_eq!(replay_error["code"], "CONFLICT");
+    assert_eq!(
+        replay_error["message"],
+        "Idempotency-Key already used with different request body"
+    );
+
+    // The mismatched replay must not have been silently accepted: the predecessor stays
+    // repair-pending and no receipt was published for the never-appended event.
+    let after_retry = load_idempotency_record(
+        backend.clone(),
+        ControlPlaneTxDomain::Orchestration,
+        "idem-orch-repair-body-mismatch",
+    )
+    .await?;
+    assert_eq!(after_retry.tx_id, idempotency.tx_id);
+    assert!(after_retry.visible_at.is_none());
+    assert!(after_retry.tx_record.is_none());
+    let after_record = load_orchestration_tx_record(backend.clone(), &idempotency.tx_id).await?;
+    assert_eq!(after_record.status, ControlPlaneTxStatus::Prepared);
+    assert!(after_record.repair_pending);
+    assert!(after_record.result.is_none());
+
+    // No-side-effect postconditions: the original append stays in the ledger for the repair,
+    // the rejected event never reaches it, and no orchestration receipt exists yet.
+    let ledger = scoped_storage(backend.clone())
+        .list(arco_core::FlowPaths::ORCHESTRATION_LEDGER_PREFIX)
+        .await?;
+    assert!(
+        ledger
+            .iter()
+            .any(|path| path.as_str().ends_with("01JTXORCHREPAIRBODY000000001.json")),
+        "the original appended event must stay in the ledger"
+    );
+    assert!(
+        !ledger
+            .iter()
+            .any(|path| path.as_str().ends_with("01JTXORCHREPAIRBODY000000002.json")),
+        "the rejected replay event must not reach the ledger"
+    );
+    assert!(
+        scoped_storage(backend.clone())
+            .list("commits/orchestration")
+            .await?
+            .is_empty(),
+        "no orchestration receipt may exist before the repair completes"
+    );
+
+    // Rejecting the mismatched body must not wedge the transaction: replaying the original
+    // body still completes the repair under the original tx_id.
+    let (_retry_status, retry_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
+        repair_router,
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &request,
+        "idem-orch-repair-body-mismatch",
+        "req-orch-repair-body-mismatch-03",
+    )
+    .await?;
+    assert!(!retry_response.repair_pending);
+    let retry_receipt = retry_response.receipt.expect("repair receipt");
+    assert_eq!(retry_receipt.tx_id, idempotency.tx_id);
+    assert_eq!(retry_receipt.events_processed, 1);
+
+    let after_repair = load_idempotency_record(
+        backend.clone(),
+        ControlPlaneTxDomain::Orchestration,
+        "idem-orch-repair-body-mismatch",
+    )
+    .await?;
+    assert_eq!(after_repair.tx_id, idempotency.tx_id);
+    assert!(after_repair.visible_at.is_some());
+    assert!(after_repair.tx_record.is_some());
+    let receipt_path = ControlPlaneTxPaths::orchestration_commit_receipt(&retry_receipt.commit_id);
+    let receipts = scoped_storage(backend)
+        .list("commits/orchestration")
+        .await?;
+    assert!(
+        receipts.iter().any(|path| path.as_str() == receipt_path),
+        "the completed repair must publish {receipt_path}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_paths() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
@@ -1799,7 +1943,7 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
         "idem-orch-ambiguous-stored-paths",
         "req-orch-ambiguous-stored-paths-02",
         "run-orch-ambiguous-stored-paths",
-        "01JTXORCHSTOREDPATHS00000002",
+        "01JTXORCHSTOREDPATHS00000001",
     );
     let (_replay_status, replay_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
         repair_router,
@@ -1816,7 +1960,7 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     assert_eq!(replay_receipt.events_processed, 1);
 
     let after_retry = load_idempotency_record(
-        backend,
+        backend.clone(),
         ControlPlaneTxDomain::Orchestration,
         "idem-orch-ambiguous-stored-paths",
     )
@@ -1824,6 +1968,193 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
     assert_eq!(after_retry.tx_id, idempotency.tx_id);
     assert!(after_retry.visible_at.is_some());
     assert!(after_retry.tx_record.is_some());
+
+    // The repair lock lives inside the request scope, never at the bucket
+    // root where every tenant and workspace would share it.
+    let repair_lock_path = format!(
+        "locks/transactions/orchestration/{}.repair.lock.json",
+        idempotency.tx_id
+    );
+    assert!(
+        scoped_storage(backend.clone())
+            .head_raw(&repair_lock_path)
+            .await?
+            .is_some(),
+        "orchestration repair must lock inside the request scope"
+    );
+    assert!(
+        backend.head(&repair_lock_path).await?.is_none(),
+        "orchestration repair must not lock at the bucket root"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let root_lock_path = ControlPlaneTxPaths::root_lock();
+    // A live lock at the bucket-root key stands in for another workspace's
+    // root transaction, or for a replica that still locks there. It must not
+    // block a root commit in this workspace.
+    let bucket_root_lock =
+        arco_core::DistributedLock::new(backend.clone(), root_lock_path.as_str());
+    let bucket_root_guard = bucket_root_lock
+        .acquire(Duration::from_secs(3600), 1)
+        .await
+        .context("hold the bucket-root root lock")?;
+
+    let router = test_router_with_backend(backend.clone());
+    let request = root_request(
+        "idem-root-lock-scope-01",
+        "req-root-lock-scope-01",
+        "root-lock-scope",
+        "run-root-lock-scope-01",
+    );
+    let (_status, response): (_, CommitRootTransactionResponse) = post_protobuf(
+        router,
+        "/api/v1/transactions/commitRootTransaction",
+        &request,
+        "idem-root-lock-scope-01",
+        "req-root-lock-scope-01",
+    )
+    .await?;
+    let receipt = response.receipt.context("root receipt missing")?;
+
+    // Only the physical lock object moves: the stored record keeps the
+    // scope-relative lock path, like every other persisted path.
+    let stored = load_root_tx_record(backend.clone(), &receipt.tx_id).await?;
+    assert_eq!(stored.lock_path, root_lock_path);
+
+    let scoped_lock_info = arco_core::DistributedLock::new(
+        backend.clone(),
+        format!("tenant={TENANT}/workspace={WORKSPACE}/{root_lock_path}"),
+    )
+    .read_lock_info()
+    .await?
+    .context("root lock must be written inside the request scope")?;
+    assert_ne!(scoped_lock_info.holder_id, bucket_root_lock.holder_id());
+    assert_eq!(scoped_lock_info.sequence_number, stored.fencing_token);
+
+    let bucket_root_info = bucket_root_lock
+        .read_lock_info()
+        .await?
+        .context("bucket-root lock disappeared")?;
+    assert_eq!(bucket_root_info.holder_id, bucket_root_lock.holder_id());
+    assert!(!bucket_root_info.is_expired());
+
+    bucket_root_guard.release().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(backend.clone());
+    // Root transactions derive their participants' idempotency keys as
+    // `root:{key}:{domain}` and share each domain's namespace with caller keys.
+    let catalog_child_key = "root:idem-root-squat-01:catalog";
+    let orchestration_child_key = "root:idem-root-squat-01:orchestration";
+    let nested_root_key = "root:idem-root-squat-01";
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/applyCatalogDdl",
+        &catalog_create_default_schema_request(
+            catalog_child_key,
+            "req-root-squat-01",
+            "squatted-schema",
+        ),
+        catalog_child_key,
+        "req-root-squat-01",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &orchestration_request_with_event_id(
+            orchestration_child_key,
+            "req-root-squat-02",
+            "run-root-squat-squatter",
+            "01JTXROOTSQUAT00000000000001",
+        ),
+        orchestration_child_key,
+        "req-root-squat-02",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let (status, error) = post_error_json(
+        router.clone(),
+        "/api/v1/transactions/commitRootTransaction",
+        &root_request(
+            nested_root_key,
+            "req-root-squat-03",
+            "squatted-root-schema",
+            "run-root-squat-nested",
+        ),
+        nested_root_key,
+        "req-root-squat-03",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "BAD_REQUEST");
+
+    let storage = scoped_storage(backend.clone());
+    for (domain, key) in [
+        (ControlPlaneTxDomain::Catalog, catalog_child_key),
+        (ControlPlaneTxDomain::Orchestration, orchestration_child_key),
+        (ControlPlaneTxDomain::Root, nested_root_key),
+    ] {
+        assert!(
+            storage
+                .head_raw(&ControlPlaneTxPaths::idempotency(domain, key))
+                .await?
+                .is_none(),
+            "a rejected caller key must not claim {key}"
+        );
+    }
+
+    let request = root_request(
+        "idem-root-squat-01",
+        "req-root-squat-04",
+        "squat-root",
+        "run-root-squat-01",
+    );
+    let (_status, response): (_, CommitRootTransactionResponse) = post_protobuf(
+        router,
+        "/api/v1/transactions/commitRootTransaction",
+        &request,
+        "idem-root-squat-01",
+        "req-root-squat-04",
+    )
+    .await?;
+    let receipt = response.receipt.context("root receipt missing")?;
+    for (domain, transaction_domain, key) in [
+        (
+            ControlPlaneTxDomain::Catalog,
+            TransactionDomain::Catalog,
+            catalog_child_key,
+        ),
+        (
+            ControlPlaneTxDomain::Orchestration,
+            TransactionDomain::Orchestration,
+            orchestration_child_key,
+        ),
+    ] {
+        let child = load_idempotency_record(backend.clone(), domain, key).await?;
+        assert_eq!(child.request_id, "req-root-squat-04");
+        let commit = receipt
+            .domain_commits
+            .iter()
+            .find(|commit| commit.domain == transaction_domain as i32)
+            .with_context(|| format!("root {domain} participant missing"))?;
+        assert_eq!(commit.tx_id, child.tx_id);
+    }
 
     Ok(())
 }

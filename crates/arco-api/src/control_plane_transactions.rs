@@ -76,6 +76,14 @@ mod handles;
 #[cfg(test)]
 mod handles_tests;
 
+/// Prefix of the idempotency keys root transactions derive for their
+/// participants (`root:{key}:{domain}`).
+///
+/// Derived keys share each domain's idempotency namespace with caller keys,
+/// so callers may not use the prefix. The derived format is persisted in
+/// marker paths and must not change.
+const RESERVED_ROOT_CHILD_KEY_PREFIX: &str = "root:";
+
 /// Service entry point for transaction commit and lookup operations.
 pub struct ControlPlaneTransactionService<'a> {
     state: &'a AppState,
@@ -547,7 +555,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         handle_owned: bool,
     ) -> Result<TxExecutionOutcome<RootTxReceipt>, ApiError> {
         let root_lock_path = ControlPlaneTxPaths::root_lock();
-        let root_lock = DistributedLock::new(self.storage.backend().clone(), &root_lock_path);
+        let root_lock = self.scoped_lock(&root_lock_path);
         let guard = root_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1269,7 +1277,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1369,7 +1377,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1813,7 +1821,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tenant: meta.tenant.clone(),
             workspace: meta.workspace.clone(),
             request_id: meta.request_id.clone(),
-            idempotency_key: format!("root:{}:{}", meta.idempotency_key, domain.as_str()),
+            idempotency_key: format!(
+                "{RESERVED_ROOT_CHILD_KEY_PREFIX}{}:{}",
+                meta.idempotency_key,
+                domain.as_str()
+            ),
         }
     }
 
@@ -2110,6 +2122,17 @@ impl<'a> ControlPlaneTransactionService<'a> {
         Ok(CatalogWriter::new(self.storage.clone()).with_sync_compactor(compactor))
     }
 
+    /// Builds a distributed lock whose object lives under this request's
+    /// tenant/workspace scope.
+    ///
+    /// `DistributedLock` writes the exact key it is given, so a scope-relative
+    /// key on the raw backend would create one bucket-root object shared by
+    /// every tenant and workspace. Persisted `lock_path` fields keep the
+    /// scope-relative key, like every other stored path.
+    fn scoped_lock(&self, lock_path: &str) -> DistributedLock<ScopedStorage> {
+        DistributedLock::new(Arc::new(self.storage.clone()), lock_path)
+    }
+
     fn catalog_write_options(
         &self,
         meta: &ResolvedRequestMetadata,
@@ -2137,6 +2160,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .ok_or_else(|| ApiError::bad_request("idempotency_key is required"))?;
         if idempotency_key.is_empty() {
             return Err(ApiError::bad_request("idempotency_key is required"));
+        }
+        if idempotency_key.starts_with(RESERVED_ROOT_CHILD_KEY_PREFIX) {
+            return Err(ApiError::bad_request(format!(
+                "idempotency_key must not use the reserved '{RESERVED_ROOT_CHILD_KEY_PREFIX}' prefix"
+            )));
         }
 
         Ok(ResolvedRequestMetadata {
@@ -2212,14 +2240,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "frozen handle idempotency ownership changed",
                         ));
                     }
+                    // A repair-pending predecessor never relaxes the request-body gate: the
+                    // repair path replays the durably appended events recorded by the original
+                    // request, so accepting a different body here would return a success receipt
+                    // for events that were never appended.
                     if existing.value.request_hash != request_hash {
-                        if matches!(
-                            self.classify_existing_idempotency(domain, &existing.value, policy)
-                                .await?,
-                            ExistingClaimDisposition::RepairPending
-                        ) {
-                            return Ok(IdempotencyClaim::ExistingRepairPending(existing.value));
-                        }
                         return Err(ApiError::conflict(
                             "Idempotency-Key already used with different request body",
                         ));

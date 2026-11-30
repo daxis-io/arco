@@ -85,6 +85,7 @@ pub fn object_meta_owned_bytes(meta: &ObjectMeta) -> Result<usize> {
 // Exhaustive: adding an owned CatalogError field requires a new invoice.
 pub fn catalog_error_string_capacity(error: &CatalogError) -> Option<usize> {
     match error {
+        CatalogError::AuditUnavailable => Some(0),
         CatalogError::Storage { message }
         | CatalogError::Serialization { message }
         | CatalogError::Parquet { message }

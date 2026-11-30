@@ -21,7 +21,7 @@ use arco_catalog::metastore::publish::{
 };
 use arco_catalog::storage_governance::StorageGovernanceState;
 use arco_catalog::storage_governance::external_locations::ExternalLocation;
-use arco_catalog::storage_governance::managed_roots::{self, ManagedRoot};
+use arco_catalog::storage_governance::managed_roots;
 
 use crate::context::UnityCatalogRequestContext;
 use crate::error::UnityCatalogError;
@@ -136,66 +136,27 @@ async fn create_managed_root(
     Path(root_id): Path<String>,
 ) -> Result<(StatusCode, Json<ManagedRootRecord>), UnityCatalogError> {
     require_storage_governance_admin(&state, &ctx).await?;
-    managed_roots::validate_managed_root_id(&root_id).map_err(map_catalog_error)?;
     let storage = scoped_storage(&state, &ctx)?;
-    let url = state
-        .managed_delta_storage
-        .as_ref()
-        .ok_or_else(|| UnityCatalogError::ServiceUnavailable {
-            message: "managed_delta_storage_unavailable".to_string(),
-        })?
-        .workspace_uri(&storage);
-    publish_storage_governance_projection(&state, &ctx).await?;
-    let ledger = MetastoreLedger::new(storage.clone()).map_err(map_catalog_error)?;
-    let (metastore, sequence) = governance_mutation_view(&ledger).await?;
-    if let Some(record) = metastore.managed_roots.get(&root_id) {
-        if record.lifecycle_state == LifecycleState::Active
-            && record.workspace_id == ctx.workspace
-            && record.url == url
-        {
-            return Ok((StatusCode::OK, Json(record.clone())));
-        }
-        return Err(UnityCatalogError::Conflict {
-            message: "managed_root_id_already_used".to_string(),
-        });
-    }
-    if metastore.managed_roots.values().any(|record| {
-        record.lifecycle_state == LifecycleState::Active && record.workspace_id == ctx.workspace
-    }) {
-        return Err(UnityCatalogError::Conflict {
-            message: "workspace_managed_root_already_active".to_string(),
-        });
-    }
     let owner = ctx
         .user_id
-        .clone()
+        .as_deref()
         .ok_or_else(|| UnityCatalogError::Forbidden {
             message: "storage_governance_denied".to_string(),
         })?;
-    let root = ManagedRoot::new(&root_id, "managed-delta", &ctx.workspace, &url, owner)
-        .map_err(map_catalog_error)?;
-    let mut governance =
-        StorageGovernanceState::from_metastore_state(&metastore).map_err(map_catalog_error)?;
-    let record = ManagedRootRecord {
-        url: root
-            .path
-            .persistable_canonical_uri()
-            .map_err(map_catalog_error)?,
-        root_id: root.root_id.clone(),
-        name: root.name.clone(),
-        workspace_id: root.workspace_id.clone(),
-        owner: root.owner.clone(),
-        lifecycle_state: root.lifecycle_state,
-        updated_at_ms: Utc::now().timestamp_millis(),
-        properties: BTreeMap::new(),
+    let (record, created) = managed_roots::create_managed_root(
+        &storage,
+        state.managed_delta_storage.as_ref(),
+        &root_id,
+        owner,
+    )
+    .await
+    .map_err(map_catalog_error)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
     };
-    governance
-        .create_managed_root(root)
-        .map_err(map_catalog_error)?;
-    managed_roots::write_managed_root(&storage, sequence, &record)
-        .await
-        .map_err(map_catalog_error)?;
-    Ok((StatusCode::CREATED, Json(record)))
+    Ok((status, Json(record)))
 }
 
 async fn revoke_managed_root(

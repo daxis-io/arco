@@ -26,6 +26,15 @@ Dispatcher/sweeper/compactor binaries consume environment-driven configuration u
 
 Common required values include tenant/workspace IDs, storage bucket, target URLs, and cloud queue settings.
 
+The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
+`disabled`, so it starts no periodic repair loop. Set it explicitly to
+`dry_run` for periodic diagnostic checks, or `enforce` for the existing repair
+attempts. `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS` sets the
+interval (default 300 seconds); `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE`
+selects `full` (default) or `current_head_only`. Startup logs the effective mode.
+See [deployment guidance](../operations/deploying.md#flow-compactor-reconciliation)
+for the current orphan cleanup limitation and on-demand reporting.
+
 ## Service Lifecycle
 
 Canonical config source:

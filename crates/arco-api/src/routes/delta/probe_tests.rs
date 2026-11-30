@@ -100,6 +100,16 @@ impl StorageBackend for InterleavedProbes {
 }
 
 async fn router(data: Arc<dyn StorageBackend>) -> anyhow::Result<Router> {
+    router_with_grant(data, "SCHEMA", "CREATE_TABLE").await
+}
+
+/// Builds the router with one `grant_privilege` grant to `owner` on the managed Delta schema
+/// ID, recorded under `grant_object_type`.
+async fn router_with_grant(
+    data: Arc<dyn StorageBackend>,
+    grant_object_type: &str,
+    grant_privilege: &str,
+) -> anyhow::Result<Router> {
     let config = Config {
         debug: true,
         ..Config::default()
@@ -131,9 +141,9 @@ async fn router(data: Arc<dyn StorageBackend>) -> anyhow::Result<Router> {
         MetastoreMutation::GrantUpserted(GrantRecord {
             grant_id: "owner_create_table".to_string(),
             object_id: "turntable.verification".to_string(),
-            object_type: "SCHEMA".to_string(),
+            object_type: grant_object_type.to_string(),
             principal_id: "owner".to_string(),
-            privilege: "CREATE_TABLE".to_string(),
+            privilege: grant_privilege.to_string(),
             owner: "admin".to_string(),
             lifecycle_state: LifecycleState::Active,
             updated_at_ms: 3,
@@ -254,6 +264,30 @@ async fn managed_delta_storage_probe_returns_backpressure_after_three_misses() -
     );
     assert_eq!(data.writes.load(Ordering::SeqCst), 3);
     assert!(data.data.list("").await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_delta_storage_probe_denies_grants_that_name_another_securable_type()
+-> anyhow::Result<()> {
+    for object_type in ["EXTERNAL_LOCATION", "CONNECTION"] {
+        // An authorized request would spend its retries on this fault and return 503.
+        let data = Arc::new(InterleavedProbes {
+            fault: ProbeFault::LoseEveryWrite,
+            ..InterleavedProbes::default()
+        });
+        let router = router_with_grant(data.clone(), object_type, "MANAGE").await?;
+        let (status, _, receipt) = send_probe(router, Uuid::now_v7(), "owner").await?;
+
+        assert_eq!(status, StatusCode::FORBIDDEN, "{object_type}: {receipt}");
+        assert_eq!(
+            receipt.get("message").and_then(Value::as_str),
+            Some("managed_delta_create_table_required"),
+            "{object_type}"
+        );
+        assert_eq!(data.writes.load(Ordering::SeqCst), 0, "{object_type}");
+        assert!(data.data.list("").await?.is_empty());
+    }
     Ok(())
 }
 

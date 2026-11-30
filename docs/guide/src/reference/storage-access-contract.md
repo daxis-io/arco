@@ -180,8 +180,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
 | `control-store-worker-job-records` | `workspace` | `locks/control-store-worker/{domain}/selected-job.json` | unconditional | unconditional | the worker persists the selected maintenance job without a precondition and deletes it when the job finishes |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | if-absent | if-match | every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to prove an idle workspace is fresh; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket |
-| `control-plane-root-lock` | `bucket` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the unscoped backend |
-| `orchestration-batch-repair-locks` | `bucket` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair holds one lock per prepared transaction; built over the unscoped backend |
+| `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | if-absent | if-match | root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own |
+| `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/{tx_id}.repair.lock.json` | if-absent | if-match | orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage |
 | `control-plane-commit-receipts` | `workspace` | `commits/{root\|orchestration}/{commit_id}.json` | if-absent | - | commit receipts are created once; a create conflict marks the transaction for repair |
 | `catalog-idempotency-markers` | `workspace` | `_catalog/idempotency/{operation}/{key_hash}.json` | if-absent | if-match | legacy catalog DDL claims an Idempotency-Key create-only, then finalizes or takes the claim over by version match; the operator shadow import lists the markers |
 | `control-plane-transactions` | `workspace` | `transactions/{idempotency/{domain}/{hash_prefix}/{key_hash}\|{domain}/{tx_id}\|root/{tx_id}.manifest\|handles/{handle_id}/...\|catalog/{intent_id}.intent}.json` | if-absent | if-match | transaction claims, records, root super-manifests, durable handles and legacy catalog intents are created once, then advanced by version match |
@@ -261,8 +261,8 @@ empty prefix covers the whole root.
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite | `unity-catalog` |
 | `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
-| `control-plane-root-lock` | `bucket` | `locks/root.lock.json` | read, create, overwrite | always |
-| `orchestration-batch-repair-locks` | `bucket` | `locks/transactions/orchestration/` | read, create, overwrite | always |
+| `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | read, create, overwrite | always |
+| `orchestration-batch-repair-locks` | `workspace` | `locks/transactions/orchestration/` | read, create, overwrite | always |
 | `control-plane-commit-receipts` | `workspace` | `commits/` | read, create | always |
 | `catalog-idempotency-markers` | `workspace` | `_catalog/idempotency/` | read, create, overwrite | always |
 | `catalog-idempotency-markers` | `workspace` | `_catalog/idempotency/` | list | `control-store-operator-endpoints` |

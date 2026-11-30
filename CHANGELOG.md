@@ -10,9 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Asset definitions can declare `publishes_output=False` for computation-only
-  completion in manual runs and reruns. Automated runs still require verified output.
+  completion in manual, scheduled, sensor, and backfill runs and reruns.
   Worker-pull pilot assets without a native output must explicitly opt out; the
   default now retains the verified-output requirement instead of inferring an opt-out.
+- Automation runs freeze the deployed manifest and its task graph at acceptance.
+  Backfill chunks now create one run per partition; existing chunk records retain
+  their original single-run interpretation. Range and filter backfills resolve
+  partition keys from the deployed manifest. New explicit backfills require
+  canonical partition keys and `maxConcurrentRuns` limits active partition runs.
+  Previously planned multi-partition chunks without a frozen plan and range or
+  filter backfills without a pinned manifest cannot be reconstructed: recreate
+  those backfills with canonical partition keys. Rust callers of
+  `RunRequestProcessor` must await `reconcile_accepted` with scoped storage.
 - Root `docker-compose.yml` with digest-pinned S3 (MinIO-compatible), Azurite, and fake-gcs-server emulators, and a pull-request `Storage Emulators` workflow. It runs the S3 and Azure conformance suites and the fake-gcs-server subset with no cloud credentials. Live-cloud provider qualification runs in private operations tooling against the public `live_conformance` suites (`docs/guide/src/reference/storage-emulator-fidelity.md`).
 - Opt-in `GOOGLE_*` configuration for the GCS adapter: with `ARCO_GCS_USE_ENV_CONFIG=true`, `GcsStorageBackend::new` reads the upstream builder's `GOOGLE_*` settings, such as `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. Without the opt-in, nothing changes: no `GOOGLE_*` variable is read, so an `external_account` `GOOGLE_APPLICATION_CREDENTIALS` file is still ignored in favor of the default discovery (the gcloud user credentials file, then instance metadata). With the opt-in, unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`, and plain HTTP fail construction unless the service-account key's `gcs_base_url` names a host outside `googleapis.com`, such as an emulator. `gcs_base_url` is validated at construction with the HTTP client's URL parser and must keep its meaning when a path is appended. It is refused if it contains control characters, surrounding whitespace, userinfo, a query or fragment, or an invalid port, or if it is not in canonical form apart from host case. One trailing `/` is removed, and a trailing root dot on the host is ignored for the production check. The key must be a JSON object with distinct field names, at most one key source may be set, and a key file is read once for every client. Non-UTF-8 values for the opt-in or a `GOOGLE_*` variable are refused. The bucket argument overrides `GOOGLE_BUCKET`, and the unprefixed `SERVICE_ACCOUNT` alias is not read.
 - Graceful shutdown for every service binary (`arco-api`, `arco-compactor serve`, the Flow dispatcher, sweeper, timer ingest, automation reconciler and orchestration compactor, and `arco_flow_worker`):

@@ -25,6 +25,10 @@ Dispatcher/sweeper/compactor binaries consume environment-driven configuration u
 - `crates/arco-flow/src/bin/arco_flow_compactor.rs`
 
 Common required values include tenant/workspace IDs, storage bucket, target URLs, and cloud queue settings.
+Set `ARCO_PARTITION_TIME_STRING_CUTOFF` to the same RFC 3339 timestamp on the
+API and automation reconciler. For day and hour dimensions, after that time
+both require tagged date or timestamp values; before it, they normalize legacy time strings.
+Leaving it unset preserves the legacy normalization behavior.
 
 ## Service Lifecycle
 

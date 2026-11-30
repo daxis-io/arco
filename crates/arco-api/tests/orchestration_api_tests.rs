@@ -13,6 +13,24 @@ fn test_router() -> axum::Router {
     ServerBuilder::new().debug(true).build().test_router()
 }
 
+async fn deploy_partitioned_manifest(router: axum::Router) -> Result<()> {
+    let body = serde_json::json!({
+        "manifestVersion": "1.0", "codeVersionId": "test-v1",
+        "assets": [{ "key": {"namespace": "analytics", "name": "daily_sales"},
+            "id": "daily_sales", "partitioning": {"is_partitioned": true,
+            "dimensions": [{"name": "date", "kind": "time", "granularity": "day"}]} }]
+    });
+    let (status, _): (_, serde_json::Value) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/manifests",
+        body,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateBackfillResponse {
@@ -96,6 +114,7 @@ mod helpers {
 #[tokio::test]
 async fn test_create_backfill_accepts_range_selector() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
@@ -193,13 +212,14 @@ async fn test_create_backfill_rejects_filter_with_unsupported_keys() -> Result<(
 #[tokio::test]
 async fn test_create_backfill_rejects_range_with_invalid_date_format() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "range",
             "start": "2025/01/01",
-            "end": "2025-01-10"
+            "end": "2025/01/10"
         },
         "clientRequestId": "req_range_bad_format"
     });
@@ -216,7 +236,7 @@ async fn test_create_backfill_rejects_range_with_invalid_date_format() -> Result
     assert_eq!(error.code, "BAD_REQUEST");
     assert_eq!(
         error.message,
-        "partition selector bounds must use YYYY-MM-DD"
+        "configuration error: invalid day partition bound"
     );
     assert!(error.error.is_none() || error.error.as_deref() == Some("bad_request"));
 
@@ -259,12 +279,13 @@ async fn test_create_backfill_rejects_range_with_start_after_end() -> Result<()>
 #[tokio::test]
 async fn test_create_backfill_idempotent_on_key() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-01", "2025-01-02"]
+            "partitions": ["date=d:2025-01-01", "date=d:2025-01-02"]
         },
         "chunkSize": 5,
         "maxConcurrentRuns": 2
@@ -298,12 +319,13 @@ async fn test_create_backfill_idempotent_on_key() -> Result<()> {
 #[tokio::test]
 async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-01", "2025-01-02"]
+            "partitions": ["date=d:2025-01-01", "date=d:2025-01-02"]
         }
     });
 
@@ -320,7 +342,7 @@ async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-03"]
+            "partitions": ["date=d:2025-01-03"]
         }
     });
 

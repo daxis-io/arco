@@ -657,7 +657,7 @@ pub enum OrchestrationEventData {
         total_partitions: u32,
         /// Number of partitions per chunk.
         chunk_size: u32,
-        /// Maximum concurrent chunk runs.
+        /// Maximum concurrent partition runs for new chunks.
         max_concurrent_runs: u32,
         /// Parent backfill ID (for retry-failed).
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -674,7 +674,7 @@ pub enum OrchestrationEventData {
         chunk_index: u32,
         /// Partition keys in this chunk.
         partition_keys: Vec<String>,
-        /// Run key for this chunk.
+        /// Legacy run key or versioned prefix for partition run keys.
         run_key: String,
         /// Request fingerprint for conflict detection.
         request_fingerprint: String,

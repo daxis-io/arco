@@ -202,7 +202,8 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `flow-worker-smoke-data` | `workspace` | `warehouse/pipeline_smoke/{run_id}/{task_key}/part-00000-{suffix}.parquet` | if-absent | - | the reference worker writes its smoke table's data file create-only; the API commits the table's log |
 | `orchestration-run-key-reservations` | `workspace` | `run_keys/{hex_run_key}.json` | if-absent | if-match | run-key reservations are created once; the fingerprint backfill updates them by version match |
 | `orchestration-backfill-idempotency` | `workspace` | `orchestration/backfills/idempotency/{encoded_key}.json` | if-absent | if-match or unconditional | create_backfill claims the key create-only and finalizes it by version match, or without a precondition when it holds no version |
-| `orchestration-accepted-plans` | `workspace` | `accepted_plans/{plan_id}.json` | if-absent | - | trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it |
+| `orchestration-accepted-plans` | `workspace` | `accepted_plans/{plan_id}.json` | if-absent | - | manual and automation runs freeze plans create-only; dispatch and sweep load them |
+| `orchestration-backfill-manifests` | `workspace` | `backfill_planning/{backfill_id}.json` | if-absent | - | backfill admission pins the manifest defining range partitions; the reconciler reads the reference |
 | `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | task log upload stores each attempt's log create-only; log reads page through a run's logs by listing |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/{l0/{delta_id}\|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json` | if-absent | - | the flow compactor writes immutable L0, base and manifest objects create-only and lists them for its repair checks (dry run by default); any controller or API without a remote compactor URL compacts in-process and writes them itself |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that |
@@ -284,6 +285,7 @@ empty prefix covers the whole root.
 | `orchestration-run-key-reservations` | `workspace` | `run_keys/` | read, create, overwrite | always |
 | `orchestration-backfill-idempotency` | `workspace` | `orchestration/backfills/idempotency/` | read, create, overwrite | always |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/` | read, create | always |
+| `orchestration-backfill-manifests` | `workspace` | `backfill_planning/` | read, create | always |
 | `orchestration-task-logs` | `workspace` | `logs/` | read, create, list | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `api-local-orchestration-compaction` |
@@ -398,6 +400,10 @@ empty prefix covers the whole root.
 |---|---|---|---|---|
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
+| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read | always |
+| `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | read | always |
+| `orchestration-accepted-plans` | `workspace` | `accepted_plans/` | read, create | always |
+| `orchestration-backfill-manifests` | `workspace` | `backfill_planning/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read | always |

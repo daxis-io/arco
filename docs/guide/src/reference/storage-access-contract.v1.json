@@ -1772,6 +1772,13 @@
           "when": []
         },
         {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
           "component": "flow-dispatcher",
           "operations": [
             "read"
@@ -1820,6 +1827,13 @@
         {
           "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
           "item": "fn load_accepted_run_plan",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_backfill_manifest",
           "shows": [
             "read"
           ]
@@ -1897,6 +1911,13 @@
             "overwrite"
           ],
           "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
         }
       ],
       "unreached_writer": null,
@@ -1920,6 +1941,13 @@
         {
           "file": "crates/arco-api/src/routes/orchestration.rs",
           "item": "fn load_latest_manifest",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_deployed_manifest",
           "shows": [
             "read"
           ]
@@ -2375,7 +2403,7 @@
       "root": "workspace",
       "prefix": "accepted_plans/",
       "key_template": "accepted_plans/{plan_id}.json",
-      "description": "trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it",
+      "description": "manual and automation runs freeze plans create-only; dispatch and sweep load them",
       "conditions": {
         "create": [
           "if-absent"
@@ -2385,6 +2413,14 @@
       "access": [
         {
           "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
           "operations": [
             "read",
             "create"
@@ -2427,6 +2463,61 @@
         {
           "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
           "item": "fn load_accepted_run_plan",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-backfill-manifests",
+      "root": "workspace",
+      "prefix": "backfill_planning/",
+      "key_template": "backfill_planning/{backfill_id}.json",
+      "description": "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn backfill_manifest_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn pin_backfill_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_backfill_manifest",
           "shows": [
             "read"
           ]

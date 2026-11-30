@@ -5506,6 +5506,13 @@
             },
             "description": "Partition keys in this chunk."
           },
+          "partitionRuns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackfillPartitionRunResponse"
+            },
+            "description": "Run keys and their resolved IDs for run-per-partition chunks."
+          },
           "runId": {
             "type": [
               "string",
@@ -5515,11 +5522,36 @@
           },
           "runKey": {
             "type": "string",
-            "description": "Run key for this chunk."
+            "description": "Legacy run key, or the versioned chunk key for run-per-partition chunks."
           },
           "state": {
             "$ref": "#/components/schemas/ChunkStateResponse",
             "description": "Chunk state."
+          }
+        }
+      },
+      "BackfillPartitionRunResponse": {
+        "type": "object",
+        "description": "Run associated with one partition in a backfill chunk.",
+        "required": [
+          "partitionKey",
+          "runKey"
+        ],
+        "properties": {
+          "partitionKey": {
+            "type": "string",
+            "description": "Partition key included in this run."
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Run ID once the request has been folded."
+          },
+          "runKey": {
+            "type": "string",
+            "description": "Deterministic run key."
           }
         }
       },
@@ -5567,7 +5599,7 @@
           "maxConcurrentRuns": {
             "type": "integer",
             "format": "int32",
-            "description": "Maximum concurrent chunk runs.",
+            "description": "Maximum concurrent partition runs.",
             "minimum": 0
           },
           "partitionSelector": {
@@ -6037,7 +6069,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum concurrent chunk runs (0 uses default).",
+            "description": "Maximum concurrent partition runs (0 uses default).",
             "minimum": 0
           },
           "partitionSelector": {

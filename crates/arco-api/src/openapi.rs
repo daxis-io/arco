@@ -158,6 +158,7 @@ use utoipa::{Modify, OpenApi};
             crate::routes::orchestration::ChunkCounts,
             crate::routes::orchestration::ListBackfillsResponse,
             crate::routes::orchestration::BackfillChunkResponse,
+            crate::routes::orchestration::BackfillPartitionRunResponse,
             crate::routes::orchestration::ChunkStateResponse,
             crate::routes::orchestration::ListBackfillChunksResponse,
             crate::routes::orchestration::PartitionStatusApiResponse,

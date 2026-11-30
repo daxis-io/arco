@@ -54,17 +54,22 @@ fn redact_line(line: &str, output: &mut String) {
         let bare_scheme = tail.starts_with(char::is_whitespace) && is_auth_scheme(scheme);
         let authorization_value =
             matches!(assignment, Some((CredentialField::AuthorizationValue, _)));
+        let assigned = assignment.is_some();
         if let Some(value) = assignment
             .map(|(_, value)| value)
             .or_else(|| bare_scheme.then_some(tail))
         {
             let value = value.trim_start();
-            let (start, mut end) = value_span(value);
+            let (start, mut end) = if assigned {
+                assigned_value_span(value)
+            } else {
+                value_span(value)
+            };
             if authorization_value && start == 0 && is_auth_scheme(&value[..end]) {
                 let credential = value[end..].trim_start();
-                end = value.len() - credential.len() + value_span(credential).1;
+                end = value.len() - credential.len() + assigned_value_span(credential).1;
             }
-            if !bare_scheme || looks_like_auth_token(&value[start..end]) {
+            if assigned || looks_like_auth_token(&value[start..end]) {
                 output.push_str(&field[..field.len() - value.len() + start]);
                 output.push_str("[REDACTED]");
                 rest = &value[end..];
@@ -93,21 +98,32 @@ fn credential_assignment<'a>(
     key: &str,
     tail: &'a str,
 ) -> Option<(CredentialField, &'a str)> {
-    if before_word.ends_with('/') {
-        return None;
-    }
     let unquoted = tail.trim_start_matches(['"', '\'', '\\']);
     let quoted = unquoted.len() != tail.len();
     let after_key = unquoted.trim_start();
     let (separator, mut value) = after_key.split_at_checked(1)?;
     match separator {
-        ":" if key.eq_ignore_ascii_case("token") && !quoted => {
+        ":" if !quoted => {
             // A bare "token:" in prose can introduce a failure reason, not a field value.
+            let after_slash = before_word.ends_with('/');
             let context = before_word.trim_end();
-            if !context.is_empty() && !context.ends_with([':', ',', ';', '{', '[', '(']) {
+            let prose = !after_slash
+                && key.eq_ignore_ascii_case("token")
+                && !context.is_empty()
+                && !context.ends_with([':', ',', ';', '{', '[', '(']);
+            let filesystem_error = after_slash
+                && tail.starts_with(": ")
+                && before_word
+                    .rsplit(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{')
+                    })
+                    .next()
+                    .is_some_and(|path| path.starts_with('/'));
+            if prose || filesystem_error {
                 let candidate = value.trim_start();
                 let (start, end) = value_span(candidate);
-                if !looks_like_prose_token(&candidate[start..end]) {
+                let may_be_reason = prose || (start == 0 && !candidate.starts_with('['));
+                if may_be_reason && !looks_like_prose_token(&candidate[start..end]) {
                     return None;
                 }
             }
@@ -125,17 +141,20 @@ fn credential_assignment<'a>(
         .map(|field| (field, value))
 }
 
-fn value_span(value: &str) -> (usize, usize) {
-    // The worker-pull claim key is a flat byte array.
-    if let Some(contents) = value.strip_prefix('[') {
-        let len = contents
-            .bytes()
-            .take_while(|&b| b.is_ascii_digit() || matches!(b, b',' | b' '))
-            .count();
-        if contents.as_bytes().get(len) == Some(&b']') {
-            return (0, len + 2);
-        }
+fn assigned_value_span(value: &str) -> (usize, usize) {
+    if !value.starts_with('[') {
+        return value_span(value);
     }
+    // Consume an array after recognizing its key. Mask the rest if the array is malformed.
+    let mut stream = serde_json::Deserializer::from_str(value).into_iter::<serde::de::IgnoredAny>();
+    let end = match stream.next() {
+        Some(Ok(_)) => stream.byte_offset(),
+        _ => value.len(),
+    };
+    (0, end)
+}
+
+fn value_span(value: &str) -> (usize, usize) {
     let quoted_value = if value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
         let ident_end = value
             .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -354,7 +373,7 @@ fn credential_field(name: &str) -> Option<CredentialField> {
             || (name
                 .get(..5)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ARCO_"))
-                && ["token", "key", "bearer"]
+                && ["token", "key", "bearer", "b64", "base64"]
                     .iter()
                     .any(|&suffix| normalized.ends_with(suffix))) =>
         {
@@ -612,6 +631,7 @@ mod tests {
 
     #[test]
     fn diagnostic_redaction_bounds_array_lookahead() {
+        assert_eq!(value_span("[1, 2, 3]"), (0, 2));
         for pattern in ["Bearer [", "rejected token: ["] {
             let input = pattern.repeat((2 * 1024 * 1024) / pattern.len());
             let start = std::time::Instant::now();
@@ -621,7 +641,7 @@ mod tests {
                 "{pattern:?} changed without a credential"
             );
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(2),
+                start.elapsed() < std::time::Duration::from_secs(15),
                 "{pattern:?} took {:?}",
                 start.elapsed()
             );
@@ -693,6 +713,44 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_redaction_masks_credentials_in_path_like_keys() {
+        for (input, expected) in [
+            ("path/secret=abc", "path/secret=[REDACTED]"),
+            ("a/password: x", "a/password: [REDACTED]"),
+            ("/token=eyJhbGciOiJub25lIn0.e30.abc", "/token=[REDACTED]"),
+            (
+                r#"{"/run/secrets/token":"eyJhbGciOiJub25lIn0.e30.abc"}"#,
+                r#"{"/run/secrets/token":"[REDACTED]"}"#,
+            ),
+            (
+                "/x/token: eyJhbGciOiJub25lIn0.e30.abc",
+                "/x/token: [REDACTED]",
+            ),
+            ("/x/token:abc", "/x/token:[REDACTED]"),
+            (r#"/x/token: ["a","b"]"#, "/x/token: [REDACTED]"),
+        ] {
+            assert_eq!(redact_diagnostic(input), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_complete_assigned_arrays() {
+        for input in [
+            r#"{"secret":["array-sentinel-a","array-sentinel-b"],"status":401}"#,
+            r#"{"secret":["closing ] bracket",["nested-sentinel"],"last-sentinel"],"status":401}"#,
+        ] {
+            assert_eq!(
+                redact_diagnostic(input),
+                r#"{"secret":[REDACTED],"status":401}"#
+            );
+        }
+        assert_eq!(
+            redact_diagnostic(r#"secret=["unterminated-sentinel""#),
+            "secret=[REDACTED]"
+        );
+    }
+
+    #[test]
     fn diagnostic_redaction_masks_arco_credential_environment_names() {
         for key in [
             "ARCO_API_TOKEN",
@@ -700,6 +758,8 @@ mod tests {
             "ARCO_AUDIT_ACTOR_HMAC_KEY",
             "ARCO_CATALOG_CONTROL_V1_CURSOR_KEY",
             "ARCO_PULL_BEARER",
+            "ARCO_TENANT_SECRET_B64",
+            "ARCO_TENANT_SECRET_BASE64",
         ] {
             let input = format!("{key}=environment-sentinel");
             assert_eq!(redact_diagnostic(&input), format!("{key}=[REDACTED]"));

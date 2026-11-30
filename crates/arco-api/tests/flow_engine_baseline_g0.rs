@@ -1734,14 +1734,14 @@ async fn g0_f_backfill_runs_the_representative_workflow() {
         h.run_automation().await;
     }
     let created = runs_since(&h.fold().await, &before);
-    let (shape, violations, states) = automation_outcome(&h, &created).await;
+    let (shape, violations, run_states) = automation_outcome(&h, &created).await;
     assert!(
         status == StatusCode::ACCEPTED
             && shape == baseline_shape
             && violations.is_empty()
-            && states.values().all(|state| state == "SUCCEEDED"),
+            && run_states.values().all(|state| state == "SUCCEEDED"),
         "observed: create backfill {status} {body}; backfill shape {shape:?}; \
-         dispatch-order violations {violations:?}; run states {states:?}"
+         dispatch-order violations {violations:?}; run states {run_states:?}"
     );
 }
 
@@ -1775,14 +1775,14 @@ async fn g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition() {
         .map(|envelope| envelope.partition_key)
         .collect();
     executed.sort();
-    let states = h.run_states(&created).await;
+    let run_states = h.run_states(&created).await;
     let expected: Vec<_> = expected_partition_keys().into_iter().map(Some).collect();
     assert!(
         planned == expected
             && executed == expected
-            && states.values().all(|state| state == "SUCCEEDED"),
+            && run_states.values().all(|state| state == "SUCCEEDED"),
         "observed: {} backfill run(s); planned aggregate partitions {planned:?}; \
-         partitions delivered to the worker {executed:?}; run states {states:?}",
+         partitions delivered to the worker {executed:?}; run states {run_states:?}",
         created.len()
     );
 }

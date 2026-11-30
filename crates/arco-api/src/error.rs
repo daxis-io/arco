@@ -166,6 +166,17 @@ impl ApiError {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED", message)
     }
 
+    /// The durable decision-audit sink is unavailable.
+    #[must_use]
+    pub fn audit_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "Audit service unavailable",
+        )
+        .with_retry_after(1)
+    }
+
     /// Returns bounded backpressure when overlapping probes repeatedly race with cleanup.
     #[must_use]
     pub fn managed_storage_probe_busy() -> Self {
@@ -429,6 +440,7 @@ impl From<CoreError> for ApiError {
             CoreError::InvalidId { message }
             | CoreError::InvalidInput(message)
             | CoreError::Validation { message } => Self::bad_request(message),
+            CoreError::AuditUnavailable => Self::audit_unavailable(),
             CoreError::TenantIsolation { message } => Self::forbidden(message),
             CoreError::NotFound(message) => Self::not_found(message),
             CoreError::ResourceNotFound { resource_type, id } => {
@@ -455,6 +467,15 @@ impl From<CoreError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_unavailable_response_is_retryable_and_stable() {
+        let error = ApiError::from(CoreError::AuditUnavailable);
+        assert_eq!(error.code(), "audit_unavailable");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    }
 
     #[test]
     fn storage_error_diagnostics_redact_provider_details() {

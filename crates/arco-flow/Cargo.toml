@@ -34,6 +34,9 @@ arco-core = { path = "../arco-core", default-features = false, features = ["towe
 arco-proto = { path = "../arco-proto" }
 arco-worker-contract = { path = "../arco-worker-contract" }
 arco-storage = { path = "../arco-storage" }
+# Path conversion only: the task output guard resolves publication paths
+# exactly as the object-store storage adapter does.
+object_store = { workspace = true }
 rivers-retry = { path = "../../vendor/rivers-retry-d7cbc206" }
 
 # Async runtime

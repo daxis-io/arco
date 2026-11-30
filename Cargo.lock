@@ -371,6 +371,7 @@ dependencies = [
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
+ "object_store",
  "parquet 54.3.1",
  "petgraph 0.7.1",
  "proptest",

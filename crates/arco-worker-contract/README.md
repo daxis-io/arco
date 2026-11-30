@@ -48,12 +48,14 @@ types, but should not redefine dispatch or callback payloads locally.
   answers excess ones with `503` and `Retry-After`. It is authenticated only by the task token
   and allowed when the completion callback would accept the resulting descriptor for the
   attempt: it is dispatched or running, it already succeeded with no publication bound (late
-  publication), or it succeeded with that same publication bound (an identical re-upload).
+  publication), or it succeeded with that same publication bound (an identical re-upload, which returns the
+  same immutable claim without owner evidence).
   An attempt in `RETRY_WAIT` or with no executing attempt is refused, a documented subset.
   The rule is checked before the body is read, immediately before the write, and after the
-  write; when the last check fails the descriptor is withheld. Completion requires canonical
-  descriptor paths (400 otherwise) and refuses another attempt's key in the reserved
-  `outputs/{run}/{task}/attempt-*/part-*.parquet` shape. Arco chooses the key,
+  write; when the last check fails the descriptor is withheld. A completion descriptor whose
+  path resolves, as the object-store adapter resolves it, into the reserved
+  `outputs/{run}/{task}/attempt-*/part-*.parquet` shape must be exactly the attempt's own key
+  (400 for a non-canonical spelling, 409 for another key); other paths are unchanged. Arco chooses the key,
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the
   workspace root, writes it create-only through its own storage adapter, and returns
   `TaskOutputUploadResponse { created, publication }`. The worker sends `publication`

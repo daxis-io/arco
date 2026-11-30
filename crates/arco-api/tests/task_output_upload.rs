@@ -1598,6 +1598,15 @@ async fn alias_paths_cannot_bind_another_attempts_output_through_the_object_stor
     let canonical_meta = storage.head_raw(&key).await?.context("attempt 1 object")?;
     let alias_meta = storage.head_raw(&alias).await?.context("alias resolves")?;
     assert_eq!(alias_meta.version, canonical_meta.version);
+    // Dot segments are not aliases: scoped storage refuses traversal
+    // segments outright (and the adapter would keep them as literal `%2E`
+    // segments), so they cannot reach attempt 1's object.
+    for dotted in [
+        key.replacen("outputs/", "outputs/./", 1),
+        key.replacen("outputs/", "outputs/x/../", 1),
+    ] {
+        assert!(storage.head_raw(&dotted).await.is_err(), "{dotted}");
+    }
 
     let complete_next = |object_path: String| {
         let mut publication = attempt_one.clone();
@@ -1618,13 +1627,8 @@ async fn alias_paths_cannot_bind_another_attempts_output_through_the_object_stor
         ("leading slash", format!("/{key}"), StatusCode::BAD_REQUEST),
         ("trailing slash", format!("{key}/"), StatusCode::BAD_REQUEST),
         (
-            "dot segment",
-            key.replacen("outputs/", "outputs/./", 1),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "dot-dot segment",
-            key.replacen("outputs/", "outputs/x/../", 1),
+            "non-ASCII run identity",
+            key.replacen(segments[1], &format!("{}\u{fc}", segments[1]), 1),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -1693,5 +1697,64 @@ async fn alias_paths_cannot_bind_another_attempts_output_through_the_object_stor
         .await?;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(harness.run_state().await?, "SUCCEEDED");
+    Ok(())
+}
+
+/// Publications outside the reserved task output keys behave exactly as
+/// before the upload route: an external worker's object with a non-ASCII or
+/// `~` path is accepted and verified, and a terminal replay of the bound
+/// claim is accepted again.
+#[tokio::test]
+async fn external_paths_outside_the_reserved_keys_are_accepted_as_before() -> Result<()> {
+    for external in [
+        "outputs/caf\u{e9}/result.parquet",
+        "outputs/~customer/result.parquet",
+    ] {
+        let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+        let token = harness.token();
+        let body = parquet_bytes(&[1, 2]);
+        let WriteResult::Success { .. } = harness
+            .storage
+            .put_raw(external, body.clone(), WritePrecondition::DoesNotExist)
+            .await?
+        else {
+            anyhow::bail!("{external} already exists");
+        };
+        let meta = harness
+            .storage
+            .head_raw(external)
+            .await?
+            .context("external object")?;
+        let descriptor = serde_json::to_value(PublicationDescriptor::parquet_v1(
+            external,
+            meta.version,
+            hex::encode(Sha256::digest(&body)),
+            body.len() as u64,
+        ))?;
+
+        let (status, completed) = harness
+            .replay_success(&token, Some(descriptor.clone()))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{external}: {completed}");
+        assert_eq!(harness.run_state().await?, "SUCCEEDED", "{external}");
+
+        let (status, replayed) = harness.replay_success(&token, Some(descriptor)).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "terminal replay of {external}: {replayed}"
+        );
+        let (status, inspected) = send(
+            &harness.router,
+            Method::GET,
+            &format!("/api/v1/tasks/{}/publication", harness.task_id),
+            Some(&token),
+            Body::empty(),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{external}: {inspected}");
+        assert_eq!(inspected["publication"]["objectPath"], external);
+    }
     Ok(())
 }

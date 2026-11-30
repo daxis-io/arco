@@ -90,49 +90,36 @@ fn key_segment(value: &str) -> String {
 /// byte of a segment kept as-is, so the encoding is injective.
 const KEY_ESCAPE: char = '@';
 
-/// Whether `path` is a canonical scope-relative object path: one that every
-/// storage adapter stores and reads under exactly this spelling.
+/// The object key the object-store storage adapter resolves `path` to.
 ///
-/// A canonical path is one or more `/`-separated segments, each non-empty,
-/// not `.` or `..`, made of printable ASCII, and free of the characters an
-/// object-store adapter percent-encodes inside a segment: backslash, `{`,
-/// `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`, `*` and
-/// `?`. So there are no leading, trailing or doubled slashes. Adapters drop
-/// empty segments and rewrite the rest, so a non-canonical path can name the
-/// same stored object as a different
-/// spelling. Publication descriptors must use canonical paths, and task
-/// output keys always are canonical.
+/// `ObjectStoreBackend` converts every scope-relative path with
+/// `object_store::path::Path::from`, from the locked `object_store` 0.11.2. That
+/// conversion splits on `/`, drops empty segments, turns `.` and `..` segments
+/// into `%2E` and `%2E%2E`, and percent-encodes control bytes, non-ASCII bytes
+/// and a fixed set of reserved characters. This function is that conversion,
+/// called directly, so it cannot drift from the adapter.
+#[must_use]
+pub fn object_store_resolved_path(path: &str) -> String {
+    object_store::path::Path::from(path).as_ref().to_string()
+}
+
+/// Whether `path` is canonical: non-empty, and resolved by the locked
+/// object-store conversion ([`object_store_resolved_path`]) to exactly itself.
+///
+/// A canonical path has no empty, `.` or `..` segments (so no leading,
+/// trailing or doubled `/`), and no byte that conversion rewrites. That
+/// matches the locked `object_store` conversion only. Provider-specific
+/// behaviour beyond it, such as case-folding stores or filesystems that trim
+/// trailing spaces, is not established by the in-memory tests. The reserved
+/// task output shape is therefore matched without regard to ASCII case as a
+/// precaution. Task output keys are always canonical.
 #[must_use]
 pub fn is_canonical_object_path(path: &str) -> bool {
-    !path.is_empty() && path.split('/').all(is_canonical_segment)
+    !path.is_empty() && object_store::path::Path::from(path).as_ref() == path
 }
 
 fn is_canonical_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment.bytes().all(|byte| {
-            (b' '..=b'~').contains(&byte)
-                && !matches!(
-                    byte,
-                    b'/' | b'\\'
-                        | b'{'
-                        | b'^'
-                        | b'}'
-                        | b'%'
-                        | b'`'
-                        | b']'
-                        | b'"'
-                        | b'>'
-                        | b'['
-                        | b'~'
-                        | b'<'
-                        | b'#'
-                        | b'|'
-                        | b'*'
-                        | b'?'
-                )
-        })
+    !segment.contains('/') && is_canonical_object_path(segment)
 }
 
 /// Why an attempt may still publish an output.
@@ -145,8 +132,9 @@ pub enum PublicationAuthority {
     /// replay of that attempt binds the descriptor (late publication).
     LatePublication,
     /// The same attempt already succeeded with a publication at its own task
-    /// output key. Only an identical re-upload is allowed; it yields the bound
-    /// descriptor again, which a completion replay accepts.
+    /// output key. Only an identical re-upload is allowed; it yields the same
+    /// immutable claim (owner evidence is not echoed), which a completion
+    /// replay accepts.
     BoundReplay,
 }
 
@@ -235,22 +223,29 @@ pub fn task_output_publication_authority(
 
 /// Refuses a publication path the completion callback must not bind.
 ///
-/// Checked before any verification:
-/// - a non-canonical path ([`is_canonical_object_path`]) is a 400, because a
-///   storage adapter could resolve it to another spelling's object;
-/// - a path in the reserved task output key shape that is not the completing
-///   attempt's own key is a 409 (see [`publication_names_another_attempt`]).
+/// Only paths that the object-store adapter resolves into the reserved task
+/// output shape, `outputs/{run}/{task}/attempt-*/part-*.parquet` (fixed
+/// literals matched without regard to ASCII case), are constrained. Such a
+/// path must be written exactly as the completing attempt's own key:
+/// - a non-canonical spelling ([`is_canonical_object_path`]) is a 400, since
+///   it aliases a key of the family;
+/// - any other key of the family is a 409.
+///
+/// Every other path gets no new check and keeps the completion callback's
+/// existing behaviour, so publications outside the family are accepted
+/// exactly as before.
 #[must_use]
 pub fn publication_path_refusal<T>(
     publication: &PublicationDescriptor,
     state: &TaskState,
 ) -> Option<CallbackResult<T>> {
+    if !resolves_into_task_output_family(&publication.object_path) {
+        return None;
+    }
     if !is_canonical_object_path(&publication.object_path) {
         return Some(CallbackResult::BadRequest(CallbackError::invalid_argument(
             "output.publication.objectPath",
-            "must be a canonical object path: non-empty segments without '.' or '..', \
-             no leading, trailing or doubled '/', and none of the characters a storage \
-             adapter rewrites",
+            "resolves into the reserved task output keys but is not written canonically",
         )));
     }
     if publication_names_another_attempt(publication, state) {
@@ -262,22 +257,27 @@ pub fn publication_path_refusal<T>(
     None
 }
 
-/// Whether `publication` names a key in the reserved task output shape that
-/// is not exactly the completing attempt's own key.
+/// Whether the object-store adapter resolves `path` into the reserved task
+/// output shape.
+fn resolves_into_task_output_family(path: &str) -> bool {
+    is_task_output_key(&object_store_resolved_path(path))
+}
+
+/// Whether `publication` resolves into the reserved task output shape but
+/// is not written exactly as the completing attempt's own key.
 ///
 /// Keys of this shape are reserved for the upload route, which writes each
-/// at the key of the attempt that uploaded it. Refusing any other such key at
-/// completion means an object left behind by an attempt that can no longer
-/// publish is never bound by another attempt. This is a family-specific
-/// binding; general path binding for every publication is deferred (A-2c).
-/// Expects a canonical path ([`is_canonical_object_path`]); the completion
-/// callback checks that first.
+/// at the key of the attempt that uploaded it. Refusing every other spelling
+/// or key of the shape at completion means an object left behind by an
+/// attempt that can no longer publish is never bound by another attempt.
+/// This is a family-specific binding; general path binding for every
+/// publication is deferred (A-2c).
 #[must_use]
 pub fn publication_names_another_attempt(
     publication: &PublicationDescriptor,
     state: &TaskState,
 ) -> bool {
-    is_task_output_key(&publication.object_path)
+    resolves_into_task_output_family(&publication.object_path)
         && publication.object_path
             != task_output_path(
                 &state.run_id,
@@ -1035,6 +1035,180 @@ mod tests {
                 assert!(keys.insert(key), "duplicate key for {run:?}/{task:?}");
             }
         }
+    }
+
+    /// Whether a resolved object key has the reserved shape, stated
+    /// independently of the implementation under test.
+    fn in_reserved_family(resolved: &str) -> bool {
+        let parts: Vec<&str> = resolved.split('/').collect();
+        let [prefix, run, task, attempt, object] = parts.as_slice() else {
+            return false;
+        };
+        let starts = |text: &str, prefix: &str| {
+            text.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        };
+        let ends = |text: &str, suffix: &str| {
+            text.len()
+                .checked_sub(suffix.len())
+                .and_then(|start| text.get(start..))
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        };
+        prefix.eq_ignore_ascii_case("outputs")
+            && !run.is_empty()
+            && !task.is_empty()
+            && starts(attempt, "attempt-")
+            && starts(object, "part-")
+            && ends(object, ".parquet")
+    }
+
+    /// Over generated paths: whenever the object-store conversion lands a raw
+    /// path in the reserved family, completion accepts it only if the raw path
+    /// is exactly the completing attempt's canonical own key; every other raw
+    /// path keeps the previous behaviour (no refusal).
+    #[test]
+    fn reserved_family_paths_must_be_the_exact_own_key() {
+        let state = task_state("RUNNING");
+        let own_key = task_output_path("run-1", "analytics.daily", 2, "att-2");
+        let segments = [
+            "outputs",
+            "OUTPUTS",
+            "Outputs",
+            "run-1",
+            "RUN-1",
+            "run-2",
+            "analytics.daily",
+            "attempt-2-att-2",
+            "ATTEMPT-2-att-2",
+            "attempt-1-att-1",
+            "part-00000.parquet",
+            "PART-00000.PARQUET",
+            "part-00001.parquet",
+            "result.parquet",
+            "",
+            ".",
+            "..",
+            "~run-1",
+            "%7Erun-1",
+            "r\u{fc}n-1",
+            "run-1 ",
+            " run-1",
+            "a b",
+            "x#y",
+        ];
+        let mut generated: Vec<String> = Vec::new();
+        // Every single-segment edit of the own key: insert, replace or drop.
+        let own: Vec<&str> = own_key.split('/').collect();
+        for position in 0..=own.len() {
+            for segment in segments {
+                let mut inserted = own.clone();
+                inserted.insert(position, segment);
+                generated.push(inserted.join("/"));
+                if position < own.len() {
+                    let mut replaced = own.clone();
+                    replaced[position] = segment;
+                    generated.push(replaced.join("/"));
+                    let mut dropped = own.clone();
+                    dropped.remove(position);
+                    generated.push(dropped.join("/"));
+                }
+            }
+        }
+        // Pseudo-random paths of one to seven segments.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).expect("fits") % bound
+        };
+        for _ in 0..20_000 {
+            let count = 1 + next(7);
+            let mut path: Vec<&str> = (0..count).map(|_| segments[next(segments.len())]).collect();
+            if next(5) == 0 {
+                path.insert(0, "");
+            }
+            if next(5) == 0 {
+                path.push("");
+            }
+            generated.push(path.join("/"));
+        }
+        // Family-shaped paths: each slot drawn from its variants, with empty
+        // segments inserted at random.
+        let slots: [&[&str]; 5] = [
+            &["outputs", "OUTPUTS", "Outputs", "output", "~outputs"],
+            &[
+                "run-1",
+                "RUN-1",
+                "run-2",
+                "~run-1",
+                "r\u{fc}n-1",
+                "run-1 ",
+                "%7Erun-1",
+                ".",
+                "..",
+            ],
+            &["analytics.daily", "analytics.other", "a b", "x#y", ""],
+            &[
+                "attempt-2-att-2",
+                "ATTEMPT-2-att-2",
+                "attempt-1-att-1",
+                "attempt-2-att-3",
+                "attempts",
+            ],
+            &[
+                "part-00000.parquet",
+                "PART-00000.PARQUET",
+                "part-00001.parquet",
+                "part-.parquet",
+                "result.parquet",
+            ],
+        ];
+        for _ in 0..20_000 {
+            let mut path: Vec<&str> = slots
+                .iter()
+                .map(|variants| variants[next(variants.len())])
+                .collect();
+            for _ in 0..next(3) {
+                let position = next(path.len() + 1);
+                path.insert(position, "");
+            }
+            generated.push(path.join("/"));
+        }
+        generated.push(own_key.clone());
+
+        let mut in_family = 0;
+        for raw in &generated {
+            let descriptor = descriptor_at(raw);
+            let refusal: Option<CallbackResult<()>> = publication_path_refusal(&descriptor, &state);
+            let resolved = object_store::path::Path::from(raw.as_str());
+            assert_eq!(
+                object_store_resolved_path(raw),
+                resolved.as_ref(),
+                "{raw:?}"
+            );
+            if in_reserved_family(resolved.as_ref()) {
+                in_family += 1;
+                assert_eq!(refusal.is_none(), *raw == own_key, "{raw:?} -> {resolved}");
+                if let Some(refusal) = refusal {
+                    let expected = if is_canonical_object_path(raw) {
+                        409
+                    } else {
+                        400
+                    };
+                    assert_eq!(refusal.status_code(), expected, "{raw:?}");
+                }
+            } else {
+                assert!(
+                    refusal.is_none(),
+                    "outside the family: {raw:?} -> {resolved}"
+                );
+            }
+        }
+        assert!(
+            in_family > 1_000,
+            "the generator must reach the family ({in_family})"
+        );
     }
 
     #[test]

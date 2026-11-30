@@ -2383,44 +2383,82 @@ mod tests {
         assert_eq!(subset, ["RETRY_WAIT", "READY", "PLANNED", "BLOCKED"]);
     }
 
+    async fn complete_with_path(state_name: &str, path: &str, bound: bool) -> (u16, usize) {
+        let descriptor = PublicationDescriptor::parquet_v1(path, "7", "ab".repeat(32), 10);
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(MockPublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            ledger.clone(),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", upload_task_state(state_name));
+        if bound {
+            lookup.bind_publication("task-1", descriptor.clone());
+        }
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            publication_request(descriptor),
+            &lookup,
+        )
+        .await;
+        (result.status_code(), verifier.calls.load(Ordering::SeqCst))
+    }
+
     #[tokio::test]
-    async fn completion_refuses_non_canonical_publication_paths_before_verification() {
+    async fn completion_refuses_aliases_of_the_reserved_keys_before_verification() {
         let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        // Each of these resolves, through the object-store adapter, into the
+        // reserved task output keys without being written canonically.
         let aliases = [
             own_key.replacen("outputs/", "outputs//", 1),
             format!("/{own_key}"),
             format!("{own_key}/"),
             own_key.replacen("/attempt-", "//attempt-", 1),
-            own_key.replacen("outputs/", "outputs/./", 1),
-            own_key.replacen("outputs/", "outputs/x/../", 1),
             own_key.replacen("run-1", "~run-1", 1),
+            own_key.replacen("run-1", "r\u{fc}n-1", 1),
         ];
         for state_name in ["RUNNING", "SUCCEEDED"] {
             for alias in &aliases {
-                let descriptor = PublicationDescriptor::parquet_v1(alias, "7", "ab".repeat(32), 10);
-                let ledger = Arc::new(MockLedger::default());
-                let verifier = Arc::new(MockPublicationVerifier::default());
-                let ctx = CallbackContext::new(
-                    ledger.clone(),
-                    Arc::new(MockTokenValidator::allow_all()),
-                    "tenant-1",
-                    "workspace-1",
-                )
-                .with_publication_verifier(verifier.clone());
-                let mut lookup = MockTaskLookup::new();
-                lookup.add_task("task-1", upload_task_state(state_name));
-                let result = handle_task_completed(
-                    &ctx,
-                    "task-1",
-                    "token",
-                    publication_request(descriptor),
-                    &lookup,
-                )
-                .await;
-                assert_eq!(result.status_code(), 400, "{state_name} {alias}");
-                assert_eq!(verifier.calls.load(Ordering::SeqCst), 0, "{alias}");
-                assert!(ledger.events.lock().expect("events").is_empty(), "{alias}");
+                let (status, verified) = complete_with_path(state_name, alias, false).await;
+                assert_eq!(status, 400, "{state_name} {alias}");
+                assert_eq!(verified, 0, "{state_name} {alias}");
             }
+        }
+    }
+
+    /// Publications that do not resolve into the reserved task output keys
+    /// keep the completion callback's behaviour from before the upload route:
+    /// accepted and verified, including a terminal replay of a bound claim.
+    #[tokio::test]
+    async fn completion_accepts_paths_outside_the_reserved_keys_as_before() {
+        let own_key = super::super::task_output_path("run-1", "analytics.daily", 1, "att-1");
+        let external = [
+            "outputs/caf\u{e9}/result.parquet".to_string(),
+            "outputs/~customer/result.parquet".to_string(),
+            "outputs/with space/result.parquet".to_string(),
+            "outputs//external/result.parquet".to_string(),
+            // Dot segments are kept by the adapter as literal `%2E` segments,
+            // so these name other objects, outside the reserved keys.
+            own_key.replacen("outputs/", "outputs/./", 1),
+            own_key.replacen("outputs/", "outputs/x/../", 1),
+        ];
+        for path in &external {
+            assert_eq!(
+                complete_with_path("RUNNING", path, false).await,
+                (200, 1),
+                "{path}"
+            );
+            assert_eq!(
+                complete_with_path("SUCCEEDED", path, true).await,
+                (200, 1),
+                "terminal replay of a bound {path}"
+            );
         }
     }
 

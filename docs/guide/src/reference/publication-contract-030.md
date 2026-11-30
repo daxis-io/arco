@@ -52,7 +52,7 @@ task-scoped bearer token:
   | `attempt` or `attemptId` not current | 409 mismatch | 409 mismatch |
   | dispatched or running | allowed | accepted |
   | `SUCCEEDED`, no publication bound | allowed (late publication) | accepted on a replay of that completion |
-  | `SUCCEEDED`, the same publication bound at this attempt's key | allowed (an identical re-upload returns the bound descriptor) | accepted |
+  | `SUCCEEDED`, the same publication bound at this attempt's key | allowed (an identical re-upload returns the same immutable claim; owner evidence is not echoed) | accepted |
   | `SUCCEEDED`, a different publication bound | 409 `publication_already_bound` | 409 |
   | failed, cancelled or skipped | 409 `task_already_terminal` | 409 `task_already_terminal` |
   | `RETRY_WAIT` | 409 `attempt_already_completed` | recorded |
@@ -75,27 +75,30 @@ task-scoped bearer token:
 - The object stored in that case is an orphan that can never be bound. No
   descriptor for it was handed out, and the uploading attempt can no longer
   publish. No other attempt can bind it either, even with a descriptor
-  rebuilt from the bytes, because the completion callback checks every
-  descriptor path before any verification:
-  - It must be canonical (otherwise 400): non-empty segments, no `.` or `..`
-    segments, no leading, trailing or doubled `/`, and only printable ASCII
-    other than the characters an object-store adapter rewrites (backslash,
-    `{`, `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`,
-    `*`, `?`). Adapters drop empty segments and percent-encode the rest, so
-    a non-canonical path could resolve to a different spelling's object.
-  - A path in the reserved shape
-    `outputs/{run}/{task}/attempt-*/part-*.parquet`, matched without regard
-    to ASCII case, must be exactly the completing attempt's own key
-    (otherwise 409).
+  rebuilt from the bytes. The completion callback resolves each descriptor
+  path as the object-store adapter does (`object_store::path::Path::from`
+  from the locked object_store 0.11.2: empty segments dropped, `.` and `..`
+  encoded, and control, non-ASCII and reserved characters percent-encoded).
+  If the resolved path falls in the reserved shape
+  `outputs/{run}/{task}/attempt-*/part-*.parquet` (fixed literals matched
+  without regard to ASCII case), the raw path must be written canonically
+  (otherwise 400) and must be exactly the completing attempt's own key
+  (otherwise 409). Both checks run before any verification.
+- Paths that do not resolve into that shape get no new check: the completion
+  callback and the verifier behave exactly as before, so external workers'
+  paths, including non-ASCII or `~` paths, are accepted as they were.
 
-  Collection of such orphans under `outputs/` is tracked in issue #532.
+  Collection of orphaned uploads under `outputs/` is tracked in issue #532.
 - Keys of that shape are reserved for this route. A worker that writes its
   own output to a key of that shape for some other attempt can no longer
   publish it.
 - This binding covers only the reserved shape. General binding of every
-  publication path to its attempt is deferred (A-2c). Canonical-path checks
-  in `ScopedStorage` itself are also a follow-up; they would affect catalog
-  paths too.
+  publication path to its attempt is deferred (A-2c), as is a canonical
+  object-path type in `ScopedStorage`, which would affect catalog paths too.
+  The resolution matches the locked object_store conversion. Provider
+  behaviour beyond it, such as case-folding stores or filesystems that trim
+  trailing spaces, is not established by in-memory tests. Matching the
+  shape's literals without regard to case is a precaution for that.
 - Arco chooses the key from the current attempt:
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet`
   under the workspace root. The key is always canonical: an identifier that

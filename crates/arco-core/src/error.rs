@@ -26,6 +26,10 @@ pub enum Error {
         message: String,
     },
 
+    /// The durable decision-audit sink did not acknowledge the record.
+    #[error("audit unavailable")]
+    AuditUnavailable,
+
     /// A storage operation failed.
     #[error("storage error: {message}")]
     Storage {

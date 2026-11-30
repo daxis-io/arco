@@ -54,7 +54,7 @@ use arrow::record_batch::RecordBatch;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
@@ -77,6 +77,7 @@ use arco_flow::orchestration::controllers::{
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
+use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use arco_flow::orchestration::flow_service::append_events_and_compact;
 use arco_flow::orchestration::sweeper_service::{self, SweeperServiceConfig, SweeperServiceState};
 use arco_worker_contract::{
@@ -226,6 +227,11 @@ fn expected_partition_keys() -> BTreeSet<String> {
     REGIONS.iter().map(|region| partition_key(region)).collect()
 }
 
+/// One executed aggregate attempt per selected key, sorted.
+fn expected_delivered_partitions() -> Vec<Option<String>> {
+    expected_partition_keys().into_iter().map(Some).collect()
+}
+
 /// One planned aggregate task: its partition key, and the dependency graph
 /// (by asset key) of the aggregate and everything upstream of it in its run.
 type PlannedAggregate = (Option<String>, BTreeMap<String, Vec<String>>);
@@ -280,8 +286,19 @@ enum TraceEvent {
 struct Execution {
     run_id: String,
     task_key: String,
+    partition_key: Option<String>,
     manifest_id: Option<String>,
     entrypoint: Option<String>,
+}
+
+/// One handoff of an attempt to the worker queue, timed by the harness clock
+/// at the moment the engine handed it over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Handoff {
+    run_id: String,
+    task_key: String,
+    attempt: u32,
+    at: DateTime<Utc>,
 }
 
 #[derive(Default)]
@@ -291,6 +308,7 @@ struct QueueState {
     delivered: Vec<WorkerDispatchEnvelope>,
     trace: Vec<TraceEvent>,
     executions: Vec<Execution>,
+    handoffs: Vec<Handoff>,
 }
 
 /// Operator queue seam: receives the dispatcher's worker envelopes and holds
@@ -320,6 +338,12 @@ impl HttpTaskEnqueuer for WorkerQueue {
                 existing_message_id: task_id.to_string(),
             });
         }
+        state.handoffs.push(Handoff {
+            run_id: envelope.run_id.clone(),
+            task_key: envelope.task_key.clone(),
+            attempt: envelope.attempt,
+            at: Utc::now(),
+        });
         state.trace.push(TraceEvent::Dispatched {
             run_id: envelope.run_id.clone(),
             task_key: envelope.task_key.clone(),
@@ -765,6 +789,7 @@ impl Harness {
             .push(Execution {
                 run_id: envelope.run_id.clone(),
                 task_key: envelope.task_key.clone(),
+                partition_key: envelope.partition_key.clone(),
                 manifest_id,
                 entrypoint,
             });
@@ -923,6 +948,92 @@ impl Harness {
             .collect()
     }
 
+    /// Partition keys of the aggregate attempts the worker executed for
+    /// `run_ids`, from the worker's execution log, sorted.
+    fn executed_aggregate_partitions(
+        &self,
+        fold: &FoldState,
+        run_ids: &BTreeSet<String>,
+    ) -> Vec<Option<String>> {
+        let mut partitions: Vec<_> = self
+            .queue
+            .state
+            .lock()
+            .expect("queue lock")
+            .executions
+            .iter()
+            .filter(|execution| {
+                run_ids.contains(&execution.run_id)
+                    && asset_of(fold, &execution.run_id, &execution.task_key) == TOTALS
+            })
+            .map(|execution| execution.partition_key.clone())
+            .collect();
+        partitions.sort();
+        partitions
+    }
+
+    /// Every recorded action that created or delivered one attempt, with its
+    /// authoritative time where one exists:
+    ///
+    /// - the queue handoff, timed by the harness clock when the engine handed
+    ///   the attempt to the worker queue;
+    /// - the engine's ledger facts for the attempt (`DispatchRequested`,
+    ///   `DispatchEnqueued`), timed by their server-minted event-id ULID.
+    ///   A fact whose id is not a ULID has no authoritative time.
+    async fn attempt_actions(&self, run_id: &str, task_key: &str, attempt: u32) -> Vec<Action> {
+        let mut actions: Vec<_> = self
+            .queue
+            .state
+            .lock()
+            .expect("queue lock")
+            .handoffs
+            .iter()
+            .filter(|handoff| {
+                handoff.run_id == run_id
+                    && handoff.task_key == task_key
+                    && handoff.attempt == attempt
+            })
+            .map(|handoff| Action {
+                what: "queue handoff".to_string(),
+                at: Some(handoff.at),
+            })
+            .collect();
+        let paths = self
+            .storage
+            .list("ledger/orchestration")
+            .await
+            .expect("list orchestration ledger");
+        for path in paths {
+            let bytes = self
+                .storage
+                .get_raw(path.as_str())
+                .await
+                .expect("read ledger event");
+            let event: OrchestrationEvent =
+                serde_json::from_slice(&bytes).expect("ledger event json");
+            let what = match &event.data {
+                OrchestrationEventData::DispatchRequested {
+                    run_id: r,
+                    task_key: t,
+                    attempt: a,
+                    ..
+                } if r == run_id && t == task_key && *a == attempt => "DispatchRequested",
+                OrchestrationEventData::DispatchEnqueued {
+                    run_id: Some(r),
+                    task_key: Some(t),
+                    attempt: Some(a),
+                    ..
+                } if r == run_id && t == task_key && *a == attempt => "DispatchEnqueued",
+                _ => continue,
+            };
+            actions.push(Action {
+                what: format!("{what} {}", event.event_id),
+                at: ulid_time(&event.event_id),
+            });
+        }
+        actions
+    }
+
     /// Reads back the verified output the worker published for a task, and
     /// returns the definition identity and entry point recorded in it.
     async fn published_identity(
@@ -966,6 +1077,62 @@ impl Harness {
         };
         (column("manifest_id"), column("entrypoint"))
     }
+}
+
+/// An engine action with its authoritative time, if it has one.
+#[derive(Debug, Clone)]
+struct Action {
+    what: String,
+    at: Option<DateTime<Utc>>,
+}
+
+/// Server-minted time embedded in a ULID event id.
+fn ulid_time(event_id: &str) -> Option<DateTime<Utc>> {
+    let ulid = ulid::Ulid::from_string(event_id).ok()?;
+    DateTime::<Utc>::from_timestamp_millis(i64::try_from(ulid.timestamp_ms()).ok()?)
+}
+
+/// Classifies each activation window by the retry actions whose
+/// authoritative time falls inside it.
+///
+/// Returns one line per window and the actions that are definitively early.
+fn classify_retry_activations(
+    windows: &[(&str, DateTime<Utc>, DateTime<Utc>)],
+    actions: &[Action],
+    deadline: DateTime<Utc>,
+) -> (Vec<String>, Vec<Action>) {
+    let early: Vec<_> = actions
+        .iter()
+        .filter(|action| action.at.is_some_and(|at| at < deadline))
+        .cloned()
+        .collect();
+    let untimed = actions.iter().any(|action| action.at.is_none());
+    let lines = windows
+        .iter()
+        .map(|(name, start, end)| {
+            // ULID times are truncated to the millisecond.
+            let from = *start - chrono::Duration::milliseconds(1);
+            let inside: Vec<_> = actions
+                .iter()
+                .filter(|action| action.at.is_some_and(|at| at >= from && at <= *end))
+                .collect();
+            let verdict = if inside
+                .iter()
+                .any(|action| action.at.is_some_and(|at| at < deadline))
+            {
+                "EARLY"
+            } else if !inside.is_empty() {
+                "ON-TIME"
+            } else if untimed && *start < deadline && *end >= deadline {
+                "INCONCLUSIVE"
+            } else {
+                "NO-RETRY-ACTION"
+            };
+            let named: Vec<_> = inside.iter().map(|action| action.what.as_str()).collect();
+            format!("{name}: {verdict} {named:?}")
+        })
+        .collect();
+    (lines, early)
 }
 
 async fn post_run(router: axum::Router) -> Value {
@@ -1269,15 +1436,17 @@ async fn g0_b_partition_runs_plan_one_aggregate_task_per_key() {
     );
 }
 
-/// One run selecting the three partitions plans three aggregate tasks, one
-/// per key, under a single join.
+/// Proposed: one run selecting the three partitions plans three aggregate
+/// tasks, one per key, under a single join. The established requirement
+/// (three partitions, one task each) is met by per-partition runs; no
+/// current contract requires a single run.
 ///
 /// The run API exposes no partition-set selector. The request below is only
 /// today's probe: it submits the set through the one multi-valued partition
-/// input the request schema accepts. The required interface is whatever
-/// supported set selector gets defined; replace the probe with it.
+/// input the request schema accepts. If the requirement is adopted, replace
+/// the probe with the set selector that gets defined.
 #[tokio::test]
-#[ignore = "G0 known gap G0-PARTITION-SET: a manual run carries at most one partition key (request encoding is a probe; the required interface is the set selector still to be defined)"]
+#[ignore = "G0 proposed requirement G0-PROPOSED-PARTITION-SET (owner decision pending): one run cannot select a partition set (request encoding is a probe)"]
 async fn g0_b_one_run_selects_the_partition_set() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
@@ -1390,6 +1559,12 @@ async fn g0_c_failing_source_leaves_downstream_not_run() {
 /// worker-pull, so the legacy fold policy schedules the retry and the
 /// sweeper's anti-entropy pass creates the next attempt once the durable
 /// deadline passes. Update the ownership assertions when ownership moves.
+///
+/// "Not before the deadline" is judged from authoritative action times: the
+/// harness clock at the queue handoff of attempt 2, and the server-minted
+/// event-id times of the engine's `DispatchRequested` and `DispatchEnqueued`
+/// facts for it. A fact with no authoritative time is reported INCONCLUSIVE
+/// and does not fail the case; only a definitively early action does.
 #[tokio::test]
 async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     let h = Harness::new();
@@ -1440,38 +1615,56 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     .expect("accepted plan");
     assert_eq!(plan.version, 1, "legacy accepted-plan descriptor");
 
-    // Nothing retries before the durable deadline. An activation is judged
-    // only when it finished before the deadline, so a stalled runner that
-    // crosses the deadline cannot fail a correct engine.
-    let early_dispatch = h.dispatch_pass().await;
-    if Utc::now() < deadline {
-        assert!(early_dispatch.is_empty(), "dispatched before the deadline");
-    }
+    // Nothing retries before the durable deadline. Each activation's window
+    // is recorded, but the verdict comes from authoritative action times
+    // (queue handoff and server-minted ledger event ids), never from when a
+    // call returned, so a call that straddles the deadline cannot hide an
+    // early action.
+    let mut windows = Vec::new();
+    let start = Utc::now();
+    h.dispatch_pass().await;
+    windows.push(("early dispatch pass", start, Utc::now()));
+    let start = Utc::now();
     let early_sweep = h.sweeper_activation().await;
-    if Utc::now() < deadline {
-        assert_eq!(
-            early_sweep["repairs_created"], 0,
-            "sweeper before deadline: {early_sweep}"
-        );
-    }
-    let early_redispatch = h.dispatch_pass().await;
-    if Utc::now() < deadline {
-        assert!(
-            early_redispatch.is_empty(),
-            "dispatched before the deadline"
-        );
-    }
+    windows.push(("early sweeper activation", start, Utc::now()));
+    let start = Utc::now();
+    h.dispatch_pass().await;
+    windows.push(("early re-dispatch pass", start, Utc::now()));
 
     let wait = (deadline - Utc::now()).to_std().unwrap_or_default();
     tokio::time::sleep(wait + std::time::Duration::from_millis(1500)).await;
+    let start = Utc::now();
     let due = h.sweeper_activation().await;
+    windows.push(("sweeper activation after the deadline", start, Utc::now()));
     let repairs = early_sweep["repairs_created"].as_u64().expect("repairs")
         + due["repairs_created"].as_u64().expect("repairs");
     assert_eq!(
         repairs, 1,
         "one retry repair: early {early_sweep}, due {due}"
     );
+    let start = Utc::now();
     h.drive().await;
+    windows.push((
+        "dispatch and delivery after the deadline",
+        start,
+        Utc::now(),
+    ));
+
+    let actions = h.attempt_actions(&run_id, SRC_B, 2).await;
+    let (verdicts, early) = classify_retry_activations(&windows, &actions, deadline);
+    println!(
+        "observed: retry deadline {deadline}; retry actions {actions:?}; verdicts {verdicts:?}"
+    );
+    assert!(
+        early.is_empty(),
+        "definitive early retry action(s) {early:?}; verdicts {verdicts:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|action| action.what == "queue handoff" && action.at.is_some()),
+        "attempt 2 reached the queue: {actions:?}"
+    );
 
     let mut observed: Vec<_> = h
         .delivered()
@@ -1495,6 +1688,43 @@ async fn g0_d_one_injected_failure_is_retried_exactly_once() {
     let src_b = api_task(&run, SRC_B);
     assert_eq!(src_b["attempt"], 2);
     assert_eq!(src_b["retryAttribution"]["retries"], 1, "{src_b}");
+}
+
+/// Harness self-check for the retry timing verdicts, which a correct engine
+/// cannot exercise: an activation that straddles the deadline is EARLY when
+/// an action inside it is authoritatively timed before the deadline, and
+/// INCONCLUSIVE (not failing) when an action has no authoritative time.
+#[test]
+fn harness_self_check_retry_action_classification() {
+    let deadline = DateTime::<Utc>::from_timestamp_millis(1_800_000_000_000).expect("time");
+    let ms = chrono::Duration::milliseconds;
+    let straddling = [(
+        "straddling activation",
+        deadline - ms(10),
+        deadline + ms(10),
+    )];
+    let action = |at| Action {
+        what: "DispatchRequested".to_string(),
+        at,
+    };
+
+    let (verdicts, early) =
+        classify_retry_activations(&straddling, &[action(Some(deadline - ms(1)))], deadline);
+    assert_eq!(early.len(), 1);
+    assert!(verdicts[0].contains("EARLY"), "{verdicts:?}");
+
+    let (verdicts, early) =
+        classify_retry_activations(&straddling, &[action(Some(deadline))], deadline);
+    assert!(early.is_empty());
+    assert!(verdicts[0].contains("ON-TIME"), "{verdicts:?}");
+
+    let (verdicts, early) = classify_retry_activations(&straddling, &[action(None)], deadline);
+    assert!(early.is_empty(), "an untimed action never fails the case");
+    assert!(verdicts[0].contains("INCONCLUSIVE"), "{verdicts:?}");
+
+    let (verdicts, early) = classify_retry_activations(&straddling, &[], deadline);
+    assert!(early.is_empty());
+    assert!(verdicts[0].contains("NO-RETRY-ACTION"), "{verdicts:?}");
 }
 
 // ============================================================================
@@ -1637,14 +1867,18 @@ async fn g0_f_schedule_tick_runs_the_representative_workflow() {
     let scheduled = h.scheduled_runs().await;
     h.drive().await;
 
-    let baseline_shape = workflow_shape(&h.fold().await, &baseline);
+    let fold = h.fold().await;
+    let baseline_shape = workflow_shape(&fold, &baseline);
+    let delivered = h.executed_aggregate_partitions(&fold, &scheduled);
     let (shape, violations, states) = automation_outcome(&h, &scheduled).await;
     assert!(
         shape == baseline_shape
+            && delivered == expected_delivered_partitions()
             && violations.is_empty()
             && states.values().all(|state| state == "SUCCEEDED"),
-        "observed: scheduled shape {shape:?}; dispatch-order violations {violations:?}; \
-         run states {states:?}; baseline shape {baseline_shape:?}"
+        "observed: scheduled shape {shape:?}; aggregate partitions executed by the worker \
+         {delivered:?}; dispatch-order violations {violations:?}; run states {states:?}; \
+         baseline shape {baseline_shape:?}"
     );
 }
 
@@ -1733,15 +1967,19 @@ async fn g0_f_backfill_runs_the_representative_workflow() {
     if status == StatusCode::ACCEPTED {
         h.run_automation().await;
     }
-    let created = runs_since(&h.fold().await, &before);
+    let fold = h.fold().await;
+    let created = runs_since(&fold, &before);
+    let delivered = h.executed_aggregate_partitions(&fold, &created);
     let (shape, violations, run_states) = automation_outcome(&h, &created).await;
     assert!(
         status == StatusCode::ACCEPTED
             && shape == baseline_shape
+            && delivered == expected_delivered_partitions()
             && violations.is_empty()
             && run_states.values().all(|state| state == "SUCCEEDED"),
-        "observed: create backfill {status} {body}; backfill shape {shape:?}; \
-         dispatch-order violations {violations:?}; run states {run_states:?}"
+        "observed: create backfill {status} {body}; backfill shape {shape:?}; aggregate \
+         partitions executed by the worker {delivered:?}; dispatch-order violations \
+         {violations:?}; run states {run_states:?}"
     );
 }
 
@@ -1768,15 +2006,9 @@ async fn g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition() {
         .map(|task| task.partition_key.clone())
         .collect();
     planned.sort();
-    let mut executed: Vec<_> = h
-        .delivered()
-        .into_iter()
-        .filter(|envelope| created.contains(&envelope.run_id))
-        .map(|envelope| envelope.partition_key)
-        .collect();
-    executed.sort();
+    let executed = h.executed_aggregate_partitions(&fold, &created);
     let run_states = h.run_states(&created).await;
-    let expected: Vec<_> = expected_partition_keys().into_iter().map(Some).collect();
+    let expected = expected_delivered_partitions();
     assert!(
         planned == expected
             && executed == expected
@@ -1788,7 +2020,9 @@ async fn g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition() {
 }
 
 /// A multi-asset backfill is never silently narrowed: admission either
-/// refuses it and records nothing, or plans every selected asset.
+/// rejects it without recording anything, or plans every selected asset
+/// somewhere among the runs it creates. This does not check per-partition
+/// coverage; the backfill limitation case states the full requirement.
 #[tokio::test]
 async fn g0_f_multi_asset_backfill_is_refused_or_fully_planned() {
     let h = Harness::new();

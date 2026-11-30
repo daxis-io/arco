@@ -62,6 +62,14 @@ success creates and syncs a `done` link before removing the pending link. A
 worker error or lost HTTP response leaves the task pending for retry. Workers
 must tolerate at-least-once delivery and validate the active attempt.
 
+The sweeper never lists Flow state. It tells an idle workspace from a lagging
+one by reading the orchestration compaction lock record,
+`locks/orchestration.compaction.lock.json` at the root of the state bucket, by
+exact key, so its storage identity needs read access to that object and no
+list permission. When that read fails, or another workspace in the same bucket
+took the lock after this workspace last published, the sweeper keeps its
+compaction-lag guard and skips repairs while compaction looks stale.
+
 ## Qualification boundary
 
 Run the local proof with:

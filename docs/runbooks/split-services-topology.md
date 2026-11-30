@@ -122,6 +122,50 @@ HTTP:
 - `GET /health`
 - `POST /run`
 
+Storage access:
+- Reads `state/orchestration/`, `manifests/` and `accepted_plans/` under the
+  workspace root and creates orchestration events under
+  `ledger/orchestration/`. Without `ARCO_FLOW_COMPACTOR_URL` it also writes
+  `state/orchestration/` itself.
+- Reads, acquires and releases the orchestration compaction lock record,
+  `locks/orchestration.compaction.lock.json`. The record sits at the root of
+  the storage bucket, outside every tenant and workspace prefix, and every
+  workspace in the bucket shares it.
+- Never lists. To tell an idle workspace from a lagging one, the sweeper reads
+  the lock record by exact key: the projection is current when the lock is
+  free and its `sequenceNumber` equals the `epoch` of the workspace's visible
+  manifest pointer. The sweeper needs read access to the lock object and no
+  list permission.
+- If that read fails or finds no record, or the lock was taken after the
+  workspace's last publish, the sweeper keeps its compaction-lag guard: while
+  compaction looks more than five minutes stale it skips every repair, as it
+  did before this check existed. Because the record is shared, acquisitions
+  for other workspaces in the bucket, cancels that append nothing (an unknown,
+  terminal or already cancelled run) and appends whose compaction fails all
+  have this effect until the workspace publishes again.
+- Once the sweeper can read the lock object, it re-drives due retries and stuck
+  READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
+  RUNNING task only while compaction is current by wall clock, so expect
+  `heartbeat_timeout_anti_entropy` failures where a denied listing used to
+  block that repair.
+- Never delete `locks/orchestration.compaction.lock.json`, even when it shows
+  as expired. Releasing the lock leaves an expired record on purpose, and its
+  `sequenceNumber` is the fencing sequence every orchestration writer and the
+  compactor rely on. A deleted record restarts at sequence 1, and the sweeper
+  then stays stale until the sequence climbs back to the highest published
+  epoch, which in a long-lived bucket may never happen in practice. To clear a
+  stuck holder, wait for its 30-second lease to expire, or expire the record
+  in place with `DistributedLock::force_break`, which keeps the sequence.
+- To recover a deleted or corrupted record, read `epoch` from
+  `state/orchestration/manifest.pointer.json` in every workspace of the
+  bucket. Then write the record as an expired lock (`expiresAt` in the past)
+  whose `sequenceNumber` is at least the highest of those epochs, as a
+  conditional write: create-if-absent when the object is gone, compare-and-swap
+  on the version you read otherwise, so a writer that takes the lock meanwhile
+  is never overwritten. One more than the highest epoch keeps every workspace
+  stale until it publishes again; exactly the highest epoch can report that
+  workspace current before its next publish.
+
 ## Cross-Service Contracts
 
 Catalog write path:

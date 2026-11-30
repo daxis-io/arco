@@ -198,10 +198,13 @@ pub const REPAIR_REPEAT_FINDINGS_TOTAL: &str = "arco_catalog_repair_repeat_findi
 /// Metastore ledger head refusals (labels: operation, reason).
 ///
 /// `operation` is `latest_watermark` or `append`. Latest-watermark reasons
-/// are `in_flight`, `age_unknown`, `slot_mismatch`, `settle_span_exceeded`
-/// and `storage_error`; append reasons are `sequence_reserved`,
-/// `event_conflict`, `append_aborted`, `watermark_pending` and
-/// `storage_error`.
+/// are `in_flight`, `age_unknown`, `slot_mismatch`, `settle_span_exceeded`,
+/// `storage_error`, `settle_race` (a concurrent writer or settler changed the
+/// head under the settlement; the next read settles again) and
+/// `integrity_error` (a ledger marker does not parse, or the latest watermark
+/// conflicts with the settled ledger); append reasons are
+/// `sequence_reserved`, `event_conflict`, `append_aborted`,
+/// `watermark_pending` and `storage_error`.
 pub const METASTORE_LEDGER_REJECTIONS: &str = "arco_metastore_ledger_rejections_total";
 
 /// Metastore ledger head settlement steps (labels: action, trigger).

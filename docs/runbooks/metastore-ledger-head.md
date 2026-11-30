@@ -52,7 +52,7 @@ vending routes) until the projection is republished. See
 `operation` is `latest_watermark` (a read of the head) or `append`.
 
 - Read reasons: `in_flight`, `age_unknown`, `slot_mismatch`,
-  `settle_span_exceeded`, `storage_error`, `integrity_error`.
+  `settle_span_exceeded`, `storage_error`, `settle_race`, `integrity_error`.
 - Append reasons: `sequence_reserved`, `event_conflict`, `append_aborted`,
   `watermark_pending`, `storage_error`.
 
@@ -62,8 +62,10 @@ vending routes) until the projection is republished. See
 `in_flight` and `rolled_forward` are normal at a low rate. They appear
 whenever a read overlaps the short window between an append's pending
 watermark write and its latest watermark write. Investigate them when they are
-sustained for one workspace. The other read reasons do not clear without a
-change to the ledger or to storage.
+sustained for one workspace. `settle_race` means a concurrent writer or
+settler changed the head while a read settled it, and the next read settles
+again. The other read reasons do not clear without a change to the ledger or
+to storage.
 
 Logs carry `tenant`, `workspace`, `authority`, `sequence`, `reason` and
 `idle_seconds`:
@@ -85,10 +87,11 @@ on the same key, so exactly one of them lands.
 | State left behind | What happens |
 |---|---|
 | The event landed but the latest watermark did not advance | The next read rolls the event into the latest watermark immediately. |
-| A writer's own storage call failed after it reserved its sequence | The writer decides its slot at once: it commits if its byte-identical event landed, and otherwise writes the no-op abort, which consumes the sequence. The request fails, and its retry takes the next sequence. |
-| The pending watermark covers a slot whose event never landed | Reads deny closed until the slot has been idle for 60 s (`PENDING_APPEND_ABANDON_AFTER`). The next read after that writes the abort and advances the latest watermark. |
-| A reservation that the pending watermark does not cover, with no event | Only writers at that sequence are rejected. After 300 s (`RESERVED_APPEND_ABANDON_AFTER`) the next writer that collides with it writes the abort. That writer still gets 409 once, and its retry succeeds. |
-| An older binary deleted the reservation that the pending watermark names | Settlement restores the reservation, then settles the slot as above, measuring idle time from the pending watermark. |
+| A writer's own storage call failed after it reserved its sequence | The writer decides its slot at once: it commits if its byte-identical event landed, and otherwise writes the no-op abort, which consumes the sequence. The request fails, and its retry takes the next sequence. A failed read of the writer's own event key is retried once first, so an event key that already holds another slot's event is rejected before the pending watermark moves. |
+| The pending watermark names a slot whose event never landed | Reads deny closed until the slot has been idle for 60 s (`PENDING_APPEND_ABANDON_AFTER`), measured from the later of its reservation and the pending watermark. The next read after that writes the abort and advances the latest watermark. |
+| A reserved slot below the one the pending watermark names, with no event | Reads deny closed until the slot's reservation has been idle for 300 s (`RESERVED_APPEND_ABANDON_AFTER`), because its writer may not have raised the pending watermark yet. Only writers that choose sequences ahead of the head leave such a slot: the Unity Catalog and native managed-root routes always append at the next sequence. |
+| A reservation above the pending watermark, with no event | Only writers at that sequence are rejected. After 300 s (`RESERVED_APPEND_ABANDON_AFTER`) the next writer that collides with it writes the abort. That writer still gets 409 once, and its retry succeeds. |
+| An older binary deleted the reservation that the pending watermark names | Settlement restores the reservation, then settles the slot as above: it rolls a landed event forward, and measures an absent event's idle time from the pending watermark. |
 
 Idle time is measured from the object store's modification time of the
 reservation and the pending watermark, against the API host's clock. Keep host
@@ -118,8 +121,15 @@ governed table-location checks keep denying with
 - The next successful governance write republishes the projection before it
   validates its own change.
 - Otherwise, once authorization works again, a principal with `MANAGE` on the
-  workspace's `METASTORE` securable calls
-  `POST /api/2.1/unity-catalog/storage-governance/projection/republish`.
+  workspace's `METASTORE` securable republishes it:
+  - with the Unity Catalog facade enabled, by calling
+    `POST {mount}/storage-governance/projection/republish`, where `{mount}` is
+    `ARCO_UNITY_CATALOG_MOUNT_PREFIX` (default `/api/2.1/unity-catalog`);
+  - on a managed Delta deployment without the facade, by replaying
+    `PUT /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}`
+    for the workspace's active managed root. The route republishes the
+    projection before it validates the request, and an identical replay
+    returns 200 without appending to the ledger.
 
 ## Blocked states that need escalation
 
@@ -129,7 +139,8 @@ governed table-location checks keep denying with
 | `age_unknown` | Storage reports no modification time for the slot | Escalate. Check the storage adapter's metadata. |
 | `settle_span_exceeded` | More than 1024 slots lie above the latest watermark | Escalate. An append by a writer that chose that sequence settles the span. |
 | `storage_error` | Storage failed during settlement | Check storage health and the API's access to the prefixes below. Settlement retries on the next read. |
-| `integrity_error` | The latest watermark conflicts with the settled ledger | Escalate. Do not edit the watermark. |
+| `settle_race` | A concurrent writer or settler changed a slot or a watermark marker while a read settled the head | None while it is occasional: the next read settles again. Escalate only if it is sustained for one workspace. |
+| `integrity_error` | A ledger marker does not parse, or the latest watermark conflicts with the settled ledger | Escalate. Do not edit the markers. |
 | `in_flight`, sustained past the bound | The bound has not elapsed by the API host's clock | Check host clock synchronization. |
 
 `MetastoreLedger::inspect_head` reports every reserved slot above the latest
@@ -159,6 +170,19 @@ match on `ledger/metastore-latest/`
 (`docs/guide/src/reference/storage-access-contract.md`). Without overwrite on
 `ledger/metastore-latest/`, neither appends nor settlement can advance the
 watermarks.
+
+Publishing the storage-governance projection, including the republish after
+settlement, creates objects under `snapshots/metastore/` and
+`manifests/metastore_projection/` and advances
+`manifests/metastore_projection.pointer.json` by version match. The API needs
+those grants wherever Unity Catalog or managed Delta is enabled, because the
+native managed-root routes publish the projection too.
+
+Native Delta authorization reads the ledger head on every deployment. A
+deployment that turns off both Unity Catalog and managed Delta while a
+workspace's head is still unsettled keeps denying native Delta writes for that
+workspace until the API can settle the head, so keep the ledger grants until
+heads have settled.
 
 ## Rollout and rollback
 

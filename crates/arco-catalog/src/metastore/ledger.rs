@@ -185,7 +185,7 @@ impl MetastoreLedger {
 
         let reserved_here = self.reserve_sequence(event, &sequence_path).await?;
 
-        let existing = match self.read_event_object(&path).await {
+        let existing = match self.read_own_event_key(&path).await {
             Ok(existing) => existing,
             Err(error @ CatalogError::Storage { .. }) => {
                 return Box::pin(self.decide_own_slot(event, &candidate, error)).await;
@@ -294,6 +294,22 @@ impl MetastoreLedger {
         }
     }
 
+    /// Reads the object at this append's event key before the append raises
+    /// the pending watermark, reading once more after a storage error.
+    ///
+    /// Deciding the slot after an unreadable key raises the pending watermark
+    /// over it, and from then on only the key's occupant can settle the slot.
+    /// If the key already holds another slot's event, as it does for an event
+    /// ID reused at a new sequence, no read could then settle the slot. The
+    /// reread lets such an append be rejected, and its fresh reservation
+    /// released, while the pending watermark is still untouched.
+    async fn read_own_event_key(&self, path: &str) -> Result<Option<Bytes>> {
+        match self.read_event_object(path).await {
+            Err(CatalogError::Storage { .. }) => self.read_event_object(path).await,
+            read => read,
+        }
+    }
+
     /// Reads the object at an event key, if any.
     async fn read_event_object(&self, path: &str) -> Result<Option<Bytes>> {
         if self
@@ -313,7 +329,8 @@ impl MetastoreLedger {
     }
 
     /// Decides this writer's own slot after a storage error hid the outcome of
-    /// its writes, then returns the result the append reports.
+    /// its writes, or hid its event key through a reread, then returns the
+    /// result the append reports.
     async fn decide_own_slot(
         &self,
         event: &MetastoreEvent,
@@ -500,12 +517,10 @@ impl MetastoreLedger {
                 }
             },
             Err(error) => {
-                let reason = if matches!(error, CatalogError::Storage { .. }) {
-                    "storage_error"
-                } else {
-                    "integrity_error"
-                };
-                metrics::record_metastore_ledger_rejection("latest_watermark", reason);
+                metrics::record_metastore_ledger_rejection(
+                    "latest_watermark",
+                    settle_failure_reason(&error),
+                );
                 tracing::warn!(
                     internal_error = %error,
                     tenant = self.storage.tenant_id(),
@@ -807,6 +822,19 @@ fn watermark_pending() -> CatalogError {
     }
 }
 
+/// Rejection label for a read whose settlement of the head failed.
+fn settle_failure_reason(error: &CatalogError) -> &'static str {
+    match error {
+        CatalogError::Storage { .. } => "storage_error",
+        // A concurrent writer or settler changed a slot or a watermark marker
+        // under this settlement; the next read settles again.
+        CatalogError::CasFailed { .. } => "settle_race",
+        // A marker that does not parse, or a latest watermark that conflicts
+        // with the settled ledger.
+        _ => "integrity_error",
+    }
+}
+
 fn event_path(event_id: &str) -> String {
     format!("{METASTORE_LEDGER_PREFIX}{event_id}.json")
 }
@@ -820,4 +848,50 @@ fn reserved_sequence_from_path(path: &str) -> Option<u64> {
         .strip_suffix(".event_id")?
         .parse::<u64>()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Readers label a failed settlement by whether storage failed, a
+    /// concurrent change raced it, or the ledger head is inconsistent.
+    #[test]
+    fn settle_failure_reasons_are_stable() {
+        let cases = [
+            (
+                CatalogError::Storage {
+                    message: "unavailable".into(),
+                },
+                "storage_error",
+            ),
+            (
+                CatalogError::CasFailed {
+                    message: "metastore event slot changed while settling".into(),
+                },
+                "settle_race",
+            ),
+            (
+                CatalogError::InvariantViolation {
+                    message: "metastore_latest_watermark_conflict".into(),
+                },
+                "integrity_error",
+            ),
+            (
+                CatalogError::Serialization {
+                    message: "failed to deserialize metastore watermark marker".into(),
+                },
+                "integrity_error",
+            ),
+            (
+                CatalogError::PreconditionFailed {
+                    message: "metastore latest watermark sequence 2 already points at 'x'".into(),
+                },
+                "integrity_error",
+            ),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(settle_failure_reason(&error), reason, "{error:?}");
+        }
+    }
 }

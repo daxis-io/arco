@@ -25,7 +25,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_api::config::Config;
@@ -199,6 +199,50 @@ async fn failed_governance_event_write_does_not_wedge_workspace_authorization() 
         status,
         StatusCode::SERVICE_UNAVAILABLE,
         "the failed write fails the request: {payload}"
+    );
+
+    let (status, payload) = list_storage_credentials(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "authorization must survive the failed append: {payload}"
+    );
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the retried request commits: {payload}"
+    );
+
+    let scoped = scoped(&backend);
+    let watermark = MetastoreLedger::new(scoped.clone())
+        .expect("metastore ledger")
+        .latest_watermark()
+        .await
+        .expect("the ledger head settles")
+        .expect("a non-empty ledger");
+    assert_eq!(watermark.sequence, 4);
+    let aborted = slot_object(&scoped, 3).await;
+    assert_eq!(aborted["mutation"]["kind"], "append_aborted", "{aborted}");
+}
+
+/// A governance write whose own event key stays unreadable through the
+/// append's reread fails without wedging the workspace: the writer fences its
+/// own slot, so authorization keeps working and the retried request commits
+/// at the next sequence.
+#[tokio::test]
+async fn unreadable_governance_event_key_does_not_wedge_workspace_authorization() {
+    let faulty = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let backend: Arc<dyn StorageBackend> = faulty.clone();
+    seed_metastore_admin(&backend).await;
+    let router = production_router(Arc::clone(&backend));
+
+    faulty.fail_absent_event_heads(2);
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the unreadable event key fails the request: {payload}"
     );
 
     let (status, payload) = list_storage_credentials(&router).await;
@@ -442,11 +486,13 @@ async fn uc_request(
     (status, payload)
 }
 
-/// Backend that fails the next metastore event write once and can report the
+/// Backend that fails the next metastore event write once, fails a number of
+/// reads of metastore event keys that hold no object, and can report the
 /// ledger head's reservations and pending marker as idle for an hour.
 struct LedgerFaultBackend {
     inner: Arc<dyn StorageBackend>,
     fail_next_event_put: AtomicBool,
+    failing_absent_event_heads: AtomicUsize,
     age_ledger_heads: AtomicBool,
 }
 
@@ -461,12 +507,21 @@ impl LedgerFaultBackend {
         Self {
             inner,
             fail_next_event_put: AtomicBool::new(false),
+            failing_absent_event_heads: AtomicUsize::new(0),
             age_ledger_heads: AtomicBool::new(false),
         }
     }
 
     fn fail_next_event_put(&self) {
         self.fail_next_event_put.store(true, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` HEADs of metastore event keys that hold no
+    /// object. An append reads its own event key before it writes it, while
+    /// the hot latest-watermark path reads only an event key that exists.
+    fn fail_absent_event_heads(&self, count: usize) {
+        self.failing_absent_event_heads
+            .store(count, Ordering::SeqCst);
     }
 
     fn age_ledger_heads(&self) {
@@ -517,6 +572,20 @@ impl StorageBackend for LedgerFaultBackend {
 
     async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
         let mut meta = self.inner.head(path).await?;
+        if meta.is_none()
+            && path.contains("/ledger/metastore/")
+            && self
+                .failing_absent_event_heads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(arco_core::Error::Storage {
+                message: format!("injected metastore event read failure: {path}"),
+                source: None,
+            });
+        }
         if self.age_ledger_heads.load(Ordering::SeqCst) && Self::is_ledger_head(path) {
             if let Some(meta) = meta.as_mut() {
                 meta.last_modified = Some(chrono::Utc::now() - chrono::Duration::hours(1));

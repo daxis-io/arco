@@ -84,27 +84,54 @@ Logs carry `tenant`, `workspace`, `authority`, `sequence`, `reason` and
 ### Alerts
 
 `monitoring/alerts.yaml` (group `arco.metastore`) alerts on these signals.
-The metrics carry no tenant or workspace label; the logs above and the denial
-log in [Symptoms](#symptoms) do.
+The metrics carry no tenant or workspace label, and each rule sums across
+workspaces and API replicas. The warn-level logs above and the denial log in
+[Symptoms](#symptoms) name the tenant and workspace; an in-flight append is
+logged only at debug level.
 
-- `ArcoMetastoreLedgerHeadBlocked` (critical): reads refused with
+- `ArcoMetastoreLedgerHeadBlocked` (critical): a read refused with
   `slot_mismatch`, `age_unknown`, `settle_span_exceeded` or `integrity_error`
-  in every 5-minute window for 10 minutes. Follow
+  in the last 90 minutes. One refusal pages, because these reasons do not
+  clear on their own. Head reads are request-driven, so a wedged workspace
+  that is read rarely refuses rarely: the page stays firing while refusals
+  recur less than about 90 minutes apart, such as an hourly job, and resolves
+  about 90 minutes after the last one. The refusal that creates an API
+  replica's counter series is invisible to `increase()`, so the page fires on
+  that replica's next refusal. Follow
   [Blocked states that need escalation](#blocked-states-that-need-escalation).
 - `ArcoMetastoreLedgerHeadSettlementStalled` (warning): reads refused with
-  `in_flight`, `settle_race` or `storage_error` in every 5-minute window for
-  15 minutes, three times the longer abandonment bound. Follow the reason's row
-  in the same table. Appends that keep overlapping reads can also hold
+  `in_flight`, `settle_race` or `storage_error` for 15 minutes, three times
+  the longer abandonment bound, at most the 5-minute window less one scrape
+  interval apart (about 4 minutes at a 1-minute scrape). A longer gap restarts
+  the hold, so sparser refusals never warn. Follow the reason's row in the same
+  table. Appends that keep overlapping reads, in any workspace, can also hold
   `in_flight` without a stuck slot.
 - `ArcoAuthzPermissionViewUnavailable` (warning): Unity Catalog requests denied
-  because their compiled permission view could not be resolved, in every
-  5-minute window for 15 minutes. While a ledger head alert fires, this is the
-  same outage seen from the routes. Otherwise the view failed outside head
-  settlement, which records no ledger refusal: reading a watermark marker
-  (`storage`), parsing one (`serialization`), a latest watermark that names a
-  missing event (`invariant_violation`), or replaying or compiling the ledger
-  (`other` for a compile refusal). Find the workspace in the denial log, check
+  because their compiled permission view could not be resolved, for 15 minutes
+  with the same continuity. Every blocked or in-flight head also shows here as
+  `invariant_violation`, so this alert alone does not say where the view
+  failed. Find the workspace in the denial log, then search the API logs for
+  `metastore ledger head is blocked` or `metastore ledger head could not be
+  settled` in that workspace. If neither appears and
+  `arco_metastore_ledger_rejections_total` shows no `in_flight` refusals, the
+  view failed outside head settlement, which records no ledger refusal:
+  reading a watermark marker (`storage`), parsing one (`serialization`), a
+  latest watermark that names a missing event (`invariant_violation`), or
+  replaying or compiling the ledger (`other` for a compile refusal). Check
   storage for `storage`, and escalate the rest without editing ledger objects.
+
+Coverage gaps:
+
+- A head read that fails before settlement starts (a watermark marker that
+  cannot be read or parsed, or a latest watermark that names a missing event)
+  records no ledger refusal. Only `ArcoAuthzPermissionViewUnavailable` sees it,
+  on Unity Catalog routes and at warning severity.
+- The native routes deny closed without counting a permission view failure:
+  Delta stage, commit and managed table creation log
+  `Delta write permissions unavailable`, and the managed-root routes log
+  `storage governance permissions unavailable`. Both logs carry `request_id`
+  but not the tenant or workspace. On a deployment without the Unity Catalog
+  facade, no alert fires for a head read that fails before settlement.
 
 ## Automatic settlement
 

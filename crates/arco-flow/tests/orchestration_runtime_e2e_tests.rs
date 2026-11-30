@@ -126,6 +126,7 @@ fn run_request_processor_skips_runs_that_already_exist() {
     state.runs.insert(
         run_id.to_string(),
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: "plan_existing".to_string(),
             state: RunState::Running,

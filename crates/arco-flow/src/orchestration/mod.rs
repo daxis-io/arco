@@ -44,6 +44,7 @@ pub mod event_log;
 pub mod events;
 /// Helpers for flow controller services.
 pub mod flow_service;
+pub mod fold_capabilities;
 pub mod ids;
 pub mod ledger;
 pub mod proto;

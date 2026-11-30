@@ -374,6 +374,17 @@ async fn compact_handler(
     );
     let request =
         parse_request::<OrchestrationCompactRequest>(CompactorEndpoint::Compact, raw_request)?;
+    if let Some(capability) = arco_flow::orchestration::fold_capabilities::first_unsupported(
+        &request.required_fold_capabilities,
+    ) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "compaction requires fold capability '{capability}', which this compactor does \
+                 not implement"
+            ),
+        });
+    }
 
     let CompactionResult {
         events_processed,

@@ -3013,12 +3013,31 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
     }
 }
 
+/// Binds the verified-output dependency-release rule to a new run's plan when
+/// the visible orchestration manifest shows the compactor implements it.
+///
+/// Fails closed: with no visible manifest, an unreadable one, or one published
+/// by a compactor without the capability, the run keeps the legacy rule.
+async fn bind_verified_output_release(
+    accepted: arco_flow::orchestration::accepted_plan::AcceptedRunPlan,
+    storage: &ScopedStorage,
+) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
+    use arco_flow::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, visible_manifest_supports,
+    };
+    if !visible_manifest_supports(storage, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1).await {
+        return Ok(accepted);
+    }
+    accepted
+        .with_verified_output_release()
+        .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))
+}
+
 fn reject_reserved_lineage_labels(labels: &HashMap<String, String>) -> Result<(), ApiError> {
     let forbidden = [
         LABEL_PARENT_RUN_ID,
         LABEL_RERUN_KIND,
         arco_flow::orchestration::accepted_plan::ACCEPTED_PLAN_SHA256_LABEL,
-        arco_flow::orchestration::accepted_plan::DEPENDENCY_RELEASE_LABEL,
     ]
     .into_iter()
     .filter(|key| labels.contains_key(*key))
@@ -4682,9 +4701,8 @@ pub(crate) async fn trigger_run(
                 created_at: now,
             }),
         ),
-    }
-    .with_verified_output_release()
-    .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))?;
+    };
+    let accepted = bind_verified_output_release(accepted, &storage).await?;
     let accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()
@@ -4992,9 +5010,8 @@ pub(crate) async fn rerun_run(
                 created_at: now,
             }),
         ),
-    }
-    .with_verified_output_release()
-    .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))?;
+    };
+    let accepted = bind_verified_output_release(accepted, &storage).await?;
     let sha256 = accepted
         .persist(&storage, &run_id, &plan_id)
         .await
@@ -7768,6 +7785,7 @@ mod tests {
 
     fn visibility_run_row(state: FoldRunState) -> RunRow {
         RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_123".to_string(),
             plan_id: "plan_123".to_string(),
             state,

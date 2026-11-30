@@ -367,6 +367,7 @@ fn task_finished_proto_round_trip_preserves_top_level_materialization_id_without
 #[test]
 fn fold_state_mapping_tracks_public_proto_states_without_old_api_collapsing() {
     let pending_run = RunRow {
+        fold_capabilities: std::collections::BTreeSet::default(),
         run_id: "run-01".to_string(),
         plan_id: "plan-01".to_string(),
         state: FoldRunState::Triggered,

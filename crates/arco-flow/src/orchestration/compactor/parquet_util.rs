@@ -68,6 +68,7 @@ fn runs_schema() -> Arc<Schema> {
         Field::new("labels", DataType::Utf8, true),
         Field::new("code_version", DataType::Utf8, true),
         Field::new("row_version", DataType::Utf8, false),
+        Field::new("fold_capabilities", DataType::Utf8, true),
     ]))
 }
 
@@ -562,6 +563,18 @@ pub fn write_runs(rows: &[RunRow]) -> Result<Bytes> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Error::parquet(format!("failed to serialize run labels: {e}")))?;
     let labels = StringArray::from(labels);
+    let fold_capabilities = rows
+        .iter()
+        .map(|r| {
+            if r.fold_capabilities.is_empty() {
+                Ok(None)
+            } else {
+                serde_json::to_string(&r.fold_capabilities).map(Some)
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Error::parquet(format!("failed to serialize run fold capabilities: {e}")))?;
+    let fold_capabilities = StringArray::from(fold_capabilities);
     let code_versions = StringArray::from(
         rows.iter()
             .map(|r| r.code_version.as_deref())
@@ -592,6 +605,7 @@ pub fn write_runs(rows: &[RunRow]) -> Result<Bytes> {
             Arc::new(labels),
             Arc::new(code_versions),
             Arc::new(row_versions),
+            Arc::new(fold_capabilities),
         ],
     )
     .map_err(|e| Error::parquet(format!("record batch build failed: {e}")))?;
@@ -2275,8 +2289,19 @@ pub fn read_runs(bytes: &Bytes) -> Result<Vec<RunRow>> {
         let labels = col_string_opt(&batch, "labels");
         let code_version = col_string_opt(&batch, "code_version");
         let row_version = col_string(&batch, "row_version")?;
+        let fold_capabilities = col_string_opt(&batch, "fold_capabilities");
 
         for row in 0..batch.num_rows() {
+            // Projections written before the column existed carry no capabilities.
+            let fold_capabilities = match fold_capabilities {
+                Some(col) if !col.is_null(row) => {
+                    serde_json::from_str::<std::collections::BTreeSet<String>>(col.value(row))
+                        .map_err(|e| {
+                            Error::parquet(format!("failed to parse run fold capabilities: {e}"))
+                        })?
+                }
+                _ => std::collections::BTreeSet::new(),
+            };
             let labels = if let Some(col) = labels {
                 if col.is_null(row) {
                     HashMap::new()
@@ -2299,6 +2324,7 @@ pub fn read_runs(bytes: &Bytes) -> Result<Vec<RunRow>> {
                     }
                 }),
                 labels,
+                fold_capabilities,
                 cancel_requested: cancel_requested
                     .is_some_and(|col| !col.is_null(row) && col.value(row)),
                 tasks_total: tasks_total.value(row),
@@ -3770,6 +3796,7 @@ mod tests {
     #[test]
     fn test_runs_roundtrip() {
         let rows = vec![RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: "run_01HQXYZ123".to_string(),
             plan_id: "plan_01HQXYZ456".to_string(),
             state: RunState::Running,
@@ -4486,6 +4513,7 @@ mod tests {
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Some("01A")])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])), // fold_capabilities
             ],
         )
         .expect("record batch");
@@ -4493,6 +4521,72 @@ mod tests {
         let bytes = write_single_batch(schema, &batch).expect("write");
         let err = read_runs(&bytes).unwrap_err();
         assert!(err.to_string().contains("unknown run state"));
+    }
+
+    #[test]
+    fn test_runs_fold_capabilities_roundtrip_and_legacy_projection_reads_unbound() {
+        let bound =
+            std::collections::BTreeSet::from(["dependency_release.verified_output.v1".to_string()]);
+        let row = RunRow {
+            fold_capabilities: bound.clone(),
+            run_id: "run_bound".to_string(),
+            plan_id: "plan_bound".to_string(),
+            state: RunState::Running,
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+            cancel_requested: false,
+            tasks_total: 1,
+            tasks_completed: 0,
+            tasks_succeeded: 0,
+            tasks_failed: 0,
+            tasks_skipped: 0,
+            tasks_cancelled: 0,
+            triggered_at: Utc::now(),
+            completed_at: None,
+            row_version: "01HQXYZ789".to_string(),
+        };
+        let parsed = read_runs(&write_runs(&[row]).expect("write")).expect("read");
+        assert_eq!(parsed[0].fold_capabilities, bound);
+
+        // A projection written before the column existed reads as unbound.
+        let legacy_fields: Vec<_> = run_schema()
+            .fields()
+            .iter()
+            .filter(|field| field.name() != "fold_capabilities")
+            .cloned()
+            .collect();
+        let schema = Arc::new(Schema::new(legacy_fields));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("run_legacy")])),
+                Arc::new(StringArray::from(vec![Some("plan_legacy")])),
+                Arc::new(StringArray::from(vec![Some("RUNNING")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(BooleanArray::from(vec![false])),
+                Arc::new(UInt32Array::from(vec![1])),
+                Arc::new(UInt32Array::from(vec![0])),
+                Arc::new(UInt32Array::from(vec![0])),
+                Arc::new(UInt32Array::from(vec![0])),
+                Arc::new(UInt32Array::from(vec![0])),
+                Arc::new(UInt32Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![None])),
+                Arc::new(StringArray::from(vec![Some(
+                    r#"{"arco.dependency_release":"verified-output-v1"}"#,
+                )])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])),
+                Arc::new(StringArray::from(vec![Some("01A")])),
+            ],
+        )
+        .expect("record batch");
+        let parsed = read_runs(&write_single_batch(schema, &batch).expect("write")).expect("read");
+        assert!(parsed[0].fold_capabilities.is_empty());
+        assert_eq!(
+            parsed[0].labels["arco.dependency_release"],
+            "verified-output-v1"
+        );
     }
 
     #[test]

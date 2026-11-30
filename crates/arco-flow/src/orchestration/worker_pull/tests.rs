@@ -1527,12 +1527,13 @@ async fn accepted_plan_v1_reader_preserves_legacy_run_labels() {
 }
 
 #[tokio::test]
-async fn accepted_plan_reader_preserves_historical_dependency_release_labels() {
+async fn historical_client_labels_never_bind_fold_capabilities() {
     let storage = storage();
     let mut legacy = plan("legacy", 1);
+    // A label clients could submit before the binding existed.
     run_labels(&mut legacy).insert(
-        crate::orchestration::dependency_release::DEPENDENCY_RELEASE_LABEL.into(),
-        "historical-user-label".into(),
+        "arco.dependency_release".into(),
+        "verified-output-v1".into(),
     );
     let hash = legacy
         .persist(&storage, "legacy", "plan-legacy")
@@ -1545,31 +1546,81 @@ async fn accepted_plan_reader_preserves_historical_dependency_release_labels() {
         arco_core::canonical_json::to_canonical_bytes(&stored).unwrap(),
         arco_core::canonical_json::to_canonical_bytes(&legacy).unwrap()
     );
-    assert!(stored.with_verified_output_release().is_err());
+    let mut fold = FoldState::new();
+    for event in stored.publication_events(&hash) {
+        assert!(event.fold_capabilities.is_empty());
+        fold.fold_event(&event);
+    }
+    assert!(
+        !crate::orchestration::dependency_release::releases_on_verified_output(
+            &fold.runs["legacy"]
+        )
+    );
+}
+
+#[tokio::test]
+async fn accepted_plan_refuses_unsupported_fold_capabilities() {
+    let storage = storage();
+    let mut future = plan("future", 1);
+    future.events[0]
+        .fold_capabilities
+        .insert("future_area.feature.v9".into());
+    let hash = future
+        .persist(&storage, "future", "plan-future")
+        .await
+        .unwrap_err();
+    assert!(
+        hash.to_string().contains("future_area.feature.v9"),
+        "{hash}"
+    );
 }
 
 #[tokio::test]
 async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers() {
-    use crate::orchestration::dependency_release::{
-        DEPENDENCY_RELEASE_LABEL, VERIFIED_OUTPUT_RELEASE,
+    use crate::orchestration::compactor::{
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES, MANIFEST_SCHEMA_VERSION_WORKER_PULL,
     };
-    let mut bound = plan("run", 1).with_verified_output_release().unwrap();
+    use crate::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_requires, manifest_supports,
+    };
+    let bound = plan("run", 1).with_verified_output_release().unwrap();
     assert_eq!(bound.version, 1);
-    assert_eq!(
-        run_labels(&mut bound)[DEPENDENCY_RELEASE_LABEL],
-        VERIFIED_OUTPUT_RELEASE
+    assert!(
+        bound.events[0]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
     );
+    assert!(bound.events[1].fold_capabilities.is_empty());
     assert!(bound.clone().with_verified_output_release().is_err());
     let pilot = bound.with_rivers_retry_policy().unwrap();
     assert_eq!(pilot.version, 2);
     // Admission asserts the frozen plan is byte-identical to the bound one.
     let host = WorkerPull::new(storage(), config()).unwrap();
     assert_rivers_admission(&host, &pilot).await;
-    let (_, fold) = host.compactor.load_state().await.unwrap();
-    assert_eq!(
-        fold.runs["run"].labels[DEPENDENCY_RELEASE_LABEL],
-        VERIFIED_OUTPUT_RELEASE
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(
+        crate::orchestration::dependency_release::releases_on_verified_output(&fold.runs["run"])
     );
+    // The first folded bound run raises the worker-pull manifest to the
+    // fold-capability barrier without losing its worker-pull authority.
+    assert!(manifest_supports(
+        &selected,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert!(manifest_requires(
+        &selected,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert_eq!(
+        selected.schema_version,
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+    );
+    assert_eq!(
+        selected.base_schema_version,
+        Some(MANIFEST_SCHEMA_VERSION_WORKER_PULL)
+    );
+    assert!(selected.uses_worker_pull());
+    selected.validate_delete_channel().unwrap();
     let mut supplied = plan("checksum", 1);
     run_labels(&mut supplied).insert(ACCEPTED_PLAN_SHA256_LABEL.into(), "user".into());
     assert!(supplied.with_verified_output_release().is_err());
@@ -1608,9 +1659,7 @@ async fn verified_output_release_lets_a_computation_only_upstream_release_in_the
     }
     let (_, fold) = host.compactor.load_state().await.unwrap();
     assert!(
-        crate::orchestration::dependency_release::releases_on_verified_output(
-            &fold.runs["gated"].labels
-        )
+        crate::orchestration::dependency_release::releases_on_verified_output(&fold.runs["gated"])
     );
     assert_eq!(
         fold.tasks[&("gated".into(), "task-001".into())].state,

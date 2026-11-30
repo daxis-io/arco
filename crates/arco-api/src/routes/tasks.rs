@@ -1537,6 +1537,7 @@ mod tests {
     fn test_run_row(run_id: &str, state: FoldRunState) -> RunRow {
         let terminal = state.is_terminal();
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: format!("plan-{run_id}"),
             state,

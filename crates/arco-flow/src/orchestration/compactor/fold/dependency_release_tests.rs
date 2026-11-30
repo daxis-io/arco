@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::orchestration::callbacks::{ErrorCategory, TaskError, TaskOutput};
 use crate::orchestration::dependency_release::{
-    DEPENDENCY_RELEASE_LABEL, UPSTREAM_OUTPUT_UNVERIFIED, VERIFIED_OUTPUT_RELEASE,
+    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, UPSTREAM_OUTPUT_UNVERIFIED,
 };
 use crate::orchestration::events::{OutputVisibilityUpdate, TaskDef, TriggerInfo};
 use crate::orchestration::state::{
@@ -21,15 +21,15 @@ fn event(data: OrchestrationEventData) -> OrchestrationEvent {
 
 /// Folds a run and its plan. Each task is `(key, upstreams, requires_visible_output)`.
 fn run(bound: bool, tasks: &[(&str, &[&str], bool)]) -> FoldState {
-    let mut labels = HashMap::new();
-    if bound {
-        labels.insert(
-            DEPENDENCY_RELEASE_LABEL.to_string(),
-            VERIFIED_OUTPUT_RELEASE.to_string(),
-        );
-    }
-    let mut state = FoldState::new();
-    state.fold_event(&event(OrchestrationEventData::RunTriggered {
+    run_with_labels(bound, HashMap::new(), tasks)
+}
+
+fn run_with_labels(
+    bound: bool,
+    labels: HashMap<String, String>,
+    tasks: &[(&str, &[&str], bool)],
+) -> FoldState {
+    let mut run_triggered = event(OrchestrationEventData::RunTriggered {
         run_id: RUN.into(),
         plan_id: "plan".into(),
         trigger: TriggerInfo::Manual {
@@ -39,7 +39,14 @@ fn run(bound: bool, tasks: &[(&str, &[&str], bool)]) -> FoldState {
         run_key: None,
         labels,
         code_version: Some("code-v1".into()),
-    }));
+    });
+    if bound {
+        run_triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    }
+    let mut state = FoldState::new();
+    state.fold_event(&run_triggered);
     state.fold_event(&event(OrchestrationEventData::PlanCreated {
         run_id: RUN.into(),
         plan_id: "plan".into(),
@@ -295,9 +302,24 @@ fn failed_verification_skips_dependents_and_fails_the_run() {
     assert_eq!(edge.resolution, Some(DepResolution::Failed));
     assert_eq!(materialized_by(&state, "up"), None);
 
+    let up = task(&state, "up");
+    assert_eq!(up.state, TaskState::Failed);
+    assert_eq!(
+        up.error_message.as_deref(),
+        Some("output verification failed: publication checksum mismatch")
+    );
+    assert_eq!(
+        state.partition_status[&("up".to_string(), PARTITION.to_string())].last_attempt_outcome,
+        Some(TaskOutcome::Failed)
+    );
     let run_row = &state.runs[RUN];
     assert_eq!(run_row.tasks_completed, 3);
+    assert_eq!(run_row.tasks_succeeded, 0);
+    assert_eq!(run_row.tasks_failed, 1);
     assert_eq!(run_row.tasks_skipped, 2);
+    // The run row agrees with the public run state.
+    assert_eq!(run_row.state, RunState::Failed);
+    assert!(run_row.completed_at.is_some());
     let detail = public_run(&state);
     assert_eq!(detail.state, RunStateView::Failed);
     let down = detail
@@ -320,7 +342,70 @@ fn failed_verification_skips_dependents_and_fails_the_run() {
         task(&state, "up").output_visibility_state,
         Some(OutputVisibilityState::Failed)
     );
+    assert_eq!(task(&state, "up").state, TaskState::Failed);
     assert_eq!(public_run(&state).state, RunStateView::Failed);
+}
+
+#[test]
+fn run_row_stays_running_until_every_required_output_is_verified() {
+    // A leaf's pending output has no dependents to hold, but the run is not
+    // complete until it is verified, in the run row as in the public state.
+    let mut state = run(true, &[("leaf", &[], true)]);
+    start(&mut state, "leaf", 1);
+    complete(
+        &mut state,
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    let run_row = &state.runs[RUN];
+    assert_eq!(run_row.tasks_completed, 1);
+    assert_eq!(run_row.state, RunState::Running);
+    assert_eq!(run_row.completed_at, None);
+    assert_eq!(public_run(&state).state, RunStateView::Running);
+
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Visible);
+    let run_row = &state.runs[RUN];
+    assert_eq!(run_row.state, RunState::Succeeded);
+    assert!(run_row.completed_at.is_some());
+    assert_eq!(public_run(&state).state, RunStateView::Succeeded);
+    assert!(
+        state
+            .catalog_run_index
+            .values()
+            .all(|row| row.run_status == RunState::Succeeded)
+    );
+}
+
+#[test]
+fn failed_leaf_verification_fails_the_run_row_and_catalog_index() {
+    let mut state = run(true, &[("leaf", &[], true), ("other", &[], false)]);
+    start(&mut state, "leaf", 1);
+    start(&mut state, "other", 1);
+    complete(&mut state, "other", 1, TaskOutcome::Succeeded, None);
+    complete(
+        &mut state,
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    assert_eq!(state.runs[RUN].state, RunState::Running);
+
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Failed);
+    let run_row = &state.runs[RUN];
+    assert_eq!(run_row.state, RunState::Failed);
+    assert_eq!(run_row.tasks_failed, 1);
+    assert_eq!(run_row.tasks_succeeded, 1);
+    assert_eq!(public_run(&state).state, RunStateView::Failed);
+    assert!(!state.catalog_run_index.is_empty());
+    assert!(
+        state
+            .catalog_run_index
+            .values()
+            .all(|row| row.run_status == RunState::Failed)
+    );
 }
 
 #[test]
@@ -487,14 +572,14 @@ fn unbound_run_releases_on_computation_success_as_before() {
 }
 
 #[test]
-fn unknown_release_label_value_folds_under_the_unbound_rule() {
-    let mut state = run(false, UP_DOWN);
-    state
-        .runs
-        .get_mut(RUN)
-        .expect("run")
-        .labels
-        .insert(DEPENDENCY_RELEASE_LABEL.into(), "verified-output-v0".into());
+fn historical_client_label_does_not_select_the_rule() {
+    // Before the binding existed, clients could submit this exact label.
+    let labels = HashMap::from([(
+        "arco.dependency_release".to_string(),
+        "verified-output-v1".to_string(),
+    )]);
+    let mut state = run_with_labels(false, labels, UP_DOWN);
+    assert!(state.runs[RUN].fold_capabilities.is_empty());
     start(&mut state, "up", 1);
     complete(
         &mut state,

@@ -22,14 +22,18 @@ use std::sync::Arc;
 
 use arco_core::{MemoryBackend, ScopedStorage};
 use arco_flow::orchestration::LedgerWriter;
-use arco_flow::orchestration::accepted_plan::DEPENDENCY_RELEASE_LABEL;
 use arco_flow::orchestration::accepted_plan::{AcceptedRunPlan, load_accepted_run_plan};
-use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, TaskState};
+use arco_flow::orchestration::compactor::{
+    FoldState, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES, MicroCompactor, RunState, TaskState,
+};
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, OutputVisibilityUpdate,
     TaskDef, TaskOutcome, TriggerInfo,
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::orchestration::fold_capabilities::{
+    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_requires, manifest_supports,
+};
 use arco_worker_contract::{ErrorCategory, PublicationDescriptor, TaskError, TaskOutput};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
@@ -71,8 +75,18 @@ fn task(key: &str, depends_on: &[&str], requires_visible_output: bool) -> TaskDe
 }
 
 /// An accepted plan in the shape every plan had before the dependency-release
-/// binding existed: version 1, and no binding label on the run event.
+/// binding existed: version 1, and no fold capabilities on the run event.
 fn old_shape_plan() -> AcceptedRunPlan {
+    old_shape_plan_with_labels(&[])
+}
+
+fn old_shape_plan_with_labels(client_labels: &[(&str, &str)]) -> AcceptedRunPlan {
+    let mut labels = HashMap::from([("team".to_string(), "analytics".to_string())]);
+    labels.extend(
+        client_labels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+    );
     let run = event(
         0,
         OrchestrationEventData::RunTriggered {
@@ -83,7 +97,7 @@ fn old_shape_plan() -> AcceptedRunPlan {
             },
             root_assets: vec![TAIL.into()],
             run_key: Some("legacy-release".into()),
-            labels: HashMap::from([("team".to_string(), "analytics".to_string())]),
+            labels,
             code_version: Some("legacy-v1".into()),
         },
     );
@@ -345,6 +359,104 @@ async fn old_shape_history_folds_to_the_pre_rule_projection() {
     assert_eq!(snapshot(&state), expected);
 }
 
+/// Before the binding existed, clients could submit any run label, including
+/// `arco.dependency_release: verified-output-v1`, which an earlier revision of
+/// this change used as the binding. A historical run carrying that exact label
+/// must still fold exactly as the pre-rule fold did.
+#[tokio::test]
+async fn historical_run_with_the_formerly_valid_label_replays_identically() {
+    const CLIENT_LABEL: (&str, &str) = ("arco.dependency_release", "verified-output-v1");
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let sha256 = old_shape_plan_with_labels(&[CLIENT_LABEL])
+        .persist(&storage, RUN, PLAN)
+        .await
+        .unwrap();
+    let accepted = load_accepted_run_plan(&storage, RUN, PLAN, &sha256)
+        .await
+        .unwrap();
+
+    let mut state = FoldState::new();
+    for event in accepted
+        .publication_events(&sha256)
+        .iter()
+        .chain(old_history().iter())
+    {
+        state.fold_event(event);
+    }
+    assert!(state.runs[RUN].fold_capabilities.is_empty());
+
+    // Only the run's own labels differ from the pre-rule projection.
+    let mut actual = snapshot(&state);
+    let labels = &mut actual["runs"][RUN]["labels"];
+    assert_eq!(labels[CLIENT_LABEL.0], CLIENT_LABEL.1);
+    let expected: Value = serde_json::from_slice(include_bytes!(
+        "fixtures/dependency_release_legacy_fold_v1.json"
+    ))
+    .unwrap();
+    *labels = expected["runs"][RUN]["labels"].clone();
+    assert_eq!(actual, expected);
+}
+
+/// A compactor folds no event that depends on a fold capability it does not
+/// implement, and refuses a manifest that records one. A capability-aware
+/// build fails closed this way against a newer capability, as builds released
+/// before the barrier do against `MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`.
+#[tokio::test]
+async fn compactor_refuses_unimplemented_fold_capabilities() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    let mut future_run = old_shape_plan().events.remove(0);
+    future_run
+        .fold_capabilities
+        .insert("future_area.feature.v9".into());
+    let error = append_events_and_compact(&ledger, None, vec![future_run])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("future_area.feature.v9"),
+        "{error}"
+    );
+    let state = MicroCompactor::new(storage.clone())
+        .load_state()
+        .await
+        .unwrap()
+        .1;
+    assert!(state.runs.is_empty(), "the event must not be folded");
+
+    // A manifest that records a capability this build lacks halts compaction.
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    append_events_and_compact(&ledger, None, old_shape_plan().events)
+        .await
+        .unwrap();
+    let pointer_bytes = storage
+        .get_raw(arco_flow::orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let pointer: Value = serde_json::from_slice(&pointer_bytes).unwrap();
+    let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
+    let mut manifest: Value =
+        serde_json::from_slice(&storage.get_raw(&manifest_path).await.unwrap()).unwrap();
+    manifest["base_schema_version"] = manifest["schema_version"].clone();
+    manifest["schema_version"] = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES.into();
+    manifest["required_fold_capabilities"] = serde_json::json!(["future_area.feature.v9"]);
+    storage
+        .put_raw(
+            &manifest_path,
+            bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+            arco_core::WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let error = append_events_and_compact(&ledger, None, vec![dispatched(10, UP, 1)])
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("future_area.feature.v9"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn bound_history_releases_dependents_only_after_verification_across_compactions() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
@@ -379,9 +491,29 @@ async fn bound_history_releases_dependents_only_after_verification_across_compac
     let state = load().await;
     assert!(
         state.runs[RUN]
-            .labels
-            .contains_key(DEPENDENCY_RELEASE_LABEL)
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
     );
+    // The compaction that folded the bound run raised the barrier: compactors
+    // released before it refuse this manifest's schema version.
+    let manifest = MicroCompactor::new(storage.clone())
+        .visible_manifest()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manifest_supports(
+        &manifest,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert!(manifest_requires(
+        &manifest,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert_eq!(
+        manifest.schema_version,
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+    );
+    assert_eq!(state.runs[RUN].state, RunState::Running);
     assert_eq!(task_state(&state, UP), TaskState::Succeeded);
     assert_eq!(task_state(&state, DOWN), TaskState::Blocked);
     assert_eq!(

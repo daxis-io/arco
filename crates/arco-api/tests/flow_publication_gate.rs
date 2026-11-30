@@ -1,12 +1,10 @@
 //! Downstream dispatch waits for owner-verified upstream output.
 //!
-//! A two-step run (`gate.raw` then `gate.report`) is driven through the public
-//! API, the packaged dispatcher route and the worker callbacks against one
-//! in-memory object store. The upstream reports success without a publication,
-//! so its required output stays pending and the downstream task is not handed
-//! to the worker. The same attempt then replays its completion with a
-//! publication. Owner verification marks the output visible, and only the next
-//! dispatch pass hands the downstream task to the worker.
+//! Each case drives small runs through the public API, the packaged
+//! dispatcher route and the worker callbacks against one in-memory object
+//! store, with a deterministic worker that publishes Parquet outputs. The store
+//! can fail reads of published outputs on demand, to model transient
+//! owner-verification I/O.
 
 // Test-target lint scope (#331): tests and their helpers signal failure by
 // panicking.
@@ -17,8 +15,11 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -33,22 +34,98 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
 
 use arco_api::server::ServerBuilder;
-use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_core::{ScopedStorage, TaskTokenConfig};
 use arco_flow::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer};
-use arco_flow::orchestration::accepted_plan::{DEPENDENCY_RELEASE_LABEL, VERIFIED_OUTPUT_RELEASE};
+use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, RunState};
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
+use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
 use arco_worker_contract::{
-    PublicationDescriptor, TaskCompletedRequest, TaskOutput, TaskStartedRequest,
-    WorkerDispatchEnvelope, WorkerOutcome,
+    ErrorCategory, PublicationDescriptor, TaskCompletedRequest, TaskError, TaskOutput,
+    TaskStartedRequest, WorkerDispatchEnvelope, WorkerOutcome,
 };
 
 const TENANT: &str = "gate-tenant";
 const WORKSPACE: &str = "gate-workspace";
 const RAW: &str = "gate.raw";
 const REPORT: &str = "gate.report";
+const OTHER: &str = "gate.other";
+
+/// Memory storage whose reads of published outputs fail while armed.
+#[derive(Default)]
+struct FlakyOutputs {
+    inner: MemoryBackend,
+    failing_reads: AtomicUsize,
+}
+
+impl FlakyOutputs {
+    fn fault(&self, path: &str) -> arco_core::Result<()> {
+        if path.contains("/outputs/")
+            && self
+                .failing_reads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(arco_core::Error::storage(format!(
+                "injected transient read failure: {path}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for FlakyOutputs {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.fault(path)?;
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<arco_core::storage::ListPage> {
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.fault(path)?;
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
 
 /// Queue seam: keeps every worker envelope the dispatcher hands over.
 #[derive(Default)]
@@ -88,23 +165,76 @@ impl HttpTaskEnqueuer for Queue {
 
 struct Harness {
     api: axum::Router,
+    backend: Arc<FlakyOutputs>,
     storage: ScopedStorage,
     queue: Arc<Queue>,
 }
 
+fn asset(name: &str, upstreams: &[&str]) -> Value {
+    json!({
+        "key": {"namespace": "gate", "name": name},
+        "id": format!("gate-asset-{name}"),
+        "description": "publication gate asset",
+        "owners": ["flow-gate"],
+        "tags": {},
+        "partitioning": {},
+        "dependencies": upstreams.iter().map(|upstream| json!({
+            "upstreamKey": {"namespace": "gate", "name": upstream},
+            "parameterName": upstream,
+            "mapping": "identity",
+        })).collect::<Vec<_>>(),
+        "code": {"kind": "gate-worker", "entrypoint": name},
+        "checks": [],
+        "execution": {},
+        "resources": {},
+        "io": {"format": "parquet"},
+        "transformFingerprint": name,
+    })
+}
+
 impl Harness {
-    fn new() -> Self {
-        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    /// A workspace with `raw -> report` and an independent `other` asset.
+    async fn new() -> Self {
+        let backend = Arc::new(FlakyOutputs::default());
+        let shared: Arc<dyn StorageBackend> = backend.clone();
         let api = ServerBuilder::new()
             .debug(true)
-            .storage_backend(Arc::clone(&backend))
+            .storage_backend(Arc::clone(&shared))
             .build()
             .test_router();
-        Self {
+        let h = Self {
             api,
-            storage: ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scope"),
+            backend,
+            storage: ScopedStorage::new(shared, TENANT, WORKSPACE).expect("scope"),
             queue: Arc::new(Queue::default()),
-        }
+        };
+        let manifest = json!({
+            "manifestVersion": "1.0",
+            "codeVersionId": "gate-v1",
+            "assets": [asset("raw", &[]), asset("report", &["raw"]), asset("other", &[])],
+            "schedules": [],
+            "deployedBy": "flow-gate",
+            "metadata": {},
+        });
+        let (status, body) = h
+            .request(
+                Method::POST,
+                &format!("/api/v1/workspaces/{WORKSPACE}/manifests"),
+                Some(manifest),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "deploy: {body}");
+        h
+    }
+
+    /// Publishes the workspace's first orchestration manifest, as an
+    /// upgraded compactor does, so it advertises its fold capabilities.
+    async fn publish_initial_manifest(&self) {
+        MicroCompactor::new(self.storage.clone())
+            .compact_events(Vec::new())
+            .await
+            .expect("initial orchestration manifest");
     }
 
     async fn request(
@@ -140,59 +270,22 @@ impl Harness {
         let value = if bytes.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(&bytes).unwrap()
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
         (status, value)
     }
 
-    async fn deploy_and_trigger(&self) -> String {
-        let asset = |name: &str, upstreams: &[&str]| {
-            json!({
-                "key": {"namespace": "gate", "name": name},
-                "id": format!("gate-asset-{name}"),
-                "description": "publication gate asset",
-                "owners": ["flow-gate"],
-                "tags": {},
-                "partitioning": {},
-                "dependencies": upstreams.iter().map(|upstream| json!({
-                    "upstreamKey": {"namespace": "gate", "name": upstream},
-                    "parameterName": upstream,
-                    "mapping": "identity",
-                })).collect::<Vec<_>>(),
-                "code": {"kind": "gate-worker", "entrypoint": name},
-                "checks": [],
-                "execution": {},
-                "resources": {},
-                "io": {"format": "parquet"},
-                "transformFingerprint": name,
-            })
-        };
-        let manifest = json!({
-            "manifestVersion": "1.0",
-            "codeVersionId": "gate-v1",
-            "assets": [asset("raw", &[]), asset("report", &["raw"])],
-            "schedules": [],
-            "deployedBy": "flow-gate",
-            "metadata": {},
-        });
-        let (status, body) = self
-            .request(
-                Method::POST,
-                &format!("/api/v1/workspaces/{WORKSPACE}/manifests"),
-                Some(manifest),
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::CREATED, "deploy: {body}");
+    async fn trigger(&self, selection: &[&str], run_key: &str) -> String {
         let (status, body) = self
             .request(
                 Method::POST,
                 &format!("/api/v1/workspaces/{WORKSPACE}/runs"),
                 Some(json!({
-                    "selection": [REPORT],
+                    "selection": selection,
                     "includeUpstream": true,
                     "includeDownstream": false,
-                    "runKey": "gate-late-publication",
+                    "runKey": run_key,
                     "labels": {},
                 })),
                 None,
@@ -200,6 +293,16 @@ impl Harness {
             .await;
         assert_eq!(status, StatusCode::CREATED, "trigger: {body}");
         body["runId"].as_str().unwrap().to_string()
+    }
+
+    async fn rerun_from_failure(&self, run_id: &str) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/runs/{run_id}/rerun"),
+            Some(json!({"mode": "fromFailure"})),
+            None,
+        )
+        .await
     }
 
     async fn run(&self, run_id: &str) -> Value {
@@ -213,6 +316,20 @@ impl Harness {
             .await;
         assert_eq!(status, StatusCode::OK, "get run: {body}");
         body
+    }
+
+    async fn fold(&self) -> FoldState {
+        MicroCompactor::new(self.storage.clone())
+            .load_state()
+            .await
+            .expect("orchestration state")
+            .1
+    }
+
+    async fn bound(&self, run_id: &str) -> bool {
+        self.fold().await.runs[run_id]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
     }
 
     /// Two dispatcher activations: record intent for READY tasks, then hand
@@ -253,19 +370,24 @@ impl Harness {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
         }
-        self.queue.pending.lock().unwrap().drain(..).collect()
+        let mut handed: Vec<_> = self.queue.pending.lock().unwrap().drain(..).collect();
+        handed.sort_by(|a, b| a.task_key.cmp(&b.task_key));
+        handed
     }
 
-    async fn callback(&self, envelope: &WorkerDispatchEnvelope, kind: &str, body: Value) {
-        let (status, response) = self
-            .request(
-                Method::POST,
-                &format!("/api/v1/tasks/{}/{kind}", envelope.task_id),
-                Some(body),
-                Some(&envelope.task_token),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{kind} callback: {response}");
+    async fn callback(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        kind: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            &format!("/api/v1/tasks/{}/{kind}", envelope.task_id),
+            Some(body),
+            Some(&envelope.task_token),
+        )
+        .await
     }
 
     async fn start(&self, envelope: &WorkerDispatchEnvelope) {
@@ -276,15 +398,19 @@ impl Harness {
             traceparent: None,
             started_at: Some(Utc::now()),
         };
-        self.callback(envelope, "started", serde_json::to_value(started).unwrap())
+        let (status, body) = self
+            .callback(envelope, "started", serde_json::to_value(started).unwrap())
             .await;
+        assert_eq!(status, StatusCode::OK, "started callback: {body}");
     }
 
+    /// Reports success, optionally with a publication claim; returns the
+    /// callback status.
     async fn complete(
         &self,
         envelope: &WorkerDispatchEnvelope,
         publication: Option<PublicationDescriptor>,
-    ) {
+    ) -> StatusCode {
         let completed = TaskCompletedRequest {
             attempt: envelope.attempt,
             attempt_id: envelope.attempt_id.clone(),
@@ -315,11 +441,46 @@ impl Harness {
             "completed",
             serde_json::to_value(completed).unwrap(),
         )
-        .await;
+        .await
+        .0
+    }
+
+    async fn fail_terminally(&self, envelope: &WorkerDispatchEnvelope) {
+        let completed = TaskCompletedRequest {
+            attempt: envelope.attempt,
+            attempt_id: envelope.attempt_id.clone(),
+            worker_id: "gate-worker".into(),
+            traceparent: None,
+            outcome: WorkerOutcome::Failed,
+            completed_at: Some(Utc::now()),
+            output: None,
+            error: Some(TaskError {
+                category: ErrorCategory::Configuration,
+                message: "gate injected terminal failure".into(),
+                stack_trace: None,
+                retryable: Some(false),
+            }),
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress: None,
+        };
+        let (status, body) = self
+            .callback(
+                envelope,
+                "completed",
+                serde_json::to_value(completed).unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "failed callback: {body}");
     }
 
     /// Writes the attempt's Parquet output and returns its publication claim.
-    async fn publish(&self, envelope: &WorkerDispatchEnvelope) -> PublicationDescriptor {
+    /// A forged claim names a checksum that does not match the object.
+    async fn publish(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        forge: bool,
+    ) -> PublicationDescriptor {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "task_key",
             DataType::Utf8,
@@ -348,7 +509,12 @@ impl Harness {
             .await
             .unwrap();
         let meta = self.storage.head_raw(&path).await.unwrap().unwrap();
-        let checksum = hex::encode(Sha256::digest(&bytes));
+        let mut claimed = bytes;
+        if forge {
+            let last = claimed.len() - 1;
+            claimed[last] ^= 0x01;
+        }
+        let checksum = hex::encode(Sha256::digest(&claimed));
         PublicationDescriptor {
             version: 1,
             manifest_id: format!("sha256:{checksum}"),
@@ -360,6 +526,13 @@ impl Harness {
             schema_ref: format!("sha256:{checksum}#parquet-schema"),
             owner_evidence: None,
         }
+    }
+
+    /// Runs `raw` with a forged publication, which owner verification rejects.
+    async fn run_raw_with_forged_output(&self, envelope: &WorkerDispatchEnvelope) {
+        self.start(envelope).await;
+        let forged = self.publish(envelope, true).await;
+        assert_eq!(self.complete(envelope, Some(forged)).await, StatusCode::OK);
     }
 }
 
@@ -379,14 +552,22 @@ fn keys(envelopes: &[WorkerDispatchEnvelope]) -> Vec<&str> {
         .collect()
 }
 
+fn planned_tasks(fold: &FoldState, run_id: &str) -> BTreeSet<String> {
+    fold.tasks
+        .values()
+        .filter(|task| task.run_id == run_id)
+        .map(|task| task.task_key.clone())
+        .collect()
+}
+
 #[tokio::test]
 async fn downstream_dispatches_only_after_late_upstream_publication_is_verified() {
-    let h = Harness::new();
-    let run_id = h.deploy_and_trigger().await;
-    let run = h.run(&run_id).await;
-    assert_eq!(
-        run["labels"][DEPENDENCY_RELEASE_LABEL], VERIFIED_OUTPUT_RELEASE,
-        "new runs bind the verified-output rule: {run}"
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-late-publication").await;
+    assert!(
+        h.bound(&run_id).await,
+        "new runs bind the verified-output rule"
     );
 
     let first = h.dispatch_pass().await;
@@ -394,7 +575,7 @@ async fn downstream_dispatches_only_after_late_upstream_publication_is_verified(
     let raw = &first[0];
     h.start(raw).await;
     // Computation succeeds, but the worker has not published yet.
-    h.complete(raw, None).await;
+    assert_eq!(h.complete(raw, None).await, StatusCode::OK);
 
     assert!(
         h.dispatch_pass().await.is_empty(),
@@ -408,8 +589,8 @@ async fn downstream_dispatches_only_after_late_upstream_publication_is_verified(
 
     // The same attempt binds its publication late; owner verification marks
     // the output visible.
-    let publication = h.publish(raw).await;
-    h.complete(raw, Some(publication)).await;
+    let publication = h.publish(raw, false).await;
+    assert_eq!(h.complete(raw, Some(publication)).await, StatusCode::OK);
     let run = h.run(&run_id).await;
     assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
     assert_eq!(task(&run, REPORT)["state"], "QUEUED", "{run}");
@@ -418,8 +599,8 @@ async fn downstream_dispatches_only_after_late_upstream_publication_is_verified(
     assert_eq!(keys(&second), [REPORT]);
     let report = &second[0];
     h.start(report).await;
-    let publication = h.publish(report).await;
-    h.complete(report, Some(publication)).await;
+    let publication = h.publish(report, false).await;
+    assert_eq!(h.complete(report, Some(publication)).await, StatusCode::OK);
 
     assert!(h.dispatch_pass().await.is_empty());
     let run = h.run(&run_id).await;
@@ -429,4 +610,187 @@ async fn downstream_dispatches_only_after_late_upstream_publication_is_verified(
         "VISIBLE",
         "{run}"
     );
+    assert_eq!(h.fold().await.runs[&run_id].state, RunState::Succeeded);
+}
+
+/// The writer selects the rule only when the visible manifest shows that the
+/// compactor implements it. Without a visible manifest, or with one an older
+/// compactor republished without its advertisement, new runs keep the legacy
+/// rule: dependents are released on computation success.
+#[tokio::test]
+async fn writer_keeps_the_legacy_rule_until_the_visible_manifest_advertises_it() {
+    let h = Harness::new().await;
+    let first = h.trigger(&[REPORT], "gate-no-manifest").await;
+    assert!(!h.bound(&first).await, "no visible manifest yet");
+
+    // An older compactor drops the advertisement when it republishes.
+    let pointer: Value = serde_json::from_slice(
+        &h.storage
+            .get_raw(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
+    let mut manifest: Value =
+        serde_json::from_slice(&h.storage.get_raw(&manifest_path).await.unwrap()).unwrap();
+    assert!(manifest["fold_capabilities"].is_array(), "{manifest}");
+    manifest
+        .as_object_mut()
+        .unwrap()
+        .remove("fold_capabilities");
+    h.storage
+        .put_raw(
+            &manifest_path,
+            Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+            WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+    let second = h.trigger(&[REPORT], "gate-old-compactor").await;
+    assert!(
+        !h.bound(&second).await,
+        "the visible manifest lacks the capability"
+    );
+
+    // Legacy: raw's pending output does not hold report.
+    let handed = h.dispatch_pass().await;
+    let raw = handed
+        .iter()
+        .find(|envelope| envelope.run_id == second && envelope.task_key == RAW)
+        .unwrap();
+    h.start(raw).await;
+    assert_eq!(h.complete(raw, None).await, StatusCode::OK);
+    let handed = h.dispatch_pass().await;
+    assert!(
+        handed
+            .iter()
+            .any(|envelope| envelope.run_id == second && envelope.task_key == REPORT),
+        "legacy runs release on computation success"
+    );
+
+    // Once the visible manifest advertises the capability again, new runs bind it.
+    let third = h.trigger(&[REPORT], "gate-upgraded").await;
+    assert!(h.bound(&third).await);
+}
+
+/// A failed verification fails the upstream task, so the run row, the
+/// catalog run index and the API agree that the run FAILED, and
+/// rerun-from-failure plans the upstream again with its skipped dependents.
+#[tokio::test]
+async fn rerun_from_failure_reruns_an_upstream_whose_output_failed_verification() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-forged-only").await;
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [RAW]);
+    h.run_raw_with_forged_output(&handed[0]).await;
+    assert!(h.dispatch_pass().await.is_empty());
+
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "FAILED", "{run}");
+    assert_eq!(task(&run, RAW)["state"], "FAILED", "{run}");
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "FAILED", "{run}");
+    assert_eq!(task(&run, REPORT)["state"], "SKIPPED", "{run}");
+    let fold = h.fold().await;
+    assert_eq!(fold.runs[&run_id].state, RunState::Failed);
+    let index: Vec<_> = fold
+        .catalog_run_index
+        .values()
+        .filter(|row| row.run_id == run_id)
+        .collect();
+    assert_eq!(index.len(), 2);
+    assert!(index.iter().all(|row| row.run_status == RunState::Failed));
+
+    let (status, rerun) = h.rerun_from_failure(&run_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{rerun}");
+    let rerun_id = rerun["runId"].as_str().unwrap();
+    assert_eq!(
+        planned_tasks(&h.fold().await, rerun_id),
+        BTreeSet::from([RAW.to_string(), REPORT.to_string()])
+    );
+}
+
+/// When another task also failed, rerun-from-failure still includes the
+/// upstream whose output failed verification, so its skipped dependents are
+/// not rerun without recreating the output they read.
+#[tokio::test]
+async fn rerun_from_failure_includes_an_unverified_upstream_alongside_other_failures() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT, OTHER], "gate-forged-and-failed").await;
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [OTHER, RAW]);
+    h.start(&handed[0]).await;
+    h.fail_terminally(&handed[0]).await;
+    h.run_raw_with_forged_output(&handed[1]).await;
+
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "FAILED", "{run}");
+    let (status, rerun) = h.rerun_from_failure(&run_id).await;
+    assert_eq!(status, StatusCode::CREATED, "{rerun}");
+    let rerun_id = rerun["runId"].as_str().unwrap();
+    assert_eq!(
+        planned_tasks(&h.fold().await, rerun_id),
+        BTreeSet::from([OTHER.to_string(), RAW.to_string(), REPORT.to_string()])
+    );
+}
+
+/// Transient owner I/O during verification records no verdict: the output
+/// stays pending, the callback asks for a replay, and a replay of the same
+/// immutable claim verifies it and releases the dependents.
+#[tokio::test]
+async fn transient_verification_failure_stays_pending_until_a_replay_verifies_it() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-transient").await;
+    let handed = h.dispatch_pass().await;
+    let raw = &handed[0];
+    h.start(raw).await;
+    let publication = h.publish(raw, false).await;
+
+    h.backend.failing_reads.store(1, Ordering::SeqCst);
+    let status = h.complete(raw, Some(publication.clone())).await;
+    assert!(
+        status.is_server_error(),
+        "verification must ask for a replay: {status}"
+    );
+    assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 0);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["state"], "SUCCEEDED", "{run}");
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "PENDING", "{run}");
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    assert!(h.dispatch_pass().await.is_empty());
+
+    assert_eq!(h.complete(raw, Some(publication)).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+}
+
+/// A definitive rejection is final: replaying the same claim cannot turn the
+/// failed task back into a success.
+#[tokio::test]
+async fn definitive_verification_failure_is_final() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-final").await;
+    let handed = h.dispatch_pass().await;
+    let raw = &handed[0];
+    h.start(raw).await;
+    let forged = h.publish(raw, true).await;
+    assert_eq!(h.complete(raw, Some(forged.clone())).await, StatusCode::OK);
+    assert_eq!(h.complete(raw, Some(forged)).await, StatusCode::CONFLICT);
+
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "FAILED", "{run}");
+    assert_eq!(task(&run, RAW)["state"], "FAILED", "{run}");
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "FAILED", "{run}");
+    assert!(
+        task(&run, REPORT)["errorMessage"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("upstream_output_unverified")),
+        "{run}"
+    );
+    assert!(h.dispatch_pass().await.is_empty());
 }

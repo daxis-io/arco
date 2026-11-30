@@ -494,6 +494,13 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "deploy manifest: {body}");
+        // The workspace's orchestration projection is published by an
+        // upgraded compactor before the first run, so new runs see the fold
+        // capabilities it advertises (the ADR-020 fold-capability barrier).
+        MicroCompactor::new(self.storage.clone())
+            .compact_events(Vec::new())
+            .await
+            .expect("publish the initial orchestration manifest");
         body["manifestId"]
             .as_str()
             .expect("manifest id")
@@ -1977,6 +1984,7 @@ async fn g0_e_forged_upstream_publication_holds_downstream() {
         "FAILED",
         "{run}"
     );
+    assert_eq!(api_task(&run, SRC_A)["state"], "FAILED", "{run}");
     for downstream in [JOINED, TOTALS] {
         let task = api_task(&run, downstream);
         assert_eq!(task["state"], "SKIPPED", "{run}");

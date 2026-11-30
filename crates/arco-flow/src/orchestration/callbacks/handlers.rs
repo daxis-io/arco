@@ -281,24 +281,55 @@ where
 async fn verify_publication<W, V>(
     ctx: &CallbackContext<W, V>,
     descriptor: &mut PublicationDescriptor,
-) -> Result<(), String>
+) -> Result<(), super::PublicationVerificationError>
 where
     W: OrchestrationLedgerWriter,
     V: TaskTokenValidator,
 {
+    use super::PublicationVerificationError::Unavailable;
     descriptor.owner_evidence = None;
     let verifier = ctx
         .publication_verifier
         .as_ref()
-        .ok_or_else(|| "publication owner verifier is unavailable".to_string())?;
+        .ok_or_else(|| Unavailable("publication owner verifier is unavailable".to_string()))?;
     let evidence = tokio::time::timeout(
         PUBLICATION_VERIFICATION_TIMEOUT,
         verifier.verify(descriptor),
     )
     .await
-    .map_err(|_| "publication owner verification timed out".to_string())??;
+    .map_err(|_| Unavailable("publication owner verification timed out".to_string()))??;
     descriptor.owner_evidence = Some(evidence);
     Ok(())
+}
+
+/// Maps an owner-verification outcome to the visibility fact it records.
+///
+/// `None` means verification could not judge the claim: no fact is recorded,
+/// the output stays `Pending`, and the caller asks the worker to replay the
+/// completion so the same immutable claim is verified again.
+/// Visibility state, publication time and publish error recorded for a claim.
+type VerificationFact = (OutputVisibilityState, Option<DateTime<Utc>>, Option<String>);
+
+fn verification_fact(
+    outcome: Result<(), super::PublicationVerificationError>,
+) -> Result<VerificationFact, String> {
+    match outcome {
+        Ok(()) => Ok((OutputVisibilityState::Visible, Some(Utc::now()), None)),
+        Err(super::PublicationVerificationError::Rejected(error)) => {
+            Ok((OutputVisibilityState::Failed, None, Some(error)))
+        }
+        Err(super::PublicationVerificationError::Unavailable(error)) => Err(error),
+    }
+}
+
+fn verification_unavailable(error: &str) -> CallbackResult<TaskCompletedResponse> {
+    finish_callback(
+        "task_completed",
+        CallbackResult::InternalError(format!(
+            "publication verification unavailable: {error}; replay this completion to verify \
+             the same publication"
+        )),
+    )
 }
 
 /// Handles the `/v1/tasks/{task_id}/started` callback.
@@ -790,9 +821,9 @@ where
                 Err(error) => return lookup_error("task_completed", task_id, error),
             }
             let (visibility_state, published_at, publish_error) =
-                match verify_publication(ctx, publication).await {
-                    Ok(()) => (OutputVisibilityState::Visible, Some(Utc::now()), None),
-                    Err(error) => (OutputVisibilityState::Failed, None, Some(error)),
+                match verification_fact(verify_publication(ctx, publication).await) {
+                    Ok(fact) => fact,
+                    Err(error) => return verification_unavailable(&error),
                 };
             let event = OrchestrationEvent::new(
                 &ctx.tenant_id,
@@ -934,9 +965,9 @@ where
         && let Some(mut publication) = publication
     {
         let (visibility_state, published_at, publish_error) =
-            match verify_publication(ctx, &mut publication).await {
-                Ok(()) => (OutputVisibilityState::Visible, Some(Utc::now()), None),
-                Err(error) => (OutputVisibilityState::Failed, None, Some(error)),
+            match verification_fact(verify_publication(ctx, &mut publication).await) {
+                Ok(fact) => fact,
+                Err(error) => return verification_unavailable(&error),
             };
         let visibility_event = OrchestrationEvent::new(
             &ctx.tenant_id,
@@ -1071,8 +1102,11 @@ mod tests {
             descriptor: &'a PublicationDescriptor,
         ) -> std::pin::Pin<
             Box<
-                dyn Future<Output = Result<super::super::types::PublicationOwnerEvidence, String>>
-                    + Send
+                dyn Future<
+                        Output = super::super::VerificationResult<
+                            super::super::types::PublicationOwnerEvidence,
+                        >,
+                    > + Send
                     + 'a,
             >,
         > {
@@ -1098,15 +1132,18 @@ mod tests {
             _descriptor: &'a PublicationDescriptor,
         ) -> std::pin::Pin<
             Box<
-                dyn Future<Output = Result<super::super::types::PublicationOwnerEvidence, String>>
-                    + Send
+                dyn Future<
+                        Output = super::super::VerificationResult<
+                            super::super::types::PublicationOwnerEvidence,
+                        >,
+                    > + Send
                     + 'a,
             >,
         > {
             Box::pin(async move {
                 self.entered.notify_one();
                 self.release.notified().await;
-                Err("released without publication".to_string())
+                Err("released without publication".to_string().into())
             })
         }
     }

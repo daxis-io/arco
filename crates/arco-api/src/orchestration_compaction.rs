@@ -3,11 +3,14 @@
 use arco_core::control_plane_transactions::ControlPlaneDurableAppend;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::{ScopedStorage, VisibilityStatus};
-use arco_flow::compaction_client::compact_orchestration_events_fenced;
+use std::collections::BTreeSet;
+
+use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
 use arco_flow::error::Error as FlowError;
 use arco_flow::orchestration::OrchestrationLedgerWriter;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::OrchestrationEvent;
+use arco_flow::orchestration::fold_capabilities;
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration_compaction_lock_path;
 
@@ -129,6 +132,7 @@ pub async fn append_events_and_compact_with_result(
     })?;
     let fencing_token = guard.fencing_token().sequence();
 
+    let required_fold_capabilities = fold_capabilities::required_by(&events);
     let outcome = async {
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
         let durable_append = ControlPlaneDurableAppend {
@@ -143,13 +147,14 @@ pub async fn append_events_and_compact_with_result(
             )))
         })?;
 
-        let publish_result = compact_orchestration_events_with_fencing(
+        let publish_result = compact_orchestration_events_requiring(
             config,
             storage.clone(),
             event_paths.clone(),
             fencing_token,
             lock_path,
             request_id,
+            &required_fold_capabilities,
         )
         .await
         .map_err(|error| OrchestrationCommitError::AmbiguousAfterAppend {
@@ -210,15 +215,23 @@ pub async fn compact_event_paths_with_result(
     })?;
     let fencing_token = guard.fencing_token().sequence();
 
-    let publish_result = compact_orchestration_events_with_fencing(
-        config,
-        storage,
-        event_paths.clone(),
-        fencing_token,
-        lock_path,
-        request_id,
-    )
-    .await;
+    // A remote compactor must see the fold capabilities the repaired events
+    // depend on, so one that predates them refuses instead of mis-folding.
+    let publish_result = match repaired_fold_capabilities(config, &storage, &event_paths).await {
+        Ok(required_fold_capabilities) => {
+            compact_orchestration_events_requiring(
+                config,
+                storage,
+                event_paths.clone(),
+                fencing_token,
+                lock_path,
+                request_id,
+                &required_fold_capabilities,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
 
     if let Err(error) = guard.release().await {
         tracing::warn!(
@@ -242,6 +255,30 @@ pub async fn compact_event_paths_with_result(
     })
 }
 
+/// Reads the fold capabilities that already-appended events depend on, when a
+/// remote compactor will fold them. The in-process compactor reads them itself.
+async fn repaired_fold_capabilities(
+    config: &Config,
+    storage: &ScopedStorage,
+    event_paths: &[String],
+) -> Result<BTreeSet<String>, ApiError> {
+    if config.orchestration_compactor_url.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let mut required = BTreeSet::new();
+    for path in event_paths {
+        let bytes = storage.get_raw(path).await.map_err(|e| {
+            ApiError::internal(format!("failed to read orchestration event {path}: {e}"))
+        })?;
+        let event: OrchestrationEvent = serde_json::from_slice(&bytes).map_err(|e| {
+            ApiError::internal(format!("failed to parse orchestration event {path}: {e}"))
+        })?;
+        required.extend(event.fold_capabilities);
+    }
+    Ok(required)
+}
+
+#[cfg(test)]
 async fn compact_orchestration_events_with_fencing(
     config: &Config,
     storage: ScopedStorage,
@@ -249,6 +286,27 @@ async fn compact_orchestration_events_with_fencing(
     fencing_token: u64,
     lock_path: &str,
     request_id: Option<&str>,
+) -> Result<OrchestrationCompactionResult, ApiError> {
+    compact_orchestration_events_requiring(
+        config,
+        storage,
+        event_paths,
+        fencing_token,
+        lock_path,
+        request_id,
+        &BTreeSet::new(),
+    )
+    .await
+}
+
+async fn compact_orchestration_events_requiring(
+    config: &Config,
+    storage: ScopedStorage,
+    event_paths: Vec<String>,
+    fencing_token: u64,
+    lock_path: &str,
+    request_id: Option<&str>,
+    required_fold_capabilities: &BTreeSet<String>,
 ) -> Result<OrchestrationCompactionResult, ApiError> {
     if event_paths.is_empty() {
         return Ok(OrchestrationCompactionResult {
@@ -263,12 +321,13 @@ async fn compact_orchestration_events_with_fencing(
     }
 
     if let Some(url) = config.orchestration_compactor_url.as_ref() {
-        let response = compact_orchestration_events_fenced(
+        let response = compact_orchestration_events_fenced_requiring(
             url.expose_str(),
             event_paths,
             fencing_token,
             lock_path,
             request_id,
+            required_fold_capabilities,
         )
         .await
         .map_err(map_flow_compaction_error)?;

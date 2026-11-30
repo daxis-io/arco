@@ -315,6 +315,7 @@ mod tests {
 
     fn make_run_row(run_id: &str, cancel_requested: bool) -> RunRow {
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: "plan_01".to_string(),
             state: RunState::Running,

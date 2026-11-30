@@ -48,6 +48,7 @@ use metrics::{counter, gauge, histogram};
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+use crate::orchestration::fold_capabilities;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::worker_pull::{PULL_RECHECK, PullUpdate};
 use crate::paths::{
@@ -702,6 +703,7 @@ impl MicroCompactor {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
+                    manifest.fold_capabilities = fold_capabilities::supported_fold_capabilities();
                     match self
                         .publish_manifest(
                             &manifest,
@@ -808,6 +810,19 @@ impl MicroCompactor {
             // Ledger event IDs are the replay order. Producer clocks can skew, so
             // timestamps are only event metadata and must not affect fold order.
             events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+            // Fold-capability barrier: never fold work whose semantics this
+            // build does not implement, and record what accepted work depends on.
+            let required_capabilities =
+                fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+            if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "orchestration events require fold capability '{capability}', which \
+                         this compactor does not implement; refusing to fold them"
+                    ),
+                }));
+            }
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1005,16 +1020,24 @@ impl MicroCompactor {
             // legacy version until those deltas merge away, so the declaration
             // is never a lie a later reader has to fail closed on.
             if self.tombstone_mode.emits() && manifest.delete_channel_markers_complete() {
-                manifest.schema_version = manifest
-                    .schema_version
-                    .max(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
+                manifest.raise_feature_schema_version(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
             }
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
-            let manifest_changed = storage_changed || watermark_changed || pull.is_some();
+            let requirements_changed = manifest.require_fold_capabilities(&required_capabilities);
+            let advertised = fold_capabilities::supported_fold_capabilities();
+            let advertisement_changed = manifest.fold_capabilities != advertised;
+            manifest.fold_capabilities = advertised;
+            let manifest_changed = storage_changed
+                || watermark_changed
+                || pull.is_some()
+                || requirements_changed
+                || advertisement_changed;
             if let Some(update) = pull {
-                manifest.schema_version = super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+                manifest.set_feature_schema_version(
+                    super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL,
+                );
                 let mut authority = update.state.clone();
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
@@ -1341,6 +1364,17 @@ impl MicroCompactor {
         let mut state = self.load_current_state(manifest).await?;
         state.tenant_secret.clone_from(&self.tenant_secret);
         Ok(state)
+    }
+
+    /// Returns the pointer-selected orchestration manifest, or `None` when the
+    /// workspace has not published one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or the manifest it selects cannot be read.
+    pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
+        Ok(pointer.is_some().then_some(manifest))
     }
 
     async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
@@ -5972,6 +6006,7 @@ mod tests {
             completed_at: Option<DateTime<Utc>>,
         ) -> RunRow {
             RunRow {
+                fold_capabilities: BTreeSet::default(),
                 run_id: run_id.to_string(),
                 plan_id: format!("{run_id}_plan"),
                 state,
@@ -6187,9 +6222,9 @@ mod tests {
     #[test]
     fn deletions_from_states_records_all_removed_keys_sorted() {
         use crate::orchestration::compactor::fold::{DispatchStatus, RunRow, RunState};
-
         let now = Utc::now();
         let run_row = RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_01".to_string(),
             plan_id: "plan_01".to_string(),
             state: RunState::Succeeded,

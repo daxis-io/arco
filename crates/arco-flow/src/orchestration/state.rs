@@ -2313,6 +2313,7 @@ mod tests {
         cancel_requested: bool,
     ) -> RunRow {
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: format!("plan-{run_id}"),
             state,

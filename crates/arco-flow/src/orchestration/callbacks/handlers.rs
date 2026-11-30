@@ -765,11 +765,12 @@ where
         );
     }
 
-    // A descriptor path must be canonical, so no storage adapter can resolve
-    // it to a different spelling's object, and a path in the reserved task
-    // output key shape must be this attempt's own key, so an object left by an
-    // attempt that can no longer publish (issue #532 collects those orphans)
-    // is never bound to a different attempt. Both run before any verification.
+    // Only a descriptor path whose object_store-resolved form falls in the
+    // reserved task output keys is constrained: it must be written canonically
+    // and be exactly this attempt's own key, so an object left by an attempt
+    // that can no longer publish (issue #532 collects those orphans) is never
+    // bound to a different attempt, even through an alias spelling. Every
+    // other path keeps the existing behaviour. This runs before verification.
     if worker_outcome == WorkerOutcome::Succeeded
         && let Some(refusal) = request_output
             .as_ref()

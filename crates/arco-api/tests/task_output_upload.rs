@@ -1701,16 +1701,20 @@ async fn alias_paths_cannot_bind_another_attempts_output_through_the_object_stor
 }
 
 /// Publications outside the reserved task output keys behave exactly as
-/// before the upload route: an external worker's object with a non-ASCII or
-/// `~` path is accepted and verified, and a terminal replay of the bound
-/// claim is accepted again.
+/// before the upload route: an external worker's object with a non-ASCII,
+/// `~`, space or doubled-slash path is accepted and verified, and a terminal
+/// replay of the bound claim is accepted again. The last two go through the
+/// real object-store adapter, which normalises the doubled slash.
 #[tokio::test]
 async fn external_paths_outside_the_reserved_keys_are_accepted_as_before() -> Result<()> {
-    for external in [
-        "outputs/caf\u{e9}/result.parquet",
-        "outputs/~customer/result.parquet",
+    let memory = || -> Arc<dyn StorageBackend> { Arc::new(MemoryBackend::new()) };
+    for (external, backend) in [
+        ("outputs/caf\u{e9}/result.parquet", memory()),
+        ("outputs/~customer/result.parquet", memory()),
+        ("outputs/with space/result.parquet", object_store_backend()),
+        ("outputs//external/result.parquet", object_store_backend()),
     ] {
-        let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+        let harness = Harness::new(backend, DEFAULT_CAP).await?;
         let token = harness.token();
         let body = parquet_bytes(&[1, 2]);
         let WriteResult::Success { .. } = harness

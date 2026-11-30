@@ -87,3 +87,8 @@ That is not acceptance-preserving. Today every resolve proves that its objects e
 their bound versions after that resolve's reads; a memo would prove it only once per
 request. That needs an explicit decision, and probably a final per-object check before
 publication, so it is left out here.
+
+Follow-up: [deferred commit version checks and transaction read memo](2026-11-29-authority8-deferred-version-checks.md).
+Commits defer their checks to one HEAD per object before publication, which rejects
+everything per-resolve checks rejected. Only a transaction's repeated reads use the
+relaxed memo.

@@ -235,7 +235,7 @@ pub struct VersionedDeltaReplayEntry {
 pub enum DeltaReplayReservation {
     /// The key is bound to the request: newly reserved, or reserved earlier by
     /// the same binding (pending or completed).
-    Reserved(VersionedDeltaReplayEntry),
+    Reserved(Box<VersionedDeltaReplayEntry>),
     /// The key is bound to another request.
     Mismatch(ReplayBindingMismatch),
 }
@@ -321,12 +321,12 @@ pub async fn reserve_delta_replay_index(
         .put_raw(&path, encode(pending)?, WritePrecondition::DoesNotExist)
         .await?
     {
-        WriteResult::Success { version } => Ok(DeltaReplayReservation::Reserved(
+        WriteResult::Success { version } => Ok(DeltaReplayReservation::Reserved(Box::new(
             VersionedDeltaReplayEntry {
                 entry: pending.clone(),
                 object_version: version,
             },
-        )),
+        ))),
         WriteResult::PreconditionFailed { .. } => {
             let existing = load_versioned(storage, &pending.table_id, idempotency_key)
                 .await?
@@ -336,7 +336,7 @@ pub async fn reserve_delta_replay_index(
                 })?;
             Ok(
                 match existing.entry.binding.admits(Some(&pending.binding)) {
-                    Ok(()) => DeltaReplayReservation::Reserved(existing),
+                    Ok(()) => DeltaReplayReservation::Reserved(Box::new(existing)),
                     Err(mismatch) => DeltaReplayReservation::Mismatch(mismatch),
                 },
             )

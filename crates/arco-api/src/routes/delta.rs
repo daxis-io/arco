@@ -452,7 +452,7 @@ impl DeltaReplayBinding {
             .await
             .map_err(ApiError::from)?
         {
-            DeltaReplayReservation::Reserved(reserved) => Ok(Some(reserved)),
+            DeltaReplayReservation::Reserved(reserved) => Ok(Some(*reserved)),
             DeltaReplayReservation::Mismatch(_) => Err(replay_conflict()),
         }
     }

@@ -3805,18 +3805,25 @@ impl CatalogMutation {
                 catalog,
                 description,
             } => {
-                writer
-                    .create_catalog_transaction(catalog, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_catalog_transaction(
+                    catalog,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::CreateSchema {
                 catalog,
                 schema,
                 description,
             } => {
-                writer
-                    .create_schema_transaction(catalog, schema, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_schema_transaction(
+                    catalog,
+                    schema,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::RegisterTable {
                 catalog,
@@ -3827,22 +3834,21 @@ impl CatalogMutation {
                 format,
                 columns,
             } => {
-                writer
-                    .register_table_in_schema_transaction(
-                        catalog,
-                        schema,
-                        RegisterTableInSchemaRequest {
-                            name: table.clone(),
-                            description: description.clone(),
-                            location: location.clone(),
-                            format: format.clone(),
-                            table_type: None,
-                            properties: None,
-                            columns: columns.clone(),
-                        },
-                        options,
-                    )
-                    .await
+                Box::pin(writer.register_table_in_schema_transaction(
+                    catalog,
+                    schema,
+                    RegisterTableInSchemaRequest {
+                        name: table.clone(),
+                        description: description.clone(),
+                        location: location.clone(),
+                        format: format.clone(),
+                        table_type: None,
+                        properties: None,
+                        columns: columns.clone(),
+                    },
+                    options,
+                ))
+                .await
             }
             Self::UpdateTable {
                 catalog,

@@ -4474,6 +4474,7 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::create_namespace`].
+    #[allow(clippy::too_many_lines)]
     pub async fn create_namespace_transaction(
         &self,
         name: &str,

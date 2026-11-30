@@ -3,7 +3,8 @@
 //! replayed, through the HTTP route:
 //!
 //! - of two principals committing with one key at once, exactly one is
-//!   admitted and the other gets the idempotency conflict;
+//!   admitted and the other gets the idempotency conflict; an anonymous
+//!   request is refused by today's `MODIFY` check first;
 //! - an interrupted commit, whether it crashed before or after the
 //!   coordinator committed, keeps the key bound to its principal, and only
 //!   that principal's retry completes it;
@@ -245,6 +246,16 @@ impl Fixture {
             .expect("write pending");
     }
 
+    /// An anonymous request has no `MODIFY`, so today's check refuses it
+    /// before the binding check runs, without disclosing the commit.
+    async fn assert_anonymous_refused(&self, key: &str) {
+        let before = self.entry(key).await;
+        let (status, body) = self.commit(None, key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["message"], "delta_modify_required");
+        assert_eq!(self.entry(key).await, before, "nothing is written");
+    }
+
     async fn entry(&self, key: &str) -> Option<DeltaReplayIndexEntryV1> {
         load_delta_replay_index(&self.storage, &self.table_id, key)
             .await
@@ -286,10 +297,9 @@ async fn concurrent_commits_with_one_key_bind_exactly_one_principal() {
     let (status, replayed) = fixture.commit(Some(winner), &key).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replayed, committed);
-    for principal in [Some(loser), None] {
-        let (status, body) = fixture.commit(principal, &key).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}: {body}");
-    }
+    let (status, body) = fixture.commit(Some(loser), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    fixture.assert_anonymous_refused(&key).await;
 }
 
 #[tokio::test]
@@ -300,10 +310,9 @@ async fn an_interrupted_commit_keeps_the_key_bound_to_its_principal() {
     // Crash after the reservation, before the coordinator committed: the key
     // is bound, so another principal is refused and nothing is committed.
     fixture.leave_pending("alice", &key).await;
-    for principal in [Some("bob"), None] {
-        let (status, body) = fixture.commit(principal, &key).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}: {body}");
-    }
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    fixture.assert_anonymous_refused(&key).await;
     assert_eq!(
         fixture.entry(&key).await.expect("entry").committed_version,
         None,
@@ -323,10 +332,9 @@ async fn an_interrupted_commit_keeps_the_key_bound_to_its_principal() {
     // Crash after the coordinator committed, before the completion: the
     // committed result stays bound to its principal.
     fixture.leave_pending("alice", &key).await;
-    for principal in [Some("bob"), None] {
-        let (status, body) = fixture.commit(principal, &key).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}: {body}");
-    }
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    fixture.assert_anonymous_refused(&key).await;
     let (status, replayed) = fixture.commit(Some("alice"), &key).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replayed, committed);

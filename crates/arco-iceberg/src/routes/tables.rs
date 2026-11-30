@@ -2343,6 +2343,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_drop_table_accepts_python_style_purge_false() {
+        let state = build_state_with_table_crud_enabled();
+        seed_table(&state, "sales", "orders").await;
+
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/arco/namespaces/sales/tables/orders?purgeRequested=False")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn test_drop_table_not_found() {
         let state = build_state_with_table_crud_enabled();
         seed_namespace_only(&state, "sales").await;

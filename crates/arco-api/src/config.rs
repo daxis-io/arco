@@ -1270,8 +1270,8 @@ mod tests {
         file
     }
 
-    fn file_path(file: &tempfile::NamedTempFile) -> Option<String> {
-        Some(file.path().to_string_lossy().into_owned())
+    fn file_path(file: &tempfile::NamedTempFile) -> String {
+        file.path().to_string_lossy().into_owned()
     }
 
     #[test]
@@ -1293,7 +1293,7 @@ mod tests {
             "ARCO_TASK_TOKEN_SECRET",
             None,
             "ARCO_TASK_TOKEN_SECRET_FILE",
-            file_path(&file),
+            Some(file_path(&file)),
         )
         .expect("file secret");
         assert_eq!(value.as_deref(), Some("file-secret-at-least-32-bytes-long"));
@@ -1313,7 +1313,7 @@ mod tests {
             "ARCO_JWT_SECRET",
             Some("inline-secret-sentinel".to_string()),
             "ARCO_JWT_SECRET_FILE",
-            file_path(&file),
+            Some(file_path(&file)),
         )
         .expect_err("both forms");
         let message = error.to_string();
@@ -1331,7 +1331,7 @@ mod tests {
             "ARCO_JWT_SECRET",
             None,
             "ARCO_JWT_SECRET_FILE",
-            file_path(&file),
+            Some(file_path(&file)),
         )
         .expect_err("empty file");
         assert!(

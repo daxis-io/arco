@@ -446,8 +446,47 @@ pub struct DropTableQuery {
     /// When false or absent, the catalog drops the table from the catalog
     /// but leaves the data files in place (the table can potentially be
     /// re-registered).
-    #[serde(rename = "purgeRequested", default)]
+    ///
+    /// `true` and `false` are accepted in any letter case, as Java REST
+    /// servers accept them. `PyIceberg` sends Python's `True` and `False`.
+    #[serde(
+        rename = "purgeRequested",
+        default,
+        deserialize_with = "deserialize_case_insensitive_bool"
+    )]
     pub purge_requested: bool,
+}
+
+/// Deserializes a boolean, or a `true`/`false` string in any letter case.
+fn deserialize_case_insensitive_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CaseInsensitiveBool;
+
+    impl serde::de::Visitor<'_> for CaseInsensitiveBool {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("true or false")
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<bool, E> {
+            if value.eq_ignore_ascii_case("true") {
+                Ok(true)
+            } else if value.eq_ignore_ascii_case("false") {
+                Ok(false)
+            } else {
+                Err(E::invalid_value(serde::de::Unexpected::Str(value), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(CaseInsensitiveBool)
 }
 
 /// Request body for `POST /v1/{prefix}/tables/rename`.
@@ -661,5 +700,35 @@ mod tests {
         let json = r#"{"purgeRequested": true}"#;
         let query: DropTableQuery = serde_json::from_str(json).expect("deserialization failed");
         assert!(query.purge_requested);
+    }
+
+    fn drop_query(query: &str) -> Result<DropTableQuery, String> {
+        let uri: axum::http::Uri = format!("http://catalog/v1/t?{query}")
+            .parse()
+            .expect("valid uri");
+        axum::extract::Query::<DropTableQuery>::try_from_uri(&uri)
+            .map(|axum::extract::Query(query)| query)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn test_drop_table_query_string_accepts_any_letter_case() {
+        for (raw, expected) in [
+            ("purgeRequested=false", false),
+            ("purgeRequested=False", false),
+            ("purgeRequested=FALSE", false),
+            ("purgeRequested=true", true),
+            ("purgeRequested=True", true),
+        ] {
+            let query = drop_query(raw).expect(raw);
+            assert_eq!(query.purge_requested, expected, "{raw}");
+        }
+        assert!(!drop_query("").expect("absent").purge_requested);
+    }
+
+    #[test]
+    fn test_drop_table_query_string_rejects_non_boolean() {
+        assert!(drop_query("purgeRequested=maybe").is_err());
+        assert!(drop_query("purgeRequested=1").is_err());
     }
 }

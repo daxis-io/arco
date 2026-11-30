@@ -206,7 +206,10 @@ After upgrading a workspace that failed this way:
 
 Three errors make the check and the repair fail closed, so nothing is deleted while they remain.
 Repair automation counts each such run as `check_failed`, so
-`ArcoControlPlaneRepairAutomationFailures` fires. The two chain messages name the current manifest
+`ArcoControlPlaneRepairAutomationFailures` fires, and logs the message as `orchestration repair
+automation check failed`. The reconcile endpoint returns it in the body of its 500 response, which
+`curl -f` discards: run the dry-run command above with `--fail-with-body` in place of `-f` to see
+it. The two chain messages name the current manifest
 and the hops, each with the manifest id, revision and epoch that the manifest records. On chains
 longer than 16 hops they name the first eight hops, the last eight and, for a cycle, the revisited
 one, and count the rest. Do not delete or edit snapshots while investigating any of the errors.
@@ -226,15 +229,22 @@ exists`, because the snapshot they would publish next exists. The legacy root ca
 snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
 snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
 orphan instead. While the pointer is still missing, a repair whose report has aged past the
-quarantine fails the same way, without deleting anything, when the report lists a snapshot or
-storage lists one older than the quarantine.
+quarantine fails the same way, without deleting anything, when the report or storage lists any
+snapshot.
 
-Restore the pointer instead of running a repair:
+Restore the pointer instead of running a repair. It must select the newest snapshot, the first one
+the message names. The pointer changes on every publish, so a backup, or any object version but
+the latest, is almost always older than the head. A pointer that selects an older snapshot passes
+the check, but the visible orchestration state rolls back, the check reports the newer snapshots
+and the directories only they reference as orphans, and compactions keep failing with
+`immutable manifest snapshot already exists`. Deleting those orphans drops every run published
+after the selected snapshot.
 
-- Restore `state/orchestration/manifest.pointer.json` from object versioning or a backup.
-- Otherwise select the newest snapshot, the first one the message names, once you have checked
-  that its `manifest_id` matches the id in its path and that the base and L0 objects it references
-  exist. Create the pointer with that id, the snapshot's path and the snapshot's `epoch`:
+- If object versioning keeps the pointer's latest version, restore that version only when its
+  `manifest_path` is the newest snapshot and its `manifest_id` is that snapshot's id.
+- Otherwise select the newest snapshot once you have checked that its `manifest_id` matches the id
+  in its path and that the base and L0 objects it references exist. Create the pointer with that
+  id, the snapshot's path and the snapshot's `epoch`:
 
   ```
   {
@@ -245,7 +255,18 @@ Restore the pointer instead of running a repair:
   }
   ```
 
-Then rerun the dry-run reconcile command above and confirm the check passes.
+Then rerun the dry-run reconcile command above. Confirm that the check passes and that its report
+lists no orphan snapshot whose id is greater than the id of the snapshot the pointer selects. If it
+lists one, the pointer is stale: point it at the newest snapshot as above, and delete nothing. Do
+not delete reported orphans while compactions fail with `immutable manifest snapshot already
+exists`.
+
+Workspaces on the opt-in worker-pull pilot, whose snapshots carry a `worker_pull` section, differ.
+There a proposal abandoned before its pointer write leaves a snapshot that never becomes
+authoritative. A first proposal abandoned this way fails the check with this error once it has
+settled, until the next publish writes the pointer; do not create a pointer for it. After a lost
+pointer, the newest snapshot there can be an abandoned proposal, so do not select it: restore the
+pointer's latest version as above, or escalate.
 
 **The legacy root ends the chain above older snapshots:**
 

@@ -1082,7 +1082,10 @@ mod multi_table_transactions {
 
     impl MultiTableFixture {
         async fn new() -> Self {
-            let backend: Arc<dyn StorageBackend> = Arc::new(TracingMemoryBackend::new());
+            Self::with_backend(Arc::new(TracingMemoryBackend::new())).await
+        }
+
+        async fn with_backend(backend: Arc<dyn StorageBackend>) -> Self {
             let tenant = "acme".to_string();
             let workspace = "analytics".to_string();
             let storage = ScopedStorage::new(backend, tenant.clone(), workspace.clone())
@@ -1503,6 +1506,167 @@ mod multi_table_transactions {
                 ),
                 "{principal:?}: {error:?}"
             );
+        }
+    }
+
+    /// Writes `winner` at the transaction record path just before the next
+    /// `DoesNotExist` write there, so the request under test loses the
+    /// record create (`Exists`) to another request: a controlled race.
+    struct TransactionCreateRaceBackend {
+        inner: Arc<dyn StorageBackend>,
+        winner: std::sync::Mutex<Option<Bytes>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for TransactionCreateRaceBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<arco_core::storage::WriteResult> {
+            if path.contains("_catalog/iceberg_transactions/")
+                && matches!(precondition, WritePrecondition::DoesNotExist)
+            {
+                let winner = self.winner.lock().expect("winner").take();
+                if let Some(winner) = winner {
+                    self.inner
+                        .put(path, winner, WritePrecondition::None)
+                        .await?;
+                }
+            }
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// Review round 2, blocker 2: a request that loses the transaction
+    /// record create to another principal's request applies the same digest
+    /// and binding checks as a found record, so it never receives the other
+    /// principal's committed metadata locations or progress. The winner's
+    /// own principal still receives its result.
+    #[tokio::test]
+    async fn the_loser_of_a_transaction_create_race_rechecks_the_winners_binding() {
+        let binding = |principal: &str| {
+            arco_core::ReplayBinding::new(
+                &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+                principal,
+                "iceberg_multi_table_commit",
+                "same_hash",
+            )
+            .expect("binding")
+        };
+        for (requester, expect_conflict) in [("bob", true), ("alice", false)] {
+            let race = Arc::new(TransactionCreateRaceBackend {
+                inner: Arc::new(TracingMemoryBackend::new()),
+                winner: std::sync::Mutex::new(None),
+            });
+            let fixture = MultiTableFixture::with_backend(race.clone()).await;
+            let table1_uuid = fixture.table1_uuid;
+            let tenant = fixture.tenant.clone();
+            let workspace = fixture.workspace.clone();
+            let storage = Arc::new(fixture.storage);
+            let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+            let coordinator = MultiTableTransactionCoordinator::new(
+                Arc::clone(&storage),
+                Arc::clone(&pointer_store),
+                TableLocationGovernance::new((*storage).clone(), "analytics"),
+            );
+            let tx_id = Uuid::now_v7().to_string();
+
+            // Alice's committed record wins the create.
+            let mut winner = arco_iceberg::transactions::TransactionRecord::new_preparing(
+                tx_id.clone(),
+                "same_hash".into(),
+            )
+            .with_table(arco_iceberg::transactions::TransactionTableEntry {
+                table_uuid: table1_uuid,
+                namespace: "sales".into(),
+                table_name: "orders".into(),
+                base_pointer_version: "v1".into(),
+                new_metadata_location:
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json".into(),
+                new_snapshot_id: Some(1),
+                new_last_sequence_number: 1,
+            })
+            .commit();
+            winner.binding = Some(binding("alice"));
+            *race.winner.lock().expect("winner") =
+                Some(Bytes::from(serde_json::to_vec(&winner).expect("encode")));
+
+            let result = coordinator
+                .commit_with_bindings(
+                    tx_id,
+                    "same_hash".to_string(),
+                    vec![table_commit_input(table1_uuid, "sales", "orders", 3201)],
+                    UpdateSource::IcebergRest {
+                        client_info: None,
+                        principal: None,
+                    },
+                    &tenant,
+                    &workspace,
+                    arco_catalog::ReplayBindings {
+                        request: Some(binding(requester)),
+                        record: Some(binding(requester)),
+                    },
+                )
+                .await;
+            if expect_conflict {
+                let error = result.expect_err("binding mismatch");
+                assert!(
+                    matches!(
+                        &error,
+                        MultiTableCommitError::Iceberg(arco_iceberg::error::IcebergError::Conflict {
+                            message,
+                            ..
+                        }) if message == "Idempotency key reused with different request"
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                let result = result.expect("the winner's own principal");
+                assert_eq!(
+                    result.tables[0].metadata_location,
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json"
+                );
+            }
         }
     }
 

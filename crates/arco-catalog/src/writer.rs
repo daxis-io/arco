@@ -1815,13 +1815,21 @@ impl CatalogWriter {
         &self,
         marker: CatalogIdempotencyMarker,
         version: ObjectVersion,
+        request: Option<&arco_core::ReplayBinding>,
     ) -> Result<(CatalogIdempotencyMarker, ObjectVersion)> {
         Self::reserved_idempotency_entity(&marker)?;
+        let request_hash = marker.request_hash.clone();
         match self.idempotency_store().takeover(&marker, &version).await? {
             crate::idempotency::TakeoverResult::Success { marker, version } => {
                 Ok((marker, version))
             }
             crate::idempotency::TakeoverResult::RaceDetected { current_marker, .. } => {
+                // The race winner may be another request: nothing about it
+                // is disclosed unless it admits this request (ADR-045
+                // section 7.1).
+                if !current_marker.admits(&request_hash, request) {
+                    return Err(Self::idempotency_conflict_error());
+                }
                 match current_marker.status {
                     crate::idempotency::IdempotencyStatus::InProgress => {
                         Err(Self::idempotency_in_progress_error())
@@ -3351,6 +3359,7 @@ impl CatalogWriter {
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let family = CatalogOperation::CreateCatalog.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
         let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
@@ -3359,7 +3368,7 @@ impl CatalogWriter {
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
             ReplayBindings {
-                request: identity.request_binding(family, &request_hash)?,
+                request: request_binding.clone(),
                 record: identity.record_binding(family, &request_hash)?,
             },
         )
@@ -3372,8 +3381,12 @@ impl CatalogWriter {
                     return Ok(catalog);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay { entity_name, .. } => {
@@ -4035,6 +4048,7 @@ impl CatalogWriter {
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let family = CatalogOperation::CreateSchema.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
         let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
@@ -4043,7 +4057,7 @@ impl CatalogWriter {
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
             ReplayBindings {
-                request: identity.request_binding(family, &request_hash)?,
+                request: request_binding.clone(),
                 record: identity.record_binding(family, &request_hash)?,
             },
         )
@@ -4059,8 +4073,12 @@ impl CatalogWriter {
                     return Ok(schema);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay { entity_name, .. } => {
@@ -5639,6 +5657,7 @@ impl CatalogWriter {
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let family = CatalogOperation::RegisterTableInSchema.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
         let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
@@ -5647,7 +5666,7 @@ impl CatalogWriter {
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
             ReplayBindings {
-                request: identity.request_binding(family, &request_hash)?,
+                request: request_binding.clone(),
                 record: identity.record_binding(family, &request_hash)?,
             },
         )
@@ -5663,8 +5682,12 @@ impl CatalogWriter {
                     return Ok(table);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay {

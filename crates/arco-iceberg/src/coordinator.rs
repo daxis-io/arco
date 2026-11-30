@@ -318,7 +318,19 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
             CreateTransactionResult::Exists { record, .. } => {
-                // Race: another request created it first
+                // Race: another request created it first. The winner may be
+                // another request, so apply the same digest and binding
+                // checks as a found record before disclosing its status or
+                // metadata locations (ADR-045 section 7.1).
+                if record.request_hash != tx_record.request_hash
+                    || record.admit_replay(bindings.request.as_ref()).is_err()
+                {
+                    return Err(IcebergError::Conflict {
+                        message: "Idempotency key reused with different request".to_string(),
+                        error_type: "CommitFailedException",
+                    }
+                    .into());
+                }
                 return Self::handle_existing_transaction(*record);
             }
         };

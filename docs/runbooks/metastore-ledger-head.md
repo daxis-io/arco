@@ -148,20 +148,34 @@ Coverage gaps:
 last refusal, also once the head is repaired, and no endpoint reports a
 head's state. To confirm a repair, wait 10 minutes after it, so that the query
 below no longer covers refusals from before the repair. Then send a request
-in the workspace that its grants allow and that checks authorization, which
-reads the head. Many Unity Catalog reads, such as getting a table, check no
-authorization and never read the head. With the facade, a read without side
-effects that does is `GET {mount}/permissions/{securable_type}/{full_name}`,
-where `{mount}` is `ARCO_UNITY_CATALOG_MOUNT_PREFIX`, sent by a principal with
-`MANAGE` on that securable, for example a catalog. Without the facade, use a
-native Delta request that checks authorization. One scrape interval later,
-check that:
+in the workspace that checks authorization, which reads the head. Many Unity
+Catalog reads, such as getting a table, check no authorization and never read
+the head.
+
+- With the facade, send `GET {mount}/permissions/metastore/{workspace}`, where
+  `{mount}` is `ARCO_UNITY_CATALOG_MOUNT_PREFIX` (default
+  `/api/2.1/unity-catalog`), as a principal with `MANAGE` on the workspace's
+  `METASTORE` securable, the principal that
+  [Republish after settlement](#republish-after-settlement) needs. It has no
+  side effects.
+- Without the facade, every native request that checks authorization writes.
+  Where managed Delta is enabled, replay the identical managed-root `PUT` from
+  [Republish after settlement](#republish-after-settlement), which the repair
+  needs anyway. Otherwise stage a Delta payload without committing it, which
+  leaves an uncommitted staged payload.
+
+One scrape interval later, check that:
 
 - the request succeeded. A denial confirms nothing, whatever it logged: an
   in-flight append (logged only at debug level and counted as `in_flight`), a
   head read that failed before settlement (see the coverage gaps above) and a
   failure after the head read, such as a permission view that does not
-  compile, all deny. Retry, and diagnose from the denial log's `reason`;
+  compile, all deny. Retry, and diagnose a denial from its log, matched to the
+  request by `request_id`: the facade's
+  `compiled permission view unavailable; denying closed` carries `reason`, and
+  the native `Delta write permissions unavailable` and
+  `storage governance permissions unavailable` carry `internal_error`. A denial
+  that writes none of these logs comes from a missing grant;
 - the API has logged no `metastore ledger head is blocked` or
   `metastore ledger head could not be settled` for the workspace since the
   repair; and

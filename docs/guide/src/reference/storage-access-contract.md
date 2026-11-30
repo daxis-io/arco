@@ -196,6 +196,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | unconditional | unconditional | deploy_manifest overwrites the latest-manifest index without a precondition |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/{table_id}.json` | if-absent | if-match | staging binds the coordinator state create-only; reserve, finalize and the operator root migration advance it by version match |
 | `delta-staging` | `workspace` | `delta/staging/{table_id}/{stage_id}.json` | if-absent | - | native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit |
+| `delta-owner-batch-staging` | `workspace` | `delta/staging/owner-batches/{table_id}/{batch_id}.json` | if-absent | - | the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation |
 | `delta-idempotency-markers` | `workspace` | `delta/idempotency/{table_id}/{hash_prefix}/{key_hash}.json` | if-absent | - | native Delta commits record their Idempotency-Key create-only |
 | `delta-table-logs` | `table` | `_delta_log/{version:020}.json` | if-absent | - | coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log |
 | `table-data-files` | `table` | `{data_file}` | if-absent | - | event-stream and usage ingest write Parquet data files directly under the bound table's location, create-only |
@@ -279,6 +280,7 @@ empty prefix covers the whole root.
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/` | read, create, overwrite | always |
 | `delta-staging` | `workspace` | `delta/staging/` | read, create | always |
 | `delta-staging` | `workspace` | `delta/staging/` | delete | `unity-catalog` |
+| `delta-owner-batch-staging` | `workspace` | `delta/staging/owner-batches/` | read, create | `event-streams` |
 | `delta-idempotency-markers` | `workspace` | `delta/idempotency/` | read, create | always |
 | `delta-table-logs` | `table` | `_delta_log/` | read, create, list | always |
 | `table-data-files` | `table` | (empty) | read, create | `event-streams` or `usage` |

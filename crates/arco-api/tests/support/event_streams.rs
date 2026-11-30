@@ -8,6 +8,10 @@
 use super::*;
 use arco_catalog::Table;
 
+#[cfg(feature = "aws")]
+#[path = "event_streams/performance.rs"]
+mod performance;
+
 #[tokio::test]
 async fn production_activity_owner_commits_and_replays_typed_events() {
     Box::pin(exercise_activity_owner(
@@ -15,6 +19,243 @@ async fn production_activity_owner_commits_and_replays_typed_events() {
         STORAGE_ROOT,
     ))
     .await;
+}
+
+#[tokio::test]
+async fn production_event_stream_groups_concurrent_appends() {
+    exercise_grouped_appends(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "requires fresh MinIO"]
+async fn production_event_stream_group_commit_minio() {
+    let bucket = std::env::var("ARCO_DELTA_PROOF_BUCKET").expect("fresh MinIO s3:// bucket");
+    exercise_grouped_appends(arco_storage::from_bucket(&bucket).unwrap(), &bucket).await;
+}
+
+const QUERY_ACTIVITY_STREAM: &str = "/api/v1/event-streams/query-activity/events";
+const QUERY_ACTIVITY_BATCH: &str = "/api/v1/event-streams/query-activity/events/batch";
+const LOGFOOD_EXTENSION: &str = "/api/2.1/unity-catalog/extensions/activity-events";
+
+#[tokio::test]
+async fn production_event_stream_batches_producer_events() {
+    exercise_producer_batch(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+#[ignore = "requires fresh MinIO"]
+async fn production_event_stream_batch_minio() {
+    let bucket = std::env::var("ARCO_DELTA_PROOF_BUCKET").unwrap();
+    exercise_producer_batch(arco_storage::from_bucket(&bucket).unwrap(), &bucket).await;
+}
+
+async fn exercise_producer_batch(backend: Arc<dyn StorageBackend>, storage_root: &str) {
+    const RECORDER: &str = "activity_recorder";
+    let fixture = seed_activity_table(Arc::clone(&backend), storage_root, "acme", RECORDER).await;
+    let mut config = production_rs256_config(storage_root);
+    config.unity_catalog.activity_tables =
+        serde_json::from_value(json!({(format!("{TENANT}/acme")): fixture.table_id})).unwrap();
+    let router = ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router();
+    let recorder = table_read_rs256_jwt(TENANT, "acme", RECORDER);
+    let reader = table_read_rs256_jwt(TENANT, "acme", READER);
+    let first = native_event(&json!({
+        "schema_version": 1, "source_event_id": Uuid::now_v7(),
+        "occurred_at_ms": 1_800_000_000_000_i64, "stage": "admission", "outcome": "admitted",
+        "surface_id": "revenue", "release_id": "rel_revenue", "operation_id": "first"
+    }));
+    let mut second = first.clone();
+    second["sourceEventId"] = json!(Uuid::now_v7());
+    second["fields"]["operation_id"] = json!("second");
+    let body = json!({"events": [first, second]});
+    let (status, receipts) =
+        post_json(&router, QUERY_ACTIVITY_BATCH, &recorder, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{receipts}");
+    assert_eq!(
+        receipts,
+        json!({"results": [
+            {"sourceEventId": first["sourceEventId"], "commitVersion": 1},
+            {"sourceEventId": second["sourceEventId"], "commitVersion": 1}
+        ]})
+    );
+    assert_eq!(
+        post_json(&router, QUERY_ACTIVITY_BATCH, &recorder, body.clone()).await,
+        (StatusCode::OK, receipts.clone())
+    );
+    let mut changed = first.clone();
+    changed["fields"]["operation_id"] = json!("different_body");
+    let (status, mixed) = post_json(
+        &router,
+        QUERY_ACTIVITY_BATCH,
+        &recorder,
+        json!({"events": [changed, second]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mixed}");
+    assert_eq!(mixed["results"][0]["status"], 409);
+    assert_eq!(mixed["results"][1], receipts["results"][1]);
+    let (_, denied) = post_json(&router, QUERY_ACTIVITY_BATCH, &reader, body).await;
+    assert_eq!(denied["results"][0]["status"], 403);
+    assert_eq!(denied["results"][1]["status"], 403);
+    for invalid in [json!([]), json!(vec![first.clone(); 9])] {
+        let (status, _) = post_json(
+            &router,
+            QUERY_ACTIVITY_BATCH,
+            &recorder,
+            json!({"events": invalid}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, page) = get_activity(&router, QUERY_ACTIVITY_STREAM, &reader).await;
+    assert_eq!(page["publishedVersion"], 1);
+    assert_eq!(page["events"].as_array().unwrap().len(), 2);
+}
+
+async fn exercise_grouped_appends(backend: Arc<dyn StorageBackend>, storage_root: &str) {
+    const RECORDER: &str = "activity_recorder";
+    let fixture = seed_activity_table(Arc::clone(&backend), storage_root, "acme", RECORDER).await;
+    let mut config = production_rs256_config(storage_root);
+    config.unity_catalog.activity_tables =
+        serde_json::from_value(json!({(format!("{TENANT}/acme")): fixture.table_id})).unwrap();
+    let build_router = || {
+        ServerBuilder::new()
+            .config(config.clone())
+            .storage_backend(Arc::clone(&backend))
+            .build()
+            .test_router()
+    };
+    let router = build_router();
+    let recorder = table_read_rs256_jwt(TENANT, "acme", RECORDER);
+    let reader = table_read_rs256_jwt(TENANT, "acme", READER);
+    let first = json!({
+        "schema_version": 1,
+        "source_event_id": Uuid::now_v7(),
+        "occurred_at_ms": 1_800_000_000_000_i64,
+        "stage": "admission", "outcome": "admitted",
+        "surface_id": "revenue", "release_id": "rel_revenue", "operation_id": "first"
+    });
+    let mut warmup = first.clone();
+    warmup["source_event_id"] = json!(Uuid::now_v7());
+    warmup["operation_id"] = json!("warmup");
+    assert_eq!(
+        post_json(&router, LOGFOOD_EXTENSION, &recorder, warmup.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, warmup_receipt) = post_json(
+        &router,
+        QUERY_ACTIVITY_STREAM,
+        &recorder,
+        native_event(&warmup),
+    )
+    .await;
+    assert_eq!(warmup_receipt["commitVersion"], 1);
+
+    let mut second = first.clone();
+    second["source_event_id"] = json!(Uuid::now_v7());
+    second["operation_id"] = json!("second");
+    let mut denied = second.clone();
+    denied["source_event_id"] = json!(Uuid::now_v7());
+    let (native, denied, legacy) = tokio::join!(
+        post_json(
+            &router,
+            QUERY_ACTIVITY_STREAM,
+            &recorder,
+            native_event(&first)
+        ),
+        post_json(
+            &router,
+            QUERY_ACTIVITY_STREAM,
+            &reader,
+            native_event(&denied)
+        ),
+        post_json(&router, LOGFOOD_EXTENSION, &recorder, second.clone())
+    );
+    assert_eq!(native.0, StatusCode::OK, "{}", native.1);
+    assert_eq!(denied.0, StatusCode::FORBIDDEN, "{}", denied.1);
+    assert_eq!(legacy.0, StatusCode::OK, "{}", legacy.1);
+    assert_eq!(native.1["commitVersion"], legacy.1["commit_version"]);
+    assert_eq!(native.1["commitVersion"], 2);
+    let (status, page) = get_activity(
+        &router,
+        &format!("{QUERY_ACTIVITY_STREAM}?limit=1"),
+        &reader,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["publishedVersion"], 2);
+    let rows = page["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for event in [&first, &second] {
+        assert!(rows.iter().any(|row| row["event"] == native_event(event)));
+    }
+    let paths = DeltaPaths::legacy(Uuid::parse_str(&fixture.table_id).unwrap());
+    let log = fixture
+        .storage
+        .get_raw(&paths.delta_log_json(2).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(std::str::from_utf8(&log).unwrap().lines().count(), 2);
+    assert!(
+        fixture
+            .storage
+            .head_raw(&paths.delta_log_json(3).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    exercise_restarted_group(&build_router(), &recorder, &reader, first, second, &page).await;
+}
+
+async fn exercise_restarted_group(
+    restarted: &Router,
+    recorder: &str,
+    reader: &str,
+    first: Value,
+    second: Value,
+    page: &Value,
+) {
+    assert_eq!(
+        post_json(
+            restarted,
+            QUERY_ACTIVITY_STREAM,
+            recorder,
+            native_event(&first)
+        )
+        .await,
+        (
+            StatusCode::OK,
+            json!({"sourceEventId": first["source_event_id"], "commitVersion": 2})
+        )
+    );
+    let mut third = first.clone();
+    third["source_event_id"] = json!(Uuid::now_v7());
+    third["operation_id"] = json!("third");
+    let (status, latest) = post_json(restarted, LOGFOOD_EXTENSION, recorder, third).await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    assert_eq!(latest["commit_version"], 3);
+    let (_, older) = get_activity(
+        restarted,
+        &format!("{QUERY_ACTIVITY_STREAM}?limit=1&beforeVersion=3&publishedVersion=3"),
+        reader,
+    )
+    .await;
+    assert_eq!(older["publishedVersion"], 3);
+    assert_eq!(older["events"], page["events"]);
+    assert_eq!(older["nextBeforeVersion"], 2);
+
+    let mut changed = second;
+    changed["operation_id"] = json!("different_body");
+    let (status, _) = post_json(restarted, LOGFOOD_EXTENSION, recorder, changed).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[cfg(feature = "aws")]

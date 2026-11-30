@@ -367,7 +367,7 @@
       "root": "workspace",
       "prefix": "ledger/metastore/",
       "key_template": "ledger/metastore/{event_id}.json",
-      "description": "native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes append to it",
+      "description": "native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by any later read of the ledger head",
       "conditions": {
         "create": [
           "if-absent"
@@ -389,7 +389,8 @@
             "create"
           ],
           "when": [
-            "unity-catalog"
+            "unity-catalog",
+            "managed-delta"
           ]
         }
       ],
@@ -418,6 +419,13 @@
           ]
         },
         {
+          "file": "crates/arco-catalog/src/metastore/ledger/head.rs",
+          "item": "fn fence_slot",
+          "shows": [
+            "create"
+          ]
+        },
+        {
           "file": "crates/arco-catalog/src/metastore/ledger.rs",
           "item": "fn load_events",
           "shows": [
@@ -437,6 +445,27 @@
           "shows": [
             "caller"
           ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn latest_watermark",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/storage_governance/managed_roots.rs",
+          "item": "fn write_managed_root",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/storage_governance.rs",
+          "item": "fn create_managed_root",
+          "shows": [
+            "caller"
+          ]
         }
       ]
     },
@@ -445,7 +474,7 @@
       "root": "workspace",
       "prefix": "ledger/metastore-sequences/",
       "key_template": "ledger/metastore-sequences/{sequence:020}.event_id",
-      "description": "appends reserve a sequence marker and delete it on rollback; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+      "description": "appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
       "conditions": {
         "create": [
           "if-absent"
@@ -468,7 +497,8 @@
             "delete"
           ],
           "when": [
-            "unity-catalog"
+            "unity-catalog",
+            "managed-delta"
           ]
         }
       ],
@@ -491,9 +521,22 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn reserve_sequence",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/head.rs",
+          "item": "fn restore_reservation",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
           "item": "fn append_event",
           "shows": [
-            "create",
             "delete"
           ]
         },
@@ -525,7 +568,7 @@
       "root": "workspace",
       "prefix": "ledger/metastore-latest/",
       "key_template": "ledger/metastore-latest/{watermark|pending}.json",
-      "description": "the permission compile reads the latest and pending watermarks; Unity Catalog appends advance them by version match",
+      "description": "the permission compile reads the latest and pending watermarks; appends advance both by version match, and while the pending watermark is ahead any read of the ledger head settles it and advances the latest watermark the same way, raising the pending watermark before it fences an abandoned slot",
       "conditions": {
         "create": [
           "if-absent"
@@ -549,7 +592,8 @@
             "overwrite"
           ],
           "when": [
-            "unity-catalog"
+            "unity-catalog",
+            "managed-delta"
           ]
         }
       ],
@@ -583,6 +627,20 @@
           "item": "fn latest_watermark",
           "shows": [
             "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/head.rs",
+          "item": "fn settle_absent_slot",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/head.rs",
+          "item": "fn persist_settled_watermark",
+          "shows": [
+            "caller"
           ]
         }
       ]

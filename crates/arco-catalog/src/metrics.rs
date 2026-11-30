@@ -192,6 +192,29 @@ pub const REPAIR_COMPLETION_LATENCY_SECONDS: &str =
 pub const REPAIR_REPEAT_FINDINGS_TOTAL: &str = "arco_catalog_repair_repeat_findings_total";
 
 // ============================================================================
+// Metastore Ledger Metrics
+// ============================================================================
+
+/// Metastore ledger head refusals (labels: operation, reason).
+///
+/// `operation` is `latest_watermark` or `append`. Latest-watermark reasons
+/// are `in_flight`, `age_unknown`, `slot_mismatch`, `settle_span_exceeded`
+/// and `storage_error`; append reasons are `sequence_reserved`,
+/// `event_conflict`, `append_aborted`, `watermark_pending` and
+/// `storage_error`.
+pub const METASTORE_LEDGER_REJECTIONS: &str = "arco_metastore_ledger_rejections_total";
+
+/// Metastore ledger head settlement steps (labels: action, trigger).
+///
+/// `action` is `rolled_forward`, `aborted` or `reservation_restored`;
+/// `trigger` is `reader`, `writer` or `operator`.
+pub const METASTORE_LEDGER_REPAIRS: &str = "arco_metastore_ledger_repairs_total";
+
+/// Compiled permission views that could not be resolved, so the request
+/// denied closed (labels: surface, reason).
+pub const AUTHZ_PERMISSION_VIEW_UNAVAILABLE: &str = "arco_authz_permission_view_unavailable_total";
+
+// ============================================================================
 // Metric Registration
 // ============================================================================
 
@@ -336,6 +359,18 @@ pub fn register_metrics() {
     describe_counter!(
         REPAIR_REPEAT_FINDINGS_TOTAL,
         "Repeated automated catalog repair-needed detections by tenant, workspace, domain, mode, and scope"
+    );
+    describe_counter!(
+        METASTORE_LEDGER_REJECTIONS,
+        "Total metastore ledger head refusals by operation and reason"
+    );
+    describe_counter!(
+        METASTORE_LEDGER_REPAIRS,
+        "Total metastore ledger head settlement steps by action and trigger"
+    );
+    describe_counter!(
+        AUTHZ_PERMISSION_VIEW_UNAVAILABLE,
+        "Total compiled permission views that could not be resolved by surface and reason"
     );
 }
 
@@ -603,6 +638,40 @@ pub fn record_outbox_trimmed(domain: &str, consumer: &str, records: u64) {
 }
 
 // ============================================================================
+// Metastore Ledger Metric Recording
+// ============================================================================
+
+/// Records one metastore ledger head refusal.
+pub fn record_metastore_ledger_rejection(operation: &'static str, reason: &'static str) {
+    counter!(
+        METASTORE_LEDGER_REJECTIONS,
+        "operation" => operation,
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+/// Records one metastore ledger head settlement step.
+pub fn record_metastore_ledger_repair(action: &'static str, trigger: &'static str) {
+    counter!(
+        METASTORE_LEDGER_REPAIRS,
+        "action" => action,
+        "trigger" => trigger
+    )
+    .increment(1);
+}
+
+/// Records one compiled permission view that could not be resolved.
+pub fn record_permission_view_unavailable(surface: &'static str, reason: &'static str) {
+    counter!(
+        AUTHZ_PERMISSION_VIEW_UNAVAILABLE,
+        "surface" => surface,
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+// ============================================================================
 // ADR-034 Repair Metric Recording
 // ============================================================================
 
@@ -804,6 +873,103 @@ mod tests {
                 .lines()
                 .any(|line| line.starts_with("arco_state_store_cas_publish_failures_total{")),
             "a successful publish records no failure: {rendered}"
+        );
+    }
+
+    /// A reader that finds an append in flight records an `in_flight`
+    /// refusal, and a reader that fences the abandoned slot records one
+    /// reader abort.
+    #[test]
+    fn metastore_ledger_settlement_emits_repair_and_rejection_counters() {
+        use arco_core::ControlPlaneScope;
+        use arco_core::storage::WritePrecondition;
+        use bytes::Bytes;
+
+        use crate::metastore::events::LifecycleState;
+        use crate::metastore::events::{
+            MetastoreEvent, MetastoreMutation, StorageCredentialRecord,
+        };
+        use crate::metastore::ledger::MetastoreLedger;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let storage = ScopedStorage::new(
+                    Arc::new(MemoryBackend::new()),
+                    "metrics-tenant",
+                    "metrics-workspace",
+                )
+                .expect("storage");
+                let scope =
+                    ControlPlaneScope::workspace_alias("metrics-tenant", "metrics-workspace")
+                        .expect("scope");
+                let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+                ledger
+                    .append_event(&MetastoreEvent::new_scoped(
+                        &scope,
+                        "event_001",
+                        1,
+                        MetastoreMutation::StorageCredentialUpserted(StorageCredentialRecord {
+                            credential_id: "cred_01".to_string(),
+                            name: "cred".to_string(),
+                            cloud: "gcs".to_string(),
+                            owner: "owner".to_string(),
+                            lifecycle_state: LifecycleState::Active,
+                            updated_at_ms: 1,
+                            properties: std::collections::BTreeMap::new(),
+                            secret_material_ref: None,
+                            encrypted_payload: None,
+                        }),
+                    ))
+                    .await
+                    .expect("append");
+                storage
+                    .put_raw(
+                        "ledger/metastore-sequences/00000000000000000002.event_id",
+                        Bytes::from_static(b"event_002"),
+                        WritePrecondition::DoesNotExist,
+                    )
+                    .await
+                    .expect("reservation");
+                storage
+                    .put_raw(
+                        "ledger/metastore-latest/pending.json",
+                        Bytes::from_static(br#"{"event_id":"event_002","sequence":2}"#),
+                        WritePrecondition::None,
+                    )
+                    .await
+                    .expect("pending marker");
+
+                assert!(ledger.latest_watermark().await.is_err());
+                let settled = ledger
+                    .with_abandon_after(std::time::Duration::ZERO)
+                    .latest_watermark()
+                    .await
+                    .expect("settled head");
+                assert_eq!(settled.map(|watermark| watermark.sequence), Some(2));
+            });
+        });
+
+        let rendered = recorder.handle().render();
+        assert_eq!(
+            Some(1.0),
+            sample(
+                &rendered,
+                "arco_metastore_ledger_rejections_total{operation=\"latest_watermark\",reason=\"in_flight\"}"
+            ),
+            "{rendered}"
+        );
+        assert_eq!(
+            Some(1.0),
+            sample(
+                &rendered,
+                "arco_metastore_ledger_repairs_total{action=\"aborted\",trigger=\"reader\"}"
+            ),
+            "{rendered}"
         );
     }
 

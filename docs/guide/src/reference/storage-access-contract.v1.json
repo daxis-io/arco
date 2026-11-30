@@ -2095,7 +2095,7 @@
       "root": "table",
       "prefix": "_delta_log/",
       "key_template": "_delta_log/{version:020}.json",
-      "description": "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+      "description": "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key; it lists the default location when it adopts a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
       "conditions": {
         "create": [
           "if-absent"
@@ -2147,6 +2147,14 @@
         {
           "file": "crates/arco-delta/src/coordinator.rs",
           "item": "fn validate_state_root",
+          "shows": [
+            "read",
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn require_next_log_slot_free",
           "shows": [
             "read",
             "list"

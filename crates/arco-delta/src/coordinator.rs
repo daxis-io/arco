@@ -703,6 +703,8 @@ impl DeltaCommitCoordinator {
             if state.table_root.is_some() {
                 return Ok(());
             }
+            self.require_next_log_slot_free(state.core.latest_version)
+                .await?;
             state.table_root = Some(self.paths.table_root().to_string());
             if matches!(
                 self.store_state(&state, version.as_deref()).await?,
@@ -1203,3 +1205,5 @@ fn validate_uuidv7(key: &str) -> Result<()> {
     }
     Ok(())
 }
+
+mod root_migration;

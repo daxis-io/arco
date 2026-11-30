@@ -97,6 +97,7 @@ const CONTROL_STORE_WORKER: &str = "crates/arco-api/src/bin/arco_control_store_w
 const CORE_PUBLISH: &str = "crates/arco-core/src/publish.rs";
 const CORE_TRANSACTIONS: &str = "crates/arco-core/src/control_plane_transactions.rs";
 const DELTA_COORDINATOR: &str = "crates/arco-delta/src/coordinator.rs";
+const DELTA_ROOT_MIGRATION: &str = "crates/arco-delta/src/coordinator/root_migration.rs";
 const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directory.rs";
 const FLOW_AUTOMATION_RECONCILER: &str =
     "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs";
@@ -2162,13 +2163,25 @@ fn delta_families() -> Vec<Family> {
                     ".list_page_meta(&legacy.delta_log_prefix(), None, 1)",
                 ),
                 does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_next_log_slot_free"),
+                    "self.log_storage.head_raw(&next).await?.is_some()",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_next_log_slot_free"),
+                    ".list_page_meta(&self.paths.delta_log_prefix(), None, 1)",
+                ),
+                does(
                     List,
                     UC_DELTA_COMMITS,
                     Item::Fn("preview_finalized_version"),
                     ".list_page_meta(&target.paths.delta_log_prefix(), None, 1)",
                 ),
             ],
-            note: "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+            note: "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key; it lists the default location when it adopts a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
         },
         Family {
             id: "table-data-files",

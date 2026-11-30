@@ -482,8 +482,52 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None)
+        self.compact_events_internal(event_paths, None, None, None, None, &BTreeSet::new())
             .await
+    }
+
+    /// Publishes a manifest that records `capabilities` as required, before any
+    /// work that depends on them is written.
+    ///
+    /// This is the fold-capability rollout barrier: the published manifest has
+    /// schema version [`super::manifest::MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`],
+    /// which compactors released before the barrier refuse on every compaction
+    /// and rebuild path. It is a no-op when the visible manifest already
+    /// requires every capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this build does not implement a capability, the
+    /// visible manifest cannot be validated, or publication fails.
+    pub async fn require_fold_capabilities(
+        &self,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(Vec::new(), None, None, None, None, capabilities)
+            .await
+    }
+
+    /// Fenced form of [`Self::require_fold_capabilities`] for callers that hold
+    /// the orchestration compaction lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::require_fold_capabilities`], or if the fencing token is stale.
+    pub async fn require_fold_capabilities_fenced(
+        &self,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            Some(fencing_token),
+            Some(lock_path),
+            None,
+            None,
+            capabilities,
+        )
+        .await
     }
 
     /// Rebuilds orchestration projection state from an explicit ledger manifest.
@@ -573,6 +617,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
+            &BTreeSet::new(),
         )
         .await
     }
@@ -592,12 +637,35 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.compact_events_fenced_requiring(
+            event_paths,
+            &BTreeSet::new(),
+            fencing_token,
+            lock_path,
+        )
+        .await
+    }
+
+    /// Fenced compaction that also records `capabilities` as required.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compact_events_fenced`], or if this build does not implement
+    /// a requested capability.
+    pub async fn compact_events_fenced_requiring(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
         self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
+            capabilities,
         )
         .await
     }
@@ -621,12 +689,16 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
+                &BTreeSet::new(),
             )
             .await?;
         Ok((result, projection))
     }
 
-    #[tracing::instrument(skip(self, event_paths, pull, projection), fields(event_count = event_paths.len()))]
+    #[tracing::instrument(
+        skip(self, event_paths, pull, projection, requested_capabilities),
+        fields(event_count = event_paths.len())
+    )]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -635,7 +707,16 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         pull: Option<&PullUpdate<'_>>,
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
+        requested_capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
+        if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "compaction requires fold capability '{capability}', which this compactor \
+                     does not implement"
+                ),
+            }));
+        }
         let ack_started = Instant::now();
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
@@ -699,7 +780,12 @@ impl MicroCompactor {
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
 
-            if event_paths.is_empty() && pull.is_none() {
+            // A capability-only request still publishes, so the barrier
+            // exists before any work that depends on it is written.
+            if event_paths.is_empty()
+                && pull.is_none()
+                && requested_capabilities.is_subset(&manifest.required_fold_capabilities)
+            {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
@@ -813,8 +899,9 @@ impl MicroCompactor {
 
             // Fold-capability barrier: never fold work whose semantics this
             // build does not implement, and record what accepted work depends on.
-            let required_capabilities =
+            let mut required_capabilities =
                 fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+            required_capabilities.extend(requested_capabilities.iter().cloned());
             if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
                 return Err(Error::Core(arco_core::Error::Validation {
                     message: format!(

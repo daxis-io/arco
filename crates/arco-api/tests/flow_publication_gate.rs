@@ -39,10 +39,12 @@ use arco_core::storage::{
 };
 use arco_core::{ScopedStorage, TaskTokenConfig};
 use arco_flow::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer};
+use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, RunState};
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
+use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
 use arco_worker_contract::{
     ErrorCategory, PublicationDescriptor, TaskCompletedRequest, TaskError, TaskOutput,
@@ -55,11 +57,13 @@ const RAW: &str = "gate.raw";
 const REPORT: &str = "gate.report";
 const OTHER: &str = "gate.other";
 
-/// Memory storage whose reads of published outputs fail while armed.
+/// Memory storage whose reads of published outputs, or writes of
+/// orchestration manifest snapshots, fail while armed.
 #[derive(Default)]
 struct FlakyOutputs {
     inner: MemoryBackend,
     failing_reads: AtomicUsize,
+    failing_manifest_writes: AtomicUsize,
 }
 
 impl FlakyOutputs {
@@ -97,6 +101,18 @@ impl StorageBackend for FlakyOutputs {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.contains("/state/orchestration/manifests/")
+            && self
+                .failing_manifest_writes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(arco_core::Error::storage(format!(
+                "injected manifest write failure: {path}"
+            )));
+        }
         self.inner.put(path, data, precondition).await
     }
 
@@ -326,6 +342,45 @@ impl Harness {
             .1
     }
 
+    /// Canonical ledger paths of `run_id`'s events that carry fold capabilities.
+    async fn bound_ledger_paths(&self, run_id: &str) -> Vec<String> {
+        let mut bound = Vec::new();
+        for path in self.storage.list("ledger/orchestration/").await.unwrap() {
+            let event: OrchestrationEvent =
+                serde_json::from_slice(&self.storage.get_raw(path.as_str()).await.unwrap())
+                    .unwrap();
+            if event.correlation_id.as_deref() == Some(run_id)
+                && !event.fold_capabilities.is_empty()
+            {
+                bound.push(LedgerWriter::event_path(&event));
+            }
+        }
+        bound
+    }
+
+    /// Published manifests, newest first, following `previous_manifest_path`.
+    async fn manifest_chain(&self) -> Vec<Value> {
+        let pointer: Value = serde_json::from_slice(
+            &self
+                .storage
+                .get_raw(arco_flow::orchestration_manifest_pointer_path())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mut next = pointer["manifest_path"].as_str().map(ToString::to_string);
+        let mut chain = Vec::new();
+        while let Some(path) = next {
+            let manifest: Value =
+                serde_json::from_slice(&self.storage.get_raw(&path).await.unwrap()).unwrap();
+            next = manifest["previous_manifest_path"]
+                .as_str()
+                .map(ToString::to_string);
+            chain.push(manifest);
+        }
+        chain
+    }
+
     async fn bound(&self, run_id: &str) -> bool {
         self.fold().await.runs[run_id]
             .fold_capabilities
@@ -474,6 +529,38 @@ impl Harness {
         assert_eq!(status, StatusCode::OK, "failed callback: {body}");
     }
 
+    /// Uploads `body` as the attempt's output through the task output route.
+    async fn upload(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let uri = format!(
+            "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
+            envelope.task_id, envelope.attempt, envelope.attempt_id
+        );
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header("X-Tenant-Id", TENANT)
+            .header("X-Workspace-Id", WORKSPACE)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", envelope.task_token),
+            )
+            .header(header::CONTENT_TYPE, "application/vnd.apache.parquet")
+            .body(Body::from(body))
+            .unwrap();
+        let response = self.api.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
+    }
+
     /// Writes the attempt's Parquet output and returns its publication claim.
     /// A forged claim names a checksum that does not match the object.
     async fn publish(
@@ -481,21 +568,7 @@ impl Harness {
         envelope: &WorkerDispatchEnvelope,
         forge: bool,
     ) -> PublicationDescriptor {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "task_key",
-            DataType::Utf8,
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(StringArray::from(vec![
-                envelope.task_key.as_str(),
-            ]))],
-        )
-        .unwrap();
-        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
-        writer.write(&batch).unwrap();
-        let bytes = writer.into_inner().unwrap();
+        let bytes = parquet_output(&envelope.task_key);
         let path = format!(
             "outputs/gate/{}/{}/attempt-{}.parquet",
             envelope.run_id, envelope.task_key, envelope.attempt
@@ -534,6 +607,23 @@ impl Harness {
         let forged = self.publish(envelope, true).await;
         assert_eq!(self.complete(envelope, Some(forged)).await, StatusCode::OK);
     }
+}
+
+/// One Parquet row naming `value`.
+fn parquet_output(value: &str) -> Vec<u8> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "task_key",
+        DataType::Utf8,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(vec![value]))],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
 }
 
 fn task<'a>(run: &'a Value, task_key: &str) -> &'a Value {
@@ -793,4 +883,146 @@ async fn definitive_verification_failure_is_final() {
         "{run}"
     );
     assert!(h.dispatch_pass().await.is_empty());
+}
+
+fn requires_gate(manifest: &Value) -> bool {
+    manifest["required_fold_capabilities"]
+        .as_array()
+        .is_some_and(|required| {
+            required
+                .iter()
+                .any(|capability| capability == DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+        })
+}
+
+/// The rollout barrier is published before the first bound event is written:
+/// the manifest that first requires the capability folded no event, and every
+/// manifest that folded a bound event already had a predecessor requiring it.
+/// Compactors released before the barrier refuse its schema version on both
+/// `/compact` and `/rebuild`, so no bound event can be folded by one of them.
+#[tokio::test]
+async fn barrier_is_published_before_the_first_bound_event() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-barrier-order").await;
+    assert!(h.bound(&run_id).await);
+    let bound_paths = h.bound_ledger_paths(&run_id).await;
+    assert_eq!(bound_paths.len(), 1, "the run event is bound");
+
+    // The chain is newest first; each manifest's predecessor is the next entry.
+    let chain = h.manifest_chain().await;
+    let barrier_index = chain
+        .iter()
+        .rposition(requires_gate)
+        .expect("a manifest requires the capability");
+    let barrier = &chain[barrier_index];
+    assert_eq!(barrier["schema_version"], 4, "{barrier}");
+    assert_eq!(
+        barrier["publication_witness"]["events"],
+        json!([]),
+        "{barrier}"
+    );
+    assert!(chain[barrier_index + 1..].iter().all(|m| !requires_gate(m)));
+    let folded_at = chain
+        .iter()
+        .position(|manifest| {
+            manifest["publication_witness"]["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|event| event["path"] == bound_paths[0]))
+        })
+        .expect("the bound event was folded");
+    assert!(
+        folded_at < barrier_index,
+        "the bound event was folded after the barrier"
+    );
+    assert!(
+        requires_gate(&chain[folded_at + 1]),
+        "the manifest the bound event was folded against already required the capability"
+    );
+
+    // Later runs reuse the barrier without publishing another one.
+    let before = h.manifest_chain().await.len();
+    let second = h.trigger(&[REPORT], "gate-barrier-reuse").await;
+    assert!(h.bound(&second).await);
+    assert_eq!(
+        h.manifest_chain().await.len(),
+        before + 1,
+        "only the run is published"
+    );
+}
+
+/// If the barrier cannot be published, the writer never writes bound events:
+/// the run keeps the legacy rule and the head stays below the barrier.
+#[tokio::test]
+async fn failed_barrier_publication_keeps_the_legacy_rule() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    h.backend.failing_manifest_writes.store(1, Ordering::SeqCst);
+    let run_id = h.trigger(&[REPORT], "gate-barrier-failed").await;
+    assert_eq!(h.backend.failing_manifest_writes.load(Ordering::SeqCst), 0);
+    assert!(!h.bound(&run_id).await);
+    assert!(h.bound_ledger_paths(&run_id).await.is_empty());
+    assert!(!h.manifest_chain().await.iter().any(requires_gate));
+}
+
+/// A late publication binds its claim, pending, before owner verification.
+/// When the owner is unavailable the claim stays bound: the upload route
+/// returns the bound claim for identical bytes and refuses different bytes, a
+/// completion naming a different claim conflicts, and a replay of the same
+/// claim verifies it and releases the dependents.
+#[tokio::test]
+async fn late_publication_claim_stays_bound_when_verification_is_unavailable() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-late-unavailable").await;
+    let handed = h.dispatch_pass().await;
+    let raw = &handed[0];
+    h.start(raw).await;
+    assert_eq!(h.complete(raw, None).await, StatusCode::OK);
+
+    // The worker uploads its output late, through the task output route.
+    let body = parquet_output("late");
+    let (status, uploaded) = h.upload(raw, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    assert_eq!(uploaded["created"], true);
+    let claim: PublicationDescriptor =
+        serde_json::from_value(uploaded["publication"].clone()).unwrap();
+
+    // Owner verification is unavailable for the late completion replay.
+    h.backend.failing_reads.store(1, Ordering::SeqCst);
+    let status = h.complete(raw, Some(claim.clone())).await;
+    assert!(status.is_server_error(), "{status}");
+    assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 0);
+    let fold = h.fold().await;
+    let row = &fold.tasks[&(run_id.clone(), RAW.to_string())];
+    assert!(
+        row.publication
+            .as_ref()
+            .is_some_and(|bound| bound.same_immutable_claim(&claim)),
+        "the claim is bound before owner I/O"
+    );
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "PENDING", "{run}");
+    assert!(h.dispatch_pass().await.is_empty());
+
+    // The upload route treats the bound pending claim as this attempt's own.
+    let (status, again) = h.upload(raw, body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["created"], false);
+    let replayed: PublicationDescriptor =
+        serde_json::from_value(again["publication"].clone()).unwrap();
+    assert!(replayed.same_immutable_claim(&claim));
+    let (status, refused) = h.upload(raw, parquet_output("different")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // A completion naming a different claim conflicts with the bound one.
+    let other = h.publish(raw, false).await;
+    assert!(!other.same_immutable_claim(&claim));
+    assert_eq!(h.complete(raw, Some(other)).await, StatusCode::CONFLICT);
+
+    // Replaying the same claim verifies it and releases the dependent.
+    assert_eq!(h.complete(raw, Some(claim)).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
 }

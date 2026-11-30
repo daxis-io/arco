@@ -824,7 +824,7 @@ where
             && worker_outcome == WorkerOutcome::Succeeded
             && let Some(publication) = publication
         {
-            match lookup.get_task_publication(task_id).await {
+            let already_bound = match lookup.get_task_publication(task_id).await {
                 Ok(Some(existing)) if !existing.same_immutable_claim(publication) => {
                     return finish_callback(
                         "task_completed",
@@ -834,8 +834,35 @@ where
                         )),
                     );
                 }
-                Ok(_) => {}
+                Ok(existing) => existing.is_some(),
                 Err(error) => return lookup_error("task_completed", task_id, error),
+            };
+            // A late publication binds its immutable claim, pending, before
+            // any owner I/O. If the owner is unavailable the claim stays
+            // bound, so a replay must present the same claim (a changed one
+            // conflicts) and the upload route sees it as bound.
+            if !already_bound {
+                publication.owner_evidence = None;
+                let pending = OrchestrationEvent::new(
+                    &ctx.tenant_id,
+                    &ctx.workspace_id,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        run_id: state.run_id.clone(),
+                        task_key: state.task_key.clone(),
+                        attempt,
+                        attempt_id: state.attempt_id.clone(),
+                        visibility_state: OutputVisibilityState::Pending,
+                        published_at: None,
+                        publish_error: None,
+                        publication: Some(publication.clone()),
+                    },
+                );
+                if let Err(error) = ctx.ledger.write_event(&pending).await {
+                    return finish_callback(
+                        "task_completed",
+                        CallbackResult::InternalError(format!("Failed to write event: {error}")),
+                    );
+                }
             }
             let (visibility_state, published_at, publish_error) =
                 match verification_fact(verify_publication(ctx, publication).await) {
@@ -2839,6 +2866,128 @@ mod tests {
             handle_task_completed(&ctx, "task-1", "token", changed_request, &lookup).await;
         assert!(matches!(changed, CallbackResult::Conflict(_)));
         assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ledger.events.lock().expect("events").len(), 1);
+    }
+
+    /// Owner verification that cannot reach storage.
+    #[derive(Default)]
+    struct UnavailablePublicationVerifier {
+        calls: AtomicUsize,
+    }
+
+    impl super::super::PublicationVerifier for UnavailablePublicationVerifier {
+        fn verify<'a>(
+            &'a self,
+            _descriptor: &'a PublicationDescriptor,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = super::super::VerificationResult<
+                            super::super::types::PublicationOwnerEvidence,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(super::super::PublicationVerificationError::Unavailable(
+                    "injected storage outage".to_string(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn late_publication_binds_a_pending_claim_before_owner_io() {
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(UnavailablePublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task(
+            "task-1",
+            TaskState {
+                state: "SUCCEEDED".to_string(),
+                attempt: 1,
+                attempt_id: "att-1".to_string(),
+                run_id: "run-1".to_string(),
+                task_key: "task-1".to_string(),
+                asset_key: None,
+                partition_key: None,
+                code_version: None,
+                cancel_requested: false,
+                requires_visible_output: true,
+            },
+        );
+        let mut claimed = publication_descriptor();
+        claimed.owner_evidence = Some(super::super::types::PublicationOwnerEvidence {
+            verified_at: Utc::now(),
+            object_version: claimed.object_version.clone(),
+            etag: None,
+        });
+        let request = TaskCompletedRequest {
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            worker_id: "worker-1".to_string(),
+            traceparent: None,
+            outcome: WorkerOutcome::Succeeded,
+            completed_at: None,
+            output: Some(super::super::types::TaskOutput {
+                materialization_id: None,
+                row_count: None,
+                byte_size: Some(4),
+                output_path: None,
+                delta_table: None,
+                delta_version: None,
+                delta_partition: None,
+                output_visibility_state: None,
+                published_at: None,
+                publish_error: None,
+                publication: Some(claimed),
+            }),
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress: None,
+        };
+
+        let result = handle_task_completed(&ctx, "task-1", "token", request.clone(), &lookup).await;
+        assert!(
+            matches!(result, CallbackResult::InternalError(_)),
+            "{result:?}"
+        );
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+        {
+            let events = ledger.events.lock().expect("events");
+            assert_eq!(events.len(), 1, "only the pending binding is recorded");
+            let OrchestrationEventData::TaskOutputVisibilityChanged {
+                visibility_state,
+                publication,
+                ..
+            } = &events[0].data
+            else {
+                panic!("expected a visibility fact, got {:?}", events[0].data);
+            };
+            assert_eq!(*visibility_state, OutputVisibilityState::Pending);
+            let bound = publication.as_ref().expect("claim bound");
+            assert!(bound.same_immutable_claim(&publication_descriptor()));
+            assert!(
+                bound.owner_evidence.is_none(),
+                "worker evidence is never bound"
+            );
+        }
+
+        // Once the claim is bound, a replay verifies it again without rebinding.
+        lookup.bind_publication("task-1", publication_descriptor());
+        let replay = handle_task_completed(&ctx, "task-1", "token", request, &lookup).await;
+        assert!(matches!(replay, CallbackResult::InternalError(_)));
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 2);
         assert_eq!(ledger.events.lock().expect("events").len(), 1);
     }
 

@@ -17,14 +17,15 @@
 // Test-target lint scope (#331): helpers signal failure by panicking.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arco_core::{MemoryBackend, ScopedStorage};
 use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::accepted_plan::{AcceptedRunPlan, load_accepted_run_plan};
 use arco_flow::orchestration::compactor::{
-    FoldState, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES, MicroCompactor, RunState, TaskState,
+    FoldState, LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES,
+    MANIFEST_SCHEMA_VERSION_WORKER_PULL, MicroCompactor, RunState, TaskState,
 };
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, OutputVisibilityUpdate,
@@ -545,4 +546,141 @@ async fn bound_history_releases_dependents_only_after_verification_across_compac
         up_partition.last_materialization_at,
         Some(base_time() + Duration::hours(1))
     );
+}
+
+/// Writes the barrier, then appends bound ledger events without compacting
+/// them, as a writer does before its own compaction request.
+async fn barrier_then_bound_ledger_events(storage: &ScopedStorage) -> LedgerRebuildManifest {
+    let compactor = MicroCompactor::new(storage.clone());
+    compactor.compact_events(Vec::new()).await.unwrap();
+    let required = BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
+    let barrier = compactor
+        .require_fold_capabilities(&required)
+        .await
+        .unwrap();
+    assert_eq!(barrier.events_processed, 0);
+
+    let plan = old_shape_plan().with_verified_output_release().unwrap();
+    let sha256 = plan.persist(storage, RUN, PLAN).await.unwrap();
+    let mut events = plan.publication_events(&sha256);
+    events.extend([
+        dispatched(10, UP, 1),
+        dispatched(11, SIDE, 1),
+        started(12, UP, 1),
+        started(13, SIDE, 1),
+        completed(14, SIDE, 1, TaskOutcome::Succeeded, None, false),
+        completed(15, UP, 1, TaskOutcome::Succeeded, None, true),
+    ]);
+    let event_paths = events.iter().map(LedgerWriter::event_path).collect();
+    LedgerWriter::new(storage.clone())
+        .append_all(events)
+        .await
+        .unwrap();
+    LedgerRebuildManifest { event_paths }
+}
+
+/// The barrier is published before any bound event exists: a capability-only
+/// publication at schema version 4 that records the requirement, folds no
+/// event and advances no watermark. Compactors released before the barrier
+/// refuse that schema version on `/compact` and on `/rebuild`, which reads the
+/// same head manifest before folding. A capability-aware rebuild of bound
+/// ledger events written after the barrier still applies the new rule.
+#[tokio::test]
+async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_them() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let rebuild = barrier_then_bound_ledger_events(&storage).await;
+    let compactor = MicroCompactor::new(storage.clone());
+
+    let barrier = compactor.visible_manifest().await.unwrap().unwrap();
+    assert!(manifest_requires(
+        &barrier,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert_eq!(
+        barrier.schema_version,
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+    );
+    // Compactors released before the barrier accept at most schema version 3.
+    assert!(barrier.schema_version > MANIFEST_SCHEMA_VERSION_WORKER_PULL);
+    assert!(
+        barrier
+            .publication_witness
+            .as_ref()
+            .is_some_and(|witness| witness.events.is_empty())
+    );
+    assert_eq!(barrier.watermarks.last_committed_event_id, None);
+    // Re-establishing an existing barrier publishes nothing.
+    let again = compactor
+        .require_fold_capabilities(&barrier.required_fold_capabilities)
+        .await
+        .unwrap();
+    assert_eq!(again.manifest_id, barrier.manifest_id);
+
+    let rebuilt = compactor
+        .rebuild_from_ledger_manifest(rebuild)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.events_processed, 8);
+    let state = compactor.load_state().await.unwrap().1;
+    assert!(
+        state.runs[RUN]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    );
+    let down = &state.tasks[&(RUN.to_string(), DOWN.to_string())];
+    assert_eq!(
+        down.state,
+        TaskState::Blocked,
+        "up's output is still pending"
+    );
+    assert_eq!(down.deps_satisfied_count, 1);
+    let head = compactor.visible_manifest().await.unwrap().unwrap();
+    assert!(manifest_requires(
+        &head,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+}
+
+/// The rebuild path of a compactor that lacks a required capability refuses the
+/// head manifest before it folds anything. A build without
+/// `dependency_release.verified_output.v1` meets the barrier the same way (it
+/// refuses schema version 4), so here the head also requires a capability this
+/// build does not implement and the same `/rebuild` code path is exercised.
+#[tokio::test]
+async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let rebuild = barrier_then_bound_ledger_events(&storage).await;
+    let pointer: Value = serde_json::from_slice(
+        &storage
+            .get_raw(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
+    let mut manifest: Value =
+        serde_json::from_slice(&storage.get_raw(&manifest_path).await.unwrap()).unwrap();
+    manifest["required_fold_capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push("future_area.feature.v9".into());
+    storage
+        .put_raw(
+            &manifest_path,
+            bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap()),
+            arco_core::WritePrecondition::None,
+        )
+        .await
+        .unwrap();
+
+    let compactor = MicroCompactor::new(storage.clone());
+    let error = compactor
+        .rebuild_from_ledger_manifest(rebuild)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("future_area.feature.v9"),
+        "{error}"
+    );
+    assert!(compactor.load_state().await.unwrap().1.runs.is_empty());
 }

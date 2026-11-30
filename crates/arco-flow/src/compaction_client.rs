@@ -72,7 +72,7 @@ pub async fn compact_orchestration_events_fenced_requiring(
     request_id: Option<&str>,
     required_fold_capabilities: &std::collections::BTreeSet<String>,
 ) -> Result<OrchestrationCompactionResponse> {
-    if event_paths.is_empty() {
+    if event_paths.is_empty() && required_fold_capabilities.is_empty() {
         return Ok(OrchestrationCompactionResponse {
             events_processed: 0,
             delta_id: None,

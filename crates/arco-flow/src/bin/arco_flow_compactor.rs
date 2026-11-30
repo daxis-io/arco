@@ -396,8 +396,9 @@ async fn compact_handler(
         repair_pending,
     } = state
         .compactor
-        .compact_events_fenced(
+        .compact_events_fenced_requiring(
             request.event_paths,
+            &request.required_fold_capabilities.into_iter().collect(),
             request.fencing_token,
             &request.lock_path,
         )

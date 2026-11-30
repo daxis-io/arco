@@ -1,6 +1,6 @@
 # Catalog authorization groundwork (2026-11-29)
 
-Status: proposed, revision 5. None of this plan is implemented yet.
+Status: proposed, revision 6. None of this plan is implemented yet.
 
 The design record is
 [ADR-045: Catalog Authorization Enforcement](../adr/adr-045-catalog-authorization-enforcement.md).
@@ -198,9 +198,14 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 
 **Tests.** Phase acceptance criteria cover:
 
-- **A failed audit acknowledgement before the first mutation effect.** An
-  `allow` whose acknowledgement is lost at the pre-effect point leaves no
-  durable effect. This is a highest-value check.
+- **A lost acknowledgement on both audit paths.** This is a highest-value
+  check.
+  - *Pre-effect path:* an `allow` whose acknowledgement is lost or rejected
+    leaves no durable effect.
+  - *Atomic `control/v1` path:* a committed receipt always has its audit
+    record. A lost CAS response is reconciled as an ambiguous outcome under
+    ADR-043, and is never reported as a failure. Delayed sink delivery from
+    the authority record still arrives.
 - recovery of an acknowledged class A attempt whose effect was interrupted;
 - sink outages, for each class;
 - crashes with queued decisions;
@@ -279,12 +284,23 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
   - adopt in-flight intents;
   - filler repair runs offline, in an activated scope;
   - before the marker, a filler must be backward-readable and replay-neutral;
-    otherwise the repair waits for the marker;
+  - an activation record belongs to one deployment. After a whole-scope
+    rollback, re-upgrading needs a fresh drain and a new record.
   - after a collision, re-plan only the suffix.
 - **`admin/bootstrap.rs` (new):**
   - the receipt states;
   - projection repeat;
   - `--recover`, including for an unbound recorded principal;
+  - `--recover-orphaned-slot` (ADR §5.5), an offline, audited, recovery-only
+    transition. It needs a fresh attested drain, a closed scope and an
+    explicit forward-only acceptance. Under one recovery receipt it writes, in
+    order:
+    1. a recovery-mode marker that records the reason;
+    2. the dedicated filler;
+    3. the bootstrap receipt;
+    4. the binding of the bootstrap admins.
+
+    The scope stays closed until all four steps commit and verify passes;
   - the pilot-only rule for creating principals.
 - **`admin/declarative.rs` (new):** break-glass principals, starter grants and
   probe principals.
@@ -354,7 +370,22 @@ Every privileged command uses the class A write-ahead from P1b.
 6a. **Mixed writers.** In a scope without the activation record, release-1
     bootstrap and the grant service refuse to run. A pre-marker filler
     decodes and replays as no change in the real release-0 binary.
-6b. **Activation order.**
+6b. **Orphaned-slot recovery.**
+    - With no operator action, an orphaned slot that no compatible filler can
+      repair leaves the scope fail-closed.
+    - `--recover-orphaned-slot` refuses to run unless:
+      - a fresh drain has been attested;
+      - the scope is closed;
+      - the operator has accepted the forward-only boundary.
+    - It resumes at the first step that has not committed.
+    - The scope stays closed until the marker, filler, bootstrap and binding
+      have all committed and verify passes.
+    - The recovery-mode exception is the only way to publish a marker while
+      the slot is unresolved.
+6c. **Re-upgrade.** After a whole-scope rollback, the old activation record
+    cannot certify a new drain. Re-upgrading needs a fresh drain and a new
+    record.
+6d. **Activation order.**
     - Before the binding step, the grant service and A1 are inactive.
     - The activation step refuses to run while a release-1 writer still
       serves the scope.
@@ -376,6 +407,14 @@ Every privileged command uses the class A write-ahead from P1b.
 **Tests.** Phase acceptance criteria cover:
 
 - **mixed-writer rejection**, a highest-value check;
+- **the empty-ledger orphan**: the first slot is reserved but has no intent
+  and no event. Tests cover the fail-closed default, the recovery transition
+  end to end, and a loss at each of its four boundaries. Run this next to the
+  successful compatible-filler test;
+- **a fresh drain after rollback and re-upgrade**: an activation record from
+  the earlier deployment is rejected;
+- **revocation during staged migration**: a revoke while rows are staged
+  suppresses every representation, and the staged row never activates;
 - **a revoke during migration**, both before and after staged insertion, a
   highest-value check;
 - the binding-step order;
@@ -586,8 +625,11 @@ all of these pass on a fixture deployment:
 - two catalog participants in one handle, rejected before publication;
 - **an Iceberg response lost after the catalog commit**, a highest-value
   check;
-- **a failed audit acknowledgement before the first mutation effect**, a
-  highest-value check;
+- **a lost audit acknowledgement on both paths**, a highest-value check:
+  - on the pre-effect path, nothing is written;
+  - on the atomic `control/v1` path, the receipt and audit record commit
+    together, and a lost commit response is reconciled as ambiguous, never
+    as a failure;
 - a pre-commit pointer failure;
 - a register source read before admission;
 - Delta finalization after a revoke;

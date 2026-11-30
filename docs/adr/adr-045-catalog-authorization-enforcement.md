@@ -8,8 +8,12 @@ This ADR is the design record. Nothing in it is implemented yet. The phased
 implementation plan is
 [Catalog authorization groundwork](../plans/2026-11-29-catalog-authorization-groundwork.md).
 
-This is revision 5, which answers the re-review of revision 4. It records four
-activation decisions:
+This is revision 6. It resolves the last blocker from the re-review of
+revision 5 by adding an audited, offline recovery-only transition for an
+orphaned ledger slot (section 5.5), plus its narrow exception to marker
+publication (section 14.3).
+
+Revision 5 recorded four activation decisions:
 
 - the ledger protocol starts only after old writers drain (section 5.2);
 - the bootstrap admin is bound in an explicit step after the marker
@@ -497,6 +501,11 @@ bootstrap, the grant and principal services, migration and repair.
 - Rolling back after activation is a whole-scope swap. Release-1 governance
   writers stop before old ones start, so the two protocols never write the
   same scope at once.
+- **Activation records belong to one deployment.** A whole-scope rollback
+  invalidates the scope's activation record. Re-upgrading then needs a fresh
+  drain and a new attestation. A record from an earlier deployment never
+  certifies a later drain. How the record identifies its deployment is a
+  phase criterion.
 
 **Ownership rules.**
 
@@ -539,10 +548,10 @@ written.
   (`crates/arco-catalog/src/metastore/events.rs:263-267`). A pre-marker filler
   therefore uses an existing production event variant that re-asserts a
   record exactly as it already is in replayed state.
-- **When no such filler can be built,** for example in an empty ledger, the
-  operator cuts the scope over first. Once the marker exists, the orphan is
-  repaired with a dedicated filler variant. That moves the forward-only
-  boundary ahead of the repair.
+- **When no such filler can be built,** for example at the first slot of an
+  empty ledger, normal cutover cannot proceed. The only way forward is the
+  explicit, offline, recovery-only transition in section 5.5. Without operator
+  action, the scope stays fail-closed.
 - The filler's exact encoding is a phase acceptance criterion. Its
   compatibility requirement is not.
 
@@ -614,6 +623,64 @@ audited. Bootstrap is the only path from an empty set.
 **Before the binding step** (section 14.3), the grant and principal services
 are not active, so the only writes that could shrink the admin set are
 bootstrap and recovery. The invariant applies from the binding step on.
+
+#### 5.5 Recovery-only transition for an orphaned slot
+
+**The case.** A scope with an activated ledger protocol has an orphaned slot.
+The slot holds a reservation, but no intent and no event, and there is no
+earlier record that a backward-readable filler could re-assert.
+
+- The first slot of an empty ledger is the clearest example. The ledger
+  writes the reservation before the event
+  (`crates/arco-catalog/src/metastore/ledger.rs:83-111,147-162`), so a crash
+  between those two writes leaves exactly this state.
+- Normal cutover cannot proceed from here. Marker publication needs a
+  resolved slot and a committed bootstrap. Bootstrap stops at the unresolved
+  slot. A dedicated filler is forbidden before the marker.
+
+**Default: fail closed.** Without operator action the scope stays as it is.
+In-band writers stop with `ledger_reservation_unresolved`, readiness reports
+the state, and nothing repairs it automatically.
+
+**Decided: an explicit, audited, offline transition, used only for recovery.**
+
+- **Preconditions.** All must hold:
+  - a fresh, attested drain of every writer that serves the scope;
+  - the scope is closed to serving, so requests get `scope_not_ready`;
+  - every privileged API is closed, including the grant service, the
+    principal API, ordinary bootstrap and migration;
+  - the P1b sink is healthy;
+  - the slot still matches the case above: a reservation, no intent, no
+    event, and no compatible filler possible.
+- **Command.** `arco-api bootstrap-metastore --recover-orphaned-slot`, run
+  offline. It requires an explicit acceptance of the forward-only boundary.
+  It writes four steps, in order, under **one recovery receipt** whose state
+  changes are conditional writes:
+  1. **A recovery-mode format marker.** This is the ordinary marker (exact
+     scope, minimum capabilities, attestation), plus the recovery reason and
+     the orphaned slot. Writing it is the forward-only boundary.
+  2. **The dedicated filler** for the orphaned slot, written with
+     `DoesNotExist` under the reserved event ID.
+  3. **The bootstrap receipt** (section 5.3). Bootstrap can now proceed past
+     the slot.
+  4. **The post-marker binding** of the bootstrap and break-glass admins
+     (section 14.3, stage 4).
+- **Resumption.** After a crash, the recovery receipt resumes at the first
+  step that has not committed. A step whose exact effect already exists is
+  adopted.
+- **Closed until verified.** The scope stays closed until:
+  - all four steps have committed;
+  - the eligibility checks pass;
+  - the pre-activation checks in `authz-migrate --verify` pass.
+
+  The scope then continues at section 14.3, stage 5.
+- **Forward-only.** After step 1, rolling the scope back below release 1 is
+  unsupported, as for any scope that has a marker. The command says this
+  before it proceeds, and the recovery receipt records the operator's
+  acceptance.
+- **Audit.** The transition, and each step within it, is a class A
+  operation. Each writes an `attempt` and an `outcome` with the reason
+  `orphaned_slot_recovery`.
 
 ### 6. Principals and grants
 
@@ -1198,6 +1265,17 @@ before the marker** apart from the compatible writes listed below.
    - **Production activation check.** A binary writes new formats only where
      the marker's scope equals the request's exact scope, and only if its
      capabilities meet the marker's minimums.
+   - **Recovery-mode exception.** This exception is narrow. A recovery-mode
+     marker may be published while slot `head + 1` is unresolved and no
+     bootstrap receipt has committed. Three conditions must all hold:
+     - it is written only by `--recover-orphaned-slot` (section 5.5);
+     - it is written only for an orphaned slot that no compatible filler can
+       repair;
+     - it is written only while the scope is closed.
+
+     Every other stage 2 precondition still applies. The scope then completes
+     stages 2 to 4 inside that recovery receipt, and serves nothing until the
+     receipt commits.
 4. **The binding step. This is decided.** The first governance writes after
    the marker bind the bootstrap admins and the break-glass principals to the
    current identity configuration, through the slot protocol and class A
@@ -1397,6 +1475,13 @@ in a way that could report a committed mutation as a failure.
   durable effect, which today means `control/v1` catalog DDL. That path already
   stages its audit record inside the commit
   (`crates/arco-catalog/src/catalog_authority.rs:726,3739,3766`).
+  - A lost commit response on this path follows ADR-043's contract for
+    ambiguous outcomes (`docs/adr/adr-043-s3-state-token-authority.md:54-64`):
+    the outcome is reconciled from authority state.
+  - The caller is never told the mutation failed while its outcome is
+    uncertain.
+  - The sink may deliver the record late. It reads the record from the
+    durable authority record.
 
 Either way, an `allow` that cannot be accepted means the mutation never
 happens. The `outcome` record that follows the commit stays best effort, and
@@ -1498,6 +1583,9 @@ D14 were decided by the owner on 2026-11-29.
        ownership. The protocol starts only after old writers drain.
      - Filler repair runs offline only. A pre-marker filler stays
        backward-readable and replay-neutral.
+     - An orphaned slot that no compatible filler can repair stays
+       fail-closed. The only way out is the audited, offline,
+       forward-only recovery transition in section 5.5.
      - The bootstrap admin is bound only after the marker, before the grant
        service and A1 activate.
 9. **D9. Rollout.**
@@ -1565,7 +1653,10 @@ D14 were decided by the owner on 2026-11-29.
 - **The ledger has exclusive slot ownership,** with no reservation deletes,
   filler fencing, offline repair of unowned slots, and the last-admin check
   against the post-state. The protocol activates only after old writers
-  drain. Mixed writers are rejected.
+  drain, and each activation record belongs to one deployment. Mixed writers
+  are rejected. An orphaned slot that cannot be filled compatibly stays
+  fail-closed. The only way out is the audited, offline, forward-only
+  recovery transition.
 - **Activation order.**
   - The bootstrap admin is bound after the marker, before the grant service
     and A1.

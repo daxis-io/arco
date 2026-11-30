@@ -269,6 +269,7 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
         .await
         .expect("allow response");
     assert_eq!(response.status(), StatusCode::OK);
+    let allow_payload = json_body(response).await;
 
     let response = app
         .oneshot(json_request(
@@ -290,6 +291,11 @@ async fn temporary_path_credentials_emit_redacted_allow_and_deny_audit_events() 
     assert_eq!(deny_events.len(), 1);
     assert_eq!(allow_events[0].decision_reason, "allowed");
     assert_eq!(deny_events[0].decision_reason, "unsupported_operation");
+    assert_eq!(
+        allow_payload["audit_event_id"].as_str(),
+        Some(allow_events[0].event_id.as_str()),
+        "the returned audit_event_id must name the recorded allow event"
+    );
 
     let serialized = serde_json::to_string(&sink.events()).expect("serialize audit events");
     assert!(!serialized.contains("secret://cred/01"));
@@ -602,6 +608,11 @@ async fn temporary_table_credentials_resolve_table_location_through_native_catal
     let audit_events = sink.find_by_action(AuditAction::CredVendAllow);
     assert_eq!(audit_events.len(), 1);
     assert_eq!(audit_events[0].decision_reason, "allowed");
+    assert_eq!(
+        payload["audit_event_id"].as_str(),
+        Some(audit_events[0].event_id.as_str()),
+        "the returned audit_event_id must name the recorded allow event"
+    );
 
     let serialized_response =
         serde_json::to_string(&payload).expect("serialize credential response");

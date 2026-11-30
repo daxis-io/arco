@@ -11,6 +11,7 @@ pub fn redact_url(url: &str) -> String {
 }
 
 /// Masks URLs and credentials embedded in free-form diagnostic messages.
+/// Known gaps include XML element bodies, double-escaped JSON, and multi-word unquoted values.
 pub fn redact_diagnostic(message: &str) -> String {
     let mut output = String::with_capacity(message.len());
     for line in message.split_inclusive('\n') {
@@ -92,6 +93,9 @@ fn credential_assignment<'a>(
     key: &str,
     tail: &'a str,
 ) -> Option<(CredentialField, &'a str)> {
+    if before_word.ends_with('/') {
+        return None;
+    }
     let unquoted = tail.trim_start_matches(['"', '\'', '\\']);
     let quoted = unquoted.len() != tail.len();
     let after_key = unquoted.trim_start();
@@ -123,11 +127,25 @@ fn credential_assignment<'a>(
 
 fn value_span(value: &str) -> (usize, usize) {
     // The worker-pull claim key is a flat byte array.
-    if value.starts_with('[') {
-        return (0, value.find(']').map_or(value.len(), |end| end + 1));
+    if let Some(contents) = value.strip_prefix('[') {
+        let len = contents
+            .bytes()
+            .take_while(|&b| b.is_ascii_digit() || matches!(b, b',' | b' '))
+            .count();
+        if contents.as_bytes().get(len) == Some(&b']') {
+            return (0, len + 2);
+        }
     }
+    let quoted_value = if value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        let ident_end = value
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(value.len());
+        value[ident_end..].strip_prefix('(').unwrap_or(value)
+    } else {
+        value
+    };
     for quote in ["\\\"", "\\'", "\"", "'"] {
-        if let Some(content) = value.strip_prefix(quote) {
+        if let Some(content) = quoted_value.strip_prefix(quote) {
             let escapes = quote.len() - 1;
             let quote_char = if quote.ends_with('"') { '"' } else { '\'' };
             let end = content
@@ -147,7 +165,8 @@ fn value_span(value: &str) -> (usize, usize) {
                     is_closing.then(|| index - escapes)
                 })
                 .unwrap_or(content.len());
-            return (quote.len(), quote.len() + end);
+            let start = value.len() - quoted_value.len() + quote.len();
+            return (start, start + end);
         }
     }
     let end = value
@@ -183,7 +202,11 @@ fn looks_like_prose_token(token: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         }))
-        || (token.len() >= 20 && looks_like_auth_token(token))
+        || (token.len() >= 20
+            && looks_like_auth_token(token)
+            && token
+                .bytes()
+                .any(|b| b.is_ascii_digit() || b.is_ascii_punctuation()))
 }
 
 fn redact_absolute_url(url: &str) -> Option<String> {
@@ -327,7 +350,13 @@ fn credential_field(name: &str) -> Option<CredentialField> {
         | "xmscredential" => CredentialField::Value,
         _ if ["secret", "password", "passwd"]
             .iter()
-            .any(|&suffix| normalized.ends_with(suffix)) =>
+            .any(|&suffix| normalized.ends_with(suffix))
+            || (name
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ARCO_"))
+                && ["token", "key", "bearer"]
+                    .iter()
+                    .any(|&suffix| normalized.ends_with(suffix))) =>
         {
             CredentialField::Value
         }
@@ -579,6 +608,104 @@ mod tests {
                 "rejected token: [REDACTED]"
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_redaction_bounds_array_lookahead() {
+        for pattern in ["Bearer [", "rejected token: ["] {
+            let input = pattern.repeat((2 * 1024 * 1024) / pattern.len());
+            let start = std::time::Instant::now();
+            let redacted = redact_diagnostic(&input);
+            assert!(
+                redacted == input,
+                "{pattern:?} changed without a credential"
+            );
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "{pattern:?} took {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_quoted_values_in_debug_wrappers() {
+        for (input, expected) in [
+            (
+                r#"secret: Some("wrapper-sentinel")"#,
+                r#"secret: Some("[REDACTED]")"#,
+            ),
+            (
+                "password: Wrapper('quoted sentinel')",
+                "password: Wrapper('[REDACTED]')",
+            ),
+            (
+                r#"secret: Some(\"escaped-wrapper-sentinel\")"#,
+                r#"secret: Some(\"[REDACTED]\")"#,
+            ),
+        ] {
+            assert_eq!(redact_diagnostic(input), expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_preserves_jwt_error_displays() -> Result<(), &'static str> {
+        use jsonwebtoken::errors::{Error, ErrorKind};
+
+        let Err(utf8_error) = String::from_utf8(vec![u8::MAX]) else {
+            return Err("expected an invalid UTF-8 fixture");
+        };
+        let json_error = <serde_json::Error as serde::de::Error>::custom("expected a claim");
+        for kind in [
+            ErrorKind::InvalidToken,
+            ErrorKind::InvalidSignature,
+            ErrorKind::InvalidEcdsaKey,
+            ErrorKind::InvalidEddsaKey,
+            ErrorKind::InvalidRsaKey("unexpected modulus".into()),
+            ErrorKind::RsaFailedSigning,
+            ErrorKind::Signing("invalid format".into()),
+            ErrorKind::InvalidAlgorithmName,
+            ErrorKind::InvalidKeyFormat,
+            ErrorKind::MissingRequiredClaim("sub".into()),
+            ErrorKind::InvalidClaimFormat("exp".into()),
+            ErrorKind::ExpiredSignature,
+            ErrorKind::InvalidIssuer,
+            ErrorKind::InvalidAudience,
+            ErrorKind::InvalidSubject,
+            ErrorKind::ImmatureSignature,
+            ErrorKind::InvalidAlgorithm,
+            ErrorKind::MissingAlgorithm,
+            ErrorKind::Base64(base64::DecodeError::InvalidLength(3)),
+            ErrorKind::Json(json_error.into()),
+            ErrorKind::Utf8(utf8_error),
+            ErrorKind::Provider("provider unavailable".into()),
+        ] {
+            let input = format!("invalid token: {}", Error::from(kind));
+            assert_eq!(redact_diagnostic(&input), input);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_redaction_preserves_filesystem_path_errors() {
+        let input = "/etc/arco/jwt_secret: No such file or directory";
+        assert_eq!(redact_diagnostic(input), input);
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_arco_credential_environment_names() {
+        for key in [
+            "ARCO_API_TOKEN",
+            "ARCO_COMPACTOR_AUTH_STATIC_BEARER_TOKEN",
+            "ARCO_AUDIT_ACTOR_HMAC_KEY",
+            "ARCO_CATALOG_CONTROL_V1_CURSOR_KEY",
+            "ARCO_PULL_BEARER",
+        ] {
+            let input = format!("{key}=environment-sentinel");
+            assert_eq!(redact_diagnostic(&input), format!("{key}=[REDACTED]"));
+        }
+        let input = "ARCO_PUBLIC_KEY_PEM=public.pem ARCO_KEY_FINGERPRINT_CUTOFF=42";
+        assert_eq!(redact_diagnostic(input), input);
     }
 
     #[test]

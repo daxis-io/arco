@@ -61,6 +61,7 @@ struct FailProjectionPutBackend {
 struct LoseAcceptedCatalogHeadResponseBackend {
     inner: MemoryBackend,
     lose_next: AtomicBool,
+    fail_decision: AtomicBool,
     gate_next: AtomicBool,
     paused: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -105,6 +106,7 @@ impl LoseAcceptedCatalogHeadResponseBackend {
         Arc::new(Self {
             inner: MemoryBackend::new(),
             lose_next: AtomicBool::new(false),
+            fail_decision: AtomicBool::new(false),
             gate_next: AtomicBool::new(false),
             paused: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
@@ -133,6 +135,11 @@ impl StorageBackend for LoseAcceptedCatalogHeadResponseBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.starts_with("decision-audit/v1/records/")
+            && self.fail_decision.load(Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage("injected decision sink outage"));
+        }
         if path.ends_with("/control/v1/domains/catalog/head/current.json") {
             self.attempts.lock().unwrap().push(data.clone());
             if self.gate_next.swap(false, Ordering::SeqCst) {
@@ -4172,6 +4179,225 @@ async fn accepted_head_with_lost_response_reconciles_one_logical_catalog_mutatio
     assert_eq!(1, outbox.len());
     assert_eq!(Some(1), outbox[0].origin_sequence());
     assert_eq!("create_catalog", intent_audit_family(&outbox[0]));
+}
+
+#[tokio::test]
+async fn lost_head_ack_reconciles_receipt_and_delivers_decision_from_authority() {
+    use arco_core::audit::{
+        DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DurableAuditSink,
+    };
+    let backend = LoseAcceptedCatalogHeadResponseBackend::new();
+    let storage =
+        ScopedStorage::new(backend.clone(), "synthetic-tenant", "synthetic-workspace").unwrap();
+    let authority = ControlCatalogAuthority::new(storage.clone(), scope())
+        .unwrap()
+        .enable_class_b_for_release2()
+        .with_projection_notifier(Arc::new(RecordingProjectionNotifier::default()));
+    let decision = DecisionAuditRecord::new(
+        DecisionAuditKind::Allow,
+        DecisionAuditFields {
+            scope: arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("synthetic-tenant", "synthetic-workspace")
+                    .unwrap(),
+            ),
+            request_id: "client-correlation".into(),
+            principal: "alice".into(),
+            securable: "METASTORE:synthetic-workspace".into(),
+            privilege: "CREATE_CATALOG".into(),
+            reason: "grant".into(),
+            allow_via: Some("v2".into()),
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "create_catalog".into(),
+        },
+    );
+    backend.arm();
+    authority
+        .create_catalog(
+            "audited",
+            None,
+            WriteOptions::with_idempotency("audit-atomic")
+                .with_actor("alice")
+                .with_decision_audit(decision.clone()),
+        )
+        .await
+        .expect("lost CAS response must reconcile");
+    assert!(
+        !backend.lose_next.load(Ordering::SeqCst),
+        "head response loss must be exercised"
+    );
+    let store = ControlMvpStateStore::new(storage.clone(), scope()).unwrap();
+    assert_eq!(
+        store
+            .scan(arco_catalog::ScanRequest::new(b"\x03"))
+            .await
+            .unwrap()
+            .entries()
+            .len(),
+        1
+    );
+    let outbox = store.current_projection_outbox().await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        intent_audit_record(&outbox[0])["decisionAudit"],
+        serde_json::to_value(&decision).unwrap()
+    );
+    let sink = DurableAuditSink::new(backend.clone());
+    let audit_scope = storage.scope().clone();
+    assert!(sink.read_records(&audit_scope).await.unwrap().is_empty());
+    let materializer = CatalogProjectionMaterializer::new(storage).unwrap();
+    backend.fail_decision.store(true, Ordering::SeqCst);
+    assert!(materializer.drain_once().await.is_err());
+    assert_eq!(authority.list_catalogs().await.unwrap().len(), 1);
+    backend.fail_decision.store(false, Ordering::SeqCst);
+    materializer.drain_once().await.unwrap();
+    assert_eq!(
+        sink.read_records(&audit_scope).await.unwrap(),
+        vec![decision]
+    );
+}
+
+#[tokio::test]
+async fn enabled_atomic_path_without_allow_has_no_durable_effect() {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage =
+        ScopedStorage::new(backend.clone(), "synthetic-tenant", "synthetic-workspace").unwrap();
+    let authority = ControlCatalogAuthority::new(storage, scope())
+        .unwrap()
+        .enable_class_b_for_release2();
+    assert!(
+        authority
+            .create_catalog("denied", None, WriteOptions::default())
+            .await
+            .is_err()
+    );
+    assert!(backend.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn atomic_decision_is_disabled_by_default_without_side_effects() {
+    use arco_core::audit::{DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord};
+    let backend = Arc::new(MemoryBackend::new());
+    let storage =
+        ScopedStorage::new(backend.clone(), "synthetic-tenant", "synthetic-workspace").unwrap();
+    let authority = ControlCatalogAuthority::new(storage, scope()).unwrap();
+    let decision = DecisionAuditRecord::new(
+        DecisionAuditKind::Allow,
+        DecisionAuditFields {
+            scope: arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("synthetic-tenant", "synthetic-workspace")
+                    .unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "METASTORE:synthetic-workspace".into(),
+            privilege: "CREATE_CATALOG".into(),
+            reason: "grant".into(),
+            allow_via: Some("v2".into()),
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "create_catalog".into(),
+        },
+    );
+    assert!(
+        authority
+            .create_catalog(
+                "disabled",
+                None,
+                WriteOptions::default()
+                    .with_actor("alice")
+                    .with_decision_audit(decision)
+            )
+            .await
+            .is_err()
+    );
+    assert!(backend.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn atomic_decision_must_match_the_actor_and_operation_before_any_write() {
+    use arco_core::audit::{DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord};
+    let backend = Arc::new(MemoryBackend::new());
+    let storage =
+        ScopedStorage::new(backend.clone(), "synthetic-tenant", "synthetic-workspace").unwrap();
+    let authority = ControlCatalogAuthority::new(storage, scope())
+        .unwrap()
+        .enable_class_b_for_release2();
+    let decision = DecisionAuditRecord::new(
+        DecisionAuditKind::Allow,
+        DecisionAuditFields {
+            scope: arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("synthetic-tenant", "synthetic-workspace")
+                    .unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "bob".into(),
+            securable: "METASTORE:synthetic-workspace".into(),
+            privilege: "CREATE_CATALOG".into(),
+            reason: "grant".into(),
+            allow_via: Some("v2".into()),
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "delete_catalog".into(),
+        },
+    );
+    assert!(
+        authority
+            .create_catalog(
+                "denied",
+                None,
+                WriteOptions::default()
+                    .with_actor("alice")
+                    .with_decision_audit(decision)
+            )
+            .await
+            .is_err()
+    );
+    assert!(backend.list("").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn atomic_decision_from_another_tenant_cannot_authorize_the_write() {
+    use arco_core::audit::{
+        DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DecisionAuditScope,
+    };
+    let backend = Arc::new(MemoryBackend::new());
+    let storage =
+        ScopedStorage::new(backend.clone(), "synthetic-tenant", "synthetic-workspace").unwrap();
+    let authority = ControlCatalogAuthority::new(storage, scope())
+        .unwrap()
+        .enable_class_b_for_release2();
+    let decision = DecisionAuditRecord::new(
+        DecisionAuditKind::Allow,
+        DecisionAuditFields {
+            scope: DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("other-tenant", "synthetic-workspace")
+                    .unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "METASTORE:synthetic-workspace".into(),
+            privilege: "CREATE_CATALOG".into(),
+            reason: "grant".into(),
+            allow_via: Some("v2".into()),
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "create_catalog".into(),
+        },
+    );
+    assert!(
+        authority
+            .create_catalog(
+                "denied",
+                None,
+                WriteOptions::default()
+                    .with_actor("alice")
+                    .with_decision_audit(decision)
+            )
+            .await
+            .is_err()
+    );
+    assert!(backend.list("").await.unwrap().is_empty());
 }
 
 #[tokio::test]

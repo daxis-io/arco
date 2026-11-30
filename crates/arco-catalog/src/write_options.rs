@@ -95,9 +95,17 @@ pub struct WriteOptions {
     pub(crate) transaction_identity: Option<CatalogTransactionIdentity>,
     /// Request hash recomputed by the selected catalog transaction method.
     pub(crate) validated_transaction_request_hash: Option<String>,
+    /// Decision committed atomically with a release-2 control authority mutation.
+    pub(crate) decision_audit: Option<arco_core::audit::DecisionAuditRecord>,
 }
 
 impl WriteOptions {
+    /// Supplies the authorized decision for an enabled release-2 control mutation.
+    #[must_use]
+    pub fn with_decision_audit(mut self, decision: arco_core::audit::DecisionAuditRecord) -> Self {
+        self.decision_audit = Some(decision);
+        self
+    }
     /// Creates options with an idempotency key.
     #[must_use]
     pub fn with_idempotency(key: impl Into<String>) -> Self {

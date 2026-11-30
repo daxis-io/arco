@@ -931,10 +931,10 @@
     },
     {
       "id": "control-plane-root-lock",
-      "root": "bucket",
+      "root": "workspace",
       "prefix": "locks/root.lock.json",
       "key_template": "locks/root.lock.json",
-      "description": "root control-plane transactions hold this lock; it is built over the unscoped backend",
+      "description": "root control-plane transactions hold this lock; it is built over the request's scoped storage, so each workspace has its own",
       "conditions": {
         "create": [
           "if-absent"
@@ -966,6 +966,13 @@
         },
         {
           "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn scoped_lock",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
           "item": "fn execute_claimed_root",
           "shows": [
             "caller"
@@ -983,10 +990,10 @@
     },
     {
       "id": "orchestration-batch-repair-locks",
-      "root": "bucket",
+      "root": "workspace",
       "prefix": "locks/transactions/orchestration/",
       "key_template": "locks/transactions/orchestration/{tx_id}.repair.lock.json",
-      "description": "orchestration batch repair holds one lock per prepared transaction; built over the unscoped backend",
+      "description": "orchestration batch repair and clean resume hold one lock per prepared transaction; built over the request's scoped storage",
       "conditions": {
         "create": [
           "if-absent"
@@ -1014,6 +1021,20 @@
           "item": "fn repair_prepared_orchestration_batch",
           "shows": [
             "key",
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn scoped_lock",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/control_plane_transactions.rs",
+          "item": "fn resume_clean_prepared_orchestration_batch",
+          "shows": [
             "caller"
           ]
         },

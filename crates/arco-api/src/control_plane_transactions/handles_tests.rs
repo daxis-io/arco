@@ -2642,13 +2642,14 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
     let mut child_context = ctx.clone();
     child_context.request_id.clone_from(&root.request_id);
     child_context.idempotency_key = Some(child_key.clone());
-    ControlPlaneTransactionService::new(&state, child_context)
+    let error = ControlPlaneTransactionService::new(&state, child_context)
         .expect("construct legacy root-child service")
         .apply_catalog_ddl(ApplyCatalogDdlRequest {
             ddl: Some(operation),
         })
         .await
         .expect_err("a legacy caller cannot claim a real handle-owned root child");
+    assert_eq!(error.code(), "BAD_REQUEST");
     let scoped = ctx.scoped_storage(erased).expect("scoped storage");
     assert!(
         scoped
@@ -3495,6 +3496,37 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             Some(tx_id.as_str())
         );
         assert_eq!(backend.list_calls(), 0);
+
+        // Resume and root locks live inside the request scope, never at the
+        // bucket root. The catalog writer already takes a scoped lock.
+        let recovery_lock_path = match domain {
+            ControlPlaneTxDomain::Catalog => None,
+            ControlPlaneTxDomain::Orchestration => Some(format!(
+                "locks/transactions/orchestration/{tx_id}.repair.lock.json"
+            )),
+            ControlPlaneTxDomain::Root => Some(ControlPlaneTxPaths::root_lock()),
+        };
+        if let Some(lock_path) = recovery_lock_path {
+            let scoped = request_context()
+                .scoped_storage(erased.clone())
+                .expect("scoped storage");
+            assert!(
+                scoped
+                    .head_raw(&lock_path)
+                    .await
+                    .expect("head scoped recovery lock")
+                    .is_some(),
+                "{domain} recovery must lock inside the request scope"
+            );
+            assert!(
+                erased
+                    .head(&lock_path)
+                    .await
+                    .expect("head bucket-root recovery lock")
+                    .is_none(),
+                "{domain} recovery must not lock at the bucket root"
+            );
+        }
     }
 }
 
@@ -6681,7 +6713,7 @@ async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
 }
 
 #[tokio::test]
-async fn root_handle_does_not_reserve_a_child_domain_it_did_not_stage() {
+async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (state, _) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, request_context())
@@ -6707,26 +6739,38 @@ async fn root_handle_does_not_reserve_a_child_domain_it_did_not_stage() {
         .await
         .expect("stage orchestration-only root");
 
+    // The catalog child key has the shape a root transaction derives, for a
+    // domain this root handle never staged. Callers cannot use it at all.
     let identity = format!(
         "root:handle:{}:mutation:{:020}:catalog",
         created.handle.handle_id, 1
     );
     let operation = create_catalog("legacy_absent_root_child");
-    let old_tx_id = seed_aborted_catalog_claim(backend, &identity, &operation, now).await;
+    let old_tx_id = seed_aborted_catalog_claim(backend.clone(), &identity, &operation, now).await;
+    let marker_path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Catalog, &identity);
+    let seeded_marker = raw_object_snapshot(backend.clone(), &marker_path)
+        .await
+        .expect("seeded aborted claim marker");
     let mut context = request_context();
     context.request_id.clone_from(&identity);
     context.idempotency_key = Some(identity);
-    let response = ControlPlaneTransactionService::new(&state, context)
+    let error = ControlPlaneTransactionService::new(&state, context)
         .expect("construct absent-child legacy service")
         .apply_catalog_ddl(ApplyCatalogDdlRequest {
             ddl: Some(operation),
         })
         .await
-        .expect("unstaged root child keeps legacy aborted-retry behavior");
-    assert_ne!(
-        response.receipt.expect("replacement receipt").tx_id,
-        old_tx_id
-    );
+        .expect_err("a caller cannot use a derived root child key");
+    assert_eq!(error.code(), "BAD_REQUEST");
+
+    // The rejected caller never replaces the seeded aborted claim.
+    let marker_after = raw_object_snapshot(backend, &marker_path)
+        .await
+        .expect("seeded aborted claim marker survives");
+    assert_eq!(marker_after, seeded_marker);
+    let marker: ControlPlaneIdempotencyRecord =
+        serde_json::from_slice(&marker_after.0).expect("decode seeded marker");
+    assert_eq!(marker.tx_id, old_tx_id);
 }
 
 #[tokio::test]

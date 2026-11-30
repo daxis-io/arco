@@ -1,7 +1,8 @@
 //! Real-process exit status of an armed [`Lifecycle`].
 //!
 //! Each test re-runs this crate's unit-test binary as a child process with
-//! `ARCO_LIFECYCLE_EXIT_CHILD=<scenario>`, filtered to [`child_entry`]. The
+//! `ARCO_LIFECYCLE_EXIT_CHILD=<scenario>`, running only the ignored
+//! [`child_entry`] (`--ignored --exact`). The
 //! child arms the process exit and takes it; the parent sends the signals and
 //! checks the exit status and timing. Living in the crate's own test harness
 //! lets the late-watchdog scenario use the `#[cfg(test)]` hook, which never
@@ -207,8 +208,14 @@ async fn child(scenario: &str) {
     }
 }
 
-/// Entry point of the child process; a no-op in a normal test run.
+/// Entry point of the child process.
+///
+/// Ignored so an ordinary test run never executes it: a scenario ends with
+/// `process::exit`, which would take down every test sharing the process if
+/// a run inherited the scenario variables. Only [`Scenario::start`] runs it,
+/// in its own process, with `--ignored --exact`.
 #[test]
+#[ignore = "subprocess child; run only by the process_tests runner"]
 fn child_entry() {
     let Ok(scenario) = std::env::var(CHILD_ENV) else {
         return;
@@ -245,7 +252,13 @@ impl Scenario {
             std::process::id()
         ));
         let child = Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+            .args([
+                "--ignored",
+                "--exact",
+                CHILD_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(CHILD_ENV, scenario)
             .env(ACKS_ENV, &acks)
             .stdin(Stdio::null())

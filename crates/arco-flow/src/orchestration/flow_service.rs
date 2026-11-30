@@ -10,8 +10,9 @@
 //! and spam the ledger with duplicate acknowledgement events (e.g., `DispatchEnqueued`).
 //!
 //! [`orchestration_ledger_freshness`](crate::orchestration::flow_service::orchestration_ledger_freshness)
-//! lets the sweeper prove that no append is missing from a loaded projection
-//! with a single exact-key read.
+//! lets the sweeper show, with one exact-key read, that no acquisition of the
+//! orchestration compaction lock has started since the last visible publish.
+//! That is an epoch comparison, not proof that every durable event is folded.
 
 use std::cmp::Ordering;
 
@@ -107,8 +108,12 @@ pub async fn append_events_and_compact(
     Ok(())
 }
 
-/// Determines whether a loaded orchestration projection can be missing an
-/// append, from one exact-key read of the orchestration compaction lock.
+/// Reports whether an append epoch is open for a loaded orchestration
+/// projection, from one exact-key read of the orchestration compaction lock.
+///
+/// It compares the lock's fencing sequence with the epoch of the last visible
+/// publish. That is an epoch comparison, not proof that the projection holds
+/// every durable event: see "This is not a contiguous-frontier proof" below.
 ///
 /// # The witness
 ///
@@ -180,16 +185,22 @@ pub async fn append_events_and_compact(
 /// The lock record sits at the bucket root and is shared by every tenant and
 /// workspace in the bucket. An acquisition for another workspace, a cancel
 /// that appends nothing, and an append whose compaction fails all leave this
-/// workspace Stale until its own next publish. That fails closed, which is the
-/// behaviour before this witness existed, but a bucket with several active
-/// workspaces gains little from it.
+/// workspace Stale until its own next publish. That fails closed. Where the
+/// ledger listing that this witness replaced was denied, the listing always
+/// reported Stale, so this costs nothing there. Where that listing worked, it
+/// proved an idle workspace current from the workspace's own events, so a
+/// bucket with more than one orchestration workspace loses idle-workspace
+/// retry bootstrap and re-drive whenever another workspace took the lock after
+/// this workspace's last publish. That lasts until the lock is scoped to each
+/// workspace.
 ///
 /// A deleted record restarts at sequence 1 while published epochs keep their
-/// value, so the witness reports Stale until the sequence climbs back to the
-/// old epoch. At exactly that sequence it can report Current for an
-/// acquisition that never published, because an epoch that is not raised
-/// cannot tell the two apart; from the next publish on it is exact again.
-/// The record must never be deleted: release and
+/// value, so the witness reports Stale until the shared sequence climbs back
+/// to this workspace's own epoch. At exactly that sequence it can report
+/// Current for an acquisition that never published, because an epoch that is
+/// not raised cannot tell the two apart. Once the sequence has passed this
+/// workspace's epoch, its next publish brings the two back in step. The
+/// record must never be deleted: release and
 /// [`DistributedLock::force_break`](arco_core::lock::DistributedLock::force_break)
 /// expire it in place and keep the sequence.
 pub async fn orchestration_ledger_freshness(
@@ -889,6 +900,88 @@ mod tests {
             orchestration_ledger_freshness(&storage, &load_manifest(&storage).await).await,
             LedgerFreshness::Current,
             "at equality after a reset an unpublished acquisition looks like a publish"
+        );
+    }
+
+    /// The split-services runbook; its `arco_flow_sweeper` storage access
+    /// notes tell operators how to rewrite a deleted or corrupted lock record.
+    const SPLIT_SERVICES_RUNBOOK: &str =
+        include_str!("../../../../docs/runbooks/split-services-topology.md");
+
+    /// The lock record the runbook tells operators to write.
+    fn documented_recovery_record() -> &'static str {
+        SPLIT_SERVICES_RUNBOOK
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with('{') && line.contains("\"sequenceNumber\""))
+            .expect("the split-services runbook documents the lock recovery record")
+    }
+
+    /// The runbook's recovery record must be a complete lock record: one that
+    /// does not parse fails every acquisition at once, so it would stop every
+    /// orchestration append and fenced compaction in the bucket, not only the
+    /// witness. Written as an expired lock at one more than the highest
+    /// published epoch, it keeps the workspace Stale until its next publish,
+    /// and the next writer takes it over.
+    #[tokio::test]
+    async fn ledger_freshness_recovers_after_the_documented_lock_record_rewrite() {
+        assert!(
+            serde_json::from_str::<LockInfo>(
+                r#"{"expiresAt":"2026-01-01T00:00:00Z","sequenceNumber":2}"#
+            )
+            .is_err(),
+            "an expiry and a sequence alone are not a lock record"
+        );
+
+        let storage = memory_storage();
+        let manifest = publish(&storage, "run_published").await;
+        let epoch = manifest.epoch;
+        let lock_path = orchestration_compaction_lock_path();
+        storage
+            .backend()
+            .delete(lock_path)
+            .await
+            .expect("lose the lock record");
+
+        let documented = documented_recovery_record();
+        let parsed: LockInfo = serde_json::from_str(documented)
+            .expect("the documented recovery record parses as a lock record");
+        assert!(
+            parsed.is_expired(),
+            "the documented recovery record must already be expired"
+        );
+        let mut record: serde_json::Value =
+            serde_json::from_str(documented).expect("the documented recovery record is JSON");
+        record["sequenceNumber"] = serde_json::json!(epoch + 1);
+        let written = storage
+            .backend()
+            .put(
+                lock_path,
+                Bytes::from(serde_json::to_vec(&record).expect("lock record JSON")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("recreate the lock record");
+        assert!(matches!(written, WriteResult::Success { .. }));
+
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::UnpublishedAcquisition {
+                lock_sequence: epoch + 1,
+                published_epoch: epoch,
+            }),
+            "one more than the highest epoch keeps the workspace Stale until it publishes"
+        );
+
+        let manifest = publish(&storage, "run_after_recovery").await;
+        assert_eq!(
+            manifest.epoch,
+            epoch + 2,
+            "the next writer takes the rewritten record over and publishes under it"
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
         );
     }
 

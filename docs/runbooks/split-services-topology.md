@@ -138,11 +138,18 @@ Storage access:
   list permission.
 - If that read fails or finds no record, or the lock was taken after the
   workspace's last publish, the sweeper keeps its compaction-lag guard: while
-  compaction looks more than five minutes stale it skips every repair, as it
-  did before this check existed. Because the record is shared, acquisitions
-  for other workspaces in the bucket, cancels that append nothing (an unknown,
-  terminal or already cancelled run) and appends whose compaction fails all
-  have this effect until the workspace publishes again.
+  compaction looks more than five minutes stale it skips every repair. Where
+  the ledger listing that 0.3.0 sweepers used instead was denied, they always
+  did this. Because the record is shared, acquisitions for other workspaces in
+  the bucket, cancels that append nothing (an unknown, terminal or already
+  cancelled run) and appends whose compaction fails all have this effect until
+  the workspace publishes again.
+- Where that listing was allowed, a bucket with more than one orchestration
+  workspace loses idle-workspace recovery. The listing proved an idle
+  workspace current from its own events; the shared record keeps it stale
+  whenever another workspace took the lock after its last publish, so its due
+  retries and stuck tasks wait for its next publish. This lasts until the lock
+  is scoped to each workspace.
 - Once the sweeper can read the lock object, it re-drives due retries and stuck
   READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
   RUNNING task only while compaction is current by wall clock, so expect
@@ -151,20 +158,46 @@ Storage access:
 - Never delete `locks/orchestration.compaction.lock.json`, even when it shows
   as expired. Releasing the lock leaves an expired record on purpose, and its
   `sequenceNumber` is the fencing sequence every orchestration writer and the
-  compactor rely on. A deleted record restarts at sequence 1, and the sweeper
-  then stays stale until the sequence climbs back to the highest published
-  epoch, which in a long-lived bucket may never happen in practice. To clear a
-  stuck holder, wait for its 30-second lease to expire, or expire the record
-  in place with `DistributedLock::force_break`, which keeps the sequence.
-- To recover a deleted or corrupted record, read `epoch` from
-  `state/orchestration/manifest.pointer.json` in every workspace of the
-  bucket. Then write the record as an expired lock (`expiresAt` in the past)
-  whose `sequenceNumber` is at least the highest of those epochs, as a
-  conditional write: create-if-absent when the object is gone, compare-and-swap
-  on the version you read otherwise, so a writer that takes the lock meanwhile
-  is never overwritten. One more than the highest epoch keeps every workspace
-  stale until it publishes again; exactly the highest epoch can report that
-  workspace current before its next publish.
+  compactor rely on. A deleted record restarts at sequence 1 while every
+  workspace keeps its published epoch, so each workspace stays stale until the
+  shared sequence climbs back to that workspace's own epoch, which can take as
+  many lock acquisitions as the bucket saw before the deletion. At exactly its
+  epoch a workspace can be reported current before its next publish, and
+  workspaces with lower epochs reach that point first. To clear a stuck
+  holder, wait for its 30-second lease to expire, or expire the record in
+  place with `DistributedLock::force_break`, which keeps the sequence.
+
+Lock record recovery, after `locks/orchestration.compaction.lock.json` was
+deleted or corrupted:
+1. Read `epoch` from `state/orchestration/manifest.pointer.json` in every
+   workspace of the bucket, and take the highest.
+2. Prepare a complete, expired lock record whose `sequenceNumber` is one more
+   than that epoch. If the record you are replacing shows a `sequenceNumber`
+   above that epoch, use one more than the record's instead: the sequence
+   must never go down. Do not use the highest epoch itself, which lets the
+   workspace that published it be reported current before its next publish.
+   For a highest epoch of 41:
+
+   ```json
+   {"holderId":"operator-recovery","acquiredAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T00:00:00Z","sequenceNumber":42}
+   ```
+
+   All four fields are required. A record without `holderId`, `acquiredAt` or
+   `expiresAt` does not parse, and every acquisition then fails at once, which
+   stops every orchestration append and fenced compaction in the bucket until
+   the record is rewritten. Any `acquiredAt` and `expiresAt` in the past will
+   do.
+3. Write the record conditionally. When no record exists, create it only if
+   it is still absent. When a record exists, replace it only once its
+   `expiresAt` is in the past: if it is held, wait for the lease to end and
+   read it again, then compare-and-swap on the version of that read. Nobody
+   can acquire a record that does not parse or fence a compaction on it, so
+   replace such a record by compare-and-swap on the version you read. Never
+   replace a held record: that ends a live holder's lease while it appends and
+   fences off its compaction, so its batch is never published. If the
+   conditional write fails, read the record again and repeat steps 2 and 3.
+4. Each workspace then reports stale until it next publishes; after that its
+   lock sequence and published epoch move together again.
 
 ## Cross-Service Contracts
 

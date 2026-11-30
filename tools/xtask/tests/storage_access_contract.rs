@@ -885,7 +885,7 @@ fn ledger_families() -> Vec<Family> {
                     "let existing = self.storage.get_raw(&path).await?;",
                 ),
             ],
-            note: "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper proves an idle workspace is fresh from the orchestration compaction lock instead",
+            note: "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
         },
         Family {
             id: "metastore-ledger-events",
@@ -1262,7 +1262,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to prove an idle workspace is fresh; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
         },
         Family {
             id: "control-plane-root-lock",

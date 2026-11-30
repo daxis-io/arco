@@ -25,7 +25,16 @@ use crate::paths::orchestration_event_path;
 /// Trait for writing orchestration events to the ledger.
 ///
 /// This trait is used by callback handlers and other components that need
-/// to emit events. The main implementation is [`LedgerWriter`].
+/// to emit events. A production implementation must append each batch inside
+/// an acquisition of the orchestration compaction lock and compact it under
+/// that acquisition's fencing token, as
+/// [`crate::orchestration::flow_service::append_events_and_compact`] does:
+/// the sweeper's freshness witness cannot see an append made outside one.
+/// The API's callback routes use such a locked, compacting writer.
+///
+/// The [`LedgerWriter`] implementation appends without taking the lock, so
+/// production callback handlers must not use it directly; it suits tests and
+/// tools that fold what they append themselves.
 pub trait OrchestrationLedgerWriter: Send + Sync {
     /// Writes an event to the ledger.
     fn write_event(
@@ -238,6 +247,9 @@ impl LedgerWriter {
     }
 }
 
+/// Appends without taking the orchestration compaction lock; see
+/// [`OrchestrationLedgerWriter`] for why production handlers need a locked
+/// writer.
 impl OrchestrationLedgerWriter for LedgerWriter {
     async fn write_event(&self, event: &OrchestrationEvent) -> std::result::Result<(), String> {
         self.append(event.clone()).await.map_err(|e| format!("{e}"))

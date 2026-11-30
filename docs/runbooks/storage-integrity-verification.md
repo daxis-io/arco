@@ -195,7 +195,7 @@ leaves an expired record on purpose, and its `sequenceNumber` is the fencing
 sequence that orchestration writers, the flow compactor and the sweeper's
 freshness check depend on. The `arco_flow_sweeper` storage access notes in the
 [split-services topology runbook](split-services-topology.md) describe how to
-clear a stuck holder and how to recover a deleted record.
+clear a stuck holder and how to recover a deleted or corrupted record.
 
 #### 5. Recently Expired Lock (Warning)
 

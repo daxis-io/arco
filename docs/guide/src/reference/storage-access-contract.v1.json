@@ -271,7 +271,7 @@
       "root": "workspace",
       "prefix": "ledger/orchestration/",
       "key_template": "ledger/orchestration/{date}/{event_id}.json",
-      "description": "every orchestration append creates its event and reads it back on a conflict; the sweeper lists the ledger to prove an idle workspace is fresh, and treats a failed listing as a stale ledger",
+      "description": "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
       "conditions": {
         "create": [
           "if-absent"
@@ -299,8 +299,7 @@
           "component": "flow-sweeper",
           "operations": [
             "read",
-            "create",
-            "list"
+            "create"
           ],
           "when": []
         },
@@ -344,20 +343,6 @@
           "shows": [
             "read",
             "create"
-          ]
-        },
-        {
-          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn orchestration_ledger_freshness",
-          "shows": [
-            "list"
-          ]
-        },
-        {
-          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
-          "item": "fn run_handler",
-          "shows": [
-            "caller"
           ]
         }
       ]
@@ -883,7 +868,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and the API cancel route hold this lock around compaction; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+      "description": "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
       "conditions": {
         "create": [
           "if-absent"
@@ -958,7 +943,28 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn orchestration_compaction_lock",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
           "item": "fn append_events_and_compact",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn ledger_freshness_witness",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
+          "item": "fn run_handler",
           "shows": [
             "caller"
           ]

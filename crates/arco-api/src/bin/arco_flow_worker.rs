@@ -1,6 +1,26 @@
 //! Minimal HTTP worker used by the live pipeline smoke path.
+//!
+//! Service mode drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose
+//! `/metrics` on the internal `ARCO_METRICS_ADDR` listener.
+//!
+//! Once shutdown begins, new dispatches are refused with 503 before anything
+//! durable happens, so the dispatcher redelivers them. An admitted dispatch
+//! is a durable-write critical section ([`Lifecycle::enter_critical`]) from
+//! before its `started` callback through its completion callback: `TaskStarted`
+//! marks the attempt Running and prunes its outbox row, so the attempt must
+//! reach its completion callback. The section runs in its own task, so a
+//! dropped connection does not cancel it. The process-level deadline
+//! watchdog waits for it up to `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after
+//! the signal. Inside it, each API request is bounded by
+//! [`API_REQUEST_TIMEOUT`] and the data-file write by the storage adapter's
+//! own request limits.
+//!
+//! A hard kill (`SIGKILL`, the critical grace expiring, or the platform's
+//! grace period expiring) can still interrupt it. That hazard predates
+//! graceful shutdown: a redelivered dispatch then fails at the
+//! `DoesNotExist` data write. Making redelivery resume instead is separate
+//! work.
 
-use std::net::SocketAddr;
 use std::{io::Write as _, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,9 +42,11 @@ use tokio::time::{Duration, Instant, sleep};
 use uuid::Uuid;
 
 use arco_core::ScopedStorage;
+use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 const DEFAULT_ASSET_NAMESPACE: &str = "pipeline";
@@ -32,12 +54,16 @@ const DEFAULT_ASSET_NAME: &str = "orders_smoke";
 const DEFAULT_WORKER_ID: &str = "arco-flow-worker-smoke";
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 180;
 const VERIFY_POLL_SECS: u64 = 5;
+/// Timeout for each API request the worker makes, including the callbacks.
+/// It bounds the dispatch critical section, which the drain never cancels.
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct AppState {
     client: reqwest::Client,
     config: Arc<WorkerConfig>,
     storage: ScopedStorage,
+    lifecycle: Lifecycle,
 }
 
 #[derive(Clone, Debug)]
@@ -56,15 +82,32 @@ struct ErrorResponse {
 }
 
 #[derive(Debug)]
-struct WorkerError(anyhow::Error);
+struct WorkerError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl WorkerError {
+    /// The dispatch was not started; the dispatcher should redeliver it.
+    fn unavailable(message: &'static str) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error: anyhow!(message),
+        }
+    }
+}
 
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
-        tracing::error!(error = %self.0, "flow worker dispatch failed");
+        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+            tracing::warn!(error = %self.error, "flow worker refused a dispatch");
+        } else {
+            tracing::error!(error = %self.error, "flow worker dispatch failed");
+        }
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            self.status,
             Json(ErrorResponse {
-                error: self.0.to_string(),
+                error: self.error.to_string(),
             }),
         )
             .into_response()
@@ -72,8 +115,11 @@ impl IntoResponse for WorkerError {
 }
 
 impl From<anyhow::Error> for WorkerError {
-    fn from(value: anyhow::Error) -> Self {
-        Self(value)
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error,
+        }
     }
 }
 
@@ -183,30 +229,69 @@ async fn dispatch_handler(
     State(state): State<AppState>,
     Json(envelope): Json<WorkerDispatchEnvelope>,
 ) -> Result<Json<DispatchResponse>, WorkerError> {
-    execute_dispatch(&state, envelope)
+    // Admission: once shutdown has begun nothing is started, so the
+    // dispatcher redelivers the dispatch.
+    let Some(critical) = state.lifecycle.enter_critical() else {
+        return Err(WorkerError::unavailable(
+            "worker is shutting down; redeliver the dispatch",
+        ));
+    };
+    // Critical section from here, before the `started` callback. It runs in
+    // its own task so a dropped connection cannot cancel it; the handler
+    // keeps its own guard until it has the result to return.
+    let task_critical = critical.clone();
+    let task = tokio::spawn(async move {
+        let _critical = task_critical;
+        execute_dispatch(&state, &envelope).await
+    });
+    let response = task
         .await
-        .map(Json)
-        .map_err(WorkerError::from)
+        .map_err(|error| anyhow!("dispatch task failed: {error}"))??;
+    drop(critical);
+    Ok(Json(response))
 }
 
+/// Posts `started`, writes and commits the output, and posts the completion
+/// callback.
 async fn execute_dispatch(
     state: &AppState,
-    envelope: WorkerDispatchEnvelope,
+    envelope: &WorkerDispatchEnvelope,
 ) -> Result<DispatchResponse> {
-    validate_envelope_scope(&state.config, &envelope)?;
-    post_started(&state.client, &envelope, &state.config).await?;
+    validate_envelope_scope(&state.config, envelope)?;
+    post_started(&state.client, envelope, &state.config).await?;
+    complete_dispatch(state, envelope).await
+}
 
-    match materialize_delta_table(state, &envelope).await {
+/// Writes the output, commits it, and posts the completion callback.
+async fn complete_dispatch(
+    state: &AppState,
+    envelope: &WorkerDispatchEnvelope,
+) -> Result<DispatchResponse> {
+    match materialize_delta_table(state, envelope).await {
         Ok(response) => {
-            post_completed_success(&state.client, &envelope, &state.config, &response).await?;
+            post_completed_success(&state.client, envelope, &state.config, &response).await?;
             Ok(response)
         }
         Err(error) => {
             let message = error.to_string();
-            let _ = post_completed_failure(&state.client, &envelope, &state.config, &message).await;
+            let _ = post_completed_failure(&state.client, envelope, &state.config, &message).await;
             Err(error)
         }
     }
+}
+
+fn api_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(API_REQUEST_TIMEOUT)
+        .build()
+        .context("build worker HTTP client")
+}
+
+fn worker_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/dispatch", post(dispatch_handler))
+        .with_state(state)
 }
 
 fn validate_envelope_scope(config: &WorkerConfig, envelope: &WorkerDispatchEnvelope) -> Result<()> {
@@ -1013,23 +1098,31 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let state = AppState {
-        client: reqwest::Client::new(),
-        config: Arc::new(config),
-        storage,
-    };
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        .route("/dispatch", post(dispatch_handler))
-        .with_state(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], resolve_port()?));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .context("failed to bind worker listener")?;
-    axum::serve(listener, app)
+    let lifecycle = lifecycle_from_env().context("worker lifecycle settings")?;
+    // Binary boundary: service mode arms the process exit and ends with
+    // `finish`, so exactly one path exits the process.
+    let exit = arm_process_exit(&lifecycle).context("arm the shutdown watchdog")?;
+    let served = async {
+        let port = resolve_port()?;
+        let state = AppState {
+            client: api_client()?,
+            config: Arc::new(config),
+            storage,
+            lifecycle: lifecycle.clone(),
+        };
+        serve(
+            &lifecycle,
+            FlowService {
+                name: "arco-flow-worker",
+                port,
+                app: worker_router(state),
+                metrics: None,
+            },
+        )
         .await
         .context("worker server failed")
+    };
+    exit.finish(served.await)
 }
 
 fn print_json_response<T: Serialize>(response: &T) -> Result<()> {
@@ -1197,5 +1290,249 @@ mod tests {
         .expect("parse stats");
         assert_eq!(stats["numRecords"], 3);
         assert!(payload.ends_with('\n'));
+    }
+
+    /// A fake Arco API for the worker: records callbacks (and when the
+    /// completion arrived), and holds the `started` callback until `release`
+    /// is notified.
+    #[derive(Clone, Default)]
+    struct FakeApi {
+        started_entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        callbacks: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        completed_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    }
+
+    async fn fake_api_handler(
+        State(api): State<FakeApi>,
+        uri: axum::http::Uri,
+        body: Bytes,
+    ) -> Response {
+        let path = uri.path().to_string();
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if path.ends_with("/started") {
+            api.callbacks.lock().expect("callbacks").push((path, body));
+            // TaskStarted is now durable on the API side; hold the response.
+            api.started_entered.notify_one();
+            api.release.notified().await;
+            return StatusCode::OK.into_response();
+        }
+        if path.ends_with("/completed") {
+            api.callbacks.lock().expect("callbacks").push((path, body));
+            *api.completed_at.lock().expect("completed_at") = Some(std::time::Instant::now());
+            return StatusCode::OK.into_response();
+        }
+        if path == "/api/v1/catalogs" || path.ends_with("/schemas") {
+            return (StatusCode::CREATED, Json(json!({}))).into_response();
+        }
+        if path.ends_with("/tables") {
+            return (
+                StatusCode::CREATED,
+                Json(json!({"id": "tbl-1", "format": "delta"})),
+            )
+                .into_response();
+        }
+        if path.ends_with("/commits/stage") {
+            return Json(json!({"staged_path": "staged/1.json", "staged_version": "v1"}))
+                .into_response();
+        }
+        if path.ends_with("/commits") {
+            return Json(json!({"version": 0, "delta_log_path": "_delta_log/0.json"}))
+                .into_response();
+        }
+        StatusCode::NOT_FOUND.into_response()
+    }
+
+    async fn spawn_fake_api(api: FakeApi) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake api");
+        let addr = listener.local_addr().expect("fake api addr");
+        let router = Router::new().fallback(fake_api_handler).with_state(api);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        format!("http://{addr}")
+    }
+
+    fn worker_state(api_url: &str, lifecycle: &Lifecycle) -> AppState {
+        let backend = Arc::new(arco_core::MemoryBackend::new());
+        AppState {
+            client: api_client().expect("client"),
+            config: Arc::new(WorkerConfig {
+                api_url: api_url.to_string(),
+                tenant_id: "tenant-1".to_string(),
+                workspace_id: "workspace-1".to_string(),
+                storage_bucket: "memory".to_string(),
+                worker_id: "worker-test".to_string(),
+            }),
+            storage: ScopedStorage::new(backend, "tenant-1", "workspace-1").expect("storage"),
+            lifecycle: lifecycle.clone(),
+        }
+    }
+
+    fn test_lifecycle(shutdown_timeout: Duration, critical_grace: Duration) -> Lifecycle {
+        Lifecycle::new(arco_core::lifecycle::LifecycleConfig {
+            shutdown_timeout,
+            critical_grace,
+            metrics_addr: None,
+        })
+    }
+
+    async fn spawn_worker(
+        state: AppState,
+        lifecycle: &Lifecycle,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<arco_flow::error::Result<()>>,
+    ) {
+        let bound = arco_flow::service::bind(
+            lifecycle,
+            FlowService {
+                name: "arco-flow-worker-test",
+                port: 0,
+                app: worker_router(state),
+                metrics: None,
+            },
+        )
+        .await
+        .expect("bind worker");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.addr().port()));
+        (addr, tokio::spawn(bound.run()))
+    }
+
+    /// A real SIGTERM where available: this binary's other tests use no
+    /// signals. Only the signal handlers are installed, not the process
+    /// watchdog, so the test drives the watchdog itself.
+    fn send_shutdown_signal(lifecycle: &Lifecycle) {
+        #[cfg(unix)]
+        {
+            lifecycle
+                .install_signal_handlers()
+                .expect("install signal handlers");
+            let sent = std::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(std::process::id().to_string())
+                .status()
+                .expect("send SIGTERM");
+            assert!(sent.success());
+        }
+        #[cfg(not(unix))]
+        lifecycle.shutdown().trigger();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_right_after_the_started_callback_still_completes_the_dispatch() {
+        let api = FakeApi::default();
+        let api_url = spawn_fake_api(api.clone()).await;
+        let lifecycle = test_lifecycle(Duration::from_millis(200), Duration::from_secs(10));
+        let state = worker_state(&api_url, &lifecycle);
+        let storage = state.storage.clone();
+        let (worker, run) = spawn_worker(state, &lifecycle).await;
+        // The process-level deadline watchdog, minus the process exit.
+        let watchdog = {
+            let lifecycle = lifecycle.clone();
+            std::thread::spawn(move || {
+                let verdict = lifecycle
+                    .resolve_deadline()
+                    .expect("the deadline passed with work in flight");
+                (verdict, std::time::Instant::now())
+            })
+        };
+
+        let mut envelope = envelope_fixture(Some("task-1".to_string()));
+        envelope.callback_base_url.clone_from(&api_url);
+        let dispatch = tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("http://{worker}/dispatch"))
+                .json(&envelope)
+                .send()
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), api.started_entered.notified())
+            .await
+            .expect("dispatch posted its started callback");
+
+        // Shutdown right after TaskStarted became durable; then let the drain
+        // deadline pass while the dispatch is still in its critical section.
+        send_shutdown_signal(&lifecycle);
+        tokio::time::timeout(Duration::from_secs(5), lifecycle.shutdown().wait())
+            .await
+            .expect("the signal triggered the shutdown");
+        assert_eq!(lifecycle.critical_sections(), 2, "task and handler guards");
+        sleep(Duration::from_millis(400)).await;
+        assert!(
+            !watchdog.is_finished(),
+            "the exit must wait for the dispatch"
+        );
+        assert!(!run.is_finished(), "the drain must wait for the dispatch");
+        let (data_path, _) = smoke_output_paths("run-1", "pipeline.orders_smoke");
+        assert!(
+            storage.head_raw(&data_path).await.expect("head").is_none(),
+            "nothing written yet: the dispatch is right after its started callback"
+        );
+
+        api.release.notify_one();
+        let response = dispatch
+            .await
+            .expect("dispatch task")
+            .expect("the dispatcher still gets the response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(storage.head_raw(&data_path).await.expect("head").is_some());
+
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("drain ends once the dispatch is done")
+            .expect("run task")
+            .expect("clean exit");
+        let (verdict, exited) = tokio::task::spawn_blocking(move || watchdog.join().expect("join"))
+            .await
+            .expect("watchdog");
+        assert_eq!(verdict.critical_at_deadline, 2, "{verdict:?}");
+        assert_eq!(verdict.critical_abandoned, 0, "{verdict:?}");
+        let completed_at = api
+            .completed_at
+            .lock()
+            .expect("completed_at")
+            .expect("completion callback posted");
+        assert!(
+            completed_at <= exited,
+            "the process exits only after the completion callback"
+        );
+        let callbacks = api.callbacks.lock().expect("callbacks").clone();
+        let completed: Vec<_> = callbacks
+            .iter()
+            .filter(|(path, _)| path.ends_with("/completed"))
+            .collect();
+        assert_eq!(completed.len(), 1, "{callbacks:?}");
+        assert_eq!(completed[0].1["outcome"], "SUCCEEDED");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_is_refused_once_shutdown_begins() {
+        let api = FakeApi::default();
+        let api_url = spawn_fake_api(api.clone()).await;
+        let lifecycle = test_lifecycle(Duration::from_secs(5), Duration::from_secs(5));
+        let router = worker_router(worker_state(&api_url, &lifecycle));
+        lifecycle.shutdown().trigger();
+
+        let mut envelope = envelope_fixture(Some("task-2".to_string()));
+        envelope.callback_base_url.clone_from(&api_url);
+        let response = tower::ServiceExt::oneshot(
+            router,
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/dispatch")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&envelope).expect("envelope json"),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            api.callbacks.lock().expect("callbacks").is_empty(),
+            "a refused dispatch must not report started"
+        );
     }
 }

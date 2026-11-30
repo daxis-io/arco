@@ -40,8 +40,12 @@ OTLP_EXPORT_ENDPOINT=otel-backend.example:4317 \
 ## Alert rule drills
 
 ```bash
+promtool check rules --lint-fatal monitoring/alerts.yaml
 promtool test rules monitoring/tests/*.test.yaml
 ```
+
+Without `--lint-fatal`, `promtool check rules` reports duplicate rules but
+still exits 0.
 
 ## Notes
 

@@ -2,26 +2,27 @@ rule_files:
   - ../alerts.yaml
 evaluation_interval: 1m
 tests:
-  # Every wedge reason pages once refusals have been seen in every 5-minute
-  # window for 10 minutes, with one alert per reason across API replicas.
-  - name: metastore_ledger_head_blocked_pages_after_ten_sustained_minutes
+  # One refusal with a wedge reason pages, because these reasons do not clear
+  # on their own. The page fires one evaluation after increase() first sees
+  # the refusal, with one alert per reason across API replicas.
+  - name: metastore_ledger_head_blocked_pages_on_one_refusal
     interval: 1m
     input_series:
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
-        values: "0+1x30"
+        values: "0 1x30"
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="age_unknown"}'
-        values: "0+1x30"
+        values: "0 1x30"
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="settle_span_exceeded"}'
-        values: "0+1x30"
+        values: "0 1x30"
       - series: 'arco_metastore_ledger_rejections_total{instance="api-0",operation="latest_watermark",reason="integrity_error"}'
-        values: "0+1x30"
+        values: "0 1x30"
       - series: 'arco_metastore_ledger_rejections_total{instance="api-1",operation="latest_watermark",reason="integrity_error"}'
-        values: "0+1x30"
+        values: "0 1x30"
     alert_rule_test:
-      - eval_time: 10m
+      - eval_time: 1m
         alertname: ArcoMetastoreLedgerHeadBlocked
         exp_alerts: []
-      - eval_time: 11m
+      - eval_time: 2m
         alertname: ArcoMetastoreLedgerHeadBlocked
         exp_alerts:
           - exp_labels:
@@ -31,14 +32,15 @@ tests:
             exp_annotations:
               summary: "Metastore ledger head blocked (reason=slot_mismatch)"
               description: |
-                Reads of a metastore ledger head have been refused with reason
-                slot_mismatch for at least 10 minutes. Unity Catalog and native
-                Delta authorization, storage-governance publication and credential
-                vending deny closed in the affected workspace, and this reason does not
-                clear on its own. The API logs "metastore ledger head is blocked" or
-                "metastore ledger head could not be settled" with the tenant and
-                workspace. Escalate; do not edit ledger objects.
-                Refused reads in the last 5 minutes: 5
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
           - exp_labels:
               reason: age_unknown
@@ -47,14 +49,15 @@ tests:
             exp_annotations:
               summary: "Metastore ledger head blocked (reason=age_unknown)"
               description: |
-                Reads of a metastore ledger head have been refused with reason
-                age_unknown for at least 10 minutes. Unity Catalog and native
-                Delta authorization, storage-governance publication and credential
-                vending deny closed in the affected workspace, and this reason does not
-                clear on its own. The API logs "metastore ledger head is blocked" or
-                "metastore ledger head could not be settled" with the tenant and
-                workspace. Escalate; do not edit ledger objects.
-                Refused reads in the last 5 minutes: 5
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
           - exp_labels:
               reason: settle_span_exceeded
@@ -63,14 +66,15 @@ tests:
             exp_annotations:
               summary: "Metastore ledger head blocked (reason=settle_span_exceeded)"
               description: |
-                Reads of a metastore ledger head have been refused with reason
-                settle_span_exceeded for at least 10 minutes. Unity Catalog and native
-                Delta authorization, storage-governance publication and credential
-                vending deny closed in the affected workspace, and this reason does not
-                clear on its own. The API logs "metastore ledger head is blocked" or
-                "metastore ledger head could not be settled" with the tenant and
-                workspace. Escalate; do not edit ledger objects.
-                Refused reads in the last 5 minutes: 5
+                At least one read of a metastore ledger head was refused with
+                reason settle_span_exceeded in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
           - exp_labels:
               reason: integrity_error
@@ -79,28 +83,82 @@ tests:
             exp_annotations:
               summary: "Metastore ledger head blocked (reason=integrity_error)"
               description: |
-                Reads of a metastore ledger head have been refused with reason
-                integrity_error for at least 10 minutes. Unity Catalog and native
-                Delta authorization, storage-governance publication and credential
-                vending deny closed in the affected workspace, and this reason does not
-                clear on its own. The API logs "metastore ledger head is blocked" or
-                "metastore ledger head could not be settled" with the tenant and
-                workspace. Escalate; do not edit ledger objects.
-                Refused reads in the last 5 minutes: 10
+                At least one read of a metastore ledger head was refused with
+                reason integrity_error in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 2
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
-      - eval_time: 20m
-        alertname: ArcoMetastoreLedgerHeadSettlementStalled
-        exp_alerts: []
 
-  # The exporter publishes a labeled counter only once it is first
-  # incremented, so a wedge's first refusal creates the series at 1 and is
-  # invisible to increase(). The page still fires, one scrape later.
-  - name: metastore_ledger_head_blocked_pages_when_the_wedge_creates_the_counter
+  # Sustained refusals with a wedge reason page (above) and never also warn.
+  - name: metastore_ledger_head_wedge_reasons_never_warn
     interval: 1m
     input_series:
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
-        values: "_ _ _ 1+1x27"
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="age_unknown"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="settle_span_exceeded"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="integrity_error"}'
+        values: "0+1x30"
     alert_rule_test:
+      - eval_time: 16m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+
+  # The page keeps firing until the refusal leaves the 90-minute range, then
+  # resolves. The checks stay clear of that boundary, so the result does not
+  # depend on whether a range selector includes its left edge.
+  - name: metastore_ledger_head_blocked_resolves_ninety_minutes_after_the_last_refusal
+    interval: 1m
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
+        values: "0 1x100"
+    alert_rule_test:
+      - eval_time: 85m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: slot_mismatch
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=slot_mismatch)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 95m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts: []
+
+  # The exporter publishes a labeled counter only once it is first
+  # incremented, so the refusal that creates the series at 1 is invisible to
+  # increase(). The page fires on the next refusal, however much later.
+  - name: metastore_ledger_head_blocked_pages_on_the_refusal_after_the_one_that_creates_the_counter
+    interval: 1m
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
+        values: "_ _ _ 1x9 2x30"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts: []
       - eval_time: 13m
         alertname: ArcoMetastoreLedgerHeadBlocked
         exp_alerts: []
@@ -114,19 +172,307 @@ tests:
             exp_annotations:
               summary: "Metastore ledger head blocked (reason=slot_mismatch)"
               description: |
-                Reads of a metastore ledger head have been refused with reason
-                slot_mismatch for at least 10 minutes. Unity Catalog and native
-                Delta authorization, storage-governance publication and credential
-                vending deny closed in the affected workspace, and this reason does not
-                clear on its own. The API logs "metastore ledger head is blocked" or
-                "metastore ledger head could not be settled" with the tenant and
-                workspace. Escalate; do not edit ledger objects.
-                Refused reads in the last 5 minutes: 5
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+  # Head reads are request-driven, so a wedged workspace that is read rarely
+  # refuses rarely. A wedge read every 6 minutes pages and stays firing for
+  # three hours. Sparse refusals with a self-clearing reason do not warn.
+  - name: metastore_ledger_head_blocked_stays_firing_for_a_wedge_read_every_six_minutes
+    interval: 1m
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="slot_mismatch"}'
+        values: "0x5 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x5"
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="in_flight"}'
+        values: "0 0 0 1x5 2x5 3x5 4x5 5x5 6x5 7x5 8x5 9x5 10x5 11x5 12x5 13x5 14x5 15x5 16x5 17x5 18x5 19x5 20x5 21x5 22x5 23x5 24x5 25x5 26x5 27x5 28x5 29x8"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: slot_mismatch
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=slot_mismatch)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 60m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: slot_mismatch
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=slot_mismatch)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 10
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 120m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: slot_mismatch
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=slot_mismatch)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 15
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 179m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: slot_mismatch
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=slot_mismatch)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason slot_mismatch in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 14
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 60m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+      - eval_time: 179m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+
+  # A wedge hit only by an hourly job (20 refusals within one minute, every
+  # hour) pages after the first burst and stays firing between bursts. A
+  # 60-minute range would resolve and re-page at every burst.
+  - name: metastore_ledger_head_blocked_stays_firing_for_a_wedge_hit_by_hourly_bursts
+    interval: 1m
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="age_unknown"}'
+        values: "0 20x59 40x59 60x59 80x59"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: age_unknown
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=age_unknown)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 20
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 60m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: age_unknown
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=age_unknown)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 20
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 120m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: age_unknown
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=age_unknown)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 20
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 180m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: age_unknown
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=age_unknown)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 20
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 240m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: age_unknown
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=age_unknown)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason age_unknown in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 20
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+  # A wedge read every 6 minutes and scraped every 15 seconds pages and
+  # stays firing too.
+  - name: metastore_ledger_head_blocked_stays_firing_for_a_sparse_wedge_at_a_fifteen_second_scrape
+    interval: 15s
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="integrity_error"}'
+        values: "0x23 1x23 2x23 3x23 4x23 5x23 6x23 7x23 8x23 9x23 10x23 11x23 12x23 13x23 14x23 15x23 16x23 17x23 18x23 19x23 20x23 21x23 22x23 23x23 24x23 25x23 26x23 27x23 28x23 29x23"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: integrity_error
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=integrity_error)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason integrity_error in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 120m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: integrity_error
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=integrity_error)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason integrity_error in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 15
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 179m
+        alertname: ArcoMetastoreLedgerHeadBlocked
+        exp_alerts:
+          - exp_labels:
+              reason: integrity_error
+              severity: critical
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head blocked (reason=integrity_error)"
+              description: |
+                At least one read of a metastore ledger head was refused with
+                reason integrity_error in the last 90 minutes. This reason does not
+                clear on its own: Unity Catalog and native Delta authorization,
+                storage-governance publication and credential vending keep denying
+                closed in the affected workspace. The warn-level API logs
+                "metastore ledger head is blocked" and "metastore ledger head could
+                not be settled" name the tenant and workspace. Escalate; do not
+                edit ledger objects.
+                Refused reads in the last 90 minutes (all workspaces and replicas): 15
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
 
   # in_flight, settle_race and storage_error clear on their own when they are
   # occasional. Sustained, they warn after 15 minutes and never page. Append
-  # refusals, including append storage_error, feed neither rule.
+  # refusals feed neither rule, including append series under a wedge or a
+  # self-clearing reason name, which guard both rules' operation filter.
   - name: metastore_ledger_head_self_clearing_reasons_warn_after_fifteen_minutes
     interval: 1m
     input_series:
@@ -146,6 +492,16 @@ tests:
         values: "0+1x30"
       - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="storage_error"}'
         values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="slot_mismatch"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="age_unknown"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="settle_span_exceeded"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="integrity_error"}'
+        values: "0+1x30"
+      - series: 'arco_metastore_ledger_rejections_total{operation="append",reason="in_flight"}'
+        values: "0+1x30"
     alert_rule_test:
       - eval_time: 15m
         alertname: ArcoMetastoreLedgerHeadSettlementStalled
@@ -161,10 +517,13 @@ tests:
               summary: "Metastore ledger head settlement stalled (reason=in_flight)"
               description: |
                 Reads of a metastore ledger head have been refused with reason
-                in_flight for at least 15 minutes. Occasional refusals with
-                this reason clear on their own. A run this long means a workspace's
-                head is not settling and its authorization keeps denying closed, or,
-                for in_flight only, that appends keep overlapping reads. Follow the
+                in_flight for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
                 runbook row for in_flight.
                 Refused reads in the last 5 minutes: 5
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
@@ -176,10 +535,13 @@ tests:
               summary: "Metastore ledger head settlement stalled (reason=settle_race)"
               description: |
                 Reads of a metastore ledger head have been refused with reason
-                settle_race for at least 15 minutes. Occasional refusals with
-                this reason clear on their own. A run this long means a workspace's
-                head is not settling and its authorization keeps denying closed, or,
-                for in_flight only, that appends keep overlapping reads. Follow the
+                settle_race for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
                 runbook row for settle_race.
                 Refused reads in the last 5 minutes: 5
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
@@ -191,43 +553,70 @@ tests:
               summary: "Metastore ledger head settlement stalled (reason=storage_error)"
               description: |
                 Reads of a metastore ledger head have been refused with reason
-                storage_error for at least 15 minutes. Occasional refusals with
-                this reason clear on their own. A run this long means a workspace's
-                head is not settling and its authorization keeps denying closed, or,
-                for in_flight only, that appends keep overlapping reads. Follow the
+                storage_error for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
                 runbook row for storage_error.
                 Refused reads in the last 5 minutes: 5
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
-      - eval_time: 11m
+      - eval_time: 2m
         alertname: ArcoMetastoreLedgerHeadBlocked
         exp_alerts: []
       - eval_time: 30m
         alertname: ArcoMetastoreLedgerHeadBlocked
         exp_alerts: []
 
-  # Bursts shorter than the hold time and the normal low rate of in_flight
-  # (a read overlapping an append, here one every 6 minutes) raise nothing.
-  # Burst lengths stay clear of the boundary, so the result does not depend
-  # on whether a range selector includes its left edge.
-  - name: metastore_ledger_head_alerts_stay_quiet_for_bursts_and_churn
+  # The warning tolerates gaps up to the 5-minute window less one scrape
+  # interval: settle_race refused every 4 minutes warns 15 minutes after it
+  # is first seen.
+  - name: metastore_ledger_head_settlement_stalled_warns_for_refusals_four_minutes_apart
     interval: 1m
     input_series:
-      # A 5-minute run of integrity_error, such as a race during a rolling
-      # deployment.
-      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="integrity_error"}'
-        values: "0+1x5 5x24"
+      - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="settle_race"}'
+        values: "0x3 1x3 2x3 3x3 4x3 5x3 6x3 7x3"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts:
+          - exp_labels:
+              reason: settle_race
+              severity: warning
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head settlement stalled (reason=settle_race)"
+              description: |
+                Reads of a metastore ledger head have been refused with reason
+                settle_race for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
+                runbook row for settle_race.
+                Refused reads in the last 5 minutes: 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+  # Bursts shorter than the hold time and the normal low rate of in_flight
+  # (a read overlapping an append, here one every 6 minutes) do not warn.
+  # Burst lengths stay clear of the boundary, so the result does not depend
+  # on whether a range selector includes its left edge.
+  - name: metastore_ledger_head_settlement_stalled_stays_quiet_for_bursts_and_churn
+    interval: 1m
+    input_series:
       # A 10-minute run of storage_error during a storage incident.
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="storage_error"}'
         values: "0+1x10 10x19"
       - series: 'arco_metastore_ledger_rejections_total{operation="latest_watermark",reason="in_flight"}'
         values: "0 0 0 1x5 2x5 3x5 4x5 5x3"
     alert_rule_test:
-      - eval_time: 8m
-        alertname: ArcoMetastoreLedgerHeadBlocked
-        exp_alerts: []
-      - eval_time: 11m
-        alertname: ArcoMetastoreLedgerHeadBlocked
-        exp_alerts: []
       - eval_time: 13m
         alertname: ArcoMetastoreLedgerHeadSettlementStalled
         exp_alerts: []
@@ -269,10 +658,12 @@ tests:
               summary: "Compiled permission views unavailable (surface=uc, reason=serialization)"
               description: |
                 Requests on the uc surface have been denied closed
-                for at least 15 minutes because their compiled permission view could
-                not be resolved (reason serialization). The API logs "compiled
+                for 15 minutes, at most about 4 minutes apart, because their compiled
+                permission view could not be resolved (reason serialization),
+                summed across workspaces and replicas. The API logs "compiled
                 permission view unavailable; denying closed" with the tenant and
-                workspace. If no metastore ledger head alert is firing, the view failed
-                outside head settlement.
+                workspace. Search that workspace's logs for "metastore ledger head is
+                blocked" or "metastore ledger head could not be settled" before
+                concluding that the view failed outside head settlement.
                 Denied requests in the last 5 minutes: 5
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"

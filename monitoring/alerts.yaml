@@ -560,43 +560,66 @@ groups:
   # publication and credential vending decision reads the head and denies
   # closed when the read fails. Neither metric carries a tenant or workspace
   # label; the API logs beside them do (docs/runbooks/metastore-ledger-head.md).
+  # Each rule sums across workspaces and API replicas.
+  #
+  # Coverage gap: a head read that fails before settlement starts (a
+  # watermark marker that cannot be read or parsed, or a latest watermark
+  # that names a missing event) records no ledger refusal. Only
+  # ArcoAuthzPermissionViewUnavailable sees it, on Unity Catalog routes and at
+  # warning severity. Native Delta writes, managed Delta table creation and
+  # the native managed-root routes deny closed without counting it, so a
+  # deployment without the Unity Catalog facade has no alert for it.
   - name: arco.metastore
     rules:
       # Metastore Ledger Head Blocked Alert
       # slot_mismatch, age_unknown, settle_span_exceeded and integrity_error do
-      # not clear until the ledger or storage changes. Refusals in every
-      # 5-minute window for 10 minutes page; a shorter run, such as a race
-      # during a rolling deployment, does not.
+      # not clear on their own: settlement never overwrites a mismatched slot,
+      # a backend that reports no modification time never settles an absent
+      # slot, the 1024-slot settlement cap holds until a writer appends, and a
+      # marker that does not parse or a watermark conflict stays until it is
+      # repaired (a concurrent change during settlement counts as settle_race
+      # instead). One refusal therefore pages. Head reads are request-driven,
+      # so a wedged workspace that is read rarely refuses rarely: the
+      # 90-minute range keeps the page firing while refusals recur less than
+      # about 90 minutes apart, such as an hourly job, and the page resolves
+      # about 90 minutes after the last one. increase() cannot see the refusal
+      # that creates a replica's series, so the page fires on that replica's
+      # next refusal.
       - alert: ArcoMetastoreLedgerHeadBlocked
         expr: |
           sum by (reason) (
-            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[5m])
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[90m])
           ) > 0
-        for: 10m
+        for: 1m
         labels:
           severity: critical
           service: arco-api
         annotations:
           summary: "Metastore ledger head blocked (reason={{ $labels.reason }})"
           description: |
-            Reads of a metastore ledger head have been refused with reason
-            {{ $labels.reason }} for at least 10 minutes. Unity Catalog and native
-            Delta authorization, storage-governance publication and credential
-            vending deny closed in the affected workspace, and this reason does not
-            clear on its own. The API logs "metastore ledger head is blocked" or
-            "metastore ledger head could not be settled" with the tenant and
-            workspace. Escalate; do not edit ledger objects.
-            Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
+            At least one read of a metastore ledger head was refused with
+            reason {{ $labels.reason }} in the last 90 minutes. This reason does not
+            clear on its own: Unity Catalog and native Delta authorization,
+            storage-governance publication and credential vending keep denying
+            closed in the affected workspace. The warn-level API logs
+            "metastore ledger head is blocked" and "metastore ledger head could
+            not be settled" name the tenant and workspace. Escalate; do not
+            edit ledger objects.
+            Refused reads in the last 90 minutes (all workspaces and replicas): {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
 
       # Metastore Ledger Head Settlement Stalled Alert
       # in_flight, settle_race and storage_error clear on their own when they
       # are occasional: a read settles an in-flight slot once it has been idle
       # past its 60 s or 300 s abandonment bound, and the next read settles
-      # again after a race or a storage error. Refusals in every 5-minute
-      # window for 15 minutes, three times the longer bound, warn. in_flight is
-      # also normal at a low rate whenever a read overlaps an append, so
-      # appends that keep overlapping reads can hold it without a stuck slot.
+      # again after a race or a storage error. The rule warns when they last
+      # 15 minutes, three times the longer bound. increase() over 5 minutes
+      # needs a sample before and after a refusal, so refusals must come at
+      # most the window less one scrape interval apart (about 4 minutes at a
+      # 1-minute scrape); a longer gap restarts the hold, and sparser refusals
+      # never warn. in_flight is also normal at a low rate whenever a read
+      # overlaps an append, so appends that keep overlapping reads, in any
+      # workspace, can hold it without a stuck slot.
       - alert: ArcoMetastoreLedgerHeadSettlementStalled
         expr: |
           sum by (reason) (
@@ -610,10 +633,13 @@ groups:
           summary: "Metastore ledger head settlement stalled (reason={{ $labels.reason }})"
           description: |
             Reads of a metastore ledger head have been refused with reason
-            {{ $labels.reason }} for at least 15 minutes. Occasional refusals with
-            this reason clear on their own. A run this long means a workspace's
-            head is not settling and its authorization keeps denying closed, or,
-            for in_flight only, that appends keep overlapping reads. Follow the
+            {{ $labels.reason }} for 15 minutes, at most about 4 minutes apart,
+            summed across workspaces and replicas. Occasional refusals with this
+            reason clear on their own; a run this long means a head is not
+            settling or, for in_flight only, that appends keep overlapping
+            reads. Find the workspace in the warn-level log "metastore ledger
+            head could not be settled" or, for in_flight, in the denial log
+            "compiled permission view unavailable; denying closed". Follow the
             runbook row for {{ $labels.reason }}.
             Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
@@ -621,12 +647,13 @@ groups:
       # Compiled Permission View Unavailable Alert
       # A Unity Catalog request whose compiled permission view cannot be
       # resolved is denied closed, mostly with 403 permissions_unavailable,
-      # which ArcoApiErrorRateHigh does not count. This rule also sees
-      # failures that the ledger rules above cannot: a latest_watermark read
-      # that fails before settlement starts, because a watermark marker cannot
-      # be read or parsed or the latest watermark names a missing event,
-      # records no ledger refusal. In-flight appends deny views too, so it
-      # holds for 15 minutes, like the in_flight rule.
+      # which ArcoApiErrorRateHigh does not count. This rule also sees head
+      # reads that fail before settlement starts, which record no ledger
+      # refusal (see the coverage gap above). Every blocked or in-flight head
+      # shows here as invariant_violation too, so this rule firing alone does
+      # not place the failure outside settlement. In-flight appends deny views
+      # too, so it holds for 15 minutes with the same continuity as the
+      # in_flight rule.
       - alert: ArcoAuthzPermissionViewUnavailable
         expr: |
           sum by (surface, reason) (
@@ -640,11 +667,13 @@ groups:
           summary: "Compiled permission views unavailable (surface={{ $labels.surface }}, reason={{ $labels.reason }})"
           description: |
             Requests on the {{ $labels.surface }} surface have been denied closed
-            for at least 15 minutes because their compiled permission view could
-            not be resolved (reason {{ $labels.reason }}). The API logs "compiled
+            for 15 minutes, at most about 4 minutes apart, because their compiled
+            permission view could not be resolved (reason {{ $labels.reason }}),
+            summed across workspaces and replicas. The API logs "compiled
             permission view unavailable; denying closed" with the tenant and
-            workspace. If no metastore ledger head alert is firing, the view failed
-            outside head settlement.
+            workspace. Search that workspace's logs for "metastore ledger head is
+            blocked" or "metastore ledger head could not be settled" before
+            concluding that the view failed outside head settlement.
             Denied requests in the last 5 minutes: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
 

@@ -139,3 +139,23 @@ This supersedes the earlier117-byte reference /157-byte root specification befor
 release or authority activation. It is not a supported-to-supported format change;
 no earlier directory source has been committed, deployed, or made authoritative.
 The independent fixed vector and full tests must be regenerated/rerun on these bytes.
+
+## Wide-fence amendment (2026-11-29)
+
+Catalog V2 record keys are longer than 64 bytes, so the short-fence layout stored
+almost every catalog fence as its own external key object. Measured narrow commits
+read 1,562 to 6,339 of them per request, 88 to 94 percent of all requests; see
+[2026-11-29-authority8-wide-fences.md](2026-11-29-authority8-wide-fences.md).
+
+Each fence now encodes digest32, length u32 LE, and 128 inline bytes. Lengths 0..128
+use exact key bytes then zero padding; lengths over 128 require all-zero inline bytes
+and exact bounded external readback. Everything else in the short-fence amendment is
+unchanged, including the external key object format. References become 373 bytes,
+roots 413 bytes (551 characters in unpadded URL-safe base64), and a full unsalted or
+salted page 47,787 or 47,819 bytes, under the 64 KiB page limit. Pages are `ARCODIR3`
+(unsalted) and `ARCODIR4` (publication-salted) and roots are `ARCOROT2`; the 64-byte
+layout magics `ARCODIR1`, `ARCODIR2` and `ARCOROT1` are rejected as unknown versions.
+
+Authority 8 is test-only and has no deployed or authoritative root, so this is a hard
+cut with no migration or dual reader. The independent Python encoder first reproduced
+every committed 64-byte-fence vector, then generated the replacement vectors.

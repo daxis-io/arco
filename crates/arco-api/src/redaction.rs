@@ -14,79 +14,141 @@ pub fn redact_url(url: &str) -> String {
 pub fn redact_diagnostic(message: &str) -> String {
     let mut output = String::with_capacity(message.len());
     for line in message.split_inclusive('\n') {
-        let credential = credential_start(line);
-        let visible = credential.map_or(line, |start| &line[..start]);
-        for word in visible.split_inclusive(char::is_whitespace) {
-            let Some((before_scheme, _)) = word.split_once("://") else {
-                output.push_str(word);
-                continue;
-            };
-            let scheme = before_scheme
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
-                .next()
-                .unwrap_or_default();
-            let (prefix, rest) = word.split_at(before_scheme.len() - scheme.len());
-            let url = rest.trim_end_matches(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',')
-            });
-            output.push_str(prefix);
-            output.push_str(&redact_absolute_url(url).unwrap_or_else(|| "[REDACTED URL]".into()));
-            output.push_str(rest.split_at(url.len()).1);
-        }
-        if credential.is_some() {
-            // Header, quoted, and debug-formatted values can contain spaces.
-            output.push_str("[REDACTED]");
-            if line.ends_with('\n') {
-                output.push('\n');
-            }
-        }
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        redact_line(content, &mut output);
+        output.push_str(&line[content.len()..]);
     }
     output
 }
 
-fn credential_start(line: &str) -> Option<usize> {
-    let mut cursor = 0;
-    for word in line.split_inclusive(char::is_whitespace) {
-        let start = cursor;
-        cursor += word.len();
+fn redact_line(line: &str, output: &mut String) {
+    let mut rest = line;
+    while let Some(start) = rest.find(is_word_char) {
+        let (prefix, field) = rest.split_at(start);
+        output.push_str(prefix);
+        let word_len = field.find(|c| !is_word_char(c)).unwrap_or(field.len());
+        let (word, tail) = field.split_at(word_len);
+        rest = tail;
 
-        // Let URL redaction handle pairs inside a URL, keeping its public query parameters.
-        let fields = word.split_once("://").map_or(word, |(prefix, _)| prefix);
-        for (separator, kind) in fields.match_indices([':', '=', ',']) {
-            let prefix = line[..start + separator].trim_end();
-            let unquoted = prefix.trim_end_matches(['"', '\'']);
-            // A quoted key can also appear in a debug-formatted (key, value) pair.
-            if kind == "," && prefix.len() == unquoted.len() {
-                continue;
-            }
-            let key = unquoted
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-                .next()
-                .unwrap_or_default();
-            if is_sensitive_key(key) {
-                return Some(unquoted.len() - key.len());
-            }
+        if tail.starts_with("://") {
+            let end = field.find(is_url_boundary).unwrap_or(field.len());
+            let (url, after_url) = field.split_at(end);
+            output.push_str(&redact_absolute_url(url).unwrap_or_else(|| "[REDACTED URL]".into()));
+            rest = after_url;
+            continue;
+        }
+
+        let before_word = &line[..line.len() - field.len()];
+        let assignment = credential_assignment(before_word, word, tail);
+        if matches!(assignment, Some((CredentialField::Remainder, _))) {
+            // Authorization and cookies can contain several space-delimited credentials.
+            output.push_str("[REDACTED]");
+            return;
         }
 
         let scheme = word
-            .trim()
-            .trim_start_matches(['"', '\'', '(', '[', '{', '<']);
-        if (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
-            && line[cursor..]
-                .split_whitespace()
-                .next()
-                .is_some_and(looks_like_auth_token)
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        let bare_scheme = tail.starts_with(char::is_whitespace) && is_auth_scheme(scheme);
+        let authorization_value =
+            matches!(assignment, Some((CredentialField::AuthorizationValue, _)));
+        if let Some(value) = assignment
+            .map(|(_, value)| value)
+            .or_else(|| bare_scheme.then_some(tail))
         {
-            return Some(start);
+            let value = value.trim_start();
+            let (start, mut end) = value_span(value);
+            if authorization_value && start == 0 && is_auth_scheme(&value[..end]) {
+                let credential = value[end..].trim_start();
+                end = value.len() - credential.len() + value_span(credential).1;
+            }
+            if !bare_scheme || looks_like_auth_token(&value[start..end]) {
+                output.push_str(&field[..field.len() - value.len() + start]);
+                output.push_str("[REDACTED]");
+                rest = &value[end..];
+                continue;
+            }
+        }
+        output.push_str(word);
+    }
+    output.push_str(rest);
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.')
+}
+
+fn is_url_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}' | '>' | '\\')
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+    word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic")
+}
+
+fn credential_assignment<'a>(
+    before_word: &str,
+    key: &str,
+    tail: &'a str,
+) -> Option<(CredentialField, &'a str)> {
+    let unquoted = tail.trim_start_matches(['"', '\'', '\\']);
+    let quoted = unquoted.len() != tail.len();
+    let after_key = unquoted.trim_start();
+    let (separator, value) = after_key.split_at_checked(1)?;
+    match separator {
+        ":" if key.eq_ignore_ascii_case("token") && !quoted => {
+            // A bare "token:" in prose can introduce a failure reason, not a field value.
+            let context = before_word.trim_end();
+            if !context.is_empty() && !context.ends_with([':', ',', ';', '{', '[', '(']) {
+                return None;
+            }
+        }
+        ":" | "=" => {}
+        "," if quoted => {} // A debug-formatted (key, value) pair.
+        _ => return None,
+    }
+    credential_field(key).map(|field| (field, value))
+}
+
+fn value_span(value: &str) -> (usize, usize) {
+    for quote in ["\\\"", "\\'", "\"", "'"] {
+        if let Some(content) = value.strip_prefix(quote) {
+            let escapes = quote.len() - 1;
+            let quote_char = if quote.ends_with('"') { '"' } else { '\'' };
+            let end = content
+                .match_indices(quote_char)
+                .find_map(|(index, _)| {
+                    let backslashes = content[..index]
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count();
+                    // Debug adds one escape to the quote and doubles the original escapes.
+                    let is_closing = if escapes == 0 {
+                        backslashes % 2 == 0
+                    } else {
+                        backslashes % 4 == 1
+                    };
+                    is_closing.then(|| index - escapes)
+                })
+                .unwrap_or(content.len());
+            return (quote.len(), quote.len() + end);
         }
     }
-    None
+    let end = value
+        .find(|c| c != '\\' && (is_url_boundary(c) || matches!(c, ';' | '&')))
+        .unwrap_or(value.len());
+    let end = if value[end..].starts_with(['"', '\'']) {
+        value[..end].trim_end_matches('\\').len()
+    } else {
+        end
+    };
+    (0, end)
 }
 
 fn looks_like_auth_token(token: &str) -> bool {
-    let token = token.trim_matches([
-        '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '.',
-    ]);
+    let token = token.trim_end_matches('.');
     // Outside a named header, require token68 characters and a signal beyond a short word.
     let punctuation = b"-._~+/=";
     token
@@ -112,7 +174,7 @@ fn redact_absolute_url(url: &str) -> Option<String> {
     let pairs: Vec<_> = parsed
         .query_pairs()
         .map(|(key, value)| {
-            let value = if is_sensitive_key(&key) {
+            let value = if is_sensitive_query_key(&key) {
                 changed_query = true;
                 "REDACTED".to_string()
             } else {
@@ -156,7 +218,7 @@ fn redact_query_fallback(value: &str) -> String {
 
         redacted_query.push_str(key);
         redacted_query.push('=');
-        if is_sensitive_key(key) {
+        if is_sensitive_query_key(key) {
             redacted_query.push_str("REDACTED");
         } else {
             redacted_query.push_str(raw_value);
@@ -169,50 +231,74 @@ fn redact_query_fallback(value: &str) -> String {
     )
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
+enum CredentialField {
+    Remainder,
+    AuthorizationValue,
+    Value,
+}
+
+fn credential_field(name: &str) -> Option<CredentialField> {
+    let normalized: String = name
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let field = match normalized.as_str() {
+        "authorization" | "proxyauthorization" | "cookie" | "setcookie" => {
+            CredentialField::Remainder
+        }
+        "xmscopysourceauthorization" | "xmsauthorizationauxiliary" => {
+            CredentialField::AuthorizationValue
+        }
         "sig"
-            | "signature"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "api_key"
-            | "x-api-key"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "client_secret"
-            | "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "set-cookie"
-            | "x-metrics-secret"
-            | "x-arco-dispatch-secret"
-            | "x-id-token"
-            | "x-amz-signature"
-            | "x-amz-security-token"
-            | "x-amz-credential"
-            | "x-goog-signature"
-            | "x-goog-credential"
-            | "x-ms-signature"
-            | "x-ms-credential"
-            | "sas"
-            | "se"
-            | "sp"
-            | "sr"
-            | "sv"
-            | "skoid"
-            | "sktid"
-            | "skt"
-            | "ske"
-            | "sks"
-            | "skv"
-    ) || normalized.starts_with("x-amz-")
-        || normalized.starts_with("x-goog-")
-        || normalized.starts_with("x-ms-")
+        | "signature"
+        | "sas"
+        | "token"
+        | "accesstoken"
+        | "refreshtoken"
+        | "sessiontoken"
+        | "idtoken"
+        | "tasktoken"
+        | "apikey"
+        | "password"
+        | "passwd"
+        | "secret"
+        | "clientsecret"
+        | "privatekey"
+        | "secretaccesskey"
+        | "awssecretaccesskey"
+        | "awssessiontoken"
+        | "accountkey"
+        | "sharedaccesskey"
+        | "hs256secret"
+        | "xapikey"
+        | "xmetricssecret"
+        | "xarcodispatchsecret"
+        | "xidtoken"
+        | "xamzsignature"
+        | "xamzsecuritytoken"
+        | "xamzcredential"
+        | "xgoogsignature"
+        | "xgoogcredential"
+        | "xgoogapikey"
+        | "xmssignature"
+        | "xmscredential" => CredentialField::Value,
+        _ => return None,
+    };
+    Some(field)
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    if credential_field(key).is_some() {
+        return true;
+    }
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "se" | "sp" | "sr" | "sv" | "skoid" | "sktid" | "skt" | "ske" | "sks" | "skv"
+    ) || key.starts_with("x-amz-")
+        || key.starts_with("x-goog-")
+        || key.starts_with("x-ms-")
 }
 
 /// A URL wrapper that redacts sensitive query parameters in `Display`/`Debug`.
@@ -249,7 +335,7 @@ mod tests {
             result,
             concat!(
                 "GET url=\"https://storage.example/file?sig=REDACTED&expires=5\" ",
-                "(s3://bucket/key?access_token=REDACTED) failed\n[REDACTED]\n[REDACTED]\nretry in 5s"
+                "(s3://bucket/key?access_token=REDACTED) failed\n[REDACTED]\nx-arco-dispatch-secret: [REDACTED]\nretry in 5s"
             )
         );
     }
@@ -306,6 +392,74 @@ mod tests {
         }
         let public = "request failed: token_count=0 some_password_policy=enabled";
         assert_eq!(redact_diagnostic(public), public);
+    }
+
+    #[test]
+    fn diagnostic_redaction_resumes_after_urls_and_handles_escaped_quotes() {
+        for (diagnostic, sentinel, visible) in [
+            (
+                r#"{"url":"https://x/p","authorization":"Bearer ya29.abc"}"#,
+                "ya29.abc",
+                "https://x/p",
+            ),
+            (
+                r#"{\"authorization\":\"Bearer ya29.xyz\"}"#,
+                "ya29.xyz",
+                "[REDACTED]",
+            ),
+            (
+                r#"{\"client_secret\":\"escaped-secret-sentinel\",\"status\":401}"#,
+                "escaped-secret-sentinel",
+                r#"\"status\":401"#,
+            ),
+            (
+                r#"{"url":"https://x/p?sig=url-secret","error":"Bearer ya29.def"}"#,
+                "ya29.def",
+                "https://x/p?sig=REDACTED",
+            ),
+        ] {
+            let redacted = redact_diagnostic(diagnostic);
+            assert!(!redacted.contains(sentinel), "diagnostic leaked {sentinel}");
+            assert!(redacted.contains(visible), "missing context {visible}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_keeps_compactor_reasons_and_provider_request_ids() {
+        let reason = r#"{"error":"invalid token: InvalidAudience"}"#;
+        assert_eq!(redact_diagnostic(reason), reason);
+        let provider = "x-amz-request-id: abc123, x-goog-request-id=def456, x-ms-request-id=ghi789";
+        assert_eq!(redact_diagnostic(provider), provider);
+        let diagnostic = r#"x-amz-security-token=aws-sentinel; x-goog-api-key: "google sentinel"; x-ms-copy-source-authorization: Bearer azure-sentinel request_id=123"#;
+        assert_eq!(
+            redact_diagnostic(diagnostic),
+            r#"x-amz-security-token=[REDACTED]; x-goog-api-key: "[REDACTED]"; x-ms-copy-source-authorization: [REDACTED] request_id=123"#
+        );
+    }
+
+    #[test]
+    fn diagnostic_redaction_normalizes_explicit_names_without_masking_arco_tokens() {
+        for key in [
+            "accessToken",
+            "clientSecret",
+            "refreshToken",
+            "sessionToken",
+            "apiKey",
+            "privateKey",
+            "SecretAccessKey",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "accountKey",
+            "sharedAccessKey",
+            "taskToken",
+            "hs256Secret",
+        ] {
+            let input = format!(r#"{{"{key}":"camel-case-sentinel","status":401}}"#);
+            let expected = format!(r#"{{"{key}":"[REDACTED]","status":401}}"#);
+            assert_eq!(redact_diagnostic(&input), expected, "failed to mask {key}");
+        }
+        let input = r#"{"fencing_token":"f1","readToken":"r2","page_token":"p3"}"#;
+        assert_eq!(redact_diagnostic(input), input);
     }
 
     #[test]

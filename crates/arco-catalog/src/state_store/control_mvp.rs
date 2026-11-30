@@ -148,6 +148,7 @@ pub use logical_v2::ProjectionIntentV2;
 #[allow(dead_code, reason = "authority-8 integration in progress")]
 mod bounded;
 mod lazy;
+mod object_memo;
 #[allow(
     dead_code,
     reason = "physical descriptors await authority-8 integration"
@@ -974,6 +975,8 @@ impl ControlMvpStateStore {
             outbox: Vec::new(),
             outbox_trim: Vec::new(),
             projection_intents: Vec::new(),
+            checked_versions: Arc::default(),
+            objects: Arc::default(),
         })
     }
 
@@ -1485,6 +1488,37 @@ impl ControlMvpStateStore {
         cost::selection_read(
             "maintenance-selected-data-reads",
             Box::pin(self.cached_block(reference, block)),
+        )
+        .await
+    }
+    /// Index read keyed by an exact version the caller re-checks after use.
+    async fn load_segment_index_at_version(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        version: &str,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
+        if self.read_cache.is_none() {
+            return self.load_segment_index_direct(reference).await;
+        }
+        cost::selection_read(
+            "maintenance-source-metadata",
+            Box::pin(self.cached_directory_with(reference, Some(version))),
+        )
+        .await
+    }
+    /// Block read keyed by an exact version the caller re-checks after use.
+    async fn load_block_at_version(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        block: &ControlMvpBlock,
+        version: &str,
+    ) -> Result<Vec<ControlMvpSegmentRow>> {
+        if self.read_cache.is_none() {
+            return self.load_block_direct(reference, block).await;
+        }
+        cost::selection_read(
+            "maintenance-selected-data-reads",
+            Box::pin(self.cached_block_with(reference, block, Some(version))),
         )
         .await
     }
@@ -6163,6 +6197,8 @@ pub struct ControlMvpTxn {
     outbox: Vec<ControlMvpProjectionOutboxRecord>,
     outbox_trim: Vec<ControlMvpOutboxTrimEntry>,
     projection_intents: Vec<StagedProjectionIntent>,
+    checked_versions: Arc<physical::CheckedVersions>,
+    objects: Arc<object_memo::ObjectMemo>,
 }
 
 struct StagedProjectionIntent {

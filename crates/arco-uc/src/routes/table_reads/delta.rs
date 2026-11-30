@@ -13,9 +13,11 @@ use arco_core::storage::StorageBackend as _;
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_delta::coordinator::MAX_PINNED_DELTA_VERSION;
 use arco_delta::{DeltaCommitCoordinator, DeltaError};
+use arrow::datatypes::DataType;
 use axum::response::Response;
 use base64::Engine as _;
 use bytes::Bytes;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -39,6 +41,76 @@ const MAX_COLUMNS: usize = 128;
 const MAX_DATA_NAME_STEM_BYTES: usize = 120;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTENT_SHA256_TAG: &str = "arco.content.sha256";
+
+/// Checks a proposed data file against the owner-finalized append-only Delta head.
+///
+/// The caller must condition the commit on the same Delta version.
+///
+/// # Errors
+///
+/// Rejects unsupported log history, a changed log object, or an incompatible file.
+pub async fn validate_native_delta_append(
+    coordinator: &DeltaCommitCoordinator,
+    storage: &ScopedStorage,
+    paths: &DeltaPaths,
+    version: i64,
+    file_name: &str,
+    bytes: &Bytes,
+) -> UnityCatalogResult<()> {
+    let digests = coordinator
+        .pinned_log_digests(version)
+        .await
+        .map_err(coordinator_error)?;
+    let mut log = AppendLog::default();
+    for (index, digest) in (0..=version).zip(digests) {
+        let path = paths
+            .delta_log_json(index)
+            .map_err(|err| table_read_storage_error(&err))?;
+        let meta = storage
+            .head_raw(&path)
+            .await
+            .map_err(|err| table_read_storage_error(&err))?
+            .filter(|meta| meta.size > 0 && meta.size <= MAX_LOG_BYTES)
+            .ok_or_else(unsupported_log)?;
+        let entry = storage
+            .get_range(&path, 0..meta.size)
+            .await
+            .map_err(|err| table_read_storage_error(&err))?;
+        if sha256_hex(&entry) != digest {
+            return Err(changed_object());
+        }
+        log.admit(&entry, index == 0)?;
+    }
+    log.admit_add(Add {
+        path: file_name.to_owned(),
+        size: bytes.len() as u64,
+        data_change: true,
+        partition_values: Map::new(),
+        _modification_time: 0,
+        tags: BTreeMap::from([(CONTENT_SHA256_TAG.to_owned(), sha256_hex(bytes))]),
+    })?;
+    preflight_parquet_footer(bytes)?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+        .map_err(|_| bad_request("native_delta_invalid_parquet"))?;
+    let fields = &log.metadata.ok_or_else(unsupported_log)?.fields;
+    let staged = reader.schema().fields();
+    if fields.len() != staged.len()
+        || !fields.iter().zip(staged).all(|(table, file)| {
+            let compatible = matches!(
+                (table.kind.as_str(), file.data_type()),
+                ("date", DataType::Date32)
+                    | ("long", DataType::Int64)
+                    | ("integer", DataType::Int32)
+                    | ("string", DataType::Utf8 | DataType::LargeUtf8)
+                    | ("boolean", DataType::Boolean)
+            );
+            compatible && &table.name == file.name() && (table.nullable || !file.is_nullable())
+        })
+    {
+        return Err(bad_request("native_delta_parquet_schema_mismatch"));
+    }
+    Ok(())
+}
 
 pub(super) enum Disclosure {
     Descriptor,

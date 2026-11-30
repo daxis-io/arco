@@ -22,7 +22,7 @@ use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::managed_delta::{self, ManagedDeltaAllocation};
 use arco_catalog::{CatalogAuthority, WriteOptions};
 use arco_core::storage::WritePrecondition;
-use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
+use arco_core::{DeltaPaths, Redacted, ScopedStorage, TableFormat};
 use arco_uc::is_event_stream_table;
 
 use crate::context::RequestContext;
@@ -261,7 +261,9 @@ pub(crate) async fn stage_commit_payload(
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
     require_delta_modify(&state, &ctx, table_id).await?;
 
-    let coordinator = bound_coordinator(&state, &ctx, storage, &table, table_id).await?;
+    let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
+        .await?
+        .coordinator;
     let staged = coordinator
         .stage_commit_payload(Bytes::from(req.payload))
         .await
@@ -343,7 +345,9 @@ pub(crate) async fn commit_staged(
     let authority = catalog_authority::resolve_read(&state, &ctx)?;
     let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
         require_delta_modify(&state, &ctx, table_id).await?;
-        let coordinator = bound_coordinator(&state, &ctx, storage, &table, table_id).await?;
+        let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
+            .await?
+            .coordinator;
         if let Some(replayed) = coordinator.replay_committed(&commit_request).await? {
             replayed
         } else {
@@ -500,13 +504,62 @@ async fn resolve_delta_table(
     Ok(Some(table))
 }
 
-async fn bound_coordinator(
+pub(crate) struct BoundDeltaTable {
+    pub(crate) paths: DeltaPaths,
+    pub(crate) data: ScopedStorage,
+    pub(crate) coordinator: arco_delta::DeltaCommitCoordinator,
+    pub(crate) analytical_location: Option<Redacted<String>>,
+}
+
+pub(crate) enum DeltaPublicationAccess {
+    Authorize,
+    ResumeSelected,
+}
+
+pub(crate) async fn resolve_native_delta_table(
+    state: &AppState,
+    ctx: &RequestContext,
+    table_id: Uuid,
+    access: DeltaPublicationAccess,
+) -> Result<BoundDeltaTable, ApiError> {
+    catalog_authority::reject_table_commit_for_control_v1(state, ctx)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    reject_event_stream_target(state, ctx, &storage, table_id).await?;
+    let authority = catalog_authority::resolve_read(state, ctx)?;
+    let table = resolve_delta_table(&authority, table_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
+    if !table
+        .table_type
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("managed"))
+    {
+        return Err(ApiError::conflict(
+            "worker-pull output requires a managed Delta table",
+        ));
+    }
+
+    // The selected Flow intent already carries MODIFY authority for this append.
+    // Root governance and placement are resolved on every owner invocation.
+    if matches!(access, DeltaPublicationAccess::Authorize) {
+        require_delta_modify(state, ctx, table_id).await?;
+    }
+    let bound = bind_delta_table(state, ctx, storage, &table, table_id).await?;
+    if bound.paths != DeltaPaths::legacy(table_id) {
+        return Err(ApiError::conflict(
+            "worker-pull output requires the canonical managed Delta root",
+        ));
+    }
+    Ok(bound)
+}
+
+async fn bind_delta_table(
     state: &AppState,
     ctx: &RequestContext,
     storage: ScopedStorage,
     table: &arco_catalog::writer::Table,
     table_id: Uuid,
-) -> Result<arco_delta::DeltaCommitCoordinator, ApiError> {
+) -> Result<BoundDeltaTable, ApiError> {
     let analytical = managed_delta::resolve_analytical_storage(
         state.managed_delta_storage.as_ref(),
         &storage,
@@ -524,11 +577,22 @@ async fn bound_coordinator(
         )?
     };
     reject_stream_table_alias(state, ctx, &storage, &paths).await?;
-    let coordinator = arco_delta::DeltaCommitCoordinator::with_paths(storage, paths);
-    Ok(if let Some(analytical) = analytical {
-        coordinator.with_log_storage(analytical)
-    } else {
-        coordinator
+    let analytical_location =
+        if analytical.is_some() {
+            Some(table.location.clone().map(Redacted::new).ok_or_else(|| {
+                ApiError::conflict("verified Delta placement has no table location")
+            })?)
+        } else {
+            None
+        };
+    let data = analytical.unwrap_or_else(|| storage.clone());
+    let coordinator = arco_delta::DeltaCommitCoordinator::with_paths(storage, paths.clone())
+        .with_log_storage(data.clone());
+    Ok(BoundDeltaTable {
+        paths,
+        data,
+        coordinator,
+        analytical_location,
     })
 }
 

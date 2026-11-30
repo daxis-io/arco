@@ -6,6 +6,8 @@
 pub(super) mod delta;
 mod discovery;
 
+pub use delta::validate_native_delta_append;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

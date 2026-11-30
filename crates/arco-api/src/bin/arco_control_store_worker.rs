@@ -1685,11 +1685,19 @@ fn log_format_from_env() -> LogFormat {
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = Lifecycle::from_env()?;
-    // Signal handlers plus the process-level watchdog: at the deadline the
-    // run below is abandoned (exit 1) even if the runtime is stalled.
     lifecycle
-        .install_for_process()
-        .context("install shutdown handling")?;
+        .install_signal_handlers()
+        .context("install shutdown signal handlers")?;
+    // Binary boundary: arm the process exit. At the deadline the run is
+    // abandoned with status 1, by this `main` or by the watchdog thread,
+    // whichever claims the exit first.
+    let exit = lifecycle
+        .arm_process_exit()
+        .context("arm the shutdown watchdog")?;
+    exit.finish(run_job(&lifecycle).await)
+}
+
+async fn run_job(lifecycle: &Lifecycle) -> Result<()> {
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let tenant = required_env("ARCO_CATALOG_CONTROL_V1_TENANT_ID")?;
     let workspace = required_env("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID")?;

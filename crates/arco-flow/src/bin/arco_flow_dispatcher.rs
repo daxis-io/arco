@@ -22,7 +22,7 @@ use arco_flow::error::{Error, Result};
 use arco_flow::orchestration::dispatcher_service::{
     DispatcherServiceConfig, DispatcherServiceState, router,
 };
-use arco_flow::service::{FlowService, lifecycle_from_env, serve_after_startup};
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 fn required_env(key: &str) -> Result<String> {
@@ -139,7 +139,8 @@ async fn build_cloud_tasks(config: CloudTasksConfig) -> Result<CloudTasksDispatc
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = lifecycle_from_env()?;
-    serve_after_startup(&lifecycle, start()).await
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, start()).await)
 }
 
 /// Builds the service from the environment; `serve_after_startup` abandons

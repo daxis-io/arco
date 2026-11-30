@@ -67,14 +67,21 @@ async fn main() -> Result<ExitCode> {
 
     init_logging(choose_log_format(&config));
 
-    // Validate the lifecycle settings before any other startup work, then
-    // install the signal handlers and the process-level deadline watchdog,
-    // so a signal during startup is drained (or bounded) like any other.
+    // Validate the lifecycle settings before any other startup work, and
+    // install the signal handlers so a signal during startup is drained too.
     let lifecycle = Lifecycle::from_env()?;
     lifecycle
-        .install_for_process()
-        .context("install shutdown handling")?;
+        .install_signal_handlers()
+        .context("install shutdown signal handlers")?;
+    // Binary boundary: arm the process exit (and its deadline watchdog);
+    // `main` ends with `finish`, so exactly one path exits the process.
+    let exit = lifecycle
+        .arm_process_exit()
+        .context("arm the shutdown watchdog")?;
+    exit.finish(serve(config, &lifecycle).await)
+}
 
+async fn serve(config: Config, lifecycle: &Lifecycle) -> Result<()> {
     let storage: Arc<dyn StorageBackend> = if let Some(bucket) = config.storage.bucket.as_deref() {
         let backend = if bucket.trim().starts_with("s3://") || bucket.trim().starts_with("s3a://") {
             "S3"
@@ -102,5 +109,5 @@ async fn main() -> Result<ExitCode> {
     {
         bound?.run().await?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }

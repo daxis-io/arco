@@ -288,11 +288,16 @@ async fn watchdog_exits_at_the_deadline_and_reports_what_is_in_flight() {
         verdict,
         DeadlineVerdict {
             exit_code: DEADLINE_EXIT_CODE,
+            timeout: Duration::from_millis(200),
             in_flight: vec![("http", 1)],
             background: 1,
             critical_at_deadline: 0,
             critical_abandoned: 0,
         }
+    );
+    assert_eq!(
+        verdict.summary(),
+        "arco shutdown: drain deadline (0s) reached; in_flight[http=1] background=1 critical=0 abandoned_critical=0; exiting 1"
     );
 }
 
@@ -373,4 +378,143 @@ async fn abort_on_drop_stops_the_task() {
     drop(AbortOnDrop::new(task));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!finished.load(Ordering::SeqCst));
+}
+
+#[test]
+#[allow(
+    clippy::needless_collect,
+    reason = "every thread must be spawned before any is joined"
+)]
+fn critical_admission_is_counted_before_it_is_decided() {
+    use std::sync::Barrier;
+
+    // Admitters hold every section they get; the "watchdog" reads the count
+    // right after the trigger. Every admitted section must already be
+    // counted then, because its registration precedes its shutdown check,
+    // which precedes the trigger.
+    const ADMITTERS: usize = 8;
+    for _round in 0..20 {
+        let lifecycle = lifecycle(Duration::from_secs(5), Duration::from_secs(5));
+        let start = Arc::new(Barrier::new(ADMITTERS + 1));
+        let admitters: Vec<_> = (0..ADMITTERS)
+            .map(|_| {
+                let lifecycle = lifecycle.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut held = Vec::new();
+                    while let Some(section) = lifecycle.enter_critical() {
+                        held.push(section);
+                    }
+                    held
+                })
+            })
+            .collect();
+        start.wait();
+        std::thread::yield_now();
+        lifecycle.shutdown().trigger();
+        let seen_by_watchdog = lifecycle.critical_sections();
+        let admitted: Vec<Vec<CriticalSection>> = admitters
+            .into_iter()
+            .map(|admitter| admitter.join().unwrap())
+            .collect();
+        let admitted_count: usize = admitted.iter().map(Vec::len).sum();
+        assert!(
+            seen_by_watchdog >= admitted_count,
+            "watchdog saw {seen_by_watchdog} sections but {admitted_count} were admitted"
+        );
+        // Refusals leave no residue.
+        assert_eq!(lifecycle.critical_sections(), admitted_count);
+        drop(admitted);
+        assert_eq!(lifecycle.critical_sections(), 0);
+    }
+}
+
+#[test]
+#[allow(
+    clippy::needless_collect,
+    reason = "every thread must be spawned before any is joined"
+)]
+fn exactly_one_exit_claim_wins_under_contention() {
+    for _round in 0..50 {
+        let lifecycle = lifecycle(Duration::from_secs(5), Duration::from_secs(5));
+        let claims: Vec<_> = (0..8)
+            .map(|index| {
+                let lifecycle = lifecycle.clone();
+                std::thread::spawn(move || {
+                    if index % 2 == 0 {
+                        lifecycle.claim_clean_exit()
+                    } else {
+                        lifecycle.claim_forced_exit()
+                    }
+                })
+            })
+            .collect();
+        let winners = claims
+            .into_iter()
+            .map(|claim| claim.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_exit_claimed_first_makes_the_watchdog_stand_down() {
+    let lifecycle = lifecycle(Duration::from_millis(150), Duration::from_secs(5));
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.resolve_deadline())
+    };
+    lifecycle.shutdown().trigger();
+    // `main` drained before the deadline and claims the clean exit.
+    assert!(lifecycle.claim_clean_exit());
+    let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved, None,
+        "the watchdog must not exit after a clean exit"
+    );
+    assert!(!lifecycle.claim_forced_exit());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_exit_claimed_first_makes_the_clean_exit_lose() {
+    let lifecycle = lifecycle(Duration::from_millis(100), Duration::from_secs(5));
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.resolve_deadline())
+    };
+    lifecycle.shutdown().trigger();
+    let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
+        .await
+        .unwrap();
+    let verdict = resolved.expect("the watchdog wins when nothing claimed the clean exit");
+    assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
+    // `main` finishing late loses: `ProcessExit::finish` would park instead
+    // of exiting with its own status.
+    assert!(!lifecycle.claim_clean_exit());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_exit_during_the_critical_wait_ends_it_early() {
+    let lifecycle = lifecycle(Duration::from_millis(50), Duration::from_secs(30));
+    let _critical = lifecycle.enter_critical().expect("admitted");
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.resolve_deadline())
+    };
+    lifecycle.shutdown().trigger();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(lifecycle.claim_clean_exit());
+    let started = Instant::now();
+    let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resolved, None);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the watchdog stops waiting once the clean exit is claimed"
+    );
 }

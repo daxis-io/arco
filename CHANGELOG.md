@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - On `SIGTERM` or `SIGINT`, one drain deadline starts, `ARCO_SHUTDOWN_TIMEOUT_SECONDS` later (default 30, 1 to 3600, validated at startup). A signal during startup abandons the startup.
   - Listeners stop accepting connections (`axum` and `tonic` graceful shutdown, including the API's gRPC listener), and in-flight HTTP requests and gRPC calls finish.
   - Background compaction and repair loops start no new cycle, including one whose tick is already queued on the compaction lock. A `POST /compact` that was answered 202 still runs.
-  - A drained process exits 0. If work is still in flight at the deadline, a watchdog thread logs it (in-flight requests per listener, background tasks, critical sections) and exits the process with status 1. A second signal exits immediately with status 1.
+  - A drained process exits 0. If work is still in flight at the deadline, a watchdog thread exits the process with status 1, after one best-effort stderr line that counts in-flight requests per listener, background tasks and critical sections. One atomic claim between the clean exit and the forced exit makes exactly one of them end the process. A second signal exits immediately with status 1.
+  - The service binaries arm this process exit. Library entry points (`Server::serve`, `arco_flow::service`) never exit the process.
   - `arco_flow_worker` treats an admitted dispatch as a critical section from before its `started` callback through its completion callback. The exit waits for it, up to `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal (default 60). New dispatches get 503 once shutdown begins. A hard kill still has the pre-existing partial-dispatch hazard.
   - `arco_control_store_worker` lets its current run finish before the same deadline. An abandoned run exits 1 and is resumed from its persisted job identity (`docs/guide/src/reference/configuration.md`).
 - `arco-api healthcheck` and `arco-compactor healthcheck` subcommands probe the local `/health` (`--ready` for `/ready`) with a short timeout. They exit 0 when healthy, 1 otherwise, and 2 for invalid arguments, and need no `curl` in the image.
@@ -26,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `arco_core::lifecycle` provides the shutdown token, the deadline watchdog, critical sections, tracked background tasks, in-flight request counters (a tower layer with the new `tower` feature) and the healthcheck probe. `arco_flow::service` wires the Flow binaries.
 
 ### Changed
-- `Server::serve` now reads the lifecycle settings, installs the signal handlers and the deadline watchdog, and returns `Ok(())` after a drain instead of running until the process is killed. gRPC is still served by `tonic` with its previous transport settings.
+- `Server::serve` now reads the lifecycle settings, installs the signal handlers, and returns `Ok(())` after a drain instead of running until the process is killed. It never exits the process. gRPC is still served by `tonic` with its previous transport settings.
 
 ## [0.3.0] - 2026-10-21
 

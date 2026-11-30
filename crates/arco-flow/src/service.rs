@@ -12,8 +12,9 @@
 //!   operations listener keeps answering `503` until the process exits.
 //! - graceful shutdown on `SIGTERM`/`SIGINT` (`axum` graceful shutdown) with
 //!   one `ARCO_SHUTDOWN_TIMEOUT_SECONDS` deadline that starts at the signal,
-//!   including a signal received during startup, enforced by the
-//!   process-level watchdog (see [`arco_core::lifecycle`]);
+//!   including a signal received during startup. The binary arms the
+//!   process exit ([`arm_process_exit`]), which enforces the deadline (see
+//!   [`arco_core::lifecycle`]);
 //! - the optional internal operations listener on `ARCO_METRICS_ADDR`
 //!   serving `/metrics` (behind `ARCO_METRICS_SECRET` when set), `/health`
 //!   and `/ready`.
@@ -31,7 +32,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde::Serialize;
 use tokio::net::TcpListener;
 
-use arco_core::lifecycle::{AbortOnDrop, Lifecycle, MetricsGate, Shutdown};
+use arco_core::lifecycle::{AbortOnDrop, Lifecycle, MetricsGate, ProcessExit, Shutdown};
 
 use crate::error::{Error, Result};
 
@@ -135,8 +136,9 @@ pub fn ops_router(shutdown: Shutdown, metrics: PrometheusHandle, gate: MetricsGa
         )
 }
 
-/// Reads the lifecycle settings, installs the `SIGTERM`/`SIGINT` handlers
-/// and arms the process-level deadline watchdog.
+/// Reads the lifecycle settings and installs the `SIGTERM`/`SIGINT`
+/// handlers. It never arms the process exit; binaries do that with
+/// [`arm_process_exit`].
 ///
 /// Call it first in `main`, so invalid settings fail before any other
 /// startup work and the drain deadline starts at the signal wherever it
@@ -145,13 +147,26 @@ pub fn ops_router(shutdown: Shutdown, metrics: PrometheusHandle, gate: MetricsGa
 /// # Errors
 ///
 /// Returns a configuration error for invalid lifecycle settings, or when the
-/// handlers or the watchdog cannot be set up.
+/// handlers cannot be installed.
 pub fn lifecycle_from_env() -> Result<Lifecycle> {
     let lifecycle = Lifecycle::from_env().map_err(|e| Error::configuration(e.to_string()))?;
     lifecycle
-        .install_for_process()
-        .map_err(|e| Error::configuration(format!("install shutdown handling: {e}")))?;
+        .install_signal_handlers()
+        .map_err(|e| Error::configuration(format!("install shutdown signal handlers: {e}")))?;
     Ok(lifecycle)
+}
+
+/// Arms the process exit and its deadline watchdog
+/// ([`Lifecycle::arm_process_exit`]). Only a binary's `main` calls this, and
+/// it then ends with [`ProcessExit::finish`].
+///
+/// # Errors
+///
+/// Returns a configuration error when the watchdog cannot be started.
+pub fn arm_process_exit(lifecycle: &Lifecycle) -> Result<ProcessExit> {
+    lifecycle
+        .arm_process_exit()
+        .map_err(|e| Error::configuration(format!("arm the shutdown watchdog: {e}")))
 }
 
 /// One Flow service process to run under the shared lifecycle.
@@ -198,8 +213,8 @@ impl BoundFlowService {
     ///
     /// The main listener stops accepting on the shutdown signal and drains
     /// in-flight requests. The operations listener keeps answering until
-    /// this returns or is dropped. In a service binary the process-level
-    /// watchdog bounds the drain.
+    /// this returns or is dropped. In a service binary that armed the
+    /// process exit, the deadline watchdog bounds the drain.
     ///
     /// # Errors
     ///

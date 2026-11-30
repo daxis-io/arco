@@ -40,7 +40,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
-use arco_flow::service::{FlowService, lifecycle_from_env, serve_after_startup};
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
@@ -809,7 +809,8 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = lifecycle_from_env()?;
-    serve_after_startup(&lifecycle, async { start(&lifecycle) }).await
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start(&lifecycle) }).await)
 }
 
 /// Builds the service from the environment; `serve_after_startup` abandons

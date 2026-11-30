@@ -59,20 +59,38 @@ Shutdown sequence on `SIGTERM` or `SIGINT`:
    was answered 202, finish first. New `POST /compact` and worker
    `/dispatch` requests get 503.
 4. When everything has drained, the process exits 0.
-5. If work is still in flight at the deadline, the process logs what is
-   still running and exits 1: in-flight requests per listener, background
-   tasks and critical sections. Commit and publication paths use
-   compare-and-swap and idempotent replay, so an interrupted request is safe
-   to retry. The exit first waits for active critical sections, but never
-   past `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal.
+5. If work is still in flight at the deadline, the process exits 1. Before
+   exiting it writes one best-effort line to stderr. The line counts what was
+   still running: in-flight requests per listener, background tasks and
+   critical sections. Commit and publication paths use compare-and-swap and
+   idempotent replay, so an interrupted request is safe to retry.
 6. A second signal exits immediately with status 1.
 
-The deadline is enforced by a watchdog on its own OS thread, so it applies
-even if the async runtime is stalled. The process therefore exits at most
+A watchdog on its own OS thread enforces the deadline, so the deadline still
+applies if the async runtime stalls after the signal. The clean exit and the
+forced exit are settled by a single atomic claim, so exactly one of them ends
+the process with one status. The forced path does no structured logging,
+because a blocked stdout must not hold up the exit.
+
+When critical sections are active at the deadline, the exit waits for them.
+The effective cap is therefore
 `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
-after the signal. Set both below your platform's grace period, which is the
-time between `SIGTERM` and a forced kill. Otherwise the platform kills the
-process before the drain finishes.
+after the signal. During that extension, other work in the process keeps
+running too, for example other in-flight requests and background cycles. A
+critical grace shorter than the drain timeout adds nothing.
+
+Set both values below your platform's grace period, which is the time between
+`SIGTERM` and a forced kill. Otherwise the platform kills the process before
+the drain finishes.
+
+The deadline clock starts when the service's async runtime handles the
+signal. A runtime that is already stalled before the signal arrives never
+starts it, and relies on the platform's forced kill after its grace period.
+
+The service binaries arm this process exit. The library entry points
+(`arco_api::server::Server::serve`, `arco_flow::service`) install the signal
+handlers and drain, but never exit the process. An embedder that drains
+cleanly is not killed later, and a second signal does not exit it.
 
 | Exit status | Meaning |
 |---|---|
@@ -90,9 +108,11 @@ or it is stranded.
 - Once shutdown begins, new dispatches are refused with 503 before anything
   durable happens, so the dispatcher redelivers them.
 - An admitted dispatch runs in its own task, so a dropped connection does not
-  cancel it. The exit waits for it, up to
-  `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal, and then gives its
-  response a moment to reach the dispatcher.
+  cancel it. It is counted before its admission is decided, so the deadline
+  watchdog never misses it. The exit waits for it, up to
+  `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
+  after the signal, and then gives its response a moment to reach the
+  dispatcher.
 - Inside it, each API request has a 60-second timeout. The data-file write is
   bounded by the storage adapter's own request limits.
 

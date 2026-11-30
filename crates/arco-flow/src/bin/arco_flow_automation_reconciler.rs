@@ -31,7 +31,7 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
-use arco_flow::service::{FlowService, lifecycle_from_env, serve_after_startup};
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const DEFAULT_WORKER_QUEUE: &str = "default-queue";
@@ -387,7 +387,8 @@ fn log_format_from_env() -> LogFormat {
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = lifecycle_from_env()?;
-    serve_after_startup(&lifecycle, async { start() }).await
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start() }).await)
 }
 
 /// Builds the service from the environment; `serve_after_startup` abandons

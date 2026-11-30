@@ -46,7 +46,7 @@ use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
-use arco_flow::service::{FlowService, lifecycle_from_env, serve};
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
 const DEFAULT_ASSET_NAMESPACE: &str = "pipeline";
@@ -1099,25 +1099,30 @@ async fn main() -> Result<()> {
     }
 
     let lifecycle = lifecycle_from_env().context("worker lifecycle settings")?;
-    let port = resolve_port()?;
-    let state = AppState {
-        client: api_client()?,
-        config: Arc::new(config),
-        storage,
-        lifecycle: lifecycle.clone(),
+    // Binary boundary: service mode arms the process exit and ends with
+    // `finish`, so exactly one path exits the process.
+    let exit = arm_process_exit(&lifecycle).context("arm the shutdown watchdog")?;
+    let served = async {
+        let port = resolve_port()?;
+        let state = AppState {
+            client: api_client()?,
+            config: Arc::new(config),
+            storage,
+            lifecycle: lifecycle.clone(),
+        };
+        serve(
+            &lifecycle,
+            FlowService {
+                name: "arco-flow-worker",
+                port,
+                app: worker_router(state),
+                metrics: None,
+            },
+        )
+        .await
+        .context("worker server failed")
     };
-
-    serve(
-        &lifecycle,
-        FlowService {
-            name: "arco-flow-worker",
-            port,
-            app: worker_router(state),
-            metrics: None,
-        },
-    )
-    .await
-    .context("worker server failed")
+    exit.finish(served.await)
 }
 
 fn print_json_response<T: Serialize>(response: &T) -> Result<()> {

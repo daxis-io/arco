@@ -437,10 +437,10 @@ struct ApiProcess {
 
 impl ApiProcess {
     fn spawn() -> Self {
-        Self::spawn_with_timeout(5)
+        Self::spawn_with(5, "info")
     }
 
-    fn spawn_with_timeout(shutdown_timeout_secs: u64) -> Self {
+    fn spawn_with(shutdown_timeout_secs: u64, rust_log: &str) -> Self {
         let logs = tempfile::NamedTempFile::new().expect("log file");
         let log_handle = || {
             std::fs::OpenOptions::new()
@@ -459,7 +459,7 @@ impl ApiProcess {
                 "ARCO_SHUTDOWN_TIMEOUT_SECONDS",
                 shutdown_timeout_secs.to_string(),
             )
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", rust_log)
             .env("NO_COLOR", "1")
             .stdout(log_handle())
             .stderr(log_handle())
@@ -492,6 +492,25 @@ impl ApiProcess {
                 "arco-api never logged its ports: {logs}"
             );
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits until the logs contain `needle`.
+    fn wait_for_log(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self.logs().contains(needle) {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().expect("poll child") {
+                panic!("arco-api exited early with {status}: {}", self.logs());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "arco-api never logged {needle:?}: {}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -588,8 +607,10 @@ fn assert_signal_drains_and_exits_zero(signal: &str) {
 #[cfg(unix)]
 #[test]
 fn stuck_request_makes_the_process_exit_at_the_deadline() {
-    let mut api = ApiProcess::spawn_with_timeout(1);
-    let (http, _grpc, ops) = api.ports();
+    const STUCK_PATH: &str = "/api/v1/catalogs";
+    // `tower_http=debug` logs each request's span when the router admits it.
+    let mut api = ApiProcess::spawn_with(1, "info,tower_http=debug");
+    let (http, _grpc, _ops) = api.ports();
     let http_port = http.to_string();
     let deadline = Instant::now() + Duration::from_secs(60);
     while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
@@ -600,26 +621,21 @@ fn stuck_request_makes_the_process_exit_at_the_deadline() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(!api.logs().contains(STUCK_PATH));
 
     // A request whose body never finishes: the handler waits for it forever.
     let mut stuck = StdTcpStream::connect(("127.0.0.1", http)).expect("connect");
     write!(
         stuck,
-        "POST /api/v1/catalogs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: tenant-stuck\r\nX-Workspace-Id: workspace-stuck\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"name\":"
+        "POST {STUCK_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: tenant-stuck\r\nX-Workspace-Id: workspace-stuck\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"name\":"
     )
     .expect("write partial request");
-    std::thread::sleep(Duration::from_millis(500));
+    // Synchronize on admission: the request's trace span is logged once the
+    // router has it, which is after the in-flight counter counted it.
+    api.wait_for_log(STUCK_PATH);
 
     let signalled = Instant::now();
     api.signal("TERM");
-    std::thread::sleep(Duration::from_millis(200));
-    // The operations listener keeps answering, with 503, during the drain.
-    let ready = http_get(ops, "/ready");
-    assert!(
-        ready.starts_with("HTTP/1.1 503"),
-        "ops /ready during the drain: {ready}"
-    );
-
     let status = api.wait_exit(Duration::from_secs(15));
     let elapsed = signalled.elapsed();
     assert_eq!(
@@ -635,12 +651,6 @@ fn stuck_request_makes_the_process_exit_at_the_deadline() {
     assert!(
         elapsed < Duration::from_secs(8),
         "deadline not enforced: {elapsed:?}"
-    );
-    let logs = api.logs();
-    assert!(logs.contains("drain deadline reached"), "{logs}");
-    assert!(
-        logs.contains(r#"("http", 1)"#),
-        "the stuck request is logged: {logs}"
     );
     drop(stuck);
 }

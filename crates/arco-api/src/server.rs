@@ -1189,21 +1189,24 @@ impl Server {
     ///
     /// Reads the lifecycle settings (`ARCO_SHUTDOWN_TIMEOUT_SECONDS`,
     /// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`, `ARCO_METRICS_ADDR`), installs
-    /// the `SIGTERM`/`SIGINT` handlers and the process-level deadline
-    /// watchdog, then [binds](Self::bind) and [runs](BoundServer::run) the
-    /// server. A signal during startup aborts the startup and returns
-    /// `Ok(())`. At the drain deadline the watchdog exits the process.
+    /// the `SIGTERM`/`SIGINT` handlers, then [binds](Self::bind) and
+    /// [runs](BoundServer::run) the server. A signal during startup aborts
+    /// the startup and returns `Ok(())`.
+    ///
+    /// This library entry point never exits the process: it does not arm
+    /// the deadline watchdog ([`Lifecycle::arm_process_exit`]). The
+    /// `arco-api` binary arms it itself.
     ///
     /// # Errors
     ///
-    /// Returns an error if the configuration is invalid, the shutdown
-    /// handling cannot be installed, or a listener cannot bind.
+    /// Returns an error if the configuration is invalid, the signal handlers
+    /// cannot be installed, or a listener cannot bind.
     pub async fn serve(&self) -> Result<()> {
         let lifecycle = Lifecycle::from_env()?;
         lifecycle
-            .install_for_process()
+            .install_signal_handlers()
             .map_err(|e| arco_core::Error::Internal {
-                message: format!("failed to install shutdown handling: {e}"),
+                message: format!("failed to install shutdown signal handlers: {e}"),
             })?;
         match lifecycle
             .unless_shutdown(self.bind(lifecycle.clone()))
@@ -1224,8 +1227,9 @@ impl Server {
     /// Shutdown is driven by `lifecycle`: triggering
     /// [`Lifecycle::shutdown`] (the signal handlers do) closes the HTTP and
     /// gRPC listeners and drains in-flight requests with `axum` and `tonic`
-    /// graceful shutdown. The deadline is enforced by the process-level
-    /// watchdog ([`Lifecycle::enforce_deadline_on_process`]).
+    /// graceful shutdown. A binary that armed the process exit
+    /// ([`Lifecycle::arm_process_exit`]) has the deadline enforced by its
+    /// watchdog.
     ///
     /// # Errors
     ///
@@ -1435,7 +1439,8 @@ impl BoundServer {
     /// listener keeps answering, with `/ready` at 503, until this returns or
     /// is dropped.
     ///
-    /// In the `arco-api` binary the process-level watchdog bounds the drain.
+    /// In the `arco-api` binary, which arms the process exit, the deadline
+    /// watchdog bounds the drain.
     /// An embedder that cancels this future on a runtime it keeps should
     /// expect `axum`/`tonic` connection tasks to finish on their own.
     ///

@@ -1014,18 +1014,24 @@ impl<S: StorageBackend> CommitService<S> {
     }
 
     /// Settles a takeover whose pointer fence lost to another write (#360).
+    /// The checks run in this order:
     ///
-    /// - The pointer's history includes the superseded attempt's exact
-    ///   metadata location: the pointer names it, or the metadata log of the
-    ///   metadata file the pointer names lists it because newer commits cover
-    ///   it (#526). That attempt landed before the fence, and the takeover
-    ///   records it (see [`Self::record_superseded_commit`]).
-    /// - A newer metadata location carries this key's hash: an attempt under
-    ///   this key may have landed. Only the superseded location is
-    ///   marker-owned provenance, so this is no proof of a commit, but it
-    ///   rules out caching a failure. The takeover answers 503 and leaves its
-    ///   in-progress marker for the landed attempt to overwrite when it
-    ///   records its commit.
+    /// - The pointer names the superseded attempt's exact metadata location.
+    ///   That attempt landed before the fence, and the takeover records it
+    ///   (see [`Self::record_superseded_commit`]).
+    /// - The pointer names a newer metadata location that carries this key's
+    ///   hash: an attempt under this key may have landed. Only the superseded
+    ///   location is marker-owned provenance, so this is no proof of a
+    ///   commit, but it rules out caching a failure. The takeover answers 503
+    ///   and leaves its in-progress marker for the landed attempt to
+    ///   overwrite when it records its commit. This check comes before the
+    ///   metadata log: a later attempt under this key that committed on top
+    ///   of the superseded commit records its own location for the key, and
+    ///   recording the superseded location as well would answer the request
+    ///   with two locations.
+    /// - The metadata log of the metadata file the pointer names lists the
+    ///   superseded location exactly: newer commits cover it (#526). That
+    ///   attempt landed before the fence, and the takeover records it.
     /// - A later takeover owns the key, or the key was settled: the takeover
     ///   answers 503 and leaves the key alone. Fencing now would shut out the
     ///   key's owner.
@@ -1050,27 +1056,11 @@ impl<S: StorageBackend> CommitService<S> {
             .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
         let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
         let superseded = context.superseded_marker;
-        let landed = if effective.metadata_location == superseded.metadata_location {
-            Some(LandedCommit::Current {
+        if effective.metadata_location == superseded.metadata_location {
+            let landed = LandedCommit::Current {
                 previous_metadata_location: current_pointer.previous_metadata_location.clone(),
                 snapshot_id: effective.snapshot_id,
-            })
-        } else if self
-            .metadata_log_lists(
-                &effective.metadata_location,
-                context.pointer,
-                context.base_metadata,
-                &superseded.metadata_location,
-                context.tenant,
-                context.workspace,
-            )
-            .await?
-        {
-            Some(LandedCommit::Covered)
-        } else {
-            None
-        };
-        if let Some(landed) = landed {
+            };
             return self
                 .record_superseded_commit(&idempotency_store, context, landed)
                 .await
@@ -1090,6 +1080,22 @@ impl<S: StorageBackend> CommitService<S> {
             return Err(CommitError::RetryAfter {
                 seconds: self.retry_after_seconds(),
             });
+        }
+        if self
+            .metadata_log_lists(
+                &effective.metadata_location,
+                context.pointer,
+                context.base_metadata,
+                &superseded.metadata_location,
+                context.tenant,
+                context.workspace,
+            )
+            .await?
+        {
+            return self
+                .record_superseded_commit(&idempotency_store, context, LandedCommit::Covered)
+                .await
+                .map(FenceConflict::Reconciled);
         }
         if !Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
             return Err(CommitError::RetryAfter {

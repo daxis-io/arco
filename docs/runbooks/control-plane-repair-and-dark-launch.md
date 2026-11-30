@@ -181,9 +181,12 @@ Those builds linked the snapshot they published while no pointer existed, normal
 to the retired legacy root manifest, `state/orchestration/manifest.json`, and overwrote that object
 with each head they published. Before #500 the walk followed the copied link back into the chain
 and failed with a cycle at that path on every pass. The walk now ends at the legacy root, whether
-or not the object still exists, and protects what the object references. Without a pointer the
-compactor bootstraps from the legacy root, so the check then protects what that object references.
-A legacy root that does not parse fails the check and the repair.
+or not the object still exists, and protects what the object references. A legacy root that cannot
+be read or does not parse fails the check and the repair.
+
+Without a pointer the compactor bootstraps from the legacy root, so while no manifest snapshot
+exists the check protects what that object references. Once a snapshot exists, only the pointer
+tells which snapshot holds the current state; see the missing pointer error below.
 
 After upgrading a workspace that failed this way:
 
@@ -196,12 +199,47 @@ After upgrading a workspace that failed this way:
 
 ### Chain errors
 
-Two chain shapes make the check and the repair fail closed, so nothing is deleted while they
-remain. Repair automation counts each such run as `check_failed`, so
-`ArcoControlPlaneRepairAutomationFailures` fires. Both messages name the current manifest and the
-hops, each with the manifest id, revision and epoch that the manifest records. On chains longer
-than 16 hops they name the first eight hops, the last eight and, for a cycle, the revisited one,
-and count the rest. Do not delete or edit snapshots while investigating either error.
+Three errors make the check and the repair fail closed, so nothing is deleted while they remain.
+Repair automation counts each such run as `check_failed`, so
+`ArcoControlPlaneRepairAutomationFailures` fires. The two chain messages name the current manifest
+and the hops, each with the manifest id, revision and epoch that the manifest records. On chains
+longer than 16 hops they name the first eight hops, the last eight and, for a cycle, the revisited
+one, and count the rest. Do not delete or edit snapshots while investigating any of the errors.
+
+**The pointer is missing while manifest snapshots exist:**
+
+```
+orchestration manifest pointer state/orchestration/manifest.pointer.json is missing while manifest snapshots exist: legacy root manifest state/orchestration/manifest.json (manifest_id <id>, revision <revision>, epoch <epoch>); <k> snapshots, newest first: <path>, ...
+```
+
+Without a legacy root the message says `legacy root manifest state/orchestration/manifest.json
+absent` instead. It names the eight newest snapshots and counts the rest. Every publish creates the
+pointer right after its snapshot, so a snapshot that has had no pointer for longer than the
+one-hour delete quarantine means that the pointer was lost, or that a first publish stopped before
+it wrote the pointer. Meanwhile compactions normally fail with `immutable manifest snapshot already
+exists`, because the snapshot they would publish next exists. The legacy root can predate every
+snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
+snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
+orphan instead, and a repair whose report has aged past the quarantine deletes nothing while the
+pointer is still missing.
+
+Restore the pointer instead of running a repair:
+
+- Restore `state/orchestration/manifest.pointer.json` from object versioning or a backup.
+- Otherwise select the newest snapshot, the first one the message names, once you have checked
+  that its `manifest_id` matches the id in its path and that the base and L0 objects it references
+  exist. Create the pointer with that id, the snapshot's path and the snapshot's `epoch`:
+
+  ```
+  {
+    "manifest_id": "<id>",
+    "manifest_path": "state/orchestration/manifests/<id>.json",
+    "epoch": <epoch>,
+    "updated_at": "<current time, RFC 3339>"
+  }
+  ```
+
+Then rerun the dry-run reconcile command above and confirm the check passes.
 
 **The legacy root ends the chain above older snapshots:**
 

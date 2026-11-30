@@ -2826,7 +2826,10 @@ fn record_compaction_publish_retry(
 )]
 mod tests {
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
-    use super::super::reconciler::OrchestrationReconciler;
+    use super::super::reconciler::{
+        OrchestrationManifestPointerMissing, OrchestrationReconciler,
+        OrchestrationReconciliationPolicy,
+    };
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TimerRow};
     use crate::orchestration::events::{
@@ -4680,6 +4683,137 @@ mod tests {
             parse_manifest_id(&next.manifest_id).expect("manifest id"),
             parse_manifest_id(&head.manifest_id).expect("manifest id") + 1
         );
+
+        Ok(())
+    }
+
+    /// Issue #500: builds since v0.1.5 no longer update the legacy root, so
+    /// in a workspace that an earlier build started it predates every later
+    /// snapshot. When the pointer is lost, the reconciler must keep those
+    /// snapshots: deleting them would let the next compaction rebuild from
+    /// the stale legacy root and drop every later run. Restoring the pointer
+    /// recovers them all.
+    #[tokio::test]
+    async fn lost_pointer_keeps_the_snapshots_newer_than_a_stale_legacy_root() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let paths = write_events(&storage, make_history_run_events(0)).await?;
+        compactor.compact_events(paths).await?;
+        // What a build before v0.1.5 left at the legacy root: a copy of the
+        // last head it published.
+        let first = load_current_manifest(&storage).await?;
+        storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&first).expect("serialize first manifest")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        for index in 1..3 {
+            let paths = write_events(&storage, make_history_run_events(index)).await?;
+            compactor.compact_events(paths).await?;
+        }
+        let head = load_current_manifest(&storage).await?;
+        let snapshot_paths: Vec<String> = [
+            "00000000000000000003",
+            "00000000000000000002",
+            "00000000000000000001",
+        ]
+        .into_iter()
+        .map(orchestration_manifest_snapshot_path)
+        .collect();
+        assert_eq!(
+            orchestration_manifest_snapshot_path(&head.manifest_id),
+            snapshot_paths[0]
+        );
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+
+        // Inside the delete quarantine the snapshots could be a first publish
+        // whose pointer is about to land, so the check reports them; an aged
+        // repair then refuses to delete them.
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.orphan_manifest_snapshots.len(), 3, "{report:?}");
+        report.checked_at -= chrono::Duration::hours(2);
+        let repair = reconciler.repair(&report).await;
+        assert!(
+            repair.is_err(),
+            "an aged repair without a pointer must not delete the snapshots: {repair:?}"
+        );
+        let repair_error = repair.expect_err("checked above");
+        assert_eq!(
+            OrchestrationManifestPointerMissing::from_error(&repair_error)
+                .map(|missing| missing.snapshot_paths.clone()),
+            Some(snapshot_paths.clone()),
+            "{repair_error}"
+        );
+        for path in &snapshot_paths {
+            assert!(
+                storage.head_raw(path).await?.is_some(),
+                "{path} was deleted"
+            );
+        }
+
+        // The compactor cannot publish over them either.
+        let paths = write_events(&storage, make_history_run_events(3)).await?;
+        let wedged = compactor
+            .compact_events(paths.clone())
+            .await
+            .expect_err("compaction without a pointer must not publish over later snapshots");
+        assert!(
+            wedged
+                .to_string()
+                .contains("immutable manifest snapshot already exists"),
+            "{wedged}"
+        );
+
+        // Once the snapshots settle past the quarantine, the check fails
+        // closed too.
+        let settled = OrchestrationReconciler::with_policy(
+            storage.clone(),
+            OrchestrationReconciliationPolicy {
+                minimum_report_age_before_delete: chrono::Duration::zero(),
+            },
+        );
+        let error = settled
+            .check()
+            .await
+            .expect_err("settled snapshots without a pointer must fail the check");
+        let missing = OrchestrationManifestPointerMissing::from_error(&error)
+            .expect("the check error carries the structured missing pointer");
+        assert_eq!(
+            missing
+                .legacy_root
+                .as_ref()
+                .map(|hop| hop.manifest_id.as_str()),
+            Some(first.manifest_id.as_str())
+        );
+        assert_eq!(missing.snapshot_paths, snapshot_paths);
+
+        // Restoring the pointer to the newest snapshot recovers every run.
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: head.manifest_id.clone(),
+            manifest_path: snapshot_paths[0].clone(),
+            epoch: head.epoch,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        compactor.compact_events(paths).await?;
+        let (_, state) = compactor.load_state().await?;
+        for index in 0..4 {
+            let run_id = format!("run_{index:03}");
+            assert!(state.runs.contains_key(&run_id), "{run_id} is missing");
+        }
+        let report = reconciler.check().await?;
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
 
         Ok(())
     }

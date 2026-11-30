@@ -20,8 +20,8 @@ pub use manifest::*;
 pub use parquet_util::*;
 pub use reconciler::{
     OrchestrationManifestChainCycle, OrchestrationManifestChainHop,
-    OrchestrationManifestChainLegacyRootLink, OrchestrationReconciler,
-    OrchestrationReconciliationPolicy, OrchestrationReconciliationReport,
+    OrchestrationManifestChainLegacyRootLink, OrchestrationManifestPointerMissing,
+    OrchestrationReconciler, OrchestrationReconciliationPolicy, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
 pub use service::{

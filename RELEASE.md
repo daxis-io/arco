@@ -31,6 +31,7 @@ cargo xtask adr-check
 cargo xtask parity-matrix-check
 cargo xtask proto-breaking-check
 cargo xtask ci-parity
+python3 .github/scripts/check_advisory_exceptions.py --check-expiry
 cargo xtask uc-openapi-inventory
 git diff --exit-code -- docs/guide/src/reference/unity-catalog-openapi-inventory.md
 cargo xtask uc-delta-openapi-inventory
@@ -43,13 +44,19 @@ bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
 
 Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow` before final tagging.
 
+The advisory-exception check fails while any `deny.toml` exception is past its
+review-by date, and the `Release Tag Discipline` job runs the same check on the
+tag. Re-grant or remove a lapsed exception (`docs/runbooks/advisory-exceptions.md`)
+before tagging.
+
 ## Release Steps
 
 1. Prepare release docs:
    - Update `CHANGELOG.md` with `## [X.Y.Z] - YYYY-MM-DD`.
    - Add/update `release_notes/vX.Y.Z.md` using `release_notes/TEMPLATE.md`.
 2. Open a PR with the release-doc updates and ensure required checks pass.
-3. Merge the PR to `main`, then validate release-tag discipline:
+3. Merge the PR to `main` (a patch release on a maintenance line merges to its
+   `release/X.Y` branch instead), then validate release-tag discipline:
    ```bash
    bash tools/check-release-tag-discipline.sh --tag vX.Y.Z
    ```
@@ -62,7 +69,8 @@ Also run targeted parity/API gates that mirror CI for `arco-api` and `arco-flow`
    git push origin vX.Y.Z
    ```
 6. Pushing `vX.Y.Z` triggers:
-   - `.github/workflows/ci.yml` release-tag discipline enforcement
+   - `.github/workflows/ci.yml` release-tag discipline enforcement (changelog,
+     release notes, and no advisory exception past its review-by date)
    - `.github/workflows/release-sbom.yml` for SBOM publication and provenance attestation
 7. Ensure the SSH public key used for release-tag signing is present in `.github/release-signers.allowed` so CI can verify `git verify-tag`.
 

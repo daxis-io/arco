@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Update zstd to 0.13.4, zstd-safe to 7.4.0 and zstd-sys to 2.1.2 (RUSTSEC-2026-0391, RUSTSEC-2026-0395 through RUSTSEC-2026-0406, RUSTSEC-2026-0410), url to 2.5.9 (RUSTSEC-2026-0592), pulldown-cmark to 0.13.6 (RUSTSEC-2026-0414, RUSTSEC-2026-0433) and rustix to 1.1.6 (RUSTSEC-2026-0486).
+- Backport the Apache Arrow run-end bounds validation fix to Arrow 54 through a vendored `arrow-data` 54.3.1 (RUSTSEC-2026-0442). Run-end arrays whose logical offset and length extend past the last run end now fail validation. CI runs the vendored crate's unit tests.
+- Move the Iceberg REST client used only by the integration tests from 0.6 to 0.8, which removes Arrow and Parquet 55.2.0 from the lockfile (RUSTSEC-2026-0442, RUSTSEC-2026-0595).
+- Re-grant the quick-xml exceptions (RUSTSEC-2026-0194, RUSTSEC-2026-0195) through 2027-01-28 and grant the Chrono and Chrono TZ maintenance exceptions (RUSTSEC-2026-0543, RUSTSEC-2026-0555) through 2027-02-26 with fresh evidence. XML responses from operator-configured storage endpoints still reach quick-xml 0.37.5; see `docs/runbooks/advisory-exceptions.md`.
+- Release-tag CI fails while any advisory exception is past its review-by date.
+
+These are dependency, lockfile and CI changes. Arco's crates are unchanged apart from the Iceberg 0.8 client setup and fixture locations in one integration test.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

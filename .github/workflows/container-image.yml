@@ -8,7 +8,8 @@ name: Container Image
 # in it as an unprivileged user.
 #
 # Publishing, signing and attestation happen only for signed release tags, in
-# release-sbom.yml. No secret is used here.
+# release-sbom.yml. The release's registry steps (scripts/release_image.sh)
+# run here against a local registry. No secret is used here.
 
 on:
   pull_request:
@@ -20,6 +21,8 @@ on:
       - 'LICENSE'
       - 'NOTICE'
       - 'scripts/container_image_smoke.sh'
+      - 'scripts/release_image.sh'
+      - '.github/workflows/release-sbom.yml'
       - 'scripts/run_local_pipeline_uat*.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -38,6 +41,8 @@ on:
       - 'LICENSE'
       - 'NOTICE'
       - 'scripts/container_image_smoke.sh'
+      - 'scripts/release_image.sh'
+      - '.github/workflows/release-sbom.yml'
       - 'scripts/run_local_pipeline_uat*.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -66,13 +71,17 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            syft_sha256: d46a9a61a6ae3d367f0a03748c5e9c59253e586c4388ab26ddcacebc2efa0d92
           - arch: arm64
             runner: ubuntu-24.04-arm
+            syft_sha256: fced89f2b5d414b189190e083d83cf7068d4befdca483c5a4e8ed225d8e9b58e
     env:
       IMAGE: arco:ci-${{ matrix.arch }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Builder images match rust-toolchain.toml
         run: |
@@ -109,9 +118,25 @@ jobs:
       - name: Smoke-test the image
         run: bash scripts/container_image_smoke.sh "$IMAGE"
 
+      # Same pinned, hash-checked Syft as the release job.
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.54.0
+
+      - name: Verify the Syft binary
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+          SYFT_SHA256: ${{ matrix.syft_sha256 }}
+        run: |
+          echo "${SYFT_SHA256}  ${SYFT_CMD}" | sha256sum --check --strict
+          "${SYFT_CMD}" version | grep -E '^Version: +1\.54\.0$'
+
       - name: Generate image SBOM (SPDX)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
+          syft-version: v1.54.0
           image: ${{ env.IMAGE }}
           format: spdx-json@2.3
           output-file: arco-image-ci-linux-${{ matrix.arch }}.spdx.json
@@ -121,6 +146,7 @@ jobs:
       - name: Generate image SBOM (CycloneDX)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
+          syft-version: v1.54.0
           image: ${{ env.IMAGE }}
           format: cyclonedx-json@1.6
           output-file: arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
@@ -182,6 +208,102 @@ jobs:
             grep -q -- "$flag" <<<"$verify_help" || { echo "cosign verify lacks $flag" >&2; exit 1; }
           done
 
+  # The release's registry steps against a local registry: a build pushed by
+  # digest with the release's BuildKit settings, platform resolution, the
+  # source revision check, publishing the index under a tag, an idempotent
+  # rerun, and the refusal to move an existing tag. Signing, attestation and
+  # GHCR itself run only in release-sbom.yml.
+  release-registry:
+    name: Release registry steps (local registry)
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      registry:
+        image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        ports:
+          - 5000:5000
+    env:
+      REPO: localhost:5000/arco
+      TAG: v0.0.0-ci
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
+              insecure = true
+
+      - name: Build and push by digest, as the release does
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: false
+          build-args: |
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=arco-image-amd64
+
+      # A second build of the same commit with different metadata, so its
+      # digest differs: publishing it under the existing tag must fail.
+      - name: Build a different image of the same commit
+        id: other
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: false
+          build-args: |
+            ARCO_VERSION=ci-other
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=arco-image-amd64
+
+      - name: Exercise scripts/release_image.sh
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          OTHER_DIGEST: ${{ steps.other.outputs.digest }}
+        run: |
+          commit="$(git rev-parse HEAD)"
+          echo "build ${BUILD_DIGEST}, other ${OTHER_DIGEST}, commit ${commit}"
+          test "${BUILD_DIGEST}" != "${OTHER_DIGEST}"
+
+          image_digest="$(bash scripts/release_image.sh platform-digest "${REPO}" "${BUILD_DIGEST}" amd64)"
+          echo "platform image ${image_digest}"
+          # With provenance the pushed digest names an index, not the image.
+          test "${image_digest}" != "${BUILD_DIGEST}"
+
+          bash scripts/release_image.sh verify-revision "${REPO}" "${BUILD_DIGEST}" amd64 "${commit}"
+          if bash scripts/release_image.sh verify-revision "${REPO}" "${BUILD_DIGEST}" amd64 0000000000000000000000000000000000000000; then
+            echo "verify-revision accepted the wrong commit" >&2
+            exit 1
+          fi
+
+          first="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
+          again="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
+          test "${first}" = "${again}"
+          echo "published ${REPO}:${TAG} at ${first}; the rerun reused it"
+
+          if bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${OTHER_DIGEST}"; then
+            echo "publish-index moved an existing tag" >&2
+            exit 1
+          fi
+          test "$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${REPO}:${TAG}" | jq -r .digest)" = "${first}"
+          echo "publishing a different index under ${TAG} was refused; the tag still points to ${first}"
+
+          docker pull "${REPO}@${image_digest}"
+          docker pull "${REPO}@${first}"
+
   local-uat:
     name: Local UAT image (non-root)
     runs-on: ubuntu-24.04
@@ -190,6 +312,8 @@ jobs:
       IMAGE: arco-local-uat:ci
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Free disk space
         run: |

@@ -1661,10 +1661,17 @@ mod tests {
     async fn durable_audit_is_wired_to_server_storage() -> Result<()> {
         let storage = Arc::new(arco_core::storage::MemoryBackend::new());
         let state = AppState::new(Config::default(), storage.clone());
-        state.durable_audit().probe().await?;
-        let objects =
-            arco_core::storage::StorageBackend::list(&*storage, "decision-audit/v1/probes/")
-                .await?;
+        state
+            .durable_audit()
+            .probe(&arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("tenant", "workspace")?,
+            ))
+            .await?;
+        let objects = arco_core::storage::StorageBackend::list(
+            &*storage,
+            "tenant=tenant/workspace=workspace/decision-audit/v1/probes/",
+        )
+        .await?;
         assert_eq!(objects.len(), 1);
         Ok(())
     }

@@ -726,6 +726,7 @@ fn copy_error(error: &CatalogError) -> CatalogError {
 }
 fn copy_error_direct(error: &CatalogError) -> CatalogError {
     match error {
+        CatalogError::AuditUnavailable => CatalogError::AuditUnavailable,
         CatalogError::Storage { message } => CatalogError::Storage {
             message: message.clone(),
         },

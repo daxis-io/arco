@@ -10,7 +10,11 @@ use arco_catalog::Table;
 
 #[tokio::test]
 async fn production_activity_owner_commits_and_replays_typed_events() {
-    exercise_activity_owner(Arc::new(MemoryBackend::new()), STORAGE_ROOT).await;
+    Box::pin(exercise_activity_owner(
+        Arc::new(MemoryBackend::new()),
+        STORAGE_ROOT,
+    ))
+    .await;
 }
 
 #[cfg(feature = "aws")]
@@ -19,7 +23,7 @@ async fn production_activity_owner_commits_and_replays_typed_events() {
 async fn production_activity_owner_minio() {
     let bucket = std::env::var("ARCO_DELTA_PROOF_BUCKET").expect("fresh MinIO s3:// bucket");
     let backend = arco_storage::from_bucket(&bucket).expect("real S3 adapter");
-    exercise_activity_owner(backend, &bucket).await;
+    Box::pin(exercise_activity_owner(backend, &bucket)).await;
 }
 
 #[cfg(feature = "aws")]

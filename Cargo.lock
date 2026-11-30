@@ -304,6 +304,7 @@ dependencies = [
  "hex",
  "http",
  "jsonwebtoken",
+ "metrics",
  "proptest",
  "reqwest",
  "serde",

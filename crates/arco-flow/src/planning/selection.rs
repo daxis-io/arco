@@ -1,6 +1,6 @@
 //! Selection semantics and manifest-driven task planning.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -40,6 +40,7 @@ impl SelectionOptions {
 pub struct AssetGraph {
     upstream: HashMap<String, Vec<String>>,
     downstream: HashMap<String, Vec<String>>,
+    computation_only: HashSet<String>,
 }
 
 impl AssetGraph {
@@ -61,6 +62,11 @@ impl AssetGraph {
         }
 
         self.upstream.insert(asset_key, upstream_deps);
+    }
+
+    /// Marks an asset as not publishing an Arco-verified output.
+    pub fn set_computation_only(&mut self, asset_key: String) {
+        self.computation_only.insert(asset_key);
     }
 
     /// Returns upstream dependencies for `asset_key`.
@@ -234,7 +240,7 @@ pub fn build_task_defs_for_selection(
                 partition_key: partition_key.clone(),
                 max_attempts: 3,
                 heartbeat_timeout_sec: 300,
-                requires_visible_output: true,
+                requires_visible_output: !graph.computation_only.contains(asset_key),
             }
         })
         .collect();

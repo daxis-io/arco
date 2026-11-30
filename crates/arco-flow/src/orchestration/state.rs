@@ -258,6 +258,9 @@ pub struct TaskSummary {
     pub asset_key: Option<String>,
     /// Public task state.
     pub state: TaskStateView,
+    /// Whether successful completion requires a visible output.
+    #[serde(default)]
+    pub requires_visible_output: bool,
     /// Current attempt number.
     pub attempt: u32,
     /// Timestamp when the current task attempt started.
@@ -1010,6 +1013,7 @@ fn task_summary_from_row(
         task_key: task.task_key.clone(),
         asset_key: task.asset_key.clone(),
         state: map_task_state(task.state),
+        requires_visible_output: task.requires_visible_output,
         attempt: task.attempt,
         started_at: task.started_at,
         completed_at: task.completed_at,
@@ -1487,6 +1491,7 @@ mod tests {
                 started_at: Some(ts(1_100)),
                 completed_at: None,
                 tasks: vec![super::TaskSummary {
+                    requires_visible_output: false,
                     task_key: "extract".to_string(),
                     asset_key: Some("asset.extract".to_string()),
                     state: TaskStateView::Running,

@@ -75,6 +75,18 @@ worker-written object path.
 Every public orchestration claim should map to one of these event contracts,
 published projection evidence, OpenAPI/proto contracts, or a runnable test.
 
+## Computation-only assets
+
+A workspace manifest deployer may declare an asset with
+`publishes_output=False`. Manual runs and reruns freeze this choice in their
+accepted plans and may complete it without a verified output. Dependencies are
+released on computation success for every upstream task, including tasks that
+publish output; downstream execution does not wait for publication verification.
+Computation-only partitions update `last_materialization_*` and appear
+materialized even though no verified data version is created.
+Scheduled, sensor, and backfill runs still require verified output until
+automation plans use the manifest. Assets publish output by default.
+
 ## Run Code Version
 
 For public API run triggers planned from a deployed manifest,

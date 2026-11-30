@@ -44,8 +44,10 @@ types, but should not redefine dispatch or callback payloads locally.
   field, and workers must not guess it.
 - `PUT /api/v1/tasks/{taskId}/output?attempt=<n>&attemptId=<id>` accepts one Parquet object,
   up to the API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap (default 4 MiB). Larger bodies get
-  `413` with `limitBytes` in the error body. It is authenticated only by the task token and fenced to the current attempt
-  exactly like the callbacks. Arco chooses the key,
+  `413` with `limitBytes` in the error body. Each API process bounds concurrent uploads and
+  answers excess ones with `503` and `Retry-After`. It is authenticated only by the task token
+  and fenced to the current, executing attempt exactly like the callbacks, before the body is
+  read and again immediately before the write. Arco chooses the key,
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the
   workspace root, writes it create-only through its own storage adapter, and returns
   `TaskOutputUploadResponse { created, publication }`. The worker sends `publication`

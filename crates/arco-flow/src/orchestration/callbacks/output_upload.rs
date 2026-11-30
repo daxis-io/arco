@@ -14,7 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use arco_core::{ScopedStorage, WritePrecondition, WriteResult};
+use arco_core::{ObjectMeta, ScopedStorage, WritePrecondition, WriteResult};
 use arco_worker_contract::{
     PublicationDescriptor, TaskOutputUploadQuery, TaskOutputUploadResponse,
 };
@@ -40,16 +40,26 @@ pub const TASK_OUTPUT_OBJECT_NAME: &str = "part-00000.parquet";
 /// API gateways and the 32 MiB of HTTP/1 container ingress. Operators raise
 /// it with `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` when their front door allows.
 /// The route buffers the whole body before its create-only write, so the cap
-/// also bounds per-request memory.
+/// also bounds per-request memory: an API process holds at most about
+/// `cap x concurrent uploads`, plus one 8 MiB comparison range per upload.
 pub const DEFAULT_TASK_OUTPUT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Largest configurable upload cap: 256 MiB, the version-1 publication
 /// verification limit. A larger object could be stored but never verified.
 pub const MAX_TASK_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default bound on concurrent task output uploads per API process.
+pub const DEFAULT_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS: usize = 8;
+
+/// Largest configurable bound on concurrent task output uploads per process.
+pub const MAX_TASK_OUTPUT_CONCURRENT_UPLOADS: usize = 1024;
+
 const HANDLER: &str = "task_output_upload";
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 const MIN_PARQUET_BYTES: usize = 12;
+/// Range size for hashing an existing object during a duplicate check, so the
+/// comparison holds at most one chunk of it in memory.
+const COMPARE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Returns the scope-relative key Arco assigns to one attempt's task output.
 ///
@@ -96,11 +106,23 @@ pub struct AuthorizedTaskOutput {
 
 /// Fences a task output upload to the task's current, active attempt.
 ///
-/// The checks and their order match the heartbeat callback: the task must
-/// exist (404), the task token must match the current attempt scope (401),
-/// the task must still be active (410), and the requested attempt and attempt
-/// identifier must be the current ones (409). Callers must run this before
-/// reading the request body, so a stale worker never uploads bytes.
+/// The checks and their order match the callbacks: the task must exist (404),
+/// the task token must match the current attempt scope (401, so a token for a
+/// superseded attempt fails here), the task must not be terminal (410, as for
+/// heartbeats), and the requested attempt and attempt identifier must be the
+/// current ones (409). The attempt must also still be executing: a task in
+/// `RETRY_WAIT` has already completed this attempt and gets 409
+/// `attempt_already_completed`, as the started callback answers, and a task
+/// that is not dispatched or running gets 409 `attempt_not_active`.
+///
+/// A cancellation request does not stop an upload while the attempt is still
+/// running, exactly as heartbeats keep being accepted: the attempt can still
+/// complete, and the upload is refused once the task is terminal.
+///
+/// Callers run this twice: before reading the request body, so a stale worker
+/// never uploads bytes, and again on freshly loaded state after the body has
+/// been read and immediately before the write, so an attempt that became
+/// terminal or was superseded while its body streamed writes nothing.
 #[tracing::instrument(
     skip(validator, task_token, lookup),
     fields(task_id = %task_id, attempt = query.attempt, attempt_id = %query.attempt_id)
@@ -173,6 +195,25 @@ where
         );
     }
 
+    match state.state.as_str() {
+        "DISPATCHED" | "RUNNING" => {}
+        "RETRY_WAIT" => {
+            return finish_callback(
+                HANDLER,
+                CallbackResult::Conflict(CallbackError::attempt_already_completed(
+                    &state.state,
+                    state.attempt,
+                )),
+            );
+        }
+        other => {
+            return finish_callback(
+                HANDLER,
+                CallbackResult::Conflict(CallbackError::attempt_not_active(other)),
+            );
+        }
+    }
+
     let object_path = task_output_path(
         &state.run_id,
         &state.task_key,
@@ -188,71 +229,109 @@ where
     })
 }
 
+/// A validated task output body and its identity, ready for the write.
+#[derive(Debug, Clone)]
+pub struct PreparedTaskOutput {
+    body: Bytes,
+    byte_size: u64,
+    checksum_sha256: String,
+}
+
+impl PreparedTaskOutput {
+    /// Exact size of the body in bytes.
+    #[must_use]
+    pub const fn byte_size(&self) -> u64 {
+        self.byte_size
+    }
+
+    /// Lowercase hex SHA-256 of the body.
+    #[must_use]
+    pub fn checksum_sha256(&self) -> &str {
+        &self.checksum_sha256
+    }
+}
+
+/// Validates an upload body and computes its identity.
+///
+/// The body must be one Parquet file (leading and trailing `PAR1`) within the
+/// version-1 size limit. Routes call this before the final attempt check, so
+/// hashing does not widen the window between that check and the write.
+pub fn prepare_task_output(body: Bytes) -> CallbackResult<PreparedTaskOutput> {
+    if let Some(reason) = invalid_parquet_body(&body) {
+        return finish_callback(
+            HANDLER,
+            CallbackResult::BadRequest(CallbackError::invalid_argument("body", reason)),
+        );
+    }
+    CallbackResult::Ok(PreparedTaskOutput {
+        byte_size: body.len() as u64,
+        checksum_sha256: hex::encode(Sha256::digest(&body)),
+        body,
+    })
+}
+
 /// Stores one authorized attempt's Parquet output and describes it.
 ///
+/// `authorized` must come from [`authorize_task_output_upload`] on state
+/// loaded after the body was read, immediately before this call. Between that
+/// check and the write, an attempt can still become terminal; its object then
+/// lands but is unreferenced: completion requires the active attempt, so it
+/// can never be verified or become visible, and the output family's orphan
+/// collection removes it.
+///
 /// The write is create-only. When the key already holds an object, an
-/// identical byte sequence (same size and SHA-256) is answered with the same
-/// descriptor and `created: false`; different bytes are a 409 conflict. Every
-/// storage error, and metadata that disagrees with the bytes just written,
-/// fails closed as an internal error with no descriptor.
+/// identical byte sequence (same size and SHA-256, hashed in bounded ranges)
+/// is answered with the same descriptor and `created: false`; different bytes
+/// are a 409 conflict. Every storage error, and metadata that disagrees with
+/// the bytes or changes while they are compared, fails closed as an internal
+/// error with no descriptor.
 #[tracing::instrument(
-    skip(storage, authorized, body),
+    skip(storage, authorized, prepared),
     fields(
         run_id = %authorized.run_id,
         task_key = %authorized.task_key,
         attempt = authorized.attempt,
-        byte_size = body.len(),
+        byte_size = prepared.byte_size,
     )
 )]
 pub async fn store_task_output(
     storage: &ScopedStorage,
     authorized: &AuthorizedTaskOutput,
-    body: Bytes,
+    prepared: PreparedTaskOutput,
 ) -> CallbackResult<TaskOutputUploadResponse> {
-    let result = store(storage, authorized, body).await;
+    let result = store(storage, authorized, prepared).await;
     finish_callback(HANDLER, result)
 }
 
 async fn store(
     storage: &ScopedStorage,
     authorized: &AuthorizedTaskOutput,
-    body: Bytes,
+    prepared: PreparedTaskOutput,
 ) -> CallbackResult<TaskOutputUploadResponse> {
-    if let Some(reason) = invalid_parquet_body(&body) {
-        return CallbackResult::BadRequest(CallbackError::invalid_argument("body", reason));
-    }
-    let byte_size = body.len() as u64;
-    let checksum_sha256 = hex::encode(Sha256::digest(&body));
+    let PreparedTaskOutput {
+        body,
+        byte_size,
+        checksum_sha256,
+    } = prepared;
     let path = authorized.object_path.as_str();
 
-    let created = match storage
+    let (created, meta) = match storage
         .put_raw(path, body, WritePrecondition::DoesNotExist)
         .await
     {
-        Ok(WriteResult::Success { .. }) => true,
+        Ok(WriteResult::Success { .. }) => match written_output_meta(storage, path).await {
+            Ok(meta) => (true, meta),
+            Err(message) => return CallbackResult::InternalError(message),
+        },
         Ok(WriteResult::PreconditionFailed { .. }) => {
             match stored_output_matches(storage, path, byte_size, &checksum_sha256).await {
-                Ok(true) => false,
-                Ok(false) => return CallbackResult::Conflict(CallbackError::output_conflict()),
+                Ok(Some(meta)) => (false, meta),
+                Ok(None) => return CallbackResult::Conflict(CallbackError::output_conflict()),
                 Err(message) => return CallbackResult::InternalError(message),
             }
         }
         Err(error) => {
             return CallbackResult::InternalError(format!("task output write failed: {error}"));
-        }
-    };
-
-    let meta = match storage.head_raw(path).await {
-        Ok(Some(meta)) => meta,
-        Ok(None) => {
-            return CallbackResult::InternalError(
-                "task output metadata is unavailable after the write".to_string(),
-            );
-        }
-        Err(error) => {
-            return CallbackResult::InternalError(format!(
-                "task output metadata read failed: {error}"
-            ));
         }
     };
     if meta.size != byte_size || meta.version.is_empty() {
@@ -272,32 +351,59 @@ async fn store(
     })
 }
 
+async fn written_output_meta(storage: &ScopedStorage, path: &str) -> Result<ObjectMeta, String> {
+    storage
+        .head_raw(path)
+        .await
+        .map_err(|error| format!("task output metadata read failed: {error}"))?
+        .ok_or_else(|| "task output metadata is unavailable after the write".to_string())
+}
+
 /// Compares the object already stored at `path` with the uploaded bytes.
 ///
-/// Returns `Ok(false)` only for a definite mismatch. A missing object or any
-/// read error is an `Err`, never a match or a mismatch.
+/// Returns the object's metadata when it holds exactly the uploaded bytes and
+/// `None` for a definite mismatch. The object is hashed in bounded ranges, and
+/// its version must be the same before and after the comparison, so the
+/// returned version names the bytes that were compared. The family is
+/// create-only and no Arco component overwrites it, so a changed version is
+/// unexpected; it fails closed like a missing object or any read error.
 async fn stored_output_matches(
     storage: &ScopedStorage,
     path: &str,
     byte_size: u64,
     checksum_sha256: &str,
-) -> Result<bool, String> {
-    let existing = storage
+) -> Result<Option<ObjectMeta>, String> {
+    let before = storage
         .head_raw(path)
         .await
         .map_err(|error| format!("existing task output metadata read failed: {error}"))?
         .ok_or_else(|| "existing task output is unavailable after a create conflict".to_string())?;
-    if existing.size != byte_size {
-        return Ok(false);
+    if before.size != byte_size {
+        return Ok(None);
     }
-    let bytes = storage
-        .get_raw(path)
+    let mut hasher = Sha256::new();
+    let mut offset = 0_u64;
+    while offset < byte_size {
+        let end = offset.saturating_add(COMPARE_CHUNK_BYTES).min(byte_size);
+        let chunk = storage
+            .get_range_with_ownership(path, offset..end)
+            .await
+            .map_err(|error| format!("existing task output read failed: {error}"))?;
+        if chunk.bytes.len() as u64 != end - offset {
+            return Err("existing task output changed while it was read".to_string());
+        }
+        hasher.update(&chunk.bytes);
+        offset = end;
+    }
+    let after = storage
+        .head_raw(path)
         .await
-        .map_err(|error| format!("existing task output read failed: {error}"))?;
-    if bytes.len() as u64 != byte_size {
+        .map_err(|error| format!("existing task output metadata read failed: {error}"))?
+        .ok_or_else(|| "existing task output disappeared while it was read".to_string())?;
+    if after.version != before.version || after.size != before.size {
         return Err("existing task output changed while it was read".to_string());
     }
-    Ok(hex::encode(Sha256::digest(&bytes)) == checksum_sha256)
+    Ok((hex::encode(hasher.finalize()) == checksum_sha256).then_some(after))
 }
 
 /// Returns why `body` cannot be a task output, if it cannot.
@@ -440,6 +546,20 @@ mod tests {
         ScopedStorage::new(backend, "tenant", "workspace").expect("scope")
     }
 
+    /// Prepares `body` and stores it for the default authorized attempt.
+    async fn upload(
+        storage: &ScopedStorage,
+        body: Bytes,
+    ) -> CallbackResult<TaskOutputUploadResponse> {
+        match prepare_task_output(body) {
+            CallbackResult::Ok(prepared) => {
+                store_task_output(storage, &authorized(), prepared).await
+            }
+            CallbackResult::BadRequest(error) => CallbackResult::BadRequest(error),
+            other => panic!("unexpected prepare result {}", other.status_code()),
+        }
+    }
+
     #[test]
     fn output_key_is_bound_to_the_attempt_scope() {
         assert_eq!(
@@ -556,13 +676,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_an_executing_attempt_may_upload() {
+        for (state, expected) in [
+            ("DISPATCHED", 200),
+            ("RUNNING", 200),
+            ("RETRY_WAIT", 409),
+            ("READY", 409),
+            ("PLANNED", 409),
+            ("BLOCKED", 409),
+            ("CANCELLED", 410),
+            ("FAILED", 410),
+            ("SKIPPED", 410),
+        ] {
+            let result = authorize_task_output_upload(
+                &VALID,
+                TASK_ID,
+                "t",
+                &query(2, "att-2"),
+                &Lookup::with(task_state(state)),
+            )
+            .await;
+            assert_eq!(result.status_code(), expected, "{state}");
+            if let CallbackResult::Conflict(error) = result {
+                let code = if state == "RETRY_WAIT" {
+                    "attempt_already_completed"
+                } else {
+                    "attempt_not_active"
+                };
+                assert_eq!(error.error, code, "{state}");
+            }
+        }
+
+        // Cancellation is cooperative: like heartbeats, uploads continue until
+        // the attempt reports a terminal result.
+        let mut cancelling = task_state("RUNNING");
+        cancelling.cancel_requested = true;
+        let result = authorize_task_output_upload(
+            &VALID,
+            TASK_ID,
+            "t",
+            &query(2, "att-2"),
+            &Lookup::with(cancelling),
+        )
+        .await;
+        assert_eq!(result.status_code(), 200);
+    }
+
+    #[tokio::test]
     async fn stored_output_descriptor_passes_the_unchanged_owner_verifier() {
         let storage = storage(Arc::new(MemoryBackend::new()));
         let body = parquet_bytes(&[1, 2, 3]);
 
-        let CallbackResult::Ok(response) =
-            store_task_output(&storage, &authorized(), body.clone()).await
-        else {
+        let CallbackResult::Ok(response) = upload(&storage, body.clone()).await else {
             panic!("expected stored output");
         };
 
@@ -594,20 +759,17 @@ mod tests {
     async fn identical_reupload_is_idempotent_and_different_bytes_conflict() {
         let storage = storage(Arc::new(MemoryBackend::new()));
         let body = parquet_bytes(&[7]);
-        let CallbackResult::Ok(first) =
-            store_task_output(&storage, &authorized(), body.clone()).await
-        else {
+        let CallbackResult::Ok(first) = upload(&storage, body.clone()).await else {
             panic!("first upload");
         };
-        let CallbackResult::Ok(second) = store_task_output(&storage, &authorized(), body).await
-        else {
+        let CallbackResult::Ok(second) = upload(&storage, body).await else {
             panic!("identical re-upload");
         };
         assert!(first.created);
         assert!(!second.created);
         assert_eq!(second.publication, first.publication);
 
-        let conflict = store_task_output(&storage, &authorized(), parquet_bytes(&[8])).await;
+        let conflict = upload(&storage, parquet_bytes(&[8])).await;
         let CallbackResult::Conflict(error) = conflict else {
             panic!("expected conflict, got {}", conflict.status_code());
         };
@@ -628,7 +790,7 @@ mod tests {
             Bytes::from_static(b"PAR1"),
             Bytes::from_static(b"not a parquet file at all"),
         ] {
-            let result = store_task_output(&storage, &authorized(), body).await;
+            let result = upload(&storage, body).await;
             assert_eq!(result.status_code(), 400);
         }
         assert!(
@@ -711,7 +873,7 @@ mod tests {
 
         let backend = Arc::new(FaultyBackend::default());
         backend.fail_put.store(true, Ordering::SeqCst);
-        let result = store_task_output(&storage(backend), &authorized(), body.clone()).await;
+        let result = upload(&storage(backend), body.clone()).await;
         assert!(
             matches!(result, CallbackResult::InternalError(_)),
             "write error"
@@ -719,7 +881,7 @@ mod tests {
 
         let backend = Arc::new(FaultyBackend::default());
         backend.fail_head.store(true, Ordering::SeqCst);
-        let result = store_task_output(&storage(backend), &authorized(), body.clone()).await;
+        let result = upload(&storage(backend), body.clone()).await;
         assert!(
             matches!(result, CallbackResult::InternalError(_)),
             "metadata read error after the write"
@@ -727,7 +889,7 @@ mod tests {
 
         let backend = Arc::new(FaultyBackend::default());
         backend.hide_objects.store(true, Ordering::SeqCst);
-        let result = store_task_output(&storage(backend), &authorized(), body.clone()).await;
+        let result = upload(&storage(backend), body.clone()).await;
         assert!(
             matches!(result, CallbackResult::InternalError(_)),
             "metadata missing after the write is not an empty success"
@@ -738,18 +900,18 @@ mod tests {
         let backend = Arc::new(FaultyBackend::default());
         let scoped = storage(backend.clone());
         assert!(matches!(
-            store_task_output(&scoped, &authorized(), body.clone()).await,
+            upload(&scoped, body.clone()).await,
             CallbackResult::Ok(_)
         ));
         backend.fail_get.store(true, Ordering::SeqCst);
-        let result = store_task_output(&scoped, &authorized(), body.clone()).await;
+        let result = upload(&scoped, body.clone()).await;
         assert!(
             matches!(result, CallbackResult::InternalError(_)),
             "existing-object read error"
         );
         backend.fail_get.store(false, Ordering::SeqCst);
         backend.hide_objects.store(true, Ordering::SeqCst);
-        let result = store_task_output(&scoped, &authorized(), body).await;
+        let result = upload(&scoped, body).await;
         assert!(
             matches!(result, CallbackResult::InternalError(_)),
             "existing object vanished during the conflict check"

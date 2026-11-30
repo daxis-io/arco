@@ -17,11 +17,19 @@ PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
 class ApiError(RuntimeError):
     """HTTP API error."""
 
-    def __init__(self, status_code: int, message: str, body: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        body: dict[str, Any] | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.body = body
         """Parsed JSON error object, when the response carried one."""
+        self.retry_after = retry_after
+        """Seconds from a numeric ``Retry-After`` header, when present."""
 
 
 @dataclass
@@ -150,7 +158,16 @@ class ArcoFlowApiClient:
         if isinstance(data, dict):
             body = data
             message = data.get("message") or data.get("error") or data.get("detail") or message
-        raise ApiError(response.status_code, f"{response.status_code}: {message}", body)
+        retry_after: float | None = None
+        try:
+            retry_after = float(response.headers.get("Retry-After", ""))
+        except ValueError:
+            retry_after = None
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        raise ApiError(
+            response.status_code, f"{response.status_code}: {message}", body, retry_after
+        )
 
     def deploy_manifest(
         self,

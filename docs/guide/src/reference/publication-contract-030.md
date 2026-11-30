@@ -41,10 +41,28 @@ A worker that holds no storage credentials can let Arco store its output.
 of one Parquet file as the request body and is authenticated only by the
 task-scoped bearer token:
 
-- The upload is fenced exactly like the callbacks. An unknown task returns
-  404, a token for another task or a superseded attempt returns 401, a stale
-  `attempt` or `attemptId` returns 409, and a task that is no longer active
-  returns 410. These checks run before the body is read.
+- The upload is fenced exactly like the callbacks. An unknown task, or a
+  token for another tenant or workspace, returns 404. A token for another
+  task or a superseded attempt returns 401. A stale `attempt` or `attemptId`
+  returns 409. A terminal task returns 410. The attempt must also still be
+  executing: a task in `RETRY_WAIT` returns 409 `attempt_already_completed`,
+  like the started callback, and a task that is not dispatched or running
+  returns 409 `attempt_not_active`.
+- The checks run twice. The first check runs before the body is read, so a
+  rejected upload never has its body read. The second runs on freshly loaded
+  state after the whole body has arrived, immediately before the write. An
+  attempt that completed, was cancelled to a terminal state, or was
+  superseded while its body streamed is rejected with the same status and
+  nothing is written.
+- One window remains between the second check and the write. An attempt
+  that becomes terminal in that window can still have its object stored.
+  Such an object is never referenced: completion requires the active
+  attempt, so it can never be verified or become visible. Orphan collection
+  of the `outputs/` family removes it (tracked with the orchestration orphan
+  collection work).
+- A cancellation request does not stop uploads while the attempt is still
+  running, just as heartbeats are still accepted. Uploads stop once the
+  attempt reports a terminal result.
 - Arco chooses the key from the current attempt:
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet`
   under the workspace root. An identifier that is not plain path-safe text is
@@ -56,13 +74,20 @@ task-scoped bearer token:
   common serverless front door. It can be raised to 256 MiB, the
   verification limit, but only as far as every proxy in front of the API
   accepts (see [Deploying Arco](../operations/deploying.md#request-size-limits)).
+- Each API process serves at most `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS`
+  uploads at once (default 8). Further uploads get 503
+  `upload_capacity_exhausted` with `Retry-After: 1`. Buffered bodies take at
+  most the cap times this number, plus one 8 MiB comparison range per
+  upload, so size the API's memory for that product.
 - Arco writes the object create-only through its own storage adapter, reads
   the metadata back, and returns `201` with
   `{"created": true, "publication": <version-1 descriptor>}`. The descriptor
   carries the adapter's own `objectVersion`. Uploading identical bytes again
   for the same attempt returns `200` with `created: false` and the same
-  descriptor. Different bytes return 409 `output_conflict`. A storage read or
-  write error returns 500 without a descriptor.
+  descriptor. That descriptor carries the version observed while the
+  existing object was compared, in bounded ranges. Different bytes return 409
+  `output_conflict`. A storage read or write error, or an object that changes
+  while it is compared, returns 500 without a descriptor.
 - The worker sends `publication` unchanged in its successful completion
   callback. Verification is the same as for any other descriptor: nothing
   about an uploaded object is trusted until the owner verifier has checked

@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ import structlog
 from rich.console import Console
 
 from arco_flow.cli.config import ArcoFlowConfig, get_config
-from arco_flow.client import ApiError, ArcoFlowApiClient
+from arco_flow.client import ApiError, ApiResponse, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.manifest.discovery import AssetDiscovery, AssetDiscoveryError
 from arco_flow.types import AssetOut, PartitionKey
@@ -150,6 +151,13 @@ HEARTBEAT_MAX_INTERVAL_SECONDS = 60.0
 # this floor, and an envelope carrying one is treated as malformed here rather
 # than being silently reinterpreted.
 MIN_HEARTBEAT_TIMEOUT_SECONDS = 30
+
+# Output uploads that find the API at its concurrent-upload limit (503) or a
+# proxy rate limit (429) are retried this many times in total, waiting for the
+# response's Retry-After (at most UPLOAD_BUSY_MAX_DELAY_SECONDS) in between.
+UPLOAD_BUSY_STATUSES = frozenset({429, 503})
+UPLOAD_BUSY_ATTEMPTS = 5
+UPLOAD_BUSY_MAX_DELAY_SECONDS = 10.0
 
 # Bounded memory for dispatch deduplication (issue #328).
 RECENT_DISPATCH_LIMIT = 1024
@@ -730,6 +738,10 @@ class DispatchWorker:
         route, and reported with the descriptor Arco returns. When the envelope
         says the task requires a verified output, anything else fails the
         attempt with an actionable error instead of leaving the run RUNNING.
+        When the envelope says the task requires no verified output, nothing
+        is uploaded and no descriptor is sent, even for a table. An envelope
+        that does not say (an older control plane) publishes a table when it
+        can and otherwise completes without one.
 
         Raises:
             TaskOutputError: A required output is missing or cannot be encoded.
@@ -738,6 +750,20 @@ class DispatchWorker:
         data = unwrap_output(result)
         required = payload.requires_visible_output is True
         legacy_output = {"rowCount": result.row_count} if isinstance(result, AssetOut) else None
+        if payload.requires_visible_output is False:
+            if is_tabular(data):
+                logger.info(
+                    "task_output_not_published",
+                    run_id=payload.run_id,
+                    task_key=payload.task_key,
+                    attempt=payload.attempt,
+                    reason="asset declares no verified output",
+                )
+                console.print(
+                    f"[blue]i[/blue] The table returned by asset {payload.task_key} is not "
+                    "published because the asset declares no verified output"
+                )
+            return legacy_output
         if not is_tabular(data):
             if required:
                 raise missing_output_error(payload.task_key, data)
@@ -773,17 +799,14 @@ class DispatchWorker:
         data: bytes,
         task_token: str,
     ) -> dict[str, Any]:
-        """Upload one Parquet file and return Arco's publication descriptor."""
+        """Upload one Parquet file and return Arco's publication descriptor.
+
+        An API at its concurrent-upload limit answers 503 (or a proxy 429)
+        with ``Retry-After``; the upload is retried a bounded number of times
+        before the attempt fails.
+        """
         try:
-            response = self._client.upload_task_output(
-                task_id=payload.callback_task_id,
-                task_key=payload.task_key,
-                attempt=payload.attempt,
-                attempt_id=payload.attempt_id,
-                data=data,
-                task_token=task_token,
-                callback_base_url=payload.callback_base_url,
-            )
+            response = self._send_output(payload, data, task_token)
         except ApiError as err:
             limit = (err.body or {}).get("limitBytes")
             raise TaskOutputUploadError.from_status(
@@ -804,6 +827,38 @@ class DispatchWorker:
             msg = f"Arco's output upload response for asset {payload.task_key} has no publication"
             raise TaskOutputUploadError(msg, category="INFRASTRUCTURE", retryable=True)
         return cast("dict[str, Any]", publication)
+
+    def _send_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        data: bytes,
+        task_token: str,
+    ) -> ApiResponse:
+        for upload_attempt in range(1, UPLOAD_BUSY_ATTEMPTS + 1):
+            try:
+                return self._client.upload_task_output(
+                    task_id=payload.callback_task_id,
+                    task_key=payload.task_key,
+                    attempt=payload.attempt,
+                    attempt_id=payload.attempt_id,
+                    data=data,
+                    task_token=task_token,
+                    callback_base_url=payload.callback_base_url,
+                )
+            except ApiError as err:
+                if (
+                    err.status_code not in UPLOAD_BUSY_STATUSES
+                    or upload_attempt == UPLOAD_BUSY_ATTEMPTS
+                ):
+                    raise
+                delay = min(err.retry_after or 1.0, UPLOAD_BUSY_MAX_DELAY_SECONDS)
+                err_console.print(
+                    f"[yellow]![/yellow] Output upload for {payload.task_key} is busy "
+                    f"({err.status_code}); retrying in {delay:g}s"
+                )
+                time.sleep(delay)
+        msg = "unreachable: the upload loop returns or raises"
+        raise AssertionError(msg)
 
     def _start_heartbeat(
         self,

@@ -36,10 +36,10 @@ use crate::server::AppState;
 
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
-    CallbackContext, CallbackError, CallbackResult, ScopedStoragePublicationVerifier,
-    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator,
-    authorize_task_output_upload, handle_heartbeat, handle_task_completed, handle_task_started,
-    store_task_output,
+    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult,
+    ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
+    TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
+    handle_task_started, prepare_task_output, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -351,6 +351,21 @@ fn without_payload<T>(result: CallbackResult<T>) -> CallbackResult<()> {
         CallbackResult::NotFound(error) => CallbackResult::NotFound(error),
         CallbackResult::InternalError(message) => CallbackResult::InternalError(message),
     }
+}
+
+fn upload_capacity_exhausted_response(max_concurrent: usize) -> axum::response::Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(callback_error_response(
+            CallbackError::output_upload_capacity_exhausted(max_concurrent),
+        )),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from_static("1"),
+    );
+    response
 }
 
 fn output_too_large_response(limit_bytes: u64) -> axum::response::Response {
@@ -752,6 +767,26 @@ pub(crate) async fn task_completed(
     callback_result_response(result)
 }
 
+/// Loads current orchestration state and fences an upload to its attempt.
+async fn authorize_upload(
+    ctx: &RequestContext,
+    state: &AppState,
+    run_id_scope: Option<String>,
+    task_id: &str,
+    token: &str,
+    query: &TaskOutputUploadQuery,
+) -> Result<CallbackResult<AuthorizedTaskOutput>, ApiError> {
+    let (callback_ctx, lookup) = build_callback_dependencies(ctx, state, run_id_scope).await?;
+    Ok(authorize_task_output_upload(
+        callback_ctx.token_validator.as_ref(),
+        task_id,
+        token,
+        query,
+        &lookup,
+    )
+    .await)
+}
+
 /// Raw bytes of the one Parquet file a task attempt uploads.
 #[derive(Debug, ToSchema)]
 #[schema(value_type = String, format = Binary)]
@@ -760,11 +795,13 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
 /// Uploads the single Parquet output of the task's current attempt.
 ///
 /// Authenticated only by the task token. Arco fences the upload to the
-/// current, active attempt exactly like the callbacks, chooses the object key
-/// from that attempt scope, writes it create-only through workspace storage,
-/// and returns the unverified version-1 publication descriptor with the
-/// storage adapter's own object version. The worker sends the descriptor in
-/// its completion callback, where the owner verifier checks it unchanged.
+/// current, executing attempt exactly like the callbacks, once before the body
+/// is read and again on fresh state immediately before the write. It chooses
+/// the object key from that attempt scope, writes it create-only through
+/// workspace storage, and returns the unverified version-1 publication
+/// descriptor with the storage adapter's own object version. The worker sends
+/// the descriptor in its completion callback, where the owner verifier checks
+/// it unchanged. Each API process serves a bounded number of uploads at once.
 #[utoipa::path(
     put,
     path = "/api/v1/tasks/{task_id}/output",
@@ -784,10 +821,11 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
         (status = 400, description = "Missing attempt identity or not a Parquet file", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
-        (status = 409, description = "Attempt mismatch, or different bytes already stored for this attempt", body = CallbackErrorResponse),
+        (status = 409, description = "Attempt mismatch, attempt not executing, or different bytes already stored for this attempt", body = CallbackErrorResponse),
         (status = 410, description = "Task no longer active", body = CallbackErrorResponse),
         (status = 413, description = "Output exceeds the upload limit", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
+        (status = 503, description = "Concurrent upload limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
     ),
     tag = "Worker Callbacks",
     security(("taskAuth" = []))
@@ -840,18 +878,19 @@ pub(crate) async fn upload_task_output(
     }
 
     // Fence the attempt before reading any bytes: a stale worker never uploads.
-    let (callback_ctx, lookup) = build_callback_dependencies(&ctx, &state, run_id_scope).await?;
-    let authorized = match authorize_task_output_upload(
-        callback_ctx.token_validator.as_ref(),
-        &task_id,
-        &token,
-        &query,
-        &lookup,
-    )
-    .await
-    {
-        CallbackResult::Ok(authorized) => authorized,
-        rejected => return callback_result_response(without_payload(rejected)),
+    let authorized =
+        match authorize_upload(&ctx, &state, run_id_scope.clone(), &task_id, &token, &query).await?
+        {
+            CallbackResult::Ok(authorized) => authorized,
+            rejected => return callback_result_response(without_payload(rejected)),
+        };
+
+    // Bound the memory held by buffered bodies: at most `limit_bytes` per
+    // permit. The permit is released when this request finishes.
+    let Ok(_permit) = state.task_output_upload_permits().try_acquire_owned() else {
+        return Ok(upload_capacity_exhausted_response(
+            state.config.task_output_max_concurrent_uploads(),
+        ));
     };
 
     let bytes = match read_output_body(body, limit_bytes).await {
@@ -867,8 +906,32 @@ pub(crate) async fn upload_task_output(
         }
     };
 
+    let prepared = match prepare_task_output(bytes) {
+        CallbackResult::Ok(prepared) => prepared,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Re-fence at the write boundary on freshly loaded state. A body can
+    // stream for a long time; an attempt that became terminal, was superseded,
+    // or stopped executing meanwhile is rejected exactly as the first check
+    // would reject it, and nothing is written. The check-then-write window
+    // that remains is closed by completion, not here: an object that lands for
+    // an attempt that turned terminal in that window is never referenced,
+    // because completion requires the active attempt, so it cannot be verified
+    // or become visible, and orphan collection of `outputs/` removes it.
+    let current =
+        match authorize_upload(&ctx, &state, run_id_scope, &task_id, &token, &query).await? {
+            CallbackResult::Ok(current) => current,
+            rejected => return callback_result_response(without_payload(rejected)),
+        };
+    if current != authorized {
+        return callback_result_response(CallbackResult::<()>::Conflict(
+            CallbackError::attempt_id_mismatch(&current.attempt_id, &authorized.attempt_id),
+        ));
+    }
+
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
-    match store_task_output(&storage, &authorized, bytes).await {
+    match store_task_output(&storage, &current, prepared).await {
         CallbackResult::Ok(response) => {
             let status = if response.created {
                 StatusCode::CREATED

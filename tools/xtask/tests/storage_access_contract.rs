@@ -2289,7 +2289,7 @@ fn delta_families() -> Vec<Family> {
                     Read,
                     FLOW_OUTPUT_UPLOAD,
                     Item::Fn("stored_output_matches"),
-                    ".get_raw(path)",
+                    ".get_range_with_ownership(path, offset..end)",
                 ),
             ],
             note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",

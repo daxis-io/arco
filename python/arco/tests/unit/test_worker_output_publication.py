@@ -58,10 +58,15 @@ def _envelope(*, drop: tuple[str, ...] = (), **overrides: Any) -> WorkerDispatch
 
 
 class _RecordingClient:
-    def __init__(self, upload_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        upload_error: Exception | None = None,
+        upload_errors: list[Exception] | None = None,
+    ) -> None:
         self.completed: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
         self.upload_error = upload_error
+        self.upload_errors = list(upload_errors or [])
         self.lock = threading.Lock()
 
     def task_started(self, **kwargs: Any) -> None:
@@ -73,6 +78,8 @@ class _RecordingClient:
     def upload_task_output(self, **kwargs: Any) -> Any:
         with self.lock:
             self.uploads.append(kwargs)
+        if self.upload_errors:
+            raise self.upload_errors.pop(0)
         if self.upload_error is not None:
             raise self.upload_error
 
@@ -318,13 +325,66 @@ def test_unrequired_output_keeps_computation_only_completion() -> None:
     assert client.uploads == []
 
 
-def test_unrequired_output_upload_failure_does_not_fail_the_task() -> None:
-    client = _RecordingClient(upload_error=ApiError(404, "404: not found"))
+@pytest.mark.parametrize(
+    "make_result",
+    [
+        pytest.param(_table, id="table"),
+        pytest.param(lambda: AssetOut(_table(), row_count=3), id="ctx-output-wrapper"),
+    ],
+)
+def test_unrequired_output_never_uploads_a_returned_table(
+    make_result: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _RecordingClient()
 
-    completed = _run(lambda _ctx: _table(), _envelope(requiresVisibleOutput=False), client)
+    completed = _run(lambda _ctx: make_result(), _envelope(requiresVisibleOutput=False), client)
 
     assert completed["outcome"] == "SUCCEEDED"
+    assert client.uploads == []
+    output = completed["output"]
+    assert output is None or "publication" not in output
+    assert "declares no verified output" in capsys.readouterr().out
+
+
+def test_unknown_requirement_upload_failure_completes_without_publication() -> None:
+    client = _RecordingClient(upload_error=ApiError(404, "404: not found"))
+
+    completed = _run(lambda _ctx: _table(), _envelope(drop=("requiresVisibleOutput",)), client)
+
+    assert len(client.uploads) == 1
+    assert completed["outcome"] == "SUCCEEDED"
     assert completed["output"] is None
+
+
+# --- busy API --------------------------------------------------------------------
+
+
+def test_busy_upload_is_retried_after_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    monkeypatch.setattr("arco_flow.worker.server.time.sleep", delays.append)
+    busy = ApiError(503, "503: busy", {"error": "upload_capacity_exhausted"}, retry_after=2.0)
+    client = _RecordingClient(upload_errors=[busy, ApiError(429, "429: slow down")])
+
+    completed = _run(lambda _ctx: _table(), _envelope(), client)
+
+    assert completed["outcome"] == "SUCCEEDED", completed
+    assert completed["output"]["publication"] == PUBLICATION
+    assert len(client.uploads) == 3
+    assert delays == [2.0, 1.0]
+
+
+def test_persistently_busy_upload_fails_as_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    delays: list[float] = []
+    monkeypatch.setattr("arco_flow.worker.server.time.sleep", delays.append)
+    client = _RecordingClient(upload_error=ApiError(503, "503: busy", retry_after=600.0))
+
+    completed = _run(lambda _ctx: _table(), _envelope(), client)
+
+    assert completed["outcome"] == "FAILED"
+    assert completed["error"]["category"] == "INFRASTRUCTURE"
+    assert completed["error"]["retryable"] is True
+    assert len(client.uploads) == 5
+    assert delays == [10.0, 10.0, 10.0, 10.0]
 
 
 # --- HTTP client --------------------------------------------------------------
@@ -388,3 +448,24 @@ def test_upload_task_output_surfaces_the_server_message() -> None:
     assert "Task output exceeds the limit" in str(excinfo.value)
     assert excinfo.value.body is not None
     assert excinfo.value.body["limitBytes"] == 4194304
+    assert excinfo.value.retry_after is None
+
+
+def test_api_error_carries_numeric_retry_after() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(
+            503,
+            headers={"Retry-After": "1"},
+            json={"error": "upload_capacity_exhausted", "message": "busy"},
+        )
+
+    client = ArcoFlowApiClient(ArcoFlowConfig(api_url="https://api.example"))
+    client._client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(ApiError) as excinfo:
+        client.upload_task_output(
+            task_id="ct1_abc", attempt=1, attempt_id="att-1", data=b"x", task_token=TASK_TOKEN
+        )
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.retry_after == 1.0

@@ -75,7 +75,12 @@ When a task requires an output, these fail the task instead (`FAILED`, and
 The error message names the asset and the fix. These failures are reported as
 not retryable, so the run fails without retrying the same code. A failed
 upload for another reason, such as an unreachable API, is reported as
-retryable.
+retryable. When the API is busy (503 or 429 with `Retry-After`), the worker
+retries the upload up to five times before failing the attempt.
+
+When a task requires no verified output, the worker uploads nothing, even if
+the asset returns a table. It logs that the table is not published because
+the asset declares no verified output.
 
 ## Development
 

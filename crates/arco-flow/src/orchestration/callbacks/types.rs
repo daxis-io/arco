@@ -190,6 +190,41 @@ impl CallbackError {
         }
     }
 
+    /// Creates an "attempt not active" error (409): the task is not dispatched
+    /// or running, so no attempt is executing.
+    #[must_use]
+    pub fn attempt_not_active(state: &str) -> Self {
+        Self {
+            error: "attempt_not_active".to_string(),
+            message: format!("No attempt is executing; task state is {state}"),
+            state: Some(state.to_string()),
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
+    /// Creates an "upload capacity exhausted" error (503): the API process is
+    /// already handling its configured number of concurrent output uploads.
+    #[must_use]
+    pub fn output_upload_capacity_exhausted(max_concurrent: usize) -> Self {
+        Self {
+            error: "upload_capacity_exhausted".to_string(),
+            message: format!(
+                "The API is already handling {max_concurrent} concurrent task output uploads; \
+                 retry after the Retry-After interval"
+            ),
+            state: None,
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
     /// Creates a "payload too large" error (413) for a task output upload.
     #[must_use]
     pub fn output_too_large(limit_bytes: u64) -> Self {

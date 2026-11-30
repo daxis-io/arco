@@ -143,6 +143,12 @@ Arco's `limitBytes`; the Python worker still reports it as an oversized
 output. Outputs larger than your front doors allow need a direct upload that
 bypasses the API. That is planned, not available.
 
+Uploads are buffered in the API process. Each process serves at most
+`ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` uploads at once (default 8) and
+answers further ones with 503 and `Retry-After`, which the Python worker
+retries. Plan for up to the cap times that number, plus 8 MiB per upload, of
+memory per API process: 64 MiB at the defaults.
+
 ## Monitoring
 
 `monitoring/` holds the Prometheus alert rules, their `promtool` drills, a

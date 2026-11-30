@@ -2603,7 +2603,7 @@
           "Worker Callbacks"
         ],
         "summary": "Uploads the single Parquet output of the task's current attempt.",
-        "description": "Authenticated only by the task token. Arco fences the upload to the\ncurrent, active attempt exactly like the callbacks, chooses the object key\nfrom that attempt scope, writes it create-only through workspace storage,\nand returns the unverified version-1 publication descriptor with the\nstorage adapter's own object version. The worker sends the descriptor in\nits completion callback, where the owner verifier checks it unchanged.",
+        "description": "Authenticated only by the task token. Arco fences the upload to the\ncurrent, executing attempt exactly like the callbacks, once before the body\nis read and again on fresh state immediately before the write. It chooses\nthe object key from that attempt scope, writes it create-only through\nworkspace storage, and returns the unverified version-1 publication\ndescriptor with the storage adapter's own object version. The worker sends\nthe descriptor in its completion callback, where the owner verifier checks\nit unchanged. Each API process serves a bounded number of uploads at once.",
         "operationId": "upload_task_output",
         "parameters": [
           {
@@ -2701,7 +2701,7 @@
             }
           },
           "409": {
-            "description": "Attempt mismatch, or different bytes already stored for this attempt",
+            "description": "Attempt mismatch, attempt not executing, or different bytes already stored for this attempt",
             "content": {
               "application/json": {
                 "schema": {
@@ -2736,6 +2736,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Concurrent upload limit reached; retry after Retry-After seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
                 }
               }
             }

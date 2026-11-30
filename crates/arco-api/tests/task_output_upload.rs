@@ -65,7 +65,9 @@ fn task_token_config() -> TaskTokenConfig {
     }
 }
 
-fn config(task_output_max_bytes: u64) -> Config {
+const DEFAULT_CAP: u64 = 4 * 1024 * 1024;
+
+fn config(task_output_max_bytes: u64, task_output_max_concurrent_uploads: usize) -> Config {
     Config {
         debug: false,
         posture: Posture::Private,
@@ -77,6 +79,7 @@ fn config(task_output_max_bytes: u64) -> Config {
         },
         task_token: task_token_config(),
         task_output_max_bytes,
+        task_output_max_concurrent_uploads,
         ..Config::default()
     }
 }
@@ -114,6 +117,7 @@ fn parquet_bytes(values: &[i64]) -> Bytes {
 
 struct Harness {
     router: axum::Router,
+    backend: Arc<dyn StorageBackend>,
     storage: ScopedStorage,
     run_id: String,
     task_key: String,
@@ -124,8 +128,19 @@ struct Harness {
 
 impl Harness {
     async fn new(backend: Arc<dyn StorageBackend>, task_output_max_bytes: u64) -> Result<Self> {
+        Self::with_limits(backend, task_output_max_bytes, 8).await
+    }
+
+    async fn with_limits(
+        backend: Arc<dyn StorageBackend>,
+        task_output_max_bytes: u64,
+        task_output_max_concurrent_uploads: usize,
+    ) -> Result<Self> {
         let router = ServerBuilder::new()
-            .config(config(task_output_max_bytes))
+            .config(config(
+                task_output_max_bytes,
+                task_output_max_concurrent_uploads,
+            ))
             .storage_backend(Arc::clone(&backend))
             .build()
             .test_router();
@@ -166,7 +181,7 @@ impl Harness {
             .context("runId")?
             .to_string();
 
-        let storage = ScopedStorage::new(backend, TENANT, WORKSPACE)?;
+        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
         let compactor = MicroCompactor::new(storage.clone());
         let (manifest, state) = compactor.load_state().await?;
         let events: Vec<_> = ReadyDispatchController::with_defaults()
@@ -198,6 +213,7 @@ impl Harness {
 
         let harness = Self {
             router,
+            backend,
             storage,
             task_id: callback_task_id(&run_id, &task_key),
             run_id,
@@ -214,11 +230,22 @@ impl Harness {
     }
 
     fn token_for(&self, task_id: &str, attempt: u32, attempt_id: &str) -> String {
+        self.scoped_token_for(TENANT, WORKSPACE, task_id, attempt, attempt_id)
+    }
+
+    fn scoped_token_for(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        task_id: &str,
+        attempt: u32,
+        attempt_id: &str,
+    ) -> String {
         mint_task_token_for_attempt(
             &task_token_config(),
             task_id,
-            TENANT,
-            WORKSPACE,
+            tenant,
+            workspace,
             &self.run_id,
             attempt,
             attempt_id,
@@ -228,6 +255,10 @@ impl Harness {
         .token
         .expose_str()
         .to_string()
+    }
+
+    fn storage_backend(&self) -> Arc<dyn StorageBackend> {
+        Arc::clone(&self.backend)
     }
 
     fn token(&self) -> String {
@@ -361,7 +392,7 @@ async fn send(
 
 #[tokio::test]
 async fn uploaded_output_completes_the_run_through_the_unchanged_verifier() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), 32 * 1024 * 1024).await?;
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
     let body = parquet_bytes(&[1, 2, 3]);
 
@@ -419,7 +450,7 @@ async fn uploaded_output_completes_the_run_through_the_unchanged_verifier() -> R
 
 #[tokio::test]
 async fn upload_is_authenticated_only_by_the_task_token() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), 32 * 1024 * 1024).await?;
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let query = format!(
         "?attempt={}&attemptId={}",
         harness.attempt, harness.attempt_id
@@ -460,7 +491,7 @@ async fn upload_is_authenticated_only_by_the_task_token() -> Result<()> {
 
 #[tokio::test]
 async fn stale_and_terminal_attempts_are_rejected_like_the_callbacks() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), 32 * 1024 * 1024).await?;
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let current = harness.token();
     let superseded = harness.token_for(&harness.task_id, harness.attempt, "att-superseded");
 
@@ -596,7 +627,7 @@ async fn uploads_over_the_configured_cap_get_413() -> Result<()> {
 
 #[tokio::test]
 async fn identical_reupload_is_idempotent_and_different_bytes_conflict() -> Result<()> {
-    let harness = Harness::new(Arc::new(MemoryBackend::new()), 32 * 1024 * 1024).await?;
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
     let body = parquet_bytes(&[4, 5]);
 
@@ -717,7 +748,7 @@ impl StorageBackend for OutputReadFailures {
 #[tokio::test]
 async fn output_storage_read_errors_fail_closed() -> Result<()> {
     let backend = Arc::new(OutputReadFailures::default());
-    let harness = Harness::new(backend.clone(), 32 * 1024 * 1024).await?;
+    let harness = Harness::new(backend.clone(), DEFAULT_CAP).await?;
     let token = harness.token();
     backend.fail_output_reads.store(true, Ordering::SeqCst);
 
@@ -756,5 +787,344 @@ async fn output_storage_read_errors_fail_closed() -> Result<()> {
         .await?;
     assert_eq!(status, StatusCode::OK, "recovered retry: {body}");
     assert_eq!(body["created"], false);
+    Ok(())
+}
+
+/// A request body that yields its first half at once and the rest only when
+/// released, and reports when the server first polled it.
+struct PausedBody {
+    release: futures::channel::mpsc::UnboundedSender<std::io::Result<Bytes>>,
+    rest: Bytes,
+}
+
+impl PausedBody {
+    fn new(bytes: &Bytes) -> (Body, tokio::sync::oneshot::Receiver<()>, Self) {
+        use futures::StreamExt as _;
+
+        let split = bytes.len() / 2;
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        sender
+            .unbounded_send(Ok(bytes.slice(..split)))
+            .expect("queue first half");
+        let (polled, polled_signal) = tokio::sync::oneshot::channel();
+        let mut polled = Some(polled);
+        let stream = receiver.inspect(move |_| {
+            if let Some(polled) = polled.take() {
+                let _ = polled.send(());
+            }
+        });
+        (
+            Body::from_stream(stream),
+            polled_signal,
+            Self {
+                release: sender,
+                rest: bytes.slice(split..),
+            },
+        )
+    }
+
+    /// Sends the rest of the body and ends it.
+    fn release(self) {
+        self.release
+            .unbounded_send(Ok(self.rest))
+            .expect("queue second half");
+    }
+}
+
+impl Harness {
+    /// Starts an upload whose body pauses after its first half has been read,
+    /// which is after the first attempt check.
+    async fn start_paused_upload(
+        &self,
+        token: &str,
+        body: &Bytes,
+    ) -> Result<(
+        tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>,
+        PausedBody,
+    )> {
+        let (stream, polled, paused) = PausedBody::new(body);
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri(format!(
+                "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
+                self.task_id, self.attempt, self.attempt_id
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/vnd.apache.parquet")
+            .body(stream)?;
+        let upload = tokio::spawn(self.router.clone().oneshot(request));
+        tokio::time::timeout(Duration::from_secs(10), polled)
+            .await
+            .context("the server did not start reading the body")?
+            .context("polled signal dropped")?;
+        Ok((upload, paused))
+    }
+
+    async fn complete(&self, token: &str, outcome: &str, retryable: bool) -> Result<()> {
+        let body = if outcome == "SUCCEEDED" {
+            json!({
+                "attempt": self.attempt,
+                "attemptId": self.attempt_id,
+                "workerId": "worker-1",
+                "outcome": outcome,
+                "output": {"rowCount": 1},
+            })
+        } else {
+            json!({
+                "attempt": self.attempt,
+                "attemptId": self.attempt_id,
+                "workerId": "worker-1",
+                "outcome": outcome,
+                "error": {"category": "USER_CODE", "message": "boom", "retryable": retryable},
+            })
+        };
+        let (status, response) = self.callback_with("completed", token, body).await?;
+        anyhow::ensure!(status == StatusCode::OK, "completed: {status} {response}");
+        Ok(())
+    }
+
+    /// Dispatches the next attempt of a task in `RETRY_WAIT`.
+    async fn dispatch_next_attempt(&self, attempt_id: &str) -> Result<()> {
+        let event = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::DispatchRequested {
+                run_id: self.run_id.clone(),
+                task_key: self.task_key.clone(),
+                attempt: self.attempt + 1,
+                attempt_id: attempt_id.to_string(),
+                worker_queue: "default-queue".to_string(),
+                dispatch_id: format!(
+                    "dispatch:{}:{}:{}",
+                    self.run_id,
+                    self.task_key,
+                    self.attempt + 1
+                ),
+            },
+        );
+        let path = LedgerWriter::event_path(&event);
+        LedgerWriter::new(self.storage.clone())
+            .append_all(vec![event])
+            .await?;
+        MicroCompactor::new(self.storage.clone())
+            .compact_events(vec![path])
+            .await?;
+        Ok(())
+    }
+}
+
+async fn response_json(response: axum::response::Response) -> Result<(StatusCode, Value)> {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+    Ok((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
+}
+
+/// How an attempt stops executing while its upload body is still streaming.
+#[derive(Clone, Copy, Debug)]
+enum Transition {
+    /// The worker reports success: the task is terminal.
+    Completion,
+    /// The run is cancelled and the worker reports cancellation: terminal.
+    Cancellation,
+    /// The attempt fails retryably: the task awaits its next attempt.
+    RetryWait,
+    /// The next attempt is dispatched: the uploading attempt is superseded.
+    RetrySupersession,
+}
+
+impl Transition {
+    /// Applies the transition and returns the status and error code the
+    /// upload must get, and the callback that answers the same way.
+    async fn apply(
+        self,
+        harness: &Harness,
+        token: &str,
+    ) -> Result<(StatusCode, &'static str, &'static str)> {
+        match self {
+            Self::Completion => {
+                harness.complete(token, "SUCCEEDED", false).await?;
+                Ok((StatusCode::GONE, "task_expired", "heartbeat"))
+            }
+            Self::Cancellation => {
+                let (status, cancelled) = send(
+                    &harness.router,
+                    Method::POST,
+                    &format!(
+                        "/api/v1/workspaces/{WORKSPACE}/runs/{}/cancel",
+                        harness.run_id
+                    ),
+                    Some(&user_jwt()),
+                    Body::from(json!({"reason": "race test"}).to_string()),
+                    Some("application/json"),
+                )
+                .await?;
+                anyhow::ensure!(status.is_success(), "cancel: {status} {cancelled}");
+                harness.complete(token, "CANCELLED", false).await?;
+                Ok((StatusCode::GONE, "task_expired", "heartbeat"))
+            }
+            Self::RetryWait => {
+                harness.complete(token, "FAILED", true).await?;
+                Ok((StatusCode::CONFLICT, "attempt_already_completed", "started"))
+            }
+            Self::RetrySupersession => {
+                harness.complete(token, "FAILED", true).await?;
+                harness.dispatch_next_attempt("att-superseding").await?;
+                Ok((StatusCode::UNAUTHORIZED, "invalid_token", "heartbeat"))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn attempts_that_end_while_the_body_streams_write_nothing() -> Result<()> {
+    for transition in [
+        Transition::Completion,
+        Transition::Cancellation,
+        Transition::RetryWait,
+        Transition::RetrySupersession,
+    ] {
+        let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+        let token = harness.token();
+        let body = parquet_bytes(&(0..64).collect::<Vec<_>>());
+        // The body pauses after the first attempt check has passed.
+        let (upload, paused) = harness.start_paused_upload(&token, &body).await?;
+
+        let (expected_status, expected_error, callback) =
+            transition.apply(&harness, &token).await?;
+
+        paused.release();
+        let (status, response) = response_json(upload.await??).await?;
+        assert_eq!(status, expected_status, "{transition:?}: {response}");
+        assert_eq!(
+            response["error"], expected_error,
+            "{transition:?}: {response}"
+        );
+        assert!(
+            response.get("publication").is_none(),
+            "{transition:?}: {response}"
+        );
+        assert!(
+            harness.stored_output().await?.is_none(),
+            "{transition:?}: no object may be written"
+        );
+
+        let (parity, _) = harness
+            .callback(callback, &token, harness.attempt, &harness.attempt_id)
+            .await?;
+        assert_eq!(parity, expected_status, "{transition:?}: {callback} parity");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_uploads_beyond_the_limit_get_503_with_retry_after() -> Result<()> {
+    let harness = Harness::with_limits(Arc::new(MemoryBackend::new()), DEFAULT_CAP, 1).await?;
+    let token = harness.token();
+    let body = parquet_bytes(&[1, 2, 3]);
+    let (first, paused) = harness.start_paused_upload(&token, &body).await?;
+
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
+            harness.task_id, harness.attempt, harness.attempt_id
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(body.clone()))?;
+    let response = harness.router.clone().oneshot(request).await?;
+    assert_eq!(
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let (status, busy) = response_json(response).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{busy}");
+    assert_eq!(busy["error"], "upload_capacity_exhausted");
+
+    paused.release();
+    let (status, created) = response_json(first.await??).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    // The permit is released with the first request.
+    let (status, retried) = harness
+        .upload(&token, harness.attempt, &harness.attempt_id, body)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{retried}");
+    assert_eq!(retried["publication"], created["publication"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokens_for_another_tenant_or_workspace_cannot_upload() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let query = format!(
+        "?attempt={}&attemptId={}",
+        harness.attempt, harness.attempt_id
+    );
+    for (tenant, workspace) in [("tenant-b", WORKSPACE), (TENANT, "workspace-b")] {
+        let token = harness.scoped_token_for(
+            tenant,
+            workspace,
+            &harness.task_id,
+            harness.attempt,
+            &harness.attempt_id,
+        );
+        let (status, body) = harness
+            .upload_with(Some(&token), &query, Body::from(parquet_bytes(&[1])))
+            .await?;
+        let (heartbeat, _) = harness
+            .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
+            .await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{tenant}/{workspace}: {body}"
+        );
+        assert_eq!(status, heartbeat, "{tenant}/{workspace}: heartbeat parity");
+        let foreign = ScopedStorage::new(harness.storage_backend(), tenant, workspace)?;
+        assert!(foreign.head_raw(&harness.output_key()).await?.is_none());
+    }
+    assert!(harness.stored_output().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_uploads_never_read_the_body() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let query = format!(
+        "?attempt={}&attemptId={}",
+        harness.attempt, harness.attempt_id
+    );
+    let superseded = harness.token_for(&harness.task_id, harness.attempt, "att-superseded");
+    for (name, token, expected) in [
+        (
+            "invalid token",
+            Some("not-a-token".to_string()),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "superseded attempt",
+            Some(superseded),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("missing token", None, StatusCode::UNAUTHORIZED),
+    ] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let stream = futures::stream::poll_fn(move |_| {
+            flag.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from_static(b"PAR1"))))
+        });
+        let (status, body) = harness
+            .upload_with(token.as_deref(), &query, Body::from_stream(stream))
+            .await?;
+        assert_eq!(status, expected, "{name}: {body}");
+        assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
+    }
     Ok(())
 }

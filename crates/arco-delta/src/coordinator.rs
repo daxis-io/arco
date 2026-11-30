@@ -662,6 +662,12 @@ impl DeltaCommitCoordinator {
         Ok((decode_state(&bytes)?, Some(meta.version)))
     }
 
+    /// The coordinator state's current version, or `None` when it does not exist.
+    async fn state_version(&self) -> Result<Option<String>> {
+        let path = self.paths.coordinator_state();
+        Ok(self.storage.head_raw(&path).await?.map(|meta| meta.version))
+    }
+
     async fn store_state(
         &self,
         state: &StoredCoordinatorState,
@@ -703,8 +709,18 @@ impl DeltaCommitCoordinator {
             if state.table_root.is_some() {
                 return Ok(());
             }
-            self.require_next_log_slot_free(state.core.latest_version)
-                .await?;
+            if self
+                .next_log_slot_occupied(state.core.latest_version)
+                .await?
+            {
+                // A concurrent first write binds the root before it commits this
+                // version, so the log is foreign only while the state read above
+                // is unchanged. Otherwise the next pass reads the new state.
+                if self.state_version().await? != version {
+                    continue;
+                }
+                return Err(DeltaError::conflict(ROOT_MIGRATION_REQUIRED));
+            }
             state.table_root = Some(self.paths.table_root().to_string());
             if matches!(
                 self.store_state(&state, version.as_deref()).await?,

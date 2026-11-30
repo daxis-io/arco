@@ -26,7 +26,9 @@ use arco_delta::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
 use uuid::Uuid;
 
@@ -364,6 +366,49 @@ async fn unbound_history_is_not_bound_over_a_foreign_next_log() {
             state
         );
     }
+}
+
+#[tokio::test]
+async fn unbound_history_is_adopted_beside_an_engine_checkpoint() {
+    // An engine checkpointed 0.3.0 history at the default root. The checkpoint
+    // pointer refuses a bind only for a coordinator without committed history.
+    let (storage, _, _) = fixture();
+    let canonical = DeltaPaths::legacy(Uuid::now_v7());
+    seed_v030_state(
+        &storage,
+        &canonical,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=1 {
+        put_log(&storage, &canonical, version, log(version)).await;
+    }
+    let prefix = canonical.delta_log_prefix();
+    put(
+        &storage,
+        &format!("{prefix}00000000000000000001.checkpoint.parquet"),
+        Bytes::from_static(b"PAR1"),
+    )
+    .await;
+    put(
+        &storage,
+        &format!("{prefix}_last_checkpoint"),
+        Bytes::from_static(b"{\"version\":1,\"size\":3}"),
+    )
+    .await;
+
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), canonical.clone());
+    coordinator
+        .stage_commit_payload(log(2))
+        .await
+        .expect("adopt the history beside its checkpoint");
+    assert_eq!(
+        state_json(&storage, &canonical).await["table_root"],
+        canonical.table_root()
+    );
 }
 
 #[tokio::test]
@@ -1098,12 +1143,17 @@ enum Fault {
     RewriteFirst(String),
 }
 
-/// Memory storage with one armed fault for the next write of one exact key.
+/// Another writer's work, which runs to completion inside one armed read.
+type Rival = BoxFuture<'static, ()>;
+
+/// Memory storage with one armed fault for the next write of one exact key,
+/// and one rival writer that runs just before the next read of one exact key.
 /// It counts write attempts and the most reads in flight at once.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct FaultyStorage {
-    inner: MemoryBackend,
+    inner: Arc<MemoryBackend>,
     armed: Mutex<Option<(String, Fault)>>,
+    rival: Mutex<Option<(String, Rival)>>,
     puts: AtomicUsize,
     reads_in_flight: AtomicUsize,
     max_reads_in_flight: AtomicUsize,
@@ -1135,6 +1185,39 @@ impl FaultyStorage {
     /// The most reads in flight at once since the previous call.
     fn take_max_reads_in_flight(&self) -> usize {
         self.max_reads_in_flight.swap(0, Ordering::SeqCst)
+    }
+
+    /// The same objects, without faults or rivals, for a rival writer.
+    fn rival_scope(&self) -> ScopedStorage {
+        ScopedStorage::new(self.inner.clone(), TENANT, WORKSPACE).expect("rival scope")
+    }
+
+    /// Runs `rival` to completion just before the next read of the
+    /// scope-relative `key`: a HEAD of that object, or a listing of that prefix.
+    fn arm_rival(&self, key: &str, rival: impl Future<Output = ()> + Send + 'static) {
+        *self.rival.lock().expect("lock") = Some((scoped(key), Box::pin(rival)));
+    }
+
+    /// Whether no rival is still waiting, so an armed one has run.
+    fn rival_ran(&self) -> bool {
+        self.rival.lock().expect("lock").is_none()
+    }
+
+    async fn run_rival(&self, key: &str) {
+        let rival = {
+            let mut armed = self.rival.lock().expect("lock");
+            if armed
+                .as_ref()
+                .is_some_and(|(armed_key, _)| armed_key == key)
+            {
+                armed.take().map(|(_, rival)| rival)
+            } else {
+                None
+            }
+        };
+        if let Some(rival) = rival {
+            rival.await;
+        }
     }
 }
 
@@ -1205,10 +1288,12 @@ impl StorageBackend for FaultyStorage {
         start_after: Option<&str>,
         limit: usize,
     ) -> CoreResult<ListPage> {
+        self.run_rival(prefix).await;
         self.inner.list_page(prefix, start_after, limit).await
     }
 
     async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
+        self.run_rival(path).await;
         self.inner.head(path).await
     }
 
@@ -1540,4 +1625,265 @@ async fn a_cut_off_relocation_continues_on_a_rerun() {
             get_log(&storage, &legacy, version).await
         );
     }
+}
+
+/// Storage whose rival writes through [`FaultyStorage::rival_scope`], and the
+/// scope that the writer under test uses.
+fn racing_storage() -> (Arc<FaultyStorage>, ScopedStorage) {
+    let backend = Arc::new(FaultyStorage::default());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+    (backend, storage)
+}
+
+#[tokio::test]
+async fn an_append_that_loses_the_first_bind_goes_ahead() {
+    // 0.3.0 history at the default root, as an event stream left it. Another
+    // append binds the root and commits version 2 while this append's guard
+    // checks that version 2 is free.
+    let (backend, storage) = racing_storage();
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    seed_v030_state(
+        &storage,
+        &canonical,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=1 {
+        put_log(&storage, &canonical, version, log(version)).await;
+    }
+    let rival = DeltaCommitCoordinator::new(backend.rival_scope(), table_id);
+    backend.arm_rival(
+        &canonical.delta_log_json(2).expect("log path"),
+        async move {
+            rival
+                .commit_owner_append(&Uuid::now_v7().to_string(), log(2), Utc::now())
+                .await
+                .expect("the rival append");
+        },
+    );
+    let owner = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    let appended = owner
+        .commit_owner_append(&Uuid::now_v7().to_string(), log(3), Utc::now())
+        .await
+        .expect("the append that lost the first bind");
+    assert!(backend.rival_ran());
+    assert_eq!(appended.version, 3);
+    assert_eq!(get_log(&storage, &canonical, 2).await, log(2));
+    assert_eq!(get_log(&storage, &canonical, 3).await, log(3));
+}
+
+/// Races a first stage without history against a concurrent first commit,
+/// which creates version 0 when the stage's guard reads `guarded`.
+async fn assert_a_lost_first_stage_goes_ahead(paths: &DeltaPaths, guarded: &str) {
+    let (backend, storage) = racing_storage();
+    let rival = DeltaCommitCoordinator::with_paths(backend.rival_scope(), paths.clone());
+    backend.arm_rival(guarded, async move {
+        commit_next(&rival, -1, log(0)).await;
+    });
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone());
+    let staged = coordinator
+        .stage_commit_payload(log(1))
+        .await
+        .expect("the stage that lost the first bind");
+    assert!(backend.rival_ran());
+    let committed = coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version: 0,
+                staged_path: staged.staged_path,
+                staged_version: staged.staged_version,
+                idempotency_key: Uuid::now_v7().to_string(),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("commit after the rival's version 0");
+    assert_eq!(committed.version, 1);
+    let state = state_json(&storage, paths).await;
+    assert_eq!(
+        state.get("table_root").and_then(Value::as_str),
+        Some(paths.table_root())
+    );
+}
+
+#[tokio::test]
+async fn a_registered_first_stage_that_loses_the_bind_goes_ahead() {
+    // The guard lists the registered location's log.
+    let registered = DeltaPaths::new(Uuid::now_v7(), ROOT).expect("registered root");
+    assert_a_lost_first_stage_goes_ahead(&registered, &registered.delta_log_prefix()).await;
+}
+
+#[tokio::test]
+async fn a_default_root_first_stage_that_loses_the_bind_goes_ahead() {
+    // The guard reads version 0 at the default root.
+    let canonical = DeltaPaths::legacy(Uuid::now_v7());
+    assert_a_lost_first_stage_goes_ahead(
+        &canonical,
+        &canonical.delta_log_json(0).expect("log path"),
+    )
+    .await;
+}
+
+fn assert_state_changed(result: &Result<RootMigrationReport, RootMigrationError>) {
+    assert!(
+        matches!(
+            result,
+            Err(RootMigrationError { error: DeltaError::Conflict { message }, wrote: false })
+                if message == "delta_root_migration_state_changed"
+        ),
+        "expected a state change without writes, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_migration_that_races_first_use_adoption_reports_a_state_change() {
+    // A request adopts 0.3.0 history on first use and commits version 2 while
+    // the migration lists the log. That version is the table's own commit, not
+    // a foreign log beyond the head.
+    let (backend, storage) = racing_storage();
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    seed_v030_state(
+        &storage,
+        &canonical,
+        &DeltaCoordinatorState {
+            latest_version: 1,
+            inflight: None,
+        },
+    )
+    .await;
+    for version in 0..=1 {
+        put_log(&storage, &canonical, version, log(version)).await;
+    }
+    let rival = DeltaCommitCoordinator::new(backend.rival_scope(), table_id);
+    backend.arm_rival(&canonical.delta_log_prefix(), async move {
+        rival
+            .commit_owner_append(&Uuid::now_v7().to_string(), log(2), Utc::now())
+            .await
+            .expect("the first-use append");
+    });
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    assert_state_changed(&migrate(&coordinator, apply()).await);
+    assert!(backend.rival_ran());
+
+    let report = migrate(&coordinator, dry_run()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(report.latest_version, 2);
+}
+
+#[tokio::test]
+async fn a_migration_that_races_a_first_commit_reports_a_state_change() {
+    // Without history, a first commit binds the root and creates version 0
+    // while the migration checks that no log exists.
+    let (backend, storage) = racing_storage();
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    let rival = DeltaCommitCoordinator::new(backend.rival_scope(), table_id);
+    backend.arm_rival(&canonical.delta_log_prefix(), async move {
+        commit_next(&rival, -1, log(0)).await;
+    });
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    assert_state_changed(&migrate(&coordinator, dry_run()).await);
+    assert!(backend.rival_ran());
+
+    let report = migrate(&coordinator, dry_run()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::AlreadyBound);
+    assert_eq!(report.latest_version, 0);
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+async fn digest_count(storage: &ScopedStorage, paths: &DeltaPaths) -> usize {
+    state_json(storage, paths)
+        .await
+        .get("canonical_log_sha256")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
+#[tokio::test]
+async fn abandoning_a_reservation_drops_its_recorded_digest() {
+    // Owner appends record the digests of versions 0 and 1 at the default root.
+    // The reservation of version 2 records its own digest, and then its log
+    // write fails.
+    let backend = Arc::new(FaultyStorage::default());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+    let table_id = Uuid::now_v7();
+    let canonical = DeltaPaths::legacy(table_id);
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    for version in 0..=1 {
+        coordinator
+            .commit_owner_append(&Uuid::now_v7().to_string(), log(version), Utc::now())
+            .await
+            .expect("owner append");
+    }
+    let mut digests = coordinator
+        .pinned_log_digests(1)
+        .await
+        .expect("recorded digests");
+    let staged = coordinator
+        .stage_commit_payload(log(2))
+        .await
+        .expect("stage version 2");
+    backend.arm(&canonical.delta_log_json(2).expect("log path"), Fault::Fail);
+    let long_ago = DateTime::from_timestamp_millis(Utc::now().timestamp_millis() - 600_000)
+        .expect("ten minutes ago");
+    coordinator
+        .commit(
+            CommitDeltaRequest {
+                read_version: 1,
+                staged_path: staged.staged_path.clone(),
+                staged_version: staged.staged_version,
+                idempotency_key: Uuid::now_v7().to_string(),
+            },
+            long_ago,
+        )
+        .await
+        .expect_err("the log write of version 2 fails");
+    assert_eq!(digest_count(&storage, &canonical).await, 3);
+
+    // The expired reservation loses its staged payload, and the state loses
+    // its root binding but keeps the digests, as builds before root binding
+    // stored it.
+    storage
+        .delete(&staged.staged_path)
+        .await
+        .expect("lose the staged payload");
+    strip_root(&storage, &canonical, true).await;
+    let report = migrate(
+        &coordinator,
+        RootMigrationOptions {
+            abandon_unrecoverable_inflight: true,
+            ..apply()
+        },
+    )
+    .await
+    .expect("abandon and bind");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        report.inflight.map(|inflight| inflight.resolution),
+        Some(InflightResolution::Abandon)
+    );
+    assert_eq!(
+        digest_count(&storage, &canonical).await,
+        2,
+        "the abandoned reservation's digest is dropped"
+    );
+
+    // The next commit takes version 2 and records the digest of its own log.
+    assert_eq!(commit_next(&coordinator, 1, log(20)).await.version, 2);
+    digests.push(sha256_hex(&log(20)));
+    assert_eq!(
+        coordinator
+            .pinned_log_digests(2)
+            .await
+            .expect("pinned digests"),
+        digests
+    );
 }

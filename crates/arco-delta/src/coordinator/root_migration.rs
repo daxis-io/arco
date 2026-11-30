@@ -19,10 +19,7 @@ use futures::future::{try_join, try_join_all};
 use futures::stream::{self, TryStreamExt as _};
 use serde::Serialize;
 
-use super::{
-    DeltaCommitCoordinator, MAX_PINNED_DELTA_VERSION, ROOT_MIGRATION_REQUIRED,
-    StoredCoordinatorState, sha256_hex,
-};
+use super::{DeltaCommitCoordinator, MAX_PINNED_DELTA_VERSION, StoredCoordinatorState, sha256_hex};
 use crate::error::{DeltaError, Result};
 use crate::types::InflightCommit;
 
@@ -213,7 +210,8 @@ impl MigrationPlan {
 }
 
 impl DeltaCommitCoordinator {
-    /// Refuses to bind an unbound coordinator over a log version it never reserved.
+    /// Whether binding an unbound coordinator would adopt a log version it
+    /// never reserved.
     ///
     /// A coordinator binds its root before it reserves `latest + 1`, so that log
     /// version must not exist yet. Without committed history, a registered
@@ -223,7 +221,11 @@ impl DeltaCommitCoordinator {
     /// by exact keys and needs no listing: the next version and, without
     /// committed history, the `_last_checkpoint` pointer, which a checkpointed
     /// log keeps after its cleanup removed version 0.
-    pub(super) async fn require_next_log_slot_free(&self, latest: i64) -> Result<()> {
+    ///
+    /// A concurrent first write binds the root and then commits `latest + 1`,
+    /// so an occupied slot shows a foreign log only while the state that
+    /// `latest` came from is unchanged. The caller checks that.
+    pub(super) async fn next_log_slot_occupied(&self, latest: i64) -> Result<bool> {
         let occupied = if latest < 0 && !self.is_canonical_root() {
             let page = self
                 .log_storage
@@ -236,10 +238,7 @@ impl DeltaCommitCoordinator {
             self.log_storage.head_raw(&next).await?.is_some()
                 || (latest < 0 && self.log_storage.head_raw(&checkpoint).await?.is_some())
         };
-        if occupied {
-            return Err(DeltaError::conflict(ROOT_MIGRATION_REQUIRED));
-        }
-        Ok(())
+        Ok(occupied)
     }
 
     /// Verifies coordinator state written before root binding and, with
@@ -314,7 +313,9 @@ impl DeltaCommitCoordinator {
             && state.canonical_log_sha256.is_empty()
         {
             // Nothing committed and nothing reserved: the first write binds the root.
-            self.require_empty_history().await?;
+            if let Err(refusal) = self.require_empty_history().await {
+                return Err(self.unless_state_changed(refusal, version.as_deref()).await);
+            }
             return Ok(RootMigrationReport {
                 table_root: self.paths.table_root().to_string(),
                 outcome: RootMigrationOutcome::NotRequired,
@@ -330,7 +331,10 @@ impl DeltaCommitCoordinator {
             // Only the empty default state has no stored version.
             return Err(DeltaError::conflict(STATE_INVALID));
         };
-        let plan = self.plan_unbound_state(&state, options, now).await?;
+        let plan = match self.plan_unbound_state(&state, options, now).await {
+            Ok(plan) => plan,
+            Err(refusal) => return Err(self.unless_state_changed(refusal, Some(&version)).await),
+        };
         if !options.apply {
             let finalized = plan
                 .inflight
@@ -344,6 +348,23 @@ impl DeltaCommitCoordinator {
             ));
         }
         self.apply_plan(state, &version, plan, now, writes).await
+    }
+
+    /// Verification lists the logs after it reads the state, so a request that
+    /// adopts the table on first use and commits in between makes its own log
+    /// look foreign. A refusal is therefore reported as a state change once the
+    /// state no longer has the `version` that verification started from.
+    async fn unless_state_changed(&self, refusal: DeltaError, version: Option<&str>) -> DeltaError {
+        let changed = matches!(refusal, DeltaError::Conflict { .. })
+            && self
+                .state_version()
+                .await
+                .is_ok_and(|current| current.as_deref() != version);
+        if changed {
+            DeltaError::conflict(STATE_CHANGED)
+        } else {
+            refusal
+        }
     }
 
     async fn plan_unbound_state(

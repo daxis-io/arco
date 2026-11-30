@@ -2165,19 +2165,19 @@ fn delta_families() -> Vec<Family> {
                 does(
                     Read,
                     DELTA_ROOT_MIGRATION,
-                    Item::Fn("require_next_log_slot_free"),
+                    Item::Fn("next_log_slot_occupied"),
                     "self.log_storage.head_raw(&next).await?.is_some()",
                 ),
                 does(
                     Read,
                     DELTA_ROOT_MIGRATION,
-                    Item::Fn("require_next_log_slot_free"),
+                    Item::Fn("next_log_slot_occupied"),
                     "self.log_storage.head_raw(&checkpoint).await?.is_some()",
                 ),
                 does(
                     List,
                     DELTA_ROOT_MIGRATION,
-                    Item::Fn("require_next_log_slot_free"),
+                    Item::Fn("next_log_slot_occupied"),
                     ".list_page_meta(&self.paths.delta_log_prefix(), None, 1)",
                 ),
                 does(
@@ -3541,6 +3541,12 @@ fn gated_families() -> Vec<Family> {
                     DELTA_ROOT_MIGRATION,
                     Item::Fn("log_versions"),
                     ".list_page_meta(&prefix, cursor.as_deref(), LOG_PAGE)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_empty_history"),
+                    ".list_page_meta(&paths.delta_log_prefix(), None, 1)",
                 ),
             ],
             note: "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage, and the operator root migration lists them page by page",

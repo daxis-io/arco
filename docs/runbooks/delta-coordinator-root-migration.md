@@ -30,7 +30,9 @@ table with no committed history, any object under the `_delta_log/` of a
 registered location other than `tables/{table_id}`, or a `_last_checkpoint` file
 under `tables/{table_id}/_delta_log/`. The migration reports these tables as
 `delta_root_migration_log_conflict` or `delta_root_migration_log_only_history`
-(see [Refusal codes](#refusal-codes)).
+(see [Refusal codes](#refusal-codes)). A request that loses the first bind to a
+concurrent writer, which binds the root and then commits, is not refused: it
+reads the new state and goes ahead.
 
 ## 1) Upgrade from 0.3.0 with a drained cutover
 
@@ -93,7 +95,9 @@ A state without `table_root` needs the migration when `latest_version` is 64 or
 more, when `inflight` is true, or when its commits went to `tables/{table_id}`
 while the table is registered at another location (0.3.0 Unity Catalog preview
 commits always went there). The request path adopts the other unbound states on
-first use, and migrating them anyway is harmless.
+first use, and migrating them anyway is harmless: when a request adopts the table
+while the migration verifies it, the migration reports
+`delta_root_migration_state_changed`, and a re-run reports `already_bound`.
 
 ## 4) Enable the operator route
 
@@ -266,15 +270,15 @@ returns 404.
 | Response | Meaning | Remedy |
 |---|---|---|
 | 409 `delta_root_migration_inflight_live` | A reservation is still within its time to live, and a 0.3.0 replica may still finalize it | Finish the drained cutover, wait until the reservation expires, and re-run |
-| 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit |
+| 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit. When log cleanup removed it, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_legacy_logs_present` | Logs exist under `tables/{table_id}` for a table registered elsewhere | Review a dry run with `relocate_legacy_logs`, then apply with it |
-| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | A log beyond the head was written outside the coordinator. The request path refuses only a log at the version it would reserve next, so a foreign log further ahead would block a later commit instead: confirm that it is not part of the table's history, archive it outside `_delta_log/`, remove it, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
+| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | Run a fresh dry run before you remove anything: when it reports `already_bound`, a request adopted the table and committed that log, so the log belongs to the table and must stay. Otherwise a log beyond the head was written outside the coordinator. The request path refuses only a log at the version it would reserve next, so a foreign log further ahead would block a later commit instead: confirm that it is not part of the table's history, archive it outside `_delta_log/`, remove it, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | With no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
 | 409 `delta_root_migration_digest_mismatch` | A log no longer matches the digest recorded when it was committed | Restore the original log bytes from backup; never edit the recorded digests |
-| 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | Register the table at a new location, or confirm that the log is not needed, archive it outside `_delta_log/` and remove it |
+| 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | Run a fresh dry run first: when it reports `already_bound`, a first write adopted the table, and the log is its own. Otherwise register the table at a new location, or confirm that the log is not needed, archive it outside `_delta_log/` and remove it |
 | 409 `delta_root_migration_history_too_long` | More than 1,000,000 committed versions, or more than 4,000,000 objects under one `_delta_log/` | One call cannot verify the history; the table stays unbound |
 | 409 `delta_root_migration_state_invalid` | The coordinator state breaks the coordinator's invariants: a reservation that does not follow the committed head, a staged path outside the table's staging prefix, or digests for versions that never committed | Inspect the state object, and do not hand-edit it without a reviewed plan |
-| 409 `delta_root_migration_state_changed` | The coordinator state changed between verification and binding | Confirm that no 0.3.0 replica is serving, and re-run |
+| 409 `delta_root_migration_state_changed` | The coordinator state changed while the migration verified the history or bound the root: another migration, a 0.3.0 replica, or a request that adopted the table on first use wrote it | Confirm that no 0.3.0 replica is serving, and re-run. A re-run that reports `already_bound` needs nothing more |
 | 409 `delta_root_migration_owner_root_mismatch` | An event-stream or Usage table whose registered location does not resolve to `tables/{table_id}` in catalog storage; its owner never commits anywhere else, so binding that location would lock the owner out | Correct the table's registration so that it resolves to `tables/{table_id}`, then re-run |
 | 409 `delta_coordinator_root_mismatch` | The coordinator is already bound to a different root | The table's location changed after binding; the migration never rebinds a root |
 | 403 | The caller lacks the operator group, or no operator group is configured | See sections 4 and 5 |
@@ -306,6 +310,16 @@ returns 404.
 - **Dropped tables.** A table that is no longer in the catalog has no registered
   root to bind, so keyed replays of its commits keep returning 409 when its
   unbound history cannot be adopted.
+- **Histories shortened by log cleanup.** Engines that write checkpoints can
+  delete log versions older than their log retention period, 30 days by default
+  in Delta, once a checkpoint covers them. The migration verifies every
+  committed version from 0 through `latest_version`, and the request path
+  adopts only a contiguous history from version 0, so such a history can be
+  neither migrated nor adopted: the migration refuses it with
+  `delta_root_migration_history_incomplete`, and the table stays unbound.
+  Restoring the removed versions from backup is the only way to migrate it in
+  place. Otherwise recreate the table at a fresh location, for example by
+  copying its current snapshot with the engine, and register that location.
 - **Presence, not provenance.** Verification proves that every version is
   present and, where digests exist, unchanged. It cannot tell a correctly named
   foreign log from the table's own, which is the same standard that first-use
@@ -320,7 +334,13 @@ returns 404.
   when it holds version 0 or a `_last_checkpoint` pointer, even when a new write
   would match it byte for byte, as an event-stream bootstrap log at version 0
   does. The request path reads only those two keys there, so it does not detect
-  a log that holds neither, which no Delta reader can open either.
+  a log that holds neither, such as a cleaned-up log with a checkpoint and later
+  versions but no pointer, which the Delta protocol makes optional. Delta
+  readers still open such a log by listing `_delta_log/` for its newest
+  checkpoint. The request path binds over it: readers then ignore the table's
+  new versions below that checkpoint, and the first commit that reaches a
+  version the log already holds fails and leaves the table stuck. The migration
+  lists the log and refuses it as `delta_root_migration_log_only_history`.
 - **No self-healing on the request path.** The request path still adopts at most
   64 unbound commits and never finalizes an unbound reservation. Tables outside
   that limit need this migration.

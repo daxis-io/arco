@@ -2154,7 +2154,7 @@
         },
         {
           "file": "crates/arco-delta/src/coordinator/root_migration.rs",
-          "item": "fn require_next_log_slot_free",
+          "item": "fn next_log_slot_occupied",
           "shows": [
             "read",
             "list"
@@ -4176,6 +4176,13 @@
         {
           "file": "crates/arco-delta/src/coordinator/root_migration.rs",
           "item": "fn log_versions",
+          "shows": [
+            "list"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/root_migration.rs",
+          "item": "fn require_empty_history",
           "shows": [
             "list"
           ]

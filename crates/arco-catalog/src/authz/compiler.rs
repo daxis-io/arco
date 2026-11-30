@@ -144,6 +144,18 @@ impl CompiledPermissionSet {
         self.tenant_identity_cut.as_ref()
     }
 
+    /// Checks that a permission view carries the tenant identity evidence required by its source.
+    #[must_use]
+    pub fn admits_tenant_identity_cut(&self, tenant: &str, required: bool) -> bool {
+        self.tenant_identity_cut().map_or(!required, |cut| {
+            required
+                && cut.logical_sequence() > 0
+                && matches!(cut.scope().root(), arco_core::AuthorityRoot::TenantIdentity)
+                && cut.scope().domain() == "principals"
+                && cut.scope().tenant_id() == tenant
+        })
+    }
+
     /// Returns the compiled permission rows.
     #[must_use]
     pub fn rows(&self) -> &[CompiledPermissionRow] {

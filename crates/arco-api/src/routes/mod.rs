@@ -10,6 +10,7 @@ pub mod manifests;
 pub mod namespaces;
 pub mod orchestration;
 pub(crate) mod pagination;
+pub(crate) mod storage_governance;
 pub mod tables;
 pub mod tasks;
 pub mod transactions;
@@ -29,6 +30,7 @@ pub fn api_v1_routes() -> Router<Arc<AppState>> {
         .merge(lineage::routes())
         .merge(browser::routes())
         .merge(delta::routes())
+        .merge(storage_governance::routes())
         .merge(orchestration::routes())
         .merge(transactions::routes())
         .merge(manifests::routes())

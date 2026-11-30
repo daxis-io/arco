@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::json;
 
 use arco_catalog::authz::privileges::Privilege;
-use arco_catalog::idempotency::validate_uuidv7;
 use arco_catalog::metastore::events::{
     ExternalLocationRecord, LifecycleState, ManagedRootRecord, MetastoreEvent, MetastoreMutation,
 };
@@ -22,7 +21,7 @@ use arco_catalog::metastore::publish::{
 };
 use arco_catalog::storage_governance::StorageGovernanceState;
 use arco_catalog::storage_governance::external_locations::ExternalLocation;
-use arco_catalog::storage_governance::managed_roots::ManagedRoot;
+use arco_catalog::storage_governance::managed_roots::{self, ManagedRoot};
 
 use crate::context::UnityCatalogRequestContext;
 use crate::error::UnityCatalogError;
@@ -137,7 +136,7 @@ async fn create_managed_root(
     Path(root_id): Path<String>,
 ) -> Result<(StatusCode, Json<ManagedRootRecord>), UnityCatalogError> {
     require_storage_governance_admin(&state, &ctx).await?;
-    validate_managed_root_id(&root_id)?;
+    managed_roots::validate_managed_root_id(&root_id).map_err(map_catalog_error)?;
     let storage = scoped_storage(&state, &ctx)?;
     let url = state
         .managed_delta_storage
@@ -147,7 +146,7 @@ async fn create_managed_root(
         })?
         .workspace_uri(&storage);
     publish_storage_governance_projection(&state, &ctx).await?;
-    let ledger = MetastoreLedger::new(storage).map_err(map_catalog_error)?;
+    let ledger = MetastoreLedger::new(storage.clone()).map_err(map_catalog_error)?;
     let (metastore, sequence) = governance_mutation_view(&ledger).await?;
     if let Some(record) = metastore.managed_roots.get(&root_id) {
         if record.lifecycle_state == LifecycleState::Active
@@ -193,7 +192,9 @@ async fn create_managed_root(
     governance
         .create_managed_root(root)
         .map_err(map_catalog_error)?;
-    write_managed_root(&state, &ctx, &ledger, sequence, &record).await?;
+    managed_roots::write_managed_root(&storage, sequence, &record)
+        .await
+        .map_err(map_catalog_error)?;
     Ok((StatusCode::CREATED, Json(record)))
 }
 
@@ -203,51 +204,15 @@ async fn revoke_managed_root(
     Path(root_id): Path<String>,
 ) -> Result<(StatusCode, Json<ManagedRootRecord>), UnityCatalogError> {
     require_storage_governance_admin(&state, &ctx).await?;
-    validate_managed_root_id(&root_id)?;
-    publish_storage_governance_projection(&state, &ctx).await?;
-    let ledger = ledger(&state, &ctx)?;
-    let (mut metastore, sequence) = governance_mutation_view(&ledger).await?;
-    let mut record = metastore
-        .managed_roots
-        .remove(&root_id)
-        .filter(|record| record.workspace_id == ctx.workspace)
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: "managed_root_not_found".to_string(),
-        })?;
-    if record.lifecycle_state != LifecycleState::Deleted {
-        record.lifecycle_state = LifecycleState::Deleted;
-        record.updated_at_ms = Utc::now().timestamp_millis();
-        write_managed_root(&state, &ctx, &ledger, sequence, &record).await?;
-    }
+    let storage = scoped_storage(&state, &ctx)?;
+    let record = managed_roots::revoke_managed_root(
+        &storage,
+        &root_id,
+        state.managed_root_revocation.as_deref(),
+    )
+    .await
+    .map_err(map_catalog_error)?;
     Ok((StatusCode::OK, Json(record)))
-}
-
-async fn write_managed_root(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
-    ledger: &MetastoreLedger,
-    sequence: u64,
-    record: &ManagedRootRecord,
-) -> Result<(), UnityCatalogError> {
-    let event = MetastoreEvent::new_scoped(
-        &control_plane_scope(ctx)?,
-        ulid::Ulid::new().to_string(),
-        sequence,
-        MetastoreMutation::ManagedRootUpserted(record.clone()),
-    );
-    ledger
-        .append_event(&event)
-        .await
-        .map_err(map_catalog_error)?;
-    publish_storage_governance_projection(state, ctx).await
-}
-
-fn validate_managed_root_id(root_id: &str) -> Result<(), UnityCatalogError> {
-    validate_uuidv7(root_id)
-        .map(|_| ())
-        .map_err(|_| UnityCatalogError::BadRequest {
-            message: "managed root ID must be a canonical UUIDv7".to_string(),
-        })
 }
 
 async fn list_external_locations(

@@ -127,6 +127,10 @@ orphans without starting a resident loop, send an authenticated `POST` to
 `/internal/reconcile` with JSON body `{"repair":false}`. The response reports
 orphan manifests, base directories and L0 directories. An external scheduler
 may invoke this report using the internal authentication described above.
+The endpoint does not update `arco_flow_orch_repair_backlog_count` or
+`arco_flow_orch_repair_backlog_age_seconds`; only the periodic loop does. Each
+check adds its full orphan count to `arco_flow_orch_reconciler_orphans_total`,
+so scheduled calls provide reports, not backlog alerting.
 
 Orphans accumulate under the default: on-demand reports do not delete them.
 Set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run` to restore periodic

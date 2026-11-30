@@ -80,14 +80,17 @@ struct RepairAutomationConfig {
     mode: RepairAutomationMode,
     interval: Duration,
     scope: OrchestrationRepairScope,
+    warn_implicit_disabled: bool,
 }
 
 impl Default for RepairAutomationConfig {
     fn default() -> Self {
         Self {
+            // Zero idle requires explicit opt-in to the resident repair loop.
             mode: RepairAutomationMode::Disabled,
             interval: Duration::from_secs(300),
             scope: OrchestrationRepairScope::Full,
+            warn_implicit_disabled: false,
         }
     }
 }
@@ -98,7 +101,13 @@ impl RepairAutomationConfig {
     }
 
     fn from_env() -> Result<Self> {
-        Self::from_env_reader(|key| std::env::var(key).ok())
+        let config = Self::from_env_reader(|key| std::env::var(key).ok())?;
+        if config.warn_implicit_disabled {
+            tracing::warn!(
+                "repair automation interval or scope is configured but mode is unset; the repair loop is disabled"
+            );
+        }
+        Ok(config)
     }
 
     fn from_env_reader<F>(mut read_env: F) -> Result<Self>
@@ -106,11 +115,15 @@ impl RepairAutomationConfig {
         F: FnMut(&str) -> Option<String>,
     {
         let mut config = Self::default();
+        let mode = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV);
+        let interval = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV);
+        let scope = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV);
+        config.warn_implicit_disabled = mode.is_none() && (interval.is_some() || scope.is_some());
 
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV) {
+        if let Some(raw) = mode {
             config.mode = RepairAutomationMode::parse(&raw)?;
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV) {
+        if let Some(raw) = interval {
             let secs = raw.parse::<u64>().map_err(|_| {
                 Error::configuration(format!(
                     "invalid {ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV}: expected u64 seconds"
@@ -118,7 +131,7 @@ impl RepairAutomationConfig {
             })?;
             config.interval = Duration::from_secs(secs.max(1));
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV) {
+        if let Some(raw) = scope {
             config.scope = match raw.trim().to_ascii_lowercase().as_str() {
                 "current_head_only" => OrchestrationRepairScope::CurrentHeadOnly,
                 "full" => OrchestrationRepairScope::Full,
@@ -1143,6 +1156,46 @@ mod tests {
         .expect("parse repair automation config");
         assert_eq!(config.mode, RepairAutomationMode::DryRun);
         assert!(config.should_spawn_loop());
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_disabled_does_not_spawn_or_warn() {
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("disabled".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV => Some("full".to_string()),
+            _ => None,
+        })
+        .expect("parse repair automation config");
+        assert!(!config.should_spawn_loop());
+        assert!(!config.warn_implicit_disabled);
+    }
+
+    #[test]
+    fn repair_automation_config_warns_only_for_implicit_disabled_with_loop_settings() {
+        for key in [
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV,
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV,
+        ] {
+            let value = if key == ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV {
+                "full"
+            } else {
+                "300"
+            };
+            let config = RepairAutomationConfig::from_env_reader(|name| {
+                (name == key).then(|| value.to_string())
+            })
+            .expect("parse repair automation config");
+            assert!(config.warn_implicit_disabled);
+        }
+        let config = RepairAutomationConfig::from_env_reader(|_| None).expect("default config");
+        assert!(!config.warn_implicit_disabled);
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("dry_run".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV => Some("300".to_string()),
+            _ => None,
+        })
+        .expect("parse opted-in config");
+        assert!(!config.warn_implicit_disabled);
     }
 
     #[test]

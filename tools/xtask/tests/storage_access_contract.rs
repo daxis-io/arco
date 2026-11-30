@@ -2484,7 +2484,7 @@ fn orchestration_families() -> Vec<Family> {
                     "self.storage.delete(&path).await?;",
                 ),
             ],
-            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for its repair checks (dry run by default); any controller or API without a remote compactor URL compacts in-process and writes them itself",
+            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself",
         },
         Family {
             id: "orchestration-manifest-pointer",

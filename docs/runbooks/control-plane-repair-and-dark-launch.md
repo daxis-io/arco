@@ -45,10 +45,10 @@ Writer and repair targeting:
 - `ARCO_COMPACTOR_URL`
   - catalog API writers use this to target the selected catalog compactor deployment
 
-Repair automation defaults in PI-3:
+Repair automation configuration:
 
 - `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE`
-  - default: `dry_run` (destructive enforcement is explicit opt-in)
+  - default: `disabled` (no periodic loop)
   - supported values: `disabled`, `dry_run`, `enforce`
 - `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS`
   - default: `300`
@@ -69,13 +69,14 @@ Repair automation defaults in PI-3:
 These env vars are read once during service startup. Apply changes through the deployment mechanism
 for the affected service and restart or redeploy before running the probes below.
 
-Repair automation mode now defaults to `dry_run`: findings are reported (metrics and logs) but
-nothing is deleted until an operator explicitly sets the mode to `enforce`. When enforcement is
-enabled, `full` is the recommended scope because generic orphan cleanup is the remaining
-steady-state work; catalog repair deletions additionally hold the workspace retention lock and
-durable mutation epoch, consult the GC protection set (retention pins), and skip any object
-younger than the minimum-age window (the maximum signed-URL TTL). `current_head_only` is retained
-only for request/config compatibility and should stay empty in steady state.
+Catalog repair defaults to `dry_run`; `enforce` enables cleanup with `full` scope. Catalog
+deletions hold the workspace retention lock and durable mutation epoch, consult the GC protection
+set (retention pins), and skip objects younger than the minimum-age window (the maximum signed-URL
+TTL). Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
+for existing repair attempts. Flow orphan deletion is not effective through either the loop or
+the endpoint: each call checks a fresh report and defers deletion until that report has aged an
+hour. Use report-only reconcile to observe accumulated orphans until durable quarantine and
+fenced deletion are available. `current_head_only` remains for request/config compatibility.
 
 ## Preconditions
 
@@ -145,7 +146,8 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
   -d '{"repair":false,"repairScope":"full"}' | jq
 ```
 
-Enforce cleanup explicitly:
+Enforce catalog cleanup explicitly (the flow request below reports deferred paths; it does not
+provide effective orphan deletion):
 
 ```bash
 curl -fsS http://$ARCO_COMPACTOR_HOST/internal/reconcile \
@@ -273,7 +275,8 @@ with no eligible deletions may return a read-only no-op without clearing that ep
 
 ## Production Cutover Sequence
 
-1. Deploy `arco-compactor` and `arco-flow-compactor` with explicit PI-3 repair defaults:
+1. Deploy `arco-compactor` with explicit repair settings. Choose whether to opt in to the flow
+diagnostic loop; the example leaves it disabled:
 
 ```bash
 export ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce
@@ -281,7 +284,7 @@ export ARCO_COMPACTOR_REPAIR_AUTOMATION_SCOPE=full
 export ARCO_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS=300
 export ARCO_COMPACTOR_REPAIR_AUTOMATION_DOMAINS=catalog,lineage,search
 
-export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce
+export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=disabled
 export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE=full
 export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS=300
 ```
@@ -305,22 +308,24 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/health
 - `arco_flow_sweeper`
 - `arco_flow_timer_ingest`
 
-5. Run the dry-run reconcile commands. Any cleanup findings should be limited to orphaned immutable
-artifacts or stale directories and should drain under the intended repair scope.
+5. Run the dry-run reconcile commands. Catalog cleanup findings should drain under the intended
+repair scope. Record flow orphan findings separately; they will not drain through current flow
+enforcement.
 
 6. Confirm green production state:
 
 - `ArcoFlowCompactorCompatibilityRegression` stays quiet
 - `ArcoFlowStaleFenceRejects` stays quiet unless a drill intentionally injects stale fencing
 - `ArcoControlPlaneRepairAutomationFailures` stays quiet
-- repair backlog count returns to zero
-- repair backlog age stays below 900 seconds
+- catalog repair backlog count returns to zero and age stays below 900 seconds
+- flow orphan findings are tracked separately; flow backlog metrics are absent with the loop disabled
 - repair completion p95 stays below 120 seconds
 - pointer-target heads advance and readers observe the new head without relying on mutable mirrors
 - catalog/orchestration visible commits do not recreate removed compatibility artifacts
 
-7. If any reconciliation cleanup remains pending after the deployment, run the explicit enforce
-commands above and do not continue expanding traffic until the backlog is clear.
+7. If catalog cleanup remains pending, run the catalog enforce commands above and do not continue
+expanding traffic until its backlog is clear. Review outstanding flow orphans as a separate
+operational issue; do not expect flow enforcement to clear them.
 
 ## Rollback Sequence
 
@@ -344,7 +349,8 @@ If the removed compatibility request path itself is the problem:
 3. Run the dry-run reconcile commands to understand any outstanding reconciliation cleanup.
 4. If a compatibility fallback is required, roll back `arco-flow-compactor` and the affected
    writers to the last PI-2-compatible release. This is a temporary escape hatch only.
-5. Re-run dry-run and enforce repair until cleanup findings converge.
+5. Re-run dry-run and catalog enforce repair until catalog cleanup findings converge. Track flow
+   orphans separately; flow enforcement does not currently clear them.
 6. Resume traffic only after the compatibility-dependent caller is either upgraded to PI-3 fenced
    requests or the temporary rollback deployment is explicitly accepted.
 
@@ -354,6 +360,6 @@ If the removed compatibility request path itself is the problem:
 - any increment of `arco_flow_orch_compactor_request_contract_rejections_total` is a regression,
   not informational telemetry
 - stale fencing rejects should remain zero outside of intentional drills
-- repair automation should focus on pointer-resolved orphan cleanup rather than removed current-head
-  mirror or commit-record side effects
+- catalog repair automation focuses on pointer-resolved orphan cleanup; flow orphan cleanup remains
+  deferred until durable quarantine and fenced deletion are available
 - legacy catalog/orchestration mirror writes and catalog commit-chain writes should remain absent

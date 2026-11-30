@@ -26,8 +26,10 @@
 //!   [`OrchestrationManifestPointerMissing`]. The check reports a younger one
 //!   as an orphan, which the quarantine defers. While the pointer is still
 //!   missing, a repair whose report has aged fails the same way when the
-//!   report lists a snapshot or storage lists a settled one, because a
-//!   snapshot published after the report was made is not in it.
+//!   report or storage lists any snapshot, settled or not: a snapshot
+//!   published after the report was made is not in it, and a younger one can
+//!   be a first publish whose L0 directory, written before the snapshot, the
+//!   report lists as an orphan.
 //! - **The legacy root ends the chain at its oldest snapshot.** Builds before
 //!   v0.1.5 recorded the legacy root as the predecessor of a snapshot they
 //!   published while no pointer existed, and overwrote that object with
@@ -536,9 +538,10 @@ impl ProtectedReferences {
     }
 
     /// Fails when no pointer selects a snapshot while `snapshots` lists a
-    /// canonical snapshot that has settled past the delete quarantine; the
-    /// module documentation describes why. Each entry pairs a path with
-    /// whether it has settled.
+    /// canonical snapshot that counts; the module documentation describes
+    /// why. Each entry pairs a path with whether it counts: the check counts
+    /// a snapshot that has settled past the delete quarantine, and an aged
+    /// repair counts every one.
     fn ensure_pointer_selects_a_snapshot<'a>(
         &self,
         snapshots: impl IntoIterator<Item = (&'a str, bool)>,
@@ -745,8 +748,8 @@ impl OrchestrationReconciler {
     /// chain revisits a manifest, or ends at the legacy root while the report
     /// lists an older snapshot outside it. Without a pointer, a repair that
     /// would delete, under the full scope with a report aged past the delete
-    /// quarantine, also deletes nothing when the report lists a snapshot or
-    /// storage lists one older than the quarantine.
+    /// quarantine, also deletes nothing when the report or storage lists any
+    /// snapshot.
     ///
     /// # Errors
     ///
@@ -771,18 +774,16 @@ impl OrchestrationReconciler {
             && protected.current_manifest_path.is_none()
         {
             // A snapshot published after the report was made is not in it.
+            // Every snapshot storage lists counts, settled or not: a younger
+            // one can be a first publish whose L0 directory, written before
+            // the snapshot, the report lists as an orphan.
             let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;
-            let settled_before = self.settled_before();
             protected.ensure_pointer_selects_a_snapshot(
                 report
                     .orphan_manifest_snapshots
                     .iter()
-                    .map(|path| (path.as_str(), true))
-                    .chain(
-                        manifest_paths.iter().map(|object| {
-                            (object.path.as_str(), object.settled_by(settled_before))
-                        }),
-                    ),
+                    .chain(manifest_paths.iter().map(|object| &object.path))
+                    .map(|path| (path.as_str(), true)),
             )?;
         }
         protected.ensure_legacy_root_ends_the_chain(
@@ -1986,8 +1987,15 @@ mod tests {
     /// legacy root manifest, whose copied link points back into the chain.
     #[tokio::test]
     async fn check_ends_the_chain_at_the_retired_legacy_root_manifest() -> Result<()> {
-        for mirrored_head in [Some(1), Some(2), Some(3), None] {
-            let storage = create_storage().await?;
+        for (settled, mirrored_head) in [false, true]
+            .into_iter()
+            .flat_map(|settled| [Some(1), Some(2), Some(3), None].map(|head| (settled, head)))
+        {
+            let storage = if settled {
+                create_settled_storage()?
+            } else {
+                create_storage().await?
+            };
             let chain = seed_pre_v0_1_5_chain(&storage, mirrored_head).await?;
             let orphan_manifest_path = orchestration_manifest_snapshot_path("00000000000000000009");
             storage
@@ -2008,7 +2016,10 @@ mod tests {
 
             let reconciler = OrchestrationReconciler::new(storage.clone());
             let mut report = reconciler.check().await.unwrap_or_else(|error| {
-                panic!("legacy root copying head {mirrored_head:?}: check failed: {error}")
+                panic!(
+                    "settled={settled}, legacy root copying head {mirrored_head:?}: check \
+                     failed: {error}"
+                )
             });
 
             assert_eq!(report.current_manifest_path, Some(chain[2].0.clone()));
@@ -2928,10 +2939,26 @@ mod tests {
 
     /// A report made before a snapshot existed cannot list it. When that
     /// snapshot has no pointer, an aged repair must still keep what it
-    /// references, so the repair also looks for settled snapshots in storage.
+    /// references, settled or not, so the repair also looks for snapshots in
+    /// storage. An unsettled one is a first publish whose pointer has not
+    /// landed yet, or one that stopped before it.
     #[tokio::test]
     async fn aged_repair_without_a_pointer_keeps_what_a_later_snapshot_references() -> Result<()> {
-        let storage = create_settled_storage()?;
+        for settled in [true, false] {
+            aged_repair_without_a_pointer_keeps_what_a_later_snapshot_references_on(settled)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn aged_repair_without_a_pointer_keeps_what_a_later_snapshot_references_on(
+        settled: bool,
+    ) -> Result<()> {
+        let storage = if settled {
+            create_settled_storage()?
+        } else {
+            create_storage().await?
+        };
         // The first compaction has written its L0 directory, but not yet its
         // snapshot, when the check runs.
         let l0_dir = orchestration_l0_dir("delta-1");
@@ -2963,26 +2990,37 @@ mod tests {
         let repair = reconciler.repair(&report).await;
         assert!(
             repair.is_err(),
-            "an aged repair without a pointer must keep what a settled snapshot references: \
-             {repair:?}"
+            "settled={settled}: an aged repair without a pointer must keep what a snapshot \
+             references: {repair:?}"
         );
         let repair_error = repair.expect_err("checked above");
         assert_eq!(
             OrchestrationManifestPointerMissing::from_error(&repair_error)
                 .map(|missing| missing.snapshot_paths.clone()),
             Some(vec![first.0.clone()]),
-            "{repair_error}"
+            "settled={settled}: {repair_error}"
         );
-        assert!(!storage.list_meta(&l0_dir).await?.is_empty());
+        assert!(
+            !storage.list_meta(&l0_dir).await?.is_empty(),
+            "settled={settled}"
+        );
+
+        // Once the pointer lands, the snapshot's directories are current and
+        // the check passes.
+        write_pointer(&storage, "00000000000000000001", &first.0).await?;
+        let report = reconciler.check().await?;
+        assert_eq!(report.current_manifest_path, Some(first.0.clone()));
+        assert!(!report.has_issues(), "settled={settled}: {report:?}");
 
         Ok(())
     }
 
     /// A snapshot inside the quarantine that the report does not list may be
-    /// a first publish in flight, so it does not fail an aged repair, which
-    /// still deletes the orphans the report lists.
+    /// a first publish in flight, whose directories the report can list as
+    /// orphans, so it fails an aged repair closed too: nothing is deleted
+    /// until the pointer lands.
     #[tokio::test]
-    async fn aged_repair_without_a_pointer_ignores_an_unsettled_snapshot_it_does_not_list()
+    async fn aged_repair_without_a_pointer_fails_closed_on_an_unsettled_snapshot_it_does_not_list()
     -> Result<()> {
         let storage = create_storage().await?;
         let orphan_l0_dir = orchestration_l0_dir("delta-orphan");
@@ -3007,11 +3045,51 @@ mod tests {
         )
         .await?;
         report.checked_at -= Duration::hours(2);
+        let repair_error = reconciler
+            .repair(&report)
+            .await
+            .expect_err("an aged repair without a pointer must not delete while a snapshot exists");
+        assert_eq!(
+            OrchestrationManifestPointerMissing::from_error(&repair_error)
+                .map(|missing| missing.snapshot_paths.clone()),
+            Some(vec![first.0.clone()]),
+            "{repair_error}"
+        );
+        assert!(!storage.list_meta(&orphan_l0_dir).await?.is_empty());
+        assert!(storage.head_raw(&first.0).await?.is_some());
+        assert!(!storage.list_meta(&first.2).await?.is_empty());
+
+        // Once the pointer lands, the same aged report deletes the orphan and
+        // keeps the snapshot's directories.
+        write_pointer(&storage, "00000000000000000001", &first.0).await?;
         let result = reconciler.repair(&report).await?;
         assert_eq!(result.deleted_objects, 1, "{result:?}");
         assert!(storage.list_meta(&orphan_l0_dir).await?.is_empty());
         assert!(storage.head_raw(&first.0).await?.is_some());
         assert!(!storage.list_meta(&first.2).await?.is_empty());
+
+        Ok(())
+    }
+
+    /// With a pointer, snapshots older than the quarantine are ordinary
+    /// history, so the missing-pointer guard must stay out of the way. A
+    /// regression there would fail the check on every workspace that has a
+    /// pointer and a snapshot older than an hour.
+    #[tokio::test]
+    async fn check_and_aged_repair_pass_with_a_pointer_over_settled_snapshots() -> Result<()> {
+        let storage = create_settled_storage()?;
+        let (current, base_dir, l0_dir) = seed_current_manifest(&storage).await?;
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.current_manifest_path, Some(current.clone()));
+        assert!(!report.has_issues(), "{report:?}");
+
+        report.checked_at -= Duration::hours(2);
+        let result = reconciler.repair(&report).await?;
+        assert_eq!(result.deleted_objects, 0, "{result:?}");
+        assert!(storage.head_raw(&current).await?.is_some());
+        assert!(!storage.list_meta(&base_dir).await?.is_empty());
+        assert!(!storage.list_meta(&l0_dir).await?.is_empty());
 
         Ok(())
     }

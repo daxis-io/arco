@@ -630,4 +630,36 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// The reader decodes both states the writer writes: a pending
+    /// reservation and a completed entry. Lookups read only catalog scope
+    /// storage.
+    #[tokio::test]
+    async fn lookups_decode_pending_and_completed_entries() {
+        let storage = storage();
+        assert_eq!(
+            load_delta_replay_index(&storage, TABLE, KEY)
+                .await
+                .expect("absent"),
+            None
+        );
+        let pending = pending("alice");
+        let completed = pending.completed(9, 2).expect("complete");
+        for entry in [pending, completed] {
+            storage
+                .put_raw(
+                    &delta_replay_index_path(TABLE, KEY),
+                    serde_json::to_vec(&entry).expect("encode").into(),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("put");
+            assert_eq!(
+                load_delta_replay_index(&storage, TABLE, KEY)
+                    .await
+                    .expect("present"),
+                Some(entry)
+            );
+        }
+    }
 }

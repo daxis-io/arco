@@ -85,6 +85,7 @@ const API_CONFIG: &str = "crates/arco-api/src/config.rs";
 const API_DELTA_ROUTES: &str = "crates/arco-api/src/routes/delta.rs";
 const API_MAIN: &str = "crates/arco-api/src/main.rs";
 const API_ORCHESTRATION_COMPACTION: &str = "crates/arco-api/src/orchestration_compaction.rs";
+const API_STORAGE_GOVERNANCE: &str = "crates/arco-api/src/routes/storage_governance.rs";
 const API_TRANSACTIONS: &str = "crates/arco-api/src/control_plane_transactions.rs";
 const CATALOG_AUTHORITY: &str = "crates/arco-catalog/src/catalog_authority.rs";
 const CATALOG_COMPACTOR: &str = "crates/arco-catalog/src/compactor.rs";
@@ -97,6 +98,7 @@ const CONTROL_STORE_WORKER: &str = "crates/arco-api/src/bin/arco_control_store_w
 const CORE_PUBLISH: &str = "crates/arco-core/src/publish.rs";
 const CORE_TRANSACTIONS: &str = "crates/arco-core/src/control_plane_transactions.rs";
 const DELTA_COORDINATOR: &str = "crates/arco-delta/src/coordinator.rs";
+const DELTA_ROOT_MIGRATION: &str = "crates/arco-delta/src/coordinator/root_migration.rs";
 const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directory.rs";
 const FLOW_AUTOMATION_RECONCILER: &str =
     "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs";
@@ -124,9 +126,11 @@ const IDENTITY_PROBE: &str = "crates/arco-catalog/src/state_store/identity_probe
 const LOCK: &str = "crates/arco-core/src/lock.rs";
 const MAINTENANCE: &str = "crates/arco-catalog/src/state_store/control_mvp/maintenance.rs";
 const MANAGED_DELTA: &str = "crates/arco-catalog/src/managed_delta.rs";
+const MANAGED_ROOTS: &str = "crates/arco-catalog/src/storage_governance/managed_roots.rs";
 const MANIFEST_ROUTES: &str = "crates/arco-api/src/routes/manifests.rs";
 const MARKING: &str = "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs";
 const METASTORE_LEDGER: &str = "crates/arco-catalog/src/metastore/ledger.rs";
+const METASTORE_LEDGER_HEAD: &str = "crates/arco-catalog/src/metastore/ledger/head.rs";
 const METASTORE_PUBLISH: &str = "crates/arco-catalog/src/metastore/publish.rs";
 const NOTIFICATION_CONSUMER: &str = "crates/arco-compactor/src/notification_consumer.rs";
 const ORCHESTRATION_ROUTES: &str = "crates/arco-api/src/routes/orchestration.rs";
@@ -807,6 +811,12 @@ fn ledger_families() -> Vec<Family> {
         FlowSweeper, FlowTimerIngest,
     };
     use Op::{Create, Delete, List, Overwrite, Read};
+    // The Unity Catalog governance routes and the native managed-root routes
+    // append to the metastore ledger. The native routes are always mounted,
+    // but creating a managed root needs ARCO_MANAGED_DELTA_ROOT, so without
+    // either gate no route appends. Settlement writes only into a head that
+    // those appends left unsettled.
+    const METASTORE_WRITERS: &[Gate] = &[Gate::UnityCatalog, Gate::ManagedDelta];
 
     vec![
         Family {
@@ -882,7 +892,7 @@ fn ledger_families() -> Vec<Family> {
             access: vec![
                 always(Api, &[Read, Create]),
                 always(FlowDispatcher, &[Read, Create]),
-                always(FlowSweeper, &[Read, Create, List]),
+                always(FlowSweeper, &[Read, Create]),
                 always(FlowAutomationReconciler, &[Read, Create]),
                 always(FlowTimerIngest, &[Read, Create]),
                 always(FlowCompactor, &[Read]),
@@ -909,25 +919,8 @@ fn ledger_families() -> Vec<Family> {
                     Item::Fn("append"),
                     "let existing = self.storage.get_raw(&path).await?;",
                 ),
-                does(
-                    List,
-                    FLOW_SERVICE,
-                    Item::Fn("orchestration_ledger_freshness"),
-                    "storage.list(FlowPaths::ORCHESTRATION_LEDGER_PREFIX)",
-                ),
-                does(
-                    List,
-                    FLOW_SERVICE,
-                    Item::Fn("orchestration_ledger_freshness"),
-                    "let Ok(objects) = storage.list(&prefix).await else {",
-                ),
-                caller(
-                    FLOW_SWEEPER_SERVICE,
-                    Item::Fn("run_handler"),
-                    "orchestration_ledger_freshness(&state.storage, &manifest.watermarks, now)",
-                ),
             ],
-            note: "every orchestration append creates its event and reads it back on a conflict; the sweeper lists the ledger to prove an idle workspace is fresh, and treats a failed listing as a stale ledger",
+            note: "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
         },
         Family {
             id: "metastore-ledger-events",
@@ -937,7 +930,7 @@ fn ledger_families() -> Vec<Family> {
             samples: strings(["ledger/metastore/01ARZ3NDEKTSV4RRFFQ69G5FAV.json"]),
             access: vec![
                 always(Api, &[Read, List]),
-                gated(Api, &[Create], &[Gate::UnityCatalog]),
+                gated(Api, &[Create], METASTORE_WRITERS),
             ],
             create: CREATE_ONLY,
             overwrite: NONE,
@@ -958,7 +951,13 @@ fn ledger_families() -> Vec<Family> {
                     Create,
                     METASTORE_LEDGER,
                     Item::Fn("append_event"),
-                    ".put_raw(&path, Bytes::from(bytes), WritePrecondition::DoesNotExist)",
+                    ".put_raw(&path, candidate.clone(), WritePrecondition::DoesNotExist)",
+                ),
+                does(
+                    Create,
+                    METASTORE_LEDGER_HEAD,
+                    Item::Fn("fence_slot"),
+                    ".put_raw(&path, Bytes::from(abort), WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     List,
@@ -976,8 +975,28 @@ fn ledger_families() -> Vec<Family> {
                     Item::Fn("require_catalog_privilege"),
                     ".compiled_permissions(&ctx.tenant, &ctx.workspace)",
                 ),
+                caller(
+                    METASTORE_LEDGER,
+                    Item::Fn("latest_watermark"),
+                    "self.settle_for_reader(latest, pending, target)",
+                ),
+                caller(
+                    METASTORE_LEDGER,
+                    Item::Fn("reserve_sequence"),
+                    "self.settle_taken_sequence(event.sequence)",
+                ),
+                caller(
+                    MANAGED_ROOTS,
+                    Item::Fn("write_managed_root"),
+                    ".append_event(&event)",
+                ),
+                caller(
+                    API_STORAGE_GOVERNANCE,
+                    Item::Fn("create_managed_root"),
+                    "managed_roots::create_managed_root(",
+                ),
             ],
-            note: "native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes append to it",
+            note: "native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation",
         },
         Family {
             id: "metastore-ledger-sequences",
@@ -987,7 +1006,7 @@ fn ledger_families() -> Vec<Family> {
             samples: strings(["ledger/metastore-sequences/00000000000000000001.event_id"]),
             access: vec![
                 always(Api, &[Read, List]),
-                gated(Api, &[Create, Delete], &[Gate::UnityCatalog]),
+                gated(Api, &[Create, Delete], METASTORE_WRITERS),
             ],
             create: CREATE_ONLY,
             overwrite: NONE,
@@ -1007,7 +1026,13 @@ fn ledger_families() -> Vec<Family> {
                 does(
                     Create,
                     METASTORE_LEDGER,
-                    Item::Fn("append_event"),
+                    Item::Fn("reserve_sequence"),
+                    ".put_raw(sequence_path, owner, WritePrecondition::DoesNotExist)",
+                ),
+                does(
+                    Create,
+                    METASTORE_LEDGER_HEAD,
+                    Item::Fn("restore_reservation"),
                     "WritePrecondition::DoesNotExist,",
                 ),
                 does(
@@ -1034,7 +1059,7 @@ fn ledger_families() -> Vec<Family> {
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],
-            note: "appends reserve a sequence marker and delete it on rollback; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+            note: "appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
         },
         Family {
             id: "metastore-ledger-watermarks",
@@ -1047,7 +1072,7 @@ fn ledger_families() -> Vec<Family> {
             ]),
             access: vec![
                 always(Api, &[Read]),
-                gated(Api, &[Create, Overwrite], &[Gate::UnityCatalog]),
+                gated(Api, &[Create, Overwrite], METASTORE_WRITERS),
             ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
@@ -1082,8 +1107,18 @@ fn ledger_families() -> Vec<Family> {
                     Item::Fn("latest_watermark"),
                     ".read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)",
                 ),
+                caller(
+                    METASTORE_LEDGER_HEAD,
+                    Item::Fn("settle_absent_slot"),
+                    "METASTORE_LEDGER_PENDING_WATERMARK,",
+                ),
+                caller(
+                    METASTORE_LEDGER_HEAD,
+                    Item::Fn("persist_settled_watermark"),
+                    ".update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, settled.clone())",
+                ),
             ],
-            note: "the permission compile reads the latest and pending watermarks; Unity Catalog appends advance them by version match",
+            note: "the permission compile reads the latest and pending watermarks; appends advance both by version match, and while the pending watermark is ahead any read of the ledger head settles it, as does a writer that collides with an idle reservation, advancing the latest watermark the same way and raising the pending watermark over a slot before it fences that slot",
         },
     ]
 }
@@ -1268,8 +1303,24 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
+                    Item::Fn("orchestration_compaction_lock"),
+                    "DistributedLock::new(storage.backend().clone(), lock_path)",
+                ),
+                caller(
+                    FLOW_SERVICE,
                     Item::Fn("append_events_and_compact"),
-                    "let lock = DistributedLock::new(storage.backend().clone(), lock_path);",
+                    "let guard = orchestration_compaction_lock(&storage)",
+                ),
+                does(
+                    Read,
+                    FLOW_SERVICE,
+                    Item::Fn("ledger_freshness_witness"),
+                    "let record = match lock.read_lock_info().await {",
+                ),
+                caller(
+                    FLOW_SWEEPER_SERVICE,
+                    Item::Fn("run_handler"),
+                    "orchestration_ledger_freshness(&state.storage, &manifest)",
                 ),
                 caller(
                     API_ORCHESTRATION_COMPACTION,
@@ -1288,7 +1339,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
         },
         Family {
             id: "control-plane-root-lock",
@@ -2056,7 +2107,7 @@ fn delta_families() -> Vec<Family> {
                     "let path = self.paths.coordinator_state();",
                 ),
             ],
-            note: "staging binds the coordinator state create-only; reserve and finalize advance it by version match",
+            note: "staging binds the coordinator state create-only; reserve, finalize and the operator root migration advance it by version match",
         },
         Family {
             id: "delta-staging",
@@ -2187,13 +2238,49 @@ fn delta_families() -> Vec<Family> {
                     ".list_page_meta(&legacy.delta_log_prefix(), None, 1)",
                 ),
                 does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    "self.log_storage.head_raw(&next).await?.is_some()",
+                ),
+                does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    "self.log_storage.head_raw(&checkpoint).await?.is_some()",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("next_log_slot_occupied"),
+                    ".list_page_meta(&self.paths.delta_log_prefix(), None, 1)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("log_versions"),
+                    ".list_page_meta(&prefix, cursor.as_deref(), LOG_PAGE)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_empty_history"),
+                    ".list_page_meta(&paths.delta_log_prefix(), None, 1)",
+                ),
+                does(
+                    Create,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("relocate_log"),
+                    ".put_raw(&path, bytes.clone(), WritePrecondition::DoesNotExist)",
+                ),
+                does(
                     List,
                     UC_DELTA_COMMITS,
                     Item::Fn("preview_finalized_version"),
                     ".list_page_meta(&target.paths.delta_log_prefix(), None, 1)",
                 ),
             ],
-            note: "coordinated commits create each log version create-only; the coordinator lists the default location when it migrates a coordinator state that predates root binding, and the Unity Catalog preview lists a table's log",
+            note: "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log",
         },
         Family {
             id: "table-data-files",
@@ -2509,7 +2596,7 @@ fn orchestration_families() -> Vec<Family> {
                     "self.storage.delete(&path).await?;",
                 ),
             ],
-            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for its repair checks (dry run by default); any controller or API without a remote compactor URL compacts in-process and writes them itself",
+            note: "the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself",
         },
         Family {
             id: "orchestration-manifest-pointer",
@@ -2998,6 +3085,10 @@ fn gated_families() -> Vec<Family> {
     const UC: &[Gate] = &[Gate::UnityCatalog];
     const ICEBERG: &[Gate] = &[Gate::Iceberg];
     const MANAGED: &[Gate] = &[Gate::ManagedDelta];
+    // The Unity Catalog governance routes and the native managed-root routes
+    // publish the storage-governance projection; creating a managed root
+    // needs ARCO_MANAGED_DELTA_ROOT.
+    const GOVERNANCE_PUBLISHERS: &[Gate] = &[Gate::UnityCatalog, Gate::ManagedDelta];
     let delta = sample_delta_paths();
     let table_id = delta.table_id();
 
@@ -3046,7 +3137,7 @@ fn gated_families() -> Vec<Family> {
             prefix: "snapshots/metastore/".into(),
             key_template: "snapshots/metastore/v{sequence}/{file}.parquet",
             samples: strings(["snapshots/metastore/v1/storage_governance.parquet"]),
-            access: vec![gated(Api, &[Read, Create], UC)],
+            access: vec![gated(Api, &[Read, Create], GOVERNANCE_PUBLISHERS)],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -3068,8 +3159,13 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("publish_metastore_projection_set"),
                     "put_if_absent(storage, &path, bytes).await?;",
                 ),
+                caller(
+                    MANAGED_ROOTS,
+                    Item::Fn("write_managed_root"),
+                    "publish_storage_governance_projection(storage).await",
+                ),
             ],
-            note: "the API-side storage-governance publisher writes projection Parquet create-only",
+            note: "the API-side storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, writes projection Parquet create-only",
         },
         Family {
             id: "governance-projection-manifests",
@@ -3077,7 +3173,7 @@ fn gated_families() -> Vec<Family> {
             prefix: "manifests/metastore_projection/".into(),
             key_template: "manifests/metastore_projection/{manifest_id}.json",
             samples: strings(["manifests/metastore_projection/00000000000000000001.json"]),
-            access: vec![gated(Api, &[Read, Create], UC)],
+            access: vec![gated(Api, &[Read, Create], GOVERNANCE_PUBLISHERS)],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -3100,7 +3196,7 @@ fn gated_families() -> Vec<Family> {
                     r#"let manifest_path = format!("{METASTORE_PROJECTION_MANIFEST_PREFIX}{manifest_id}.json");"#,
                 ),
             ],
-            note: "the storage-governance publisher writes each projection manifest create-only",
+            note: "the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, writes each projection manifest create-only",
         },
         Family {
             id: "governance-projection-pointer",
@@ -3108,10 +3204,11 @@ fn gated_families() -> Vec<Family> {
             prefix: "manifests/metastore_projection.pointer.json".into(),
             key_template: "manifests/metastore_projection.pointer.json",
             samples: strings(["manifests/metastore_projection.pointer.json"]),
-            access: vec![
-                gated(Api, &[Read, Create, Overwrite], UC),
-                gated(Api, &[Read], MANAGED),
-            ],
+            access: vec![gated(
+                Api,
+                &[Read, Create, Overwrite],
+                GOVERNANCE_PUBLISHERS,
+            )],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,
             unreached: None,
@@ -3135,7 +3232,7 @@ fn gated_families() -> Vec<Family> {
                     "Some(current) => WritePrecondition::MatchesVersion(current.pointer_version.clone()),",
                 ),
             ],
-            note: "the storage-governance publisher advances its pointer by version match; managed Delta reads it to resolve governed roots",
+            note: "the storage-governance publisher, which the Unity Catalog governance routes and the native managed-root routes run, advances its pointer by version match; managed Delta reads it to resolve governed roots",
         },
         Family {
             id: "event-stream-records",
@@ -3191,7 +3288,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     API_DELTA_ROUTES,
-                    Item::Fn("reject_event_stream_target"),
+                    Item::Fn("owner_api"),
                     "is_event_stream_table(storage, table_id).await?",
                 ),
             ],
@@ -3242,7 +3339,7 @@ fn gated_families() -> Vec<Family> {
                 ),
                 caller(
                     API_DELTA_ROUTES,
-                    Item::Fn("reject_event_stream_target"),
+                    Item::Fn("owner_api"),
                     "arco_uc::is_usage_table(storage, table_id).await?",
                 ),
             ],
@@ -3524,8 +3621,20 @@ fn gated_families() -> Vec<Family> {
                     Item::Fn("validate_state_root"),
                     ".list_page_meta(&legacy.delta_log_prefix(), None, 1)",
                 ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("log_versions"),
+                    ".list_page_meta(&prefix, cursor.as_deref(), LOG_PAGE)",
+                ),
+                does(
+                    List,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_empty_history"),
+                    ".list_page_meta(&paths.delta_log_prefix(), None, 1)",
+                ),
             ],
-            note: "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage",
+            note: "placed tables keep their Delta logs under the managed root; the coordinator writes them through its log storage, and the operator root migration lists them page by page",
         },
     ]
 }
@@ -4843,9 +4952,8 @@ fn ownership_follows_the_longest_prefix_for_each_component() {
 }
 
 /// List call sites that the contract must keep modeling: the API manifests
-/// route, the control-store maintenance inventory and the flow sweeper's ledger
-/// freshness probe.
-const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 4] = [
+/// route and the control-store maintenance inventory.
+const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 3] = [
     (
         Component::Api,
         "orchestration-deploy-manifests",
@@ -4864,13 +4972,12 @@ const KNOWN_LIST_SITES: [(Component, &str, &str, Item); 4] = [
         MARKING,
         Item::Fn("capture_snapshot"),
     ),
-    (
-        Component::FlowSweeper,
-        "orchestration-ledger-events",
-        FLOW_SERVICE,
-        Item::Fn("orchestration_ledger_freshness"),
-    ),
 ];
+
+/// Components whose protocols are built to need no listing, so a deployment
+/// can omit list permission for them. The flow sweeper proves ledger freshness
+/// from one exact-key read of the orchestration compaction lock (#337).
+const NON_LISTING_COMPONENTS: [Component; 1] = [Component::FlowSweeper];
 
 #[test]
 fn listing_is_tied_to_code_that_lists() {
@@ -4923,6 +5030,28 @@ fn listing_is_tied_to_code_that_lists() {
         problems.is_empty(),
         "listing problems:\n{}",
         problems.join("\n")
+    );
+}
+
+#[test]
+fn non_listing_components_list_nothing() {
+    let listed: Vec<String> = registry()
+        .iter()
+        .flat_map(|family| {
+            family
+                .access
+                .iter()
+                .filter(|access| {
+                    NON_LISTING_COMPONENTS.contains(&access.component)
+                        && access.ops.contains(&Op::List)
+                })
+                .map(move |access| format!("{:?} lists {}", access.component, family.id))
+        })
+        .collect();
+    assert!(
+        listed.is_empty(),
+        "these components must keep working without list permission:\n{}",
+        listed.join("\n")
     );
 }
 

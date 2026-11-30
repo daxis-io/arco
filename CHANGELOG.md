@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Enforce catalog, namespace, and table grants on Iceberg REST object requests before returning metadata, evaluating conditional loads, vending credentials, or committing changes. Existing Iceberg clients need a principal with the applicable grants. Listings return only objects visible to that principal.
 
+### Fixed
+
+- Validate Iceberg conditional table loads against the table UUID, effective metadata, and requested snapshot mode. Create returns the same ETag as an ordinary load. Loads requesting vended credentials bypass conditional responses, and create and load responses that vend credentials use `Cache-Control: no-store`.
+
 ## [0.3.0] - 2026-10-21
 
 ### Integration interfaces

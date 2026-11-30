@@ -3229,7 +3229,7 @@ mod multi_table_transactions {
     /// record create (`Exists`) to another request: a controlled race.
     struct TransactionCreateRaceBackend {
         inner: Arc<dyn StorageBackend>,
-        winner: std::sync::Mutex<Option<Bytes>>,
+        winner: Mutex<Option<Bytes>>,
     }
 
     #[async_trait::async_trait]
@@ -3238,11 +3238,7 @@ mod multi_table_transactions {
             self.inner.get(path).await
         }
 
-        async fn get_range(
-            &self,
-            path: &str,
-            range: std::ops::Range<u64>,
-        ) -> arco_core::Result<Bytes> {
+        async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
             self.inner.get_range(path, range).await
         }
 
@@ -3251,7 +3247,7 @@ mod multi_table_transactions {
             path: &str,
             data: Bytes,
             precondition: WritePrecondition,
-        ) -> arco_core::Result<arco_core::storage::WriteResult> {
+        ) -> arco_core::Result<WriteResult> {
             if path.contains("_catalog/iceberg_transactions/")
                 && matches!(precondition, WritePrecondition::DoesNotExist)
             {
@@ -3269,17 +3265,11 @@ mod multi_table_transactions {
             self.inner.delete(path).await
         }
 
-        async fn list(
-            &self,
-            prefix: &str,
-        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+        async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
             self.inner.list(prefix).await
         }
 
-        async fn head(
-            &self,
-            path: &str,
-        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+        async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
             self.inner.head(path).await
         }
 
@@ -3311,7 +3301,7 @@ mod multi_table_transactions {
         for (requester, expect_conflict) in [("bob", true), ("alice", false)] {
             let race = Arc::new(TransactionCreateRaceBackend {
                 inner: Arc::new(TracingMemoryBackend::new()),
-                winner: std::sync::Mutex::new(None),
+                winner: Mutex::new(None),
             });
             let fixture = MultiTableFixture::with_backend(race.clone()).await;
             let table1_uuid = fixture.table1_uuid;

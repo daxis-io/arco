@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Redact authentication secrets in configuration, service state, and the debug output of credential and worker wire types.
-- Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and credential headers masked.
+- Native API conversions from `CoreError::Storage` and `CatalogError::Storage` return fixed public messages. Operator logs retain the cause with URL credentials and recognized credential fields masked.
 
 ### Breaking (Rust API)
 
@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
 - `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.
 - `AntiEntropyConfig` wraps `compactor_id_token` and `compactor_url`. `arco_cli::{Cli, Config}` wrap `api_url` and `api_token`.
+- `Config`, `JwtConfig`, `CompactorAuthConfig`, `AuditConfig`, `TaskTokenConfig`, and `AntiEntropyConfig` omit their wrapped credential and URL fields when serialized. Supply those fields again when restoring a configuration from JSON.
 - `CompactorClient::new_with_auth` and `OrchestrationStateService::with_orchestration_compactor_url` accept their URL as `impl Into<Redacted<String>>`. Use `.into()` or `Redacted::new` for wrapped struct fields.
 - The native API conversion from `CoreError::Storage` returns HTTP 500 with the message `Storage operation failed`.
 

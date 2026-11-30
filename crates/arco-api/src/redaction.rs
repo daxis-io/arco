@@ -10,26 +10,12 @@ pub fn redact_url(url: &str) -> String {
     redact_absolute_url(url).unwrap_or_else(|| redact_query_fallback(url))
 }
 
-/// Masks URLs and credential headers embedded in free-form diagnostic messages.
+/// Masks URLs and credentials embedded in free-form diagnostic messages.
 pub fn redact_diagnostic(message: &str) -> String {
     let mut output = String::with_capacity(message.len());
     for line in message.split_inclusive('\n') {
-        let lower = line.to_ascii_lowercase();
-        let header = [
-            "authorization:",
-            "authorization=",
-            "authorization\"",
-            "bearer ",
-            "basic ",
-            "x-metrics-secret",
-            "x-arco-dispatch-secret",
-            "cookie:",
-            "cookie=",
-        ]
-        .iter()
-        .filter_map(|marker| lower.find(marker))
-        .min();
-        let visible = header.map_or(line, |start| line.split_at(start).0);
+        let credential = credential_start(line);
+        let visible = credential.map_or(line, |start| &line[..start]);
         for word in visible.split_inclusive(char::is_whitespace) {
             let Some((before_scheme, _)) = word.split_once("://") else {
                 output.push_str(word);
@@ -47,7 +33,8 @@ pub fn redact_diagnostic(message: &str) -> String {
             output.push_str(&redact_absolute_url(url).unwrap_or_else(|| "[REDACTED URL]".into()));
             output.push_str(rest.split_at(url.len()).1);
         }
-        if header.is_some() {
+        if credential.is_some() {
+            // Header, quoted, and debug-formatted values can contain spaces.
             output.push_str("[REDACTED]");
             if line.ends_with('\n') {
                 output.push('\n');
@@ -55,6 +42,60 @@ pub fn redact_diagnostic(message: &str) -> String {
         }
     }
     output
+}
+
+fn credential_start(line: &str) -> Option<usize> {
+    let mut cursor = 0;
+    for word in line.split_inclusive(char::is_whitespace) {
+        let start = cursor;
+        cursor += word.len();
+
+        // Let URL redaction handle pairs inside a URL, keeping its public query parameters.
+        let fields = word.split_once("://").map_or(word, |(prefix, _)| prefix);
+        for (separator, kind) in fields.match_indices([':', '=', ',']) {
+            let prefix = line[..start + separator].trim_end();
+            let unquoted = prefix.trim_end_matches(['"', '\'']);
+            // A quoted key can also appear in a debug-formatted (key, value) pair.
+            if kind == "," && prefix.len() == unquoted.len() {
+                continue;
+            }
+            let key = unquoted
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+                .next()
+                .unwrap_or_default();
+            if is_sensitive_key(key) {
+                return Some(unquoted.len() - key.len());
+            }
+        }
+
+        let scheme = word
+            .trim()
+            .trim_start_matches(['"', '\'', '(', '[', '{', '<']);
+        if (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+            && line[cursor..]
+                .split_whitespace()
+                .next()
+                .is_some_and(looks_like_auth_token)
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn looks_like_auth_token(token: &str) -> bool {
+    let token = token.trim_matches([
+        '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';', '.',
+    ]);
+    // Outside a named header, require token68 characters and a signal beyond a short word.
+    let punctuation = b"-._~+/=";
+    token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+        && (token.len() >= 20
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_digit() || punctuation.contains(&b)))
 }
 
 fn redact_absolute_url(url: &str) -> Option<String> {
@@ -71,7 +112,7 @@ fn redact_absolute_url(url: &str) -> Option<String> {
     let pairs: Vec<_> = parsed
         .query_pairs()
         .map(|(key, value)| {
-            let value = if is_sensitive_query_key(&key) {
+            let value = if is_sensitive_key(&key) {
                 changed_query = true;
                 "REDACTED".to_string()
             } else {
@@ -115,7 +156,7 @@ fn redact_query_fallback(value: &str) -> String {
 
         redacted_query.push_str(key);
         redacted_query.push('=');
-        if is_sensitive_query_key(key) {
+        if is_sensitive_key(key) {
             redacted_query.push_str("REDACTED");
         } else {
             redacted_query.push_str(raw_value);
@@ -128,7 +169,7 @@ fn redact_query_fallback(value: &str) -> String {
     )
 }
 
-fn is_sensitive_query_key(key: &str) -> bool {
+fn is_sensitive_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
     matches!(
         normalized.as_str(),
@@ -136,10 +177,20 @@ fn is_sensitive_query_key(key: &str) -> bool {
             | "signature"
             | "token"
             | "access_token"
+            | "refresh_token"
             | "id_token"
             | "api_key"
+            | "x-api-key"
             | "password"
+            | "passwd"
             | "secret"
+            | "client_secret"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-metrics-secret"
+            | "x-arco-dispatch-secret"
             | "x-id-token"
             | "x-amz-signature"
             | "x-amz-security-token"
@@ -148,6 +199,7 @@ fn is_sensitive_query_key(key: &str) -> bool {
             | "x-goog-credential"
             | "x-ms-signature"
             | "x-ms-credential"
+            | "sas"
             | "se"
             | "sp"
             | "sr"
@@ -200,6 +252,60 @@ mod tests {
                 "(s3://bucket/key?access_token=REDACTED) failed\n[REDACTED]\n[REDACTED]\nretry in 5s"
             )
         );
+    }
+
+    #[test]
+    fn diagnostic_redaction_recognizes_credentials_instead_of_auth_prose() {
+        for prose in [
+            "sync compactor static bearer token is not configured",
+            "basic authentication is not configured",
+        ] {
+            assert_eq!(redact_diagnostic(prose), prose);
+        }
+        for (value, sentinel) in [
+            ("Bearer abc.def.ghi", "abc.def.ghi"),
+            ("Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+            ("Authorization: Bearer opaque", "opaque"),
+            (r#"("authorization", "Bearer opaque")"#, "opaque"),
+        ] {
+            let redacted = redact_diagnostic(&format!("request failed: {value}"));
+            assert!(
+                !redacted.contains(sentinel),
+                "{value:?} leaked {sentinel:?}"
+            );
+            assert!(redacted.starts_with("request failed: "));
+        }
+    }
+
+    #[test]
+    fn diagnostic_redaction_masks_sensitive_pairs_outside_urls() {
+        for (key, sentinel) in [
+            ("X-Amz-Security-Token", "aws-session-sentinel"),
+            ("x-api-key", "header-key-sentinel"),
+            ("X-Goog-Credential", "gcp-credential-sentinel"),
+            ("password", "password-sentinel"),
+            ("passwd", "passwd-sentinel"),
+            ("token", "token-sentinel"),
+            ("access_token", "access-sentinel"),
+            ("refresh_token", "refresh-sentinel"),
+            ("client_secret", "client-secret-sentinel"),
+            ("secret", "secret-sentinel"),
+            ("api_key", "api-key-sentinel"),
+            ("sas", "sas-sentinel"),
+            ("sig", "signature-sentinel"),
+        ] {
+            for pair in [
+                format!("{key}: {sentinel}"),
+                format!("{key}={sentinel}"),
+                format!(r#"{{"{key}" : "{sentinel}"}}"#),
+            ] {
+                let redacted = redact_diagnostic(&format!("request failed: {pair}"));
+                assert!(!redacted.contains(sentinel), "{pair:?} leaked {sentinel:?}");
+                assert!(redacted.starts_with("request failed: "));
+            }
+        }
+        let public = "request failed: token_count=0 some_password_policy=enabled";
+        assert_eq!(redact_diagnostic(public), public);
     }
 
     #[test]

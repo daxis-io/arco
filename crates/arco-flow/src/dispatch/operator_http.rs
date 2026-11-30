@@ -114,6 +114,10 @@ impl HttpTaskEnqueuer for OperatorHttpEnqueuer {
 mod tests {
     use super::*;
 
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
+
     #[test]
     fn ingress_debug_redacts_url_userinfo() {
         let password = "ingress-url-password-sentinel";
@@ -128,10 +132,6 @@ mod tests {
             assert!(!debug.contains(secret), "{field} leaked from ingress Debug");
         }
     }
-
-    use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::post;
-    use axum::{Json, Router};
 
     #[tokio::test]
     async fn operator_ingress_acknowledges_only_known_acceptance_statuses() {

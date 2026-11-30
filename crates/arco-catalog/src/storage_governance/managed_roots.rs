@@ -1,17 +1,20 @@
 //! Managed storage root metadata.
 
+use std::collections::BTreeMap;
+
 use arco_core::{ControlPlaneScope, ScopedStorage};
 use chrono::Utc;
 
 use crate::error::{CatalogError, Result};
 use crate::idempotency::validate_uuidv7;
+use crate::managed_delta::ManagedDeltaStorage;
 use crate::metastore::events::{
     LifecycleState, ManagedRootRecord, MetastoreEvent, MetastoreMutation,
 };
 use crate::metastore::ledger::MetastoreLedger;
 use crate::metastore::publish::publish_storage_governance_projection;
 
-use super::path_normalization::GovernedPath;
+use super::{StorageGovernanceState, path_normalization::GovernedPath};
 
 /// Governed managed storage root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,67 @@ impl ManagedRoot {
             lifecycle_state: LifecycleState::Active,
         })
     }
+}
+
+/// Registers the configured analytical root for an authorized workspace.
+///
+/// The returned flag marks the request that created the root.
+///
+/// # Errors
+/// Returns an error for an invalid ID, unavailable configuration, a conflicting
+/// root, or an unconfirmed catalog mutation.
+pub async fn create_managed_root(
+    storage: &ScopedStorage,
+    configured: Option<&ManagedDeltaStorage>,
+    root_id: &str,
+    owner: &str,
+) -> Result<(ManagedRootRecord, bool)> {
+    validate_managed_root_id(root_id)?;
+    let url = configured
+        .ok_or_else(|| CatalogError::RequestFailed {
+            http_status: 503,
+            message: "managed_delta_storage_unavailable".into(),
+        })?
+        .workspace_uri(storage);
+    publish_storage_governance_projection(storage).await?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let (metastore, sequence) = ledger.governance_mutation_view().await?;
+    let workspace = storage.workspace_id();
+    if let Some(record) = metastore.managed_roots.get(root_id) {
+        if record.lifecycle_state == LifecycleState::Active
+            && record.workspace_id == workspace
+            && record.url == url
+        {
+            return Ok((record.clone(), false));
+        }
+        return Err(CatalogError::RequestFailed {
+            http_status: 409,
+            message: "managed_root_id_already_used".into(),
+        });
+    }
+    if metastore.managed_roots.values().any(|record| {
+        record.lifecycle_state == LifecycleState::Active && record.workspace_id == workspace
+    }) {
+        return Err(CatalogError::RequestFailed {
+            http_status: 409,
+            message: "workspace_managed_root_already_active".into(),
+        });
+    }
+    let root = ManagedRoot::new(root_id, "managed-delta", workspace, &url, owner)?;
+    let mut governance = StorageGovernanceState::from_metastore_state(&metastore)?;
+    let record = ManagedRootRecord {
+        url: root.path.persistable_canonical_uri()?,
+        root_id: root.root_id.clone(),
+        name: root.name.clone(),
+        workspace_id: root.workspace_id.clone(),
+        owner: root.owner.clone(),
+        lifecycle_state: root.lifecycle_state,
+        updated_at_ms: Utc::now().timestamp_millis(),
+        properties: BTreeMap::new(),
+    };
+    governance.create_managed_root(root)?;
+    write_managed_root(storage, sequence, &record).await?;
+    Ok((record, true))
 }
 
 /// Orders managed-root revocation after a deployment's accepted publications.
@@ -101,7 +165,7 @@ pub async fn revoke_managed_root(
 ///
 /// # Errors
 /// Returns a validation error unless the identifier is a canonical `UUIDv7`.
-pub fn validate_managed_root_id(root_id: &str) -> Result<()> {
+fn validate_managed_root_id(root_id: &str) -> Result<()> {
     validate_uuidv7(root_id)
         .map(|_| ())
         .map_err(|_| CatalogError::Validation {
@@ -113,7 +177,7 @@ pub fn validate_managed_root_id(root_id: &str) -> Result<()> {
 ///
 /// # Errors
 /// Returns an error on scope mismatch, sequence contention, or publication failure.
-pub async fn write_managed_root(
+async fn write_managed_root(
     storage: &ScopedStorage,
     sequence: u64,
     record: &ManagedRootRecord,

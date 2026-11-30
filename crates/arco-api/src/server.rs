@@ -889,8 +889,7 @@ impl Server {
                 ),
                 ..arco_uc::UnityCatalogConfig::default()
             };
-            let uc_state = Self::unity_catalog_state(&state, uc_config)
-                .with_audit_emitter(state.audit().clone());
+            let uc_state = Self::unity_catalog_state(&state, uc_config);
             Self::mount_unity_catalog(
                 router,
                 &state,
@@ -906,12 +905,17 @@ impl Server {
             .with_state(state)
     }
 
+    /// Builds the state behind every mounted Unity Catalog router: the facade,
+    /// event streams, usage and the governed read profile. The state carries
+    /// the service audit emitter, so the decision audits that arco-uc emits are
+    /// recorded whichever of these routers serves the request.
     fn unity_catalog_state(
         state: &AppState,
         config: arco_uc::UnityCatalogConfig,
     ) -> UnityCatalogState {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
+            .with_audit_emitter(state.audit().clone())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot

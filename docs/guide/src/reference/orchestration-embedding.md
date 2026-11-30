@@ -73,6 +73,12 @@ Embedders should keep these rules:
   cancellation decision path.
 - Do not write projections directly. Append events and compact through the
   canonical orchestration compaction path.
+- Append orchestration events only inside an acquisition of the canonical
+  orchestration compaction lock, and compact them under that acquisition's
+  fencing token, as `arco_flow::orchestration::flow_service::append_events_and_compact`
+  does. The anti-entropy sweeper decides whether a projection is current by
+  comparing that lock's fencing sequence with the published manifest epoch,
+  so an append made outside an acquisition is invisible to it.
 - Do not add broad worker privileges through `callback_base_url`, queue names,
   execution locations, or runtime references. Callback authority stays scoped to
   the token and active attempt.

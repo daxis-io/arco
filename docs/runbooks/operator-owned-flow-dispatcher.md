@@ -62,6 +62,24 @@ success creates and syncs a `done` link before removing the pending link. A
 worker error or lost HTTP response leaves the task pending for retry. Workers
 must tolerate at-least-once delivery and validate the active attempt.
 
+The sweeper never lists Flow state. It tells an idle workspace from a lagging
+one by reading the orchestration compaction lock record,
+`locks/orchestration.compaction.lock.json` at the root of the state bucket, by
+exact key, so its storage identity needs read access to that object and no
+list permission. When that read fails, or another workspace in the same bucket
+took the lock after this workspace last published, the sweeper keeps its
+compaction-lag guard and skips repairs while compaction looks stale.
+
+0.3.0 sweepers listed the workspace's own ledger instead. Where that listing
+was allowed and the bucket holds more than one orchestration workspace, this
+is a regression: once another workspace takes the lock after an idle
+workspace's last publish, that workspace's due retries and stuck tasks wait
+for its own next publish. That lasts until the lock is scoped to each
+workspace. Never delete the lock record: the `arco_flow_sweeper` storage
+access notes in the [split-services topology runbook](split-services-topology.md)
+explain how to clear a stuck holder and how to recover a deleted or corrupted
+record.
+
 ## Qualification boundary
 
 Run the local proof with:

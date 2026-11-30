@@ -313,6 +313,9 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-test",
+ "tokio-util",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "trybuild",
@@ -5262,6 +5265,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

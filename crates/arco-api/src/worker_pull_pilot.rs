@@ -62,7 +62,11 @@ impl WorkerPullPilot {
             host,
             native_delta_table_id,
         } = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let callback: axum::http::Uri = host.callback_base_url.parse().map_err(|_| invalid())?;
+        let callback: axum::http::Uri = host
+            .callback_base_url
+            .expose_str()
+            .parse()
+            .map_err(|_| invalid())?;
         if !valid_segment(&tenant)
             || !valid_segment(&workspace)
             || callback.path() != MOUNT
@@ -324,6 +328,37 @@ impl StorageBackend for PrefixedStorage {
 mod tests {
     use super::*;
     use arco_core::storage::MemoryBackend;
+
+    #[test]
+    fn pilot_config_parse_errors_omit_invalid_credential_values() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        let sentinel = "malformed-pilot-signing-key-sentinel";
+        std::fs::write(
+            config.path(),
+            serde_json::to_vec(&serde_json::json!({
+                "tenant": "tenant",
+                "workspace": "workspace",
+                "host": {
+                    "permits": 1,
+                    "callbackBaseUrl": "https://worker.example/worker-pull",
+                    "claimKey": sentinel,
+                    "controlToken": "operator-control-token-sentinel-0000",
+                    "sessions": {"left": "worker-session-token-sentinel-0000"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = WorkerPullPilot::load(config.path(), Arc::new(MemoryBackend::new()))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("invalid worker-pull pilot configuration"));
+        assert!(
+            !error.contains(sentinel),
+            "pilot parse error leaked claim_key"
+        );
+    }
 
     #[test]
     fn pilot_rejects_an_s3_bucket_path_instead_of_silently_using_the_bucket_root() {

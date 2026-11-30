@@ -30,7 +30,7 @@ struct AppState {
     tenant_id: String,
     workspace_id: String,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<arco_core::Redacted<String>>,
 }
 
 #[derive(Clone)]
@@ -138,7 +138,10 @@ async fn timer_fired_handler(
 
     append_events_and_compact(
         &state.ledger,
-        state.orch_compactor_url.as_deref(),
+        state
+            .orch_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
         vec![event],
     )
     .await?;
@@ -265,7 +268,7 @@ async fn main() -> Result<()> {
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let port = resolve_port()?;
-    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL");
+    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
     let internal_auth = build_internal_auth()?;
 
     let backend = from_bucket(&bucket)?;

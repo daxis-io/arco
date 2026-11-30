@@ -86,7 +86,7 @@ fn build_check_report(config: &Config) -> DevCheckReport {
             "published run/task/dispatch evidence through existing API or system.orchestration.*",
         ],
         configured: BTreeMap::from([
-            ("api_url", !config.api_url.trim().is_empty()),
+            ("api_url", !config.api_url.expose_str().trim().is_empty()),
             (
                 "workspace_id",
                 config
@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn check_report_is_explicitly_not_an_end_to_end_loop() {
         let report = build_check_report(&Config {
-            api_url: "http://localhost:8080".to_string(),
+            api_url: "http://localhost:8080".into(),
             workspace_id: Some("workspace".to_string()),
             api_token: None,
             format: OutputFormat::Text,
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn check_report_does_not_infer_execution_location_identity() {
         let report = build_check_report(&Config {
-            api_url: "http://localhost:8080".to_string(),
+            api_url: "http://localhost:8080".into(),
             workspace_id: Some("workspace".to_string()),
             api_token: None,
             format: OutputFormat::Text,

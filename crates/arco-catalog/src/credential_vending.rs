@@ -406,7 +406,7 @@ fn authorization_privilege_matches(
             CredentialOperation::Manage | CredentialOperation::Delete => Privilege::Manage,
         }
     };
-    authorization.privilege.implies(required)
+    authorization.privilege.legacy_implies(required)
 }
 
 fn authority_object_type(kind: PathAuthorityKind) -> &'static str {

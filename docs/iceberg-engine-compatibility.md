@@ -22,9 +22,10 @@ All three write flags default to off.
 
 `Idempotency-Key` is optional for single-table Iceberg REST commits. Arco
 generates a fresh UUIDv7 for each request that omits the header. A supplied
-key must be a canonical UUIDv7. An invalid key returns HTTP 400. Use the same
-key and payload on retries to deduplicate them. Catalog configuration
-advertises an `idempotency-key-lifetime` of `PT1H` (one hour).
+key must be a lowercase, hyphenated UUIDv7 string. Invalid keys, including
+uppercase or unhyphenated UUIDv7 strings, return HTTP 400. Use the same key
+and payload on retries to deduplicate them. Catalog configuration advertises
+an `idempotency-key-lifetime` of `PT1H` (one hour).
 
 ## Compatibility Matrix
 
@@ -40,9 +41,10 @@ advertises an `idempotency-key-lifetime` of `PT1H` (one hour).
 - **Not tested in CI** means no CI workflow runs the engine against Arco.
 
 [`iceberg_rest_catalog.rs`](../crates/arco-integration-tests/tests/iceberg_rest_catalog.rs)
-starts an Iceberg REST server in the Rust test process and uses the Rust
-Iceberg REST client to list namespaces and tables and load a table over
-loopback HTTP. The Spark-named cases in
+mounts the Iceberg router directly, bypassing the API server's JWT middleware.
+The Rust Iceberg REST client lists namespaces and tables and loads a table
+over loopback HTTP. If binding the loopback port returns `PermissionDenied`,
+the test passes without running the round trip. The Spark-named cases in
 [`delta_engine_smoke.rs`](../crates/arco-integration-tests/tests/delta_engine_smoke.rs)
 send in-process Unity Catalog and native Delta requests. CI coverage with real
 engines is planned.

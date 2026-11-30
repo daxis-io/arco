@@ -47,14 +47,14 @@ impl WorkerPull {
     ///
     /// Returns an authorization error for a different credential.
     pub fn authorize_control(&self, token: &str) -> PullResult<()> {
-        if self.credential_matches(&self.config.control_token, token) {
+        if self.credential_matches(self.config.control_token.expose_str(), token) {
             Ok(())
         } else {
             Err(PullError::Unauthorized)
         }
     }
     fn credential_matches(&self, expected: &str, actual: &str) -> bool {
-        let mut verifier = hmac(&self.config.claim_key);
+        let mut verifier = hmac(self.config.claim_key.expose());
         verifier.update(b"arco/flow/worker-pull/session/v1");
         let mut signer = verifier.clone();
         signer.update(expected.as_bytes());
@@ -115,7 +115,10 @@ async fn claim(
         .config
         .sessions
         .iter()
-        .find_map(|(id, key)| host.credential_matches(key, token).then_some(id))
+        .find_map(|(id, key)| {
+            host.credential_matches(key.expose_str(), token)
+                .then_some(id)
+        })
         .ok_or(PullError::Unauthorized)?;
     host.claim(session, &body.request_id).await.map(Json)
 }

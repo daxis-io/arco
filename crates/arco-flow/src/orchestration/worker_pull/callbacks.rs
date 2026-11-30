@@ -3,6 +3,7 @@ use super::{
     Receipt, TaskRow, TaskState, WorkerPull,
 };
 use crate::orchestration::events::{OrchestrationEventData, TaskOutcome};
+use arco_core::Redacted;
 use arco_worker_contract::{
     HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest, TaskCompletedResponse,
     TaskStartedRequest, TaskStartedResponse, WorkerOutcome, callback_task_id,
@@ -11,12 +12,13 @@ use chrono::{DateTime, TimeDelta, Utc};
 use hmac::Mac;
 use sha2::{Digest, Sha256};
 
+#[derive(Debug)]
 pub(super) struct Callback<'a> {
     pub(super) task_id: &'a str,
     pub(super) session: &'a str,
     pub(super) attempt: u32,
     pub(super) attempt_id: &'a str,
-    pub(super) token: &'a str,
+    pub(super) token: Redacted<&'a str>,
 }
 
 impl WorkerPull {
@@ -29,7 +31,7 @@ impl WorkerPull {
         let deadline = Self::invocation_deadline();
         let callback = Callback {
             task_id,
-            token,
+            token: token.into(),
             session: &request.worker_id,
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
@@ -90,7 +92,7 @@ impl WorkerPull {
         }
         let callback = Callback {
             task_id,
-            token,
+            token: token.into(),
             session: &request.worker_id,
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
@@ -172,7 +174,7 @@ impl WorkerPull {
         let digest = hex::encode(Sha256::digest(bytes));
         let callback = Callback {
             task_id,
-            token,
+            token: token.into(),
             session: &request.worker_id,
             attempt: request.attempt,
             attempt_id: &request.attempt_id,
@@ -258,6 +260,7 @@ impl WorkerPull {
     ) -> PullResult<(String, &'a Receipt)> {
         let (generation, signature) = callback
             .token
+            .expose()
             .split_once('.')
             .ok_or(PullError::Unauthorized)?;
         let generation = generation

@@ -4,6 +4,7 @@
 
 use bytes::Bytes;
 use chrono::{Duration, Utc};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -233,6 +234,21 @@ enum FenceConflict {
     /// from this pointer, at this version, before it commits or caches a
     /// conflict.
     Refence(Box<IcebergTablePointer>, ObjectVersion),
+}
+
+/// How the metadata log of a metadata file lists an attempt's metadata
+/// location (#526).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoggedAttempt {
+    /// The log does not list the location.
+    Unlisted,
+    /// The log lists the location exactly, and no later entry names a
+    /// metadata file of an attempt under the same idempotency key.
+    Covered,
+    /// The log lists the location exactly, and a later entry names a
+    /// metadata file of an attempt under the same idempotency key: that
+    /// attempt committed on top of it.
+    CoveredByKeyAttempt,
 }
 
 /// Where the table's history shows an attempt's landed commit.
@@ -840,20 +856,20 @@ impl<S: StorageBackend> CommitService<S> {
                 previous_metadata_location: current_pointer.previous_metadata_location,
                 snapshot_id: current_pointer.current_snapshot_id,
             }
-        } else if self
-            .metadata_log_lists(
-                &effective.metadata_location,
-                context.pointer,
-                context.base_metadata,
-                &existing.metadata_location,
-                context.tenant,
-                context.workspace,
-            )
-            .await?
-        {
-            LandedCommit::Covered
         } else {
-            return Ok(None);
+            let current_metadata = self
+                .metadata_for_log_check(
+                    &effective.metadata_location,
+                    context.pointer,
+                    context.base_metadata,
+                    context.tenant,
+                    context.workspace,
+                )
+                .await?;
+            if !metadata_log_lists_file(&current_metadata, &existing.metadata_location) {
+                return Ok(None);
+            }
+            LandedCommit::Covered
         };
         let covered = matches!(landed, LandedCommit::Covered);
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
@@ -1032,8 +1048,18 @@ impl<S: StorageBackend> CommitService<S> {
     ///   recording the superseded location as well would answer the request
     ///   with two locations.
     /// - The metadata log of the metadata file the pointer names lists the
-    ///   superseded location exactly: newer commits cover it (#526). That
-    ///   attempt landed before the fence, and the takeover records it.
+    ///   superseded location exactly: newer commits cover it (#526), and that
+    ///   attempt landed before the fence. If a later log entry carries this
+    ///   key's hash, an attempt under this key committed on top of it: the
+    ///   takeover answers 503 and leaves the key to that attempt, as above,
+    ///   whether or not that attempt has recorded its commit yet. Otherwise
+    ///   the takeover records the superseded commit, even when a later
+    ///   takeover owns the key. That later takeover holds only this one's
+    ///   location, so if it dies, nothing else can record the commit and a
+    ///   retry would apply the request again. If it lives and commits, it
+    ///   applies the request again and answers with its own location while
+    ///   the key answers with the superseded one (residual risk 1 of the
+    ///   design note).
     /// - A later takeover owns the key, or the key was settled: the takeover
     ///   answers 503 and leaves the key alone. Fencing now would shut out the
     ///   key's owner.
@@ -1083,21 +1109,11 @@ impl<S: StorageBackend> CommitService<S> {
                 seconds: self.retry_after_seconds(),
             });
         }
-        if self
-            .metadata_log_lists(
-                &effective.metadata_location,
-                context.pointer,
-                context.base_metadata,
-                &superseded.metadata_location,
-                context.tenant,
-                context.workspace,
-            )
+        if let Some(response) = self
+            .reconcile_logged_commit(&idempotency_store, context, &effective.metadata_location)
             .await?
         {
-            return self
-                .record_superseded_commit(&idempotency_store, context, LandedCommit::Covered)
-                .await
-                .map(FenceConflict::Reconciled);
+            return Ok(FenceConflict::Reconciled(response));
         }
         if !Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
             return Err(CommitError::RetryAfter {
@@ -1113,6 +1129,54 @@ impl<S: StorageBackend> CommitService<S> {
             Box::new(current_pointer),
             current_version,
         ))
+    }
+
+    /// The metadata-log step of [`Self::reconcile_fence_conflict`] (#526):
+    /// checks the metadata log of the metadata file at `location`, which the
+    /// reloaded pointer names. Records the superseded commit and returns its
+    /// response when the log lists the superseded location and no later
+    /// attempt under the key, answers 503 when a later entry names an attempt
+    /// under the key, and returns `None` when the log does not list it.
+    async fn reconcile_logged_commit(
+        &self,
+        store: &IdempotencyStoreImpl<S>,
+        context: &TakeoverFenceContext<'_>,
+        location: &str,
+    ) -> Result<Option<CommitTableResponse>, CommitError> {
+        let superseded = context.superseded_marker;
+        let logged = {
+            let current_metadata = self
+                .metadata_for_log_check(
+                    location,
+                    context.pointer,
+                    context.base_metadata,
+                    context.tenant,
+                    context.workspace,
+                )
+                .await?;
+            logged_attempt(
+                &current_metadata,
+                &superseded.metadata_location,
+                &superseded.idempotency_key_hash,
+            )
+        };
+        match logged {
+            LoggedAttempt::Unlisted => Ok(None),
+            LoggedAttempt::Covered => self
+                .record_superseded_commit(store, context, LandedCommit::Covered)
+                .await
+                .map(Some),
+            LoggedAttempt::CoveredByKeyAttempt => {
+                tracing::warn!(
+                    table_uuid = %context.table_uuid,
+                    metadata_location = %location,
+                    "Stale takeover found the superseded attempt's commit in the table's metadata log before a commit under its idempotency key that it cannot attribute; leaving the key for that attempt to record"
+                );
+                Err(CommitError::RetryAfter {
+                    seconds: self.retry_after_seconds(),
+                })
+            }
+        }
     }
 
     /// Caches the commit conflict for a takeover whose fence landed on a
@@ -1226,26 +1290,27 @@ impl<S: StorageBackend> CommitService<S> {
         Ok(response)
     }
 
-    /// Whether the metadata log of the metadata file at `location` lists
-    /// `candidate` exactly (#526).
+    /// The metadata file at `location`, whose metadata log a reconcile checks
+    /// (#526).
     ///
     /// `base_metadata` is the metadata file `loaded_pointer` names, which the
     /// caller already read. It is reused when `location` names the same file;
-    /// otherwise that one file is read. Earlier metadata files are not walked.
-    async fn metadata_log_lists(
+    /// otherwise that one file is read, and a read error fails the reconcile.
+    /// Earlier metadata files are not walked.
+    async fn metadata_for_log_check<'a>(
         &self,
         location: &str,
         loaded_pointer: &IcebergTablePointer,
-        base_metadata: &TableMetadata,
-        candidate: &str,
+        base_metadata: &'a TableMetadata,
         tenant: &str,
         workspace: &str,
-    ) -> Result<bool, CommitError> {
+    ) -> Result<Cow<'a, TableMetadata>, CommitError> {
         if location == loaded_pointer.current_metadata_location {
-            return Ok(metadata_log_lists_file(base_metadata, candidate));
+            return Ok(Cow::Borrowed(base_metadata));
         }
-        let metadata = self.load_metadata(location, tenant, workspace).await?;
-        Ok(metadata_log_lists_file(&metadata, candidate))
+        Ok(Cow::Owned(
+            self.load_metadata(location, tenant, workspace).await?,
+        ))
     }
 
     /// Whether the key's marker is still `takeover_marker`'s in-progress
@@ -1385,6 +1450,35 @@ fn metadata_log_lists_file(metadata: &TableMetadata, location: &str) -> bool {
         .metadata_log
         .iter()
         .any(|entry| entry.metadata_file == location)
+}
+
+/// How the metadata log of `metadata` lists `location`, the metadata location
+/// of an attempt under the idempotency key hashed to `idempotency_key_hash`
+/// (#526).
+///
+/// The log lists locations oldest first, so an entry after `location` that
+/// carries the key's hash (see [`names_attempt_for_key`]) is a later commit
+/// under the key on top of the attempt's commit. Like the key-hash check of
+/// the pointer, it proves no commit; it only says that some attempt under the
+/// key landed later.
+fn logged_attempt(
+    metadata: &TableMetadata,
+    location: &str,
+    idempotency_key_hash: &str,
+) -> LoggedAttempt {
+    let mut entries = metadata
+        .metadata_log
+        .iter()
+        .map(|entry| entry.metadata_file.as_str());
+    if !entries.any(|file| file == location) {
+        return LoggedAttempt::Unlisted;
+    }
+    // `any` stopped at the exact entry, so the rest of the log follows it.
+    if entries.any(|file| names_attempt_for_key(file, idempotency_key_hash)) {
+        LoggedAttempt::CoveredByKeyAttempt
+    } else {
+        LoggedAttempt::Covered
+    }
 }
 
 /// Whether `location` names a metadata file that an attempt under the
@@ -1931,6 +2025,57 @@ mod tests {
         }
         metadata.metadata_log.clear();
         assert!(!metadata_log_lists_file(&metadata, &claimed));
+    }
+
+    #[test]
+    fn test_logged_attempt_counts_only_key_attempts_after_the_location() {
+        let key_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000001");
+        let other_hash = IdempotencyMarker::hash_key("0190f5d0-0000-7000-8000-000000000002");
+        let base = "gs://bucket/table/metadata/00000.metadata.json".to_string();
+        let claimed = build_metadata_location("gs://bucket/table", 1, &key_hash).expect("location");
+        let later =
+            build_takeover_metadata_location("gs://bucket/table", 2, &key_hash, &ulid::Ulid::new())
+                .expect("location");
+        let other = build_metadata_location("gs://bucket/table", 2, &other_hash).expect("location");
+        let with_log = |files: &[&String]| {
+            let mut metadata = test_metadata();
+            metadata.metadata_log = files
+                .iter()
+                .map(|file| MetadataLogEntry {
+                    metadata_file: (*file).clone(),
+                    timestamp_ms: 0,
+                })
+                .collect();
+            metadata
+        };
+
+        for (log, location, expected) in [
+            (vec![&base, &later], &claimed, LoggedAttempt::Unlisted),
+            (vec![&base, &claimed], &claimed, LoggedAttempt::Covered),
+            // A commit under another key on top proves nothing about K.
+            (
+                vec![&base, &claimed, &other],
+                &claimed,
+                LoggedAttempt::Covered,
+            ),
+            (
+                vec![&base, &claimed, &other, &later],
+                &claimed,
+                LoggedAttempt::CoveredByKeyAttempt,
+            ),
+            // An attempt under K before the location is not on top of it.
+            (
+                vec![&base, &claimed, &later],
+                &later,
+                LoggedAttempt::Covered,
+            ),
+        ] {
+            assert_eq!(
+                logged_attempt(&with_log(&log), location, &key_hash),
+                expected,
+                "{location} in {log:?}"
+            );
+        }
     }
 
     #[test]

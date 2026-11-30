@@ -863,6 +863,10 @@ enum RaceMode {
     /// the test ends it. A second takeover then starts from the pointer that
     /// names the original commit and runs unheld.
     LaterTakeoverCommitsOnOriginal,
+    /// As `LaterTakeoverCommitsOnOriginal`, but once the second takeover's
+    /// pointer CAS lands, the write that records its own commit for K is held
+    /// until the test releases it.
+    LaterTakeoverRecordHeld,
     /// Three attempts. The first takeover's fence is held until the test
     /// releases it. Meanwhile the original attempt's pointer CAS lands, and
     /// the original attempt is then held before it records its commit until
@@ -883,6 +887,7 @@ impl RaceMode {
                 | Self::NewerTakeoverFencesFirst
                 | Self::OriginalLandsMidChain
                 | Self::LaterTakeoverCommitsOnOriginal
+                | Self::LaterTakeoverRecordHeld
                 | Self::LaterTakeoverDiesAtFence
         )
     }
@@ -1021,9 +1026,10 @@ struct RaceLatches {
     /// opened by the test: the takeover attempt may finish that read.
     takeover_load_released: Latch,
     /// `OriginalLandsRecordHeld` and `OriginalLandsRecreateHeld`: a write that
-    /// settles K's marker as `Committed` is held.
+    /// settles K's marker as `Committed` is held. `LaterTakeoverRecordHeld`:
+    /// the second takeover's write that records its own commit is held.
     record_entered: Latch,
-    /// `OriginalLandsRecordHeld` and `OriginalLandsRecreateHeld`: opened by
+    /// In the modes that hold a write that records a commit for K: opened by
     /// the test: that write may run.
     record_released: Latch,
     /// `OriginalLandsRecreateHeld`: a create-only write of a `Committed`
@@ -1258,6 +1264,7 @@ impl TakeoverRaceBackend {
                 | RaceMode::OriginalLandsRecordHeld
                 | RaceMode::OriginalLandsRecreateHeld
                 | RaceMode::LaterTakeoverCommitsOnOriginal
+                | RaceMode::LaterTakeoverRecordHeld
                 | RaceMode::LaterTakeoverDiesAtFence,
                 PointerWrite::Original,
             ) => Gate {
@@ -1337,7 +1344,9 @@ impl TakeoverRaceBackend {
             },
             (RaceMode::SupersededTakeoverFencesLate, PointerWrite::Takeover { nth: 0 })
             | (
-                RaceMode::OriginalLandsMidChain | RaceMode::LaterTakeoverCommitsOnOriginal,
+                RaceMode::OriginalLandsMidChain
+                | RaceMode::LaterTakeoverCommitsOnOriginal
+                | RaceMode::LaterTakeoverRecordHeld,
                 PointerWrite::Fence { nth: 0 },
             ) => Gate {
                 wait_for: Some(&latches.superseded_released),
@@ -1383,6 +1392,7 @@ impl TakeoverRaceBackend {
             | RaceMode::OriginalLandsRecreateHeld
             | RaceMode::OriginalLandsWhileRetryLoads
             | RaceMode::LaterTakeoverCommitsOnOriginal
+            | RaceMode::LaterTakeoverRecordHeld
             | RaceMode::LaterTakeoverDiesAtFence => Gate {
                 wait_for: Some(&self.latches.original_released),
                 ..Gate::default()
@@ -1449,6 +1459,13 @@ impl TakeoverRaceBackend {
                 Some((&latches.recreate_entered, &latches.recreate_released))
             }
             RaceMode::OriginalLandsRecordHeld | RaceMode::OriginalLandsRecreateHeld => {
+                Some((&latches.record_entered, &latches.record_released))
+            }
+            // The second takeover records its own location; a record of the
+            // original commit passes.
+            RaceMode::LaterTakeoverRecordHeld
+                if marker.metadata_location != self.setup.original_metadata_location =>
+            {
                 Some((&latches.record_entered, &latches.record_released))
             }
             _ => None,
@@ -2662,6 +2679,163 @@ async fn test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it() {
     fixture
         .assert_committed_at(&second_response.metadata_location)
         .await;
+    end_attempt("original attempt", original).await;
+}
+
+/// #526, three attempts: as
+/// `test_superseded_takeover_leaves_the_key_to_a_later_commit_under_it`, but
+/// an unrelated commit lands on top of the second takeover's commit before the
+/// first takeover's late fence. The pointer then names the unrelated commit,
+/// whose metadata log lists the original location and, after it, the second
+/// takeover's location, which carries K's hash. The first takeover must still
+/// leave K to the second takeover's commit rather than return the original
+/// location.
+#[tokio::test]
+async fn test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under_it() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverCommitsOnOriginal).await;
+    let (original, first) = fixture.start_race().await;
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let second_response = join(
+        "second takeover",
+        fixture.spawn_attempt("second-takeover-writer"),
+    )
+    .await
+    .expect("the second takeover should commit its own attempt");
+    let unrelated = fixture.commit_unrelated().await;
+    let covering: TableMetadata = serde_json::from_value(unrelated.metadata.clone())
+        .expect("decode the unrelated commit's metadata");
+    assert_eq!(
+        covering
+            .metadata_log
+            .iter()
+            .map(|entry| entry.metadata_file.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            fixture.base_metadata_location.as_str(),
+            fixture.original_metadata_location.as_str(),
+            second_response.metadata_location.as_str(),
+        ],
+        "the unrelated commit should cover the second takeover's commit on the original one"
+    );
+    let (_, recorded_version) = fixture.marker_with_version().await;
+
+    fixture.backend.latches.superseded_released.open();
+    let first_result = join("first takeover", first).await;
+    assert!(
+        matches!(first_result, Err(CommitError::RetryAfter { .. })),
+        "the first takeover must leave K to the later commit under K that the metadata log \
+         lists, got {first_result:?}"
+    );
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![
+            state_preserving_fence(FenceWriteResult::Applied),
+            state_preserving_fence(FenceWriteResult::Rejected),
+        ],
+        "the second takeover's fence lands, and the first takeover's late fence loses"
+    );
+    let (marker, version) = fixture.marker_with_version().await;
+    assert_eq!(
+        version, recorded_version,
+        "the first takeover must leave K's marker alone"
+    );
+    assert_eq!(
+        marker.response_metadata_location.as_deref(),
+        Some(second_response.metadata_location.as_str())
+    );
+    let replay = fixture
+        .replay()
+        .await
+        .expect("a replay must return the second takeover's commit");
+    assert_eq!(replay.metadata_location, second_response.metadata_location);
+    assert_eq!(
+        fixture.pointer().await.current_metadata_location,
+        unrelated.metadata_location
+    );
+    end_attempt("original attempt", original).await;
+}
+
+/// #526, three attempts: as
+/// `test_superseded_takeover_leaves_the_key_to_a_covered_later_commit_under_it`,
+/// but the second takeover is held after its pointer CAS lands, before it
+/// records its commit for K, while the unrelated commit lands on top and the
+/// first takeover's late fence loses. K's marker is still the second
+/// takeover's in-progress one. The first takeover must leave it alone, so
+/// that the second takeover records its own commit and K keeps one answer.
+#[tokio::test]
+async fn test_superseded_takeover_leaves_the_key_to_a_later_attempt_that_has_not_recorded_it() {
+    let fixture = TakeoverRaceFixture::new(RaceMode::LaterTakeoverRecordHeld).await;
+    let (original, first) = fixture.start_race().await;
+    within(
+        "original attempt's pointer CAS should land",
+        fixture.backend.latches.original_committed.wait(),
+    )
+    .await;
+    let second = fixture.spawn_attempt("second-takeover-writer");
+    within(
+        "second takeover should commit and reach its record of that commit",
+        fixture.backend.latches.record_entered.wait(),
+    )
+    .await;
+    let second_location = fixture.pointer().await.current_metadata_location;
+    assert!(
+        second_location.contains(&format!("/metadata/2-{}-", fixture.key_hash)),
+        "the second takeover should commit on top of the original commit, got {second_location}"
+    );
+    let (owner, owner_version) = fixture.marker_with_version().await;
+    assert_eq!(owner.status, IdempotencyStatus::InProgress);
+    assert_eq!(
+        owner.metadata_location, second_location,
+        "K's marker must be the second takeover's"
+    );
+    let unrelated = fixture.commit_unrelated().await;
+
+    fixture.backend.latches.superseded_released.open();
+    let first_result = join("first takeover", first).await;
+    assert!(
+        matches!(first_result, Err(CommitError::RetryAfter { .. })),
+        "the first takeover must leave K to the later attempt under K that the metadata log \
+         lists, got {first_result:?}"
+    );
+    let (_, version) = fixture.marker_with_version().await;
+    assert_eq!(
+        version, owner_version,
+        "the first takeover must leave the second takeover's marker alone"
+    );
+
+    fixture.backend.latches.record_released.open();
+    let second_response = join("second takeover", second)
+        .await
+        .expect("the second takeover should record its own commit");
+    assert_eq!(second_response.metadata_location, second_location);
+    assert_eq!(
+        fixture.backend.fence_attempts(),
+        vec![
+            state_preserving_fence(FenceWriteResult::Applied),
+            state_preserving_fence(FenceWriteResult::Rejected),
+        ],
+        "the second takeover's fence lands, and the first takeover's late fence loses"
+    );
+    let marker = fixture.marker().await;
+    assert_eq!(marker.status, IdempotencyStatus::Committed);
+    assert_eq!(
+        marker.response_metadata_location.as_deref(),
+        Some(second_location.as_str())
+    );
+    assert_eq!(marker.event_id, owner.event_id);
+    let replay = fixture
+        .replay()
+        .await
+        .expect("a replay must return the second takeover's commit");
+    assert_eq!(replay.metadata_location, second_location);
+    assert_eq!(
+        fixture.pointer().await.current_metadata_location,
+        unrelated.metadata_location
+    );
     end_attempt("original attempt", original).await;
 }
 

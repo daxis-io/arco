@@ -28,7 +28,7 @@ jwt-aws-lc = ["arco-core/jwt-aws-lc", "arco-catalog/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 
 [dependencies]
-arco-core = { path = "../arco-core", default-features = false, features = ["http-server"] }
+arco-core = { path = "../arco-core", default-features = false, features = ["tower"] }
 arco-catalog = { path = "../arco-catalog", default-features = false }
 arco-storage = { path = "../arco-storage" }
 

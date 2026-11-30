@@ -2,35 +2,35 @@
 //!
 //! Every long-running Arco binary follows the same shutdown contract:
 //!
-//! 1. `SIGTERM` or `SIGINT` triggers a [`Shutdown`] token and starts **one**
-//!    drain deadline, `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30) after the
-//!    signal. A signal that arrives during startup aborts the startup.
-//! 2. Listeners stop accepting connections and background loops stop
-//!    starting new cycles.
-//! 3. In-flight requests and the current job run until they finish or the
-//!    deadline passes. At the deadline every task the lifecycle owns
-//!    ([`Lifecycle::spawn_owned`], including the connection tasks of
-//!    `serve_connections`) is cancelled, which closes its connections.
-//! 4. Work registered with [`Lifecycle::spawn_critical`] is never cancelled
-//!    by the deadline: it is a durable-write critical section that must run
-//!    to its end, bounded by its own timeouts. A connection that carries such
-//!    work (see [`ConnectionShield`]) stays open until it finishes.
-//! 5. The process exits 0. A second signal exits immediately with status 1;
-//!    so does a platform kill, which can still interrupt a critical section.
+//! 1. `SIGTERM` or `SIGINT` triggers a [`Shutdown`] token. One drain deadline
+//!    starts at that moment, `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30)
+//!    later, whether the signal arrives during startup or while serving. A
+//!    signal during startup abandons the startup ([`Lifecycle::unless_shutdown`]).
+//! 2. Listeners stop accepting connections (`axum`/`tonic` graceful
+//!    shutdown), new work is refused, and background loops start no new
+//!    cycle. In-flight requests and running cycles finish.
+//! 3. When everything has drained the process exits 0.
+//! 4. At the deadline the process-level watchdog
+//!    ([`Lifecycle::enforce_deadline_on_process`]) logs what is still in
+//!    flight and exits the process with [`DEADLINE_EXIT_CODE`], so nothing
+//!    outlives the deadline. The one exception is a durable-write critical
+//!    section ([`Lifecycle::enter_critical`]): the exit waits for active
+//!    critical sections, but never past `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`
+//!    (default 60) after the signal.
+//! 5. A second signal exits immediately with status 1.
 //!
-//! The optional internal operations listener (`ARCO_METRICS_ADDR`) stops
-//! accepting only after the main drain, so readiness probes observe
-//! `503 shutting down` and metrics stay scrapeable while the service drains.
-//! It shares the same deadline.
+//! The optional internal operations listener (`ARCO_METRICS_ADDR`) never
+//! stops accepting: it answers `/ready` with `503 shutting down` until the
+//! process exits.
 
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpListener;
+use futures::Stream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
@@ -38,20 +38,24 @@ use tokio_util::task::TaskTracker;
 use crate::error::{Error, Result};
 
 mod healthcheck;
-#[cfg(feature = "http-server")]
-mod server;
+mod in_flight;
+mod metrics_gate;
 
 pub use healthcheck::{
     DEFAULT_HEALTHCHECK_TIMEOUT, HEALTHCHECK_USAGE, HealthcheckArgs, ProbeOutcome, ProbeTarget,
     USAGE_ERROR_EXIT_CODE, probe, run_healthcheck,
 };
-#[cfg(feature = "http-server")]
-pub use server::{
-    MetricsGate, Protocol, metrics_request_authorized, normalize_metrics_secret, serve_connections,
-};
+#[cfg(feature = "tower")]
+pub use in_flight::InFlightService;
+pub use in_flight::{InFlight, InFlightGuard};
+pub use metrics_gate::MetricsGate;
 
 /// Environment variable holding the drain window in whole seconds.
 pub const SHUTDOWN_TIMEOUT_ENV: &str = "ARCO_SHUTDOWN_TIMEOUT_SECONDS";
+
+/// Environment variable holding the hard cap, in whole seconds after the
+/// signal, for durable-write critical sections.
+pub const CRITICAL_GRACE_ENV: &str = "ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS";
 
 /// Environment variable holding the optional internal operations listener address.
 pub const METRICS_ADDR_ENV: &str = "ARCO_METRICS_ADDR";
@@ -59,8 +63,24 @@ pub const METRICS_ADDR_ENV: &str = "ARCO_METRICS_ADDR";
 /// Default drain window when `ARCO_SHUTDOWN_TIMEOUT_SECONDS` is unset.
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u64 = 30;
 
-/// Largest accepted drain window.
-pub const MAX_SHUTDOWN_TIMEOUT_SECONDS: u64 = 3600;
+/// Default critical-section cap when `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` is unset.
+pub const DEFAULT_CRITICAL_GRACE_SECONDS: u64 = 60;
+
+/// Largest accepted value for either window.
+pub const MAX_SHUTDOWN_SECONDS: u64 = 3600;
+
+/// Exit status when the drain deadline (or the critical-section cap) ends
+/// the process, and after a second signal.
+pub const DEADLINE_EXIT_CODE: i32 = 1;
+
+/// After the last critical section finishes past the deadline, its handler
+/// has returned but the response may still be in the socket buffer; wait
+/// this long (within the cap) before exiting so it reaches the caller.
+const CRITICAL_RESPONSE_LINGER: Duration = Duration::from_millis(250);
+
+/// Poll interval of the deadline watchdog while it waits for critical
+/// sections.
+const WATCHDOG_POLL: Duration = Duration::from_millis(20);
 
 // ============================================================================
 // Shutdown token
@@ -117,8 +137,9 @@ impl Shutdown {
 
     /// Returns a `'static` future that resolves once the token is triggered.
     ///
-    /// If every clone of the token is dropped without triggering, the future
-    /// never resolves: dropping a handle is not a shutdown request.
+    /// The future is executor-agnostic. If every clone of the token is
+    /// dropped without triggering, it never resolves: dropping a handle is
+    /// not a shutdown request.
     pub fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut receiver = self.sender.subscribe();
         async move {
@@ -128,7 +149,7 @@ impl Shutdown {
         }
     }
 
-    /// Installs `SIGTERM` and `SIGINT` handlers (`Ctrl+C` elsewhere) that
+    /// Installs `SIGTERM` and `SIGINT` handlers (`Ctrl+C` on Windows) that
     /// trigger this token.
     ///
     /// The handlers are registered before this returns, so a signal that
@@ -155,7 +176,7 @@ impl Shutdown {
                 signal = second,
                 "second shutdown signal received; exiting without waiting for the drain"
             );
-            std::process::exit(1);
+            std::process::exit(DEADLINE_EXIT_CODE);
         });
         Ok(())
     }
@@ -213,8 +234,12 @@ impl Signals {
 /// Lifecycle settings shared by every service binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LifecycleConfig {
-    /// How long in-flight work may run after a shutdown signal.
+    /// How long after a shutdown signal the process may keep draining.
     pub shutdown_timeout: Duration,
+    /// How long after a shutdown signal active critical sections may run.
+    /// The process exits at most `max(shutdown_timeout, critical_grace)`
+    /// after the signal.
+    pub critical_grace: Duration,
     /// Address of the optional internal operations listener (`/metrics`,
     /// `/health`, `/ready`). `None` disables it.
     pub metrics_addr: Option<SocketAddr>,
@@ -224,18 +249,20 @@ impl Default for LifecycleConfig {
     fn default() -> Self {
         Self {
             shutdown_timeout: Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECONDS),
+            critical_grace: Duration::from_secs(DEFAULT_CRITICAL_GRACE_SECONDS),
             metrics_addr: None,
         }
     }
 }
 
 impl LifecycleConfig {
-    /// Reads and validates `ARCO_SHUTDOWN_TIMEOUT_SECONDS` and `ARCO_METRICS_ADDR`.
+    /// Reads and validates `ARCO_SHUTDOWN_TIMEOUT_SECONDS`,
+    /// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` and `ARCO_METRICS_ADDR`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] when either variable is set to an
-    /// invalid value.
+    /// Returns [`Error::InvalidInput`] when a variable is set to an invalid
+    /// value.
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -244,38 +271,51 @@ impl LifecycleConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidInput`] when either value is invalid.
+    /// Returns [`Error::InvalidInput`] when a value is invalid.
     pub fn from_lookup<F>(mut lookup: F) -> Result<Self>
     where
         F: FnMut(&str) -> Option<String>,
     {
         Ok(Self {
             shutdown_timeout: parse_shutdown_timeout(lookup(SHUTDOWN_TIMEOUT_ENV).as_deref())?,
+            critical_grace: parse_critical_grace(lookup(CRITICAL_GRACE_ENV).as_deref())?,
             metrics_addr: parse_metrics_addr(lookup(METRICS_ADDR_ENV).as_deref())?,
         })
     }
 }
 
-/// Parses `ARCO_SHUTDOWN_TIMEOUT_SECONDS`.
-///
-/// Unset or blank selects the 30 second default. Otherwise the value must be
-/// a whole number of seconds from 1 to 3600.
+/// Parses `ARCO_SHUTDOWN_TIMEOUT_SECONDS`: unset or blank selects 30;
+/// otherwise a whole number of seconds from 1 to 3600.
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidInput`] for non-numeric, zero or out-of-range values.
 pub fn parse_shutdown_timeout(raw: Option<&str>) -> Result<Duration> {
+    parse_seconds(SHUTDOWN_TIMEOUT_ENV, raw, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS)
+}
+
+/// Parses `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`: unset or blank selects 60;
+/// otherwise a whole number of seconds from 1 to 3600.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] for non-numeric, zero or out-of-range values.
+pub fn parse_critical_grace(raw: Option<&str>) -> Result<Duration> {
+    parse_seconds(CRITICAL_GRACE_ENV, raw, DEFAULT_CRITICAL_GRACE_SECONDS)
+}
+
+fn parse_seconds(name: &str, raw: Option<&str>, default: u64) -> Result<Duration> {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
-        return Ok(Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECONDS));
+        return Ok(Duration::from_secs(default));
     };
     let seconds = raw.parse::<u64>().map_err(|_| {
         Error::InvalidInput(format!(
-            "{SHUTDOWN_TIMEOUT_ENV} must be a whole number of seconds, got {raw:?}"
+            "{name} must be a whole number of seconds, got {raw:?}"
         ))
     })?;
-    if seconds == 0 || seconds > MAX_SHUTDOWN_TIMEOUT_SECONDS {
+    if seconds == 0 || seconds > MAX_SHUTDOWN_SECONDS {
         return Err(Error::InvalidInput(format!(
-            "{SHUTDOWN_TIMEOUT_ENV} must be between 1 and {MAX_SHUTDOWN_TIMEOUT_SECONDS} seconds, got {seconds}"
+            "{name} must be between 1 and {MAX_SHUTDOWN_SECONDS} seconds, got {seconds}"
         )));
     }
     Ok(Duration::from_secs(seconds))
@@ -302,48 +342,61 @@ pub fn parse_metrics_addr(raw: Option<&str>) -> Result<Option<SocketAddr>> {
 }
 
 // ============================================================================
-// Connection shield
+// Critical sections
 // ============================================================================
 
-/// Marks a connection that carries critical work.
+/// A durable-write critical section in progress.
 ///
-/// `serve_connections` attaches one to every request it serves (as a
-/// request extension). A handler that starts critical work holds a
-/// [`ShieldGuard`] from it until it returns; while a guard is held when the
-/// drain deadline passes, the connection is not cancelled, so the response to
-/// the critical work still reaches the caller.
-#[derive(Clone, Debug, Default)]
-pub struct ConnectionShield {
-    held: Arc<AtomicUsize>,
+/// While any [`CriticalSection`] is alive, [`Lifecycle::run`] keeps waiting
+/// and the deadline watchdog holds the process exit, up to
+/// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal. Clones count
+/// separately: hand one to the task doing the writes and keep one in the
+/// request handler that returns its result.
+#[derive(Debug)]
+pub struct CriticalSection {
+    active: Arc<watch::Sender<usize>>,
 }
 
-impl ConnectionShield {
-    /// Holds the shield until the returned guard drops.
-    #[must_use]
-    pub fn hold(&self) -> ShieldGuard {
-        self.held.fetch_add(1, Ordering::AcqRel);
-        ShieldGuard {
-            held: Arc::clone(&self.held),
+impl CriticalSection {
+    fn enter(active: &Arc<watch::Sender<usize>>) -> Self {
+        active.send_modify(|count| *count += 1);
+        Self {
+            active: Arc::clone(active),
         }
     }
+}
 
-    /// Returns whether any guard is held.
-    #[must_use]
-    pub fn is_held(&self) -> bool {
-        self.held.load(Ordering::Acquire) > 0
+impl Clone for CriticalSection {
+    fn clone(&self) -> Self {
+        Self::enter(&self.active)
     }
 }
 
-/// Keeps a [`ConnectionShield`] held while alive.
-#[derive(Debug)]
-pub struct ShieldGuard {
-    held: Arc<AtomicUsize>,
-}
-
-impl Drop for ShieldGuard {
+impl Drop for CriticalSection {
     fn drop(&mut self) {
-        self.held.fetch_sub(1, Ordering::AcqRel);
+        self.active
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
+}
+
+// ============================================================================
+// Deadline verdict
+// ============================================================================
+
+/// What the deadline watchdog found and did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadlineVerdict {
+    /// Exit status the process exits with.
+    pub exit_code: i32,
+    /// In-flight requests per registered counter at the drain deadline.
+    pub in_flight: Vec<(&'static str, usize)>,
+    /// Background tasks still running at the drain deadline.
+    pub background: usize,
+    /// Critical sections active at the drain deadline.
+    pub critical_at_deadline: usize,
+    /// Critical sections still active when the watchdog gave up (0 when
+    /// they all finished within the cap).
+    pub critical_abandoned: usize,
 }
 
 // ============================================================================
@@ -352,35 +405,36 @@ impl Drop for ShieldGuard {
 
 /// Lifecycle handle for one service process.
 ///
-/// Holds the validated [`LifecycleConfig`], the main shutdown token observed
-/// by listeners and background loops, a second token that stops the internal
-/// operations listener after the main drain, and the trackers for the tasks
-/// it owns. Clones share all of it.
+/// Holds the validated [`LifecycleConfig`], the shutdown token, the tracked
+/// background tasks, the critical-section count and the in-flight request
+/// counters. Clones share all of it.
 #[derive(Clone, Debug)]
 pub struct Lifecycle {
     config: LifecycleConfig,
     shutdown: Shutdown,
-    ops_shutdown: Shutdown,
-    owned: TaskTracker,
-    critical: TaskTracker,
+    background: TaskTracker,
+    critical: Arc<watch::Sender<usize>>,
+    in_flight: Arc<Mutex<Vec<InFlight>>>,
 }
 
 impl Lifecycle {
-    /// Creates a lifecycle with untriggered tokens.
+    /// Creates a lifecycle with an untriggered token.
     #[must_use]
     pub fn new(config: LifecycleConfig) -> Self {
+        let (critical, _receiver) = watch::channel(0);
         Self {
             config,
             shutdown: Shutdown::new(),
-            ops_shutdown: Shutdown::new(),
-            owned: TaskTracker::new(),
-            critical: TaskTracker::new(),
+            background: TaskTracker::new(),
+            critical: Arc::new(critical),
+            in_flight: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// Creates a lifecycle from validated environment settings.
     ///
-    /// Call this at startup so invalid settings fail before any listener binds.
+    /// Call this first in `main`, so invalid settings fail before any
+    /// listener binds.
     ///
     /// # Errors
     ///
@@ -395,18 +449,10 @@ impl Lifecycle {
         &self.config
     }
 
-    /// Returns the token observed by main listeners and background loops.
+    /// Returns the shutdown token.
     #[must_use]
     pub const fn shutdown(&self) -> &Shutdown {
         &self.shutdown
-    }
-
-    /// Returns the token observed by the internal operations listener.
-    ///
-    /// It fires after the main drain finishes or the deadline passes.
-    #[must_use]
-    pub const fn ops_shutdown(&self) -> &Shutdown {
-        &self.ops_shutdown
     }
 
     /// Installs `SIGTERM`/`SIGINT` handlers that trigger [`Self::shutdown`].
@@ -418,6 +464,39 @@ impl Lifecycle {
         self.shutdown.install_signal_handlers()
     }
 
+    /// Starts the process-level deadline watchdog on its own OS thread.
+    ///
+    /// Once the shutdown token fires, the thread waits for the drain
+    /// deadline, then runs [`Self::wait_for_deadline`] and exits the process
+    /// with its verdict's status. A drain that completes first ends the
+    /// process normally, before the watchdog acts. Because it is an OS
+    /// thread, it acts even if the async runtime is stalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the thread cannot be spawned.
+    pub fn enforce_deadline_on_process(&self) -> io::Result<()> {
+        let lifecycle = self.clone();
+        std::thread::Builder::new()
+            .name("arco-shutdown-deadline".to_string())
+            .spawn(move || {
+                let verdict = lifecycle.wait_for_deadline();
+                std::process::exit(verdict.exit_code);
+            })
+            .map(drop)
+    }
+
+    /// Installs the signal handlers and the process-level deadline
+    /// watchdog. Service binaries call this once, at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a handler or the watchdog thread cannot be set up.
+    pub fn install_for_process(&self) -> io::Result<()> {
+        self.install_signal_handlers()?;
+        self.enforce_deadline_on_process()
+    }
+
     /// The drain deadline: `ARCO_SHUTDOWN_TIMEOUT_SECONDS` after the first
     /// shutdown trigger, wherever in startup or serving that happened.
     #[must_use]
@@ -427,23 +506,14 @@ impl Lifecycle {
             .map(|triggered| triggered + self.config.shutdown_timeout)
     }
 
-    /// Returns whether the drain deadline has passed.
+    /// The hard cap for critical sections:
+    /// `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
+    /// after the first shutdown trigger.
     #[must_use]
-    pub fn deadline_passed(&self) -> bool {
-        self.deadline_at()
-            .is_some_and(|deadline| Instant::now() >= deadline)
-    }
-
-    /// A `'static` future that resolves at the drain deadline (never before a
-    /// shutdown trigger).
-    pub fn deadline(&self) -> impl Future<Output = ()> + Send + use<> {
-        let shutdown = self.shutdown.clone();
-        let timeout = self.config.shutdown_timeout;
-        async move {
-            shutdown.wait().await;
-            let triggered = shutdown.triggered_at().unwrap_or_else(Instant::now);
-            tokio::time::sleep_until((triggered + timeout).into()).await;
-        }
+    pub fn critical_deadline_at(&self) -> Option<Instant> {
+        self.shutdown.triggered_at().map(|triggered| {
+            triggered + self.config.shutdown_timeout.max(self.config.critical_grace)
+        })
     }
 
     /// Runs `startup` unless a shutdown signal arrives first.
@@ -465,52 +535,53 @@ impl Lifecycle {
         }
     }
 
-    /// Spawns `work` as a task this lifecycle owns: it is cancelled at the
-    /// drain deadline and [`Self::run`] waits for it before returning.
-    ///
-    /// The handle yields `None` when the deadline cancelled the work.
-    pub fn spawn_owned<F>(&self, work: F) -> JoinHandle<Option<F::Output>>
+    /// Spawns a background task that [`Self::run`] waits for before it
+    /// returns. The task should observe [`Self::shutdown`] and finish its
+    /// current cycle; the deadline watchdog bounds it otherwise.
+    pub fn spawn_background<F>(&self, work: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.owned
-            .spawn(cancel_at_deadline(self.deadline(), None, work))
+        self.background.spawn(work)
     }
 
-    /// Spawns owned work into `group` as well, so the caller can wait for the
-    /// group alone. `shield` exempts the work from the deadline while held.
-    #[cfg_attr(not(feature = "http-server"), allow(dead_code))]
-    pub(crate) fn spawn_owned_in<F>(
-        &self,
-        group: &TaskTracker,
-        shield: Option<ConnectionShield>,
-        work: F,
-    ) where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let work = group.track_future(cancel_at_deadline(self.deadline(), shield, work));
-        drop(self.owned.spawn(work));
-    }
-
-    /// Spawns a durable-write critical section that the drain deadline never
-    /// cancels; [`Self::run`] waits for it before returning.
-    ///
-    /// Returns `None`, without starting `work`, when the deadline has already
-    /// passed: work may be abandoned only before its first durable write. The
-    /// work must bound itself with its own timeouts. A handler that waits for
-    /// the result over a connection should first [hold](ConnectionShield::hold)
-    /// that connection's shield, so the response is still delivered.
-    pub fn spawn_critical<F>(&self, work: F) -> Option<JoinHandle<F::Output>>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        if self.deadline_passed() {
+    /// Enters a durable-write critical section, or returns `None` once
+    /// shutdown has begun: new critical work is refused, so the caller can
+    /// answer 503 before anything durable happens.
+    #[must_use]
+    pub fn enter_critical(&self) -> Option<CriticalSection> {
+        if self.shutdown.is_triggered() {
             return None;
         }
-        Some(self.critical.spawn(work))
+        Some(CriticalSection::enter(&self.critical))
+    }
+
+    /// Number of active critical sections.
+    #[must_use]
+    pub fn critical_sections(&self) -> usize {
+        *self.critical.borrow()
+    }
+
+    /// Registers a named in-flight request counter, reported by the deadline
+    /// watchdog. With the `tower` feature it is also a tower layer.
+    #[must_use]
+    pub fn in_flight(&self, name: &'static str) -> InFlight {
+        let counter = InFlight::new(name);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(counter.clone());
+        counter
+    }
+
+    fn in_flight_snapshot(&self) -> Vec<(&'static str, usize)> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|counter| (counter.name(), counter.count()))
+            .collect()
     }
 
     /// Binds the internal operations listener when `ARCO_METRICS_ADDR` is set.
@@ -536,96 +607,135 @@ impl Lifecycle {
         Ok(Some(listener))
     }
 
-    /// Runs `work` under the drain contract and waits for everything the
-    /// lifecycle owns.
+    /// Runs `work` (the service's listeners with graceful shutdown), then
+    /// waits for background tasks and critical sections.
     ///
-    /// - When `work` finishes before any signal, its result is returned
-    ///   (for example a listener error) after the shutdown is triggered so
-    ///   background loops stop too.
-    /// - After a signal, `work` runs until the drain deadline. A drain that
-    ///   hits the deadline is logged and reported as success.
-    /// - The operations listener is then told to stop, owned tasks are
-    ///   awaited (the deadline cancels any still running, unless shielded),
-    ///   and critical sections are awaited to their end.
+    /// When `work` ends before any signal (a listener failure), the
+    /// shutdown is triggered so background loops stop too. The deadline
+    /// watchdog, not this function, bounds the drain.
     ///
     /// # Errors
     ///
-    /// Returns the error produced by `work` when it fails.
+    /// Returns the error produced by `work`.
     pub async fn run<W, E>(&self, service: &'static str, work: W) -> std::result::Result<(), E>
     where
         W: IntoFuture<Output = std::result::Result<(), E>>,
     {
-        let work = work.into_future();
-        let deadline = self.deadline();
-        tokio::pin!(work, deadline);
-        let result = tokio::select! {
-            output = &mut work => Some(output),
-            () = &mut deadline => None,
-        };
-        // A listener failure must stop the loops and start the deadline too.
+        let result = work.into_future().await;
         self.shutdown.trigger();
-        let result = result.unwrap_or_else(|| {
-            log_deadline(service, self.config.shutdown_timeout);
-            Ok(())
-        });
-
-        self.ops_shutdown.trigger();
-        self.owned.close();
-        self.owned.wait().await;
-        self.critical.close();
-        if !self.critical.is_empty() {
-            tracing::warn!(
-                service,
-                pending = self.critical.len(),
-                "waiting for durable-write critical sections to finish"
-            );
+        self.background.close();
+        self.background.wait().await;
+        let mut critical = self.critical.subscribe();
+        if critical.wait_for(|active| *active == 0).await.is_err() {
+            tracing::warn!(service, "critical-section count closed unexpectedly");
         }
-        self.critical.wait().await;
-        if self.shutdown.is_triggered() {
-            tracing::info!(service, "drain complete; exiting");
-        }
+        tracing::info!(service, "drain complete; exiting");
         result
     }
-}
 
-fn log_deadline(service: &'static str, timeout: Duration) {
-    tracing::warn!(
-        service,
-        timeout_secs = timeout.as_secs(),
-        "drain deadline reached with work still in flight; cancelling it"
-    );
-}
+    /// Blocks the calling OS thread until the shutdown token fires and the
+    /// drain deadline passes, logs what is still in flight, waits for active
+    /// critical sections up to [`Self::critical_deadline_at`], and returns
+    /// the verdict. [`Self::enforce_deadline_on_process`] exits with it.
+    ///
+    /// Must not be called from an async task.
+    #[must_use]
+    pub fn wait_for_deadline(&self) -> DeadlineVerdict {
+        futures::executor::block_on(self.shutdown.wait());
+        let triggered = self.shutdown.triggered_at().unwrap_or_else(Instant::now);
+        sleep_until(triggered + self.config.shutdown_timeout);
 
-/// Drives `work` until it finishes or `deadline` resolves. A held `shield`
-/// at the deadline exempts the work for good.
-async fn cancel_at_deadline<D, F>(
-    deadline: D,
-    shield: Option<ConnectionShield>,
-    work: F,
-) -> Option<F::Output>
-where
-    D: Future<Output = ()>,
-    F: Future,
-{
-    let cancel = async move {
-        deadline.await;
-        if shield.as_ref().is_some_and(ConnectionShield::is_held) {
-            std::future::pending::<()>().await;
+        let in_flight = self.in_flight_snapshot();
+        let background = self.background.len();
+        let critical_at_deadline = self.critical_sections();
+        tracing::warn!(
+            timeout_secs = self.config.shutdown_timeout.as_secs(),
+            in_flight = ?in_flight,
+            background,
+            critical = critical_at_deadline,
+            "drain deadline reached with work still in flight; exiting"
+        );
+
+        let cap = triggered + self.config.shutdown_timeout.max(self.config.critical_grace);
+        let critical_abandoned = if critical_at_deadline == 0 {
+            0
+        } else {
+            self.wait_for_critical_sections(cap)
+        };
+        DeadlineVerdict {
+            exit_code: DEADLINE_EXIT_CODE,
+            in_flight,
+            background,
+            critical_at_deadline,
+            critical_abandoned,
         }
-    };
-    tokio::select! {
-        biased;
-        () = cancel => None,
-        output = work => Some(output),
     }
+
+    fn wait_for_critical_sections(&self, cap: Instant) -> usize {
+        tracing::warn!(
+            critical = self.critical_sections(),
+            remaining_secs = cap.saturating_duration_since(Instant::now()).as_secs(),
+            "waiting for durable-write critical sections before exiting"
+        );
+        loop {
+            let active = self.critical_sections();
+            if active == 0 {
+                // Let the finished handler's response reach its caller.
+                sleep_until((Instant::now() + CRITICAL_RESPONSE_LINGER).min(cap));
+                tracing::info!("critical sections finished; exiting");
+                return 0;
+            }
+            if Instant::now() >= cap {
+                tracing::error!(
+                    critical = active,
+                    grace_secs = self.config.critical_grace.as_secs(),
+                    "critical-section cap reached; exiting with critical sections still active"
+                );
+                return active;
+            }
+            std::thread::sleep(WATCHDOG_POLL.min(cap.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+fn sleep_until(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining);
+    }
+}
+
+// ============================================================================
+// Helpers for listeners and one-shot jobs
+// ============================================================================
+
+/// Adapts a listener into an accept stream that ends, and closes the
+/// listener, once `shutdown` fires.
+///
+/// Use it for `tonic`, which keeps its incoming stream alive while it
+/// drains: closing the socket makes new connections fail fast instead of
+/// queueing in the kernel backlog until the process exits.
+pub fn incoming_until_shutdown(
+    listener: TcpListener,
+    shutdown: Shutdown,
+) -> impl Stream<Item = io::Result<TcpStream>> + Send + 'static {
+    futures::stream::unfold(Some(listener), move |listener| {
+        let stopped = shutdown.wait();
+        async move {
+            let listener = listener?;
+            tokio::select! {
+                biased;
+                () = stopped => None,
+                accepted = listener.accept() => {
+                    Some((accepted.map(|(stream, _)| stream), Some(listener)))
+                }
+            }
+        }
+    })
 }
 
 /// Runs `work` until it finishes, or until `timeout` after `shutdown` was
-/// first triggered.
-///
-/// `work` is expected to observe the same token and wind down by itself.
-/// Before the token fires the work runs unbounded. Dropping the work on
-/// timeout does not cancel tasks it spawned; use [`Lifecycle`] for that.
+/// first triggered. Before the token fires the work runs unbounded.
 pub async fn run_until_drained<F>(
     shutdown: &Shutdown,
     timeout: Duration,
@@ -634,18 +744,15 @@ pub async fn run_until_drained<F>(
 where
     F: IntoFuture,
 {
-    let lifecycle = Lifecycle {
-        config: LifecycleConfig {
-            shutdown_timeout: timeout,
-            metrics_addr: None,
-        },
-        shutdown: shutdown.clone(),
-        ops_shutdown: Shutdown::new(),
-        owned: TaskTracker::new(),
-        critical: TaskTracker::new(),
-    };
     let work = work.into_future();
-    let deadline = lifecycle.deadline();
+    let deadline = {
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown.wait().await;
+            let triggered = shutdown.triggered_at().unwrap_or_else(Instant::now);
+            tokio::time::sleep_until((triggered + timeout).into()).await;
+        }
+    };
     tokio::pin!(work, deadline);
     tokio::select! {
         output = &mut work => Drain::Completed(output),
@@ -660,6 +767,25 @@ pub enum Drain<T> {
     Completed(T),
     /// The drain window elapsed first; the work was dropped.
     TimedOut,
+}
+
+/// Aborts a spawned task when dropped, so a listener task never outlives
+/// the future that owns it (for example a cancelled `run`).
+#[derive(Debug)]
+pub struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    /// Wraps `handle`.
+    #[must_use]
+    pub const fn new(handle: JoinHandle<T>) -> Self {
+        Self(handle)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[cfg(test)]

@@ -9,11 +9,11 @@
 //!   shutdown signal arrived. It does not probe storage; storage faults
 //!   surface on the requests that need storage. During a drain the main
 //!   listener is closed, so probes of it fail to connect; the optional
-//!   operations listener keeps answering `503` until the drain ends.
-//! - graceful shutdown on `SIGTERM`/`SIGINT` with one
-//!   `ARCO_SHUTDOWN_TIMEOUT_SECONDS` deadline that starts at the signal,
-//!   including a signal received during startup (see
-//!   [`arco_core::lifecycle`]);
+//!   operations listener keeps answering `503` until the process exits.
+//! - graceful shutdown on `SIGTERM`/`SIGINT` (`axum` graceful shutdown) with
+//!   one `ARCO_SHUTDOWN_TIMEOUT_SECONDS` deadline that starts at the signal,
+//!   including a signal received during startup, enforced by the
+//!   process-level watchdog (see [`arco_core::lifecycle`]);
 //! - the optional internal operations listener on `ARCO_METRICS_ADDR`
 //!   serving `/metrics` (behind `ARCO_METRICS_SECRET` when set), `/health`
 //!   and `/ready`.
@@ -31,7 +31,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde::Serialize;
 use tokio::net::TcpListener;
 
-use arco_core::lifecycle::{Lifecycle, MetricsGate, Protocol, Shutdown, serve_connections};
+use arco_core::lifecycle::{AbortOnDrop, Lifecycle, MetricsGate, Shutdown};
 
 use crate::error::{Error, Result};
 
@@ -135,7 +135,8 @@ pub fn ops_router(shutdown: Shutdown, metrics: PrometheusHandle, gate: MetricsGa
         )
 }
 
-/// Reads the lifecycle settings and installs the `SIGTERM`/`SIGINT` handlers.
+/// Reads the lifecycle settings, installs the `SIGTERM`/`SIGINT` handlers
+/// and arms the process-level deadline watchdog.
 ///
 /// Call it first in `main`, so invalid settings fail before any other
 /// startup work and the drain deadline starts at the signal wherever it
@@ -143,21 +144,20 @@ pub fn ops_router(shutdown: Shutdown, metrics: PrometheusHandle, gate: MetricsGa
 ///
 /// # Errors
 ///
-/// Returns a configuration error for invalid `ARCO_SHUTDOWN_TIMEOUT_SECONDS`
-/// or `ARCO_METRICS_ADDR` values, or when the handlers cannot be installed.
+/// Returns a configuration error for invalid lifecycle settings, or when the
+/// handlers or the watchdog cannot be set up.
 pub fn lifecycle_from_env() -> Result<Lifecycle> {
     let lifecycle = Lifecycle::from_env().map_err(|e| Error::configuration(e.to_string()))?;
     lifecycle
-        .install_signal_handlers()
-        .map_err(|e| Error::configuration(format!("install shutdown signal handlers: {e}")))?;
+        .install_for_process()
+        .map_err(|e| Error::configuration(format!("install shutdown handling: {e}")))?;
     Ok(lifecycle)
 }
 
 /// One Flow service process to run under the shared lifecycle.
 ///
-/// Background loops belong to the lifecycle: spawn them with
-/// [`Lifecycle::spawn_owned`] so the drain joins them and the deadline
-/// cancels them.
+/// Spawn background loops with [`Lifecycle::spawn_background`] so the drain
+/// joins them; they should observe [`Lifecycle::shutdown`].
 pub struct FlowService {
     /// Service name used in lifecycle logs.
     pub name: &'static str,
@@ -196,9 +196,14 @@ impl BoundFlowService {
 
     /// Serves until shutdown and the drain finish.
     ///
+    /// The main listener stops accepting on the shutdown signal and drains
+    /// in-flight requests. The operations listener keeps answering until
+    /// this returns or is dropped. In a service binary the process-level
+    /// watchdog bounds the drain.
+    ///
     /// # Errors
     ///
-    /// Never fails today; the signature leaves room for listener errors.
+    /// Returns a configuration error when the main listener fails.
     pub async fn run(self) -> Result<()> {
         let Self {
             lifecycle,
@@ -208,26 +213,20 @@ impl BoundFlowService {
             ops,
             ..
         } = self;
-        if let Some((ops_listener, router)) = ops {
-            drop(lifecycle.spawn_owned(serve_connections(
-                &lifecycle,
-                ops_listener,
-                router,
-                lifecycle.ops_shutdown().clone(),
-                Protocol::Http,
-            )));
-        }
-        let serve = serve_connections(
-            &lifecycle,
-            listener,
-            app,
-            lifecycle.shutdown().clone(),
-            Protocol::Http,
-        );
+        let _ops = ops.map(|(ops_listener, router)| {
+            AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(error) = axum::serve(ops_listener, router).await {
+                    tracing::warn!(error = %error, "operations listener failed");
+                }
+            }))
+        });
+        let app = app.layer(lifecycle.in_flight("http"));
+        let serve = axum::serve(listener, app).with_graceful_shutdown(lifecycle.shutdown().wait());
         lifecycle
             .run(name, async move {
-                serve.await;
-                Ok(())
+                serve
+                    .await
+                    .map_err(|e| Error::configuration(format!("server error: {e}")))
             })
             .await
     }
@@ -418,31 +417,56 @@ mod tests {
         assert_eq!(get_status(router, get("/ready")).await.0, StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn run_joins_owned_background_loops_during_drain() {
-        let lifecycle = Lifecycle::new(LifecycleConfig {
+    fn test_lifecycle(ops: bool) -> Lifecycle {
+        Lifecycle::new(LifecycleConfig {
             shutdown_timeout: Duration::from_secs(5),
-            metrics_addr: None,
-        });
-        let finished = Arc::new(AtomicBool::new(false));
-        let loop_shutdown = lifecycle.shutdown().clone();
-        let loop_finished = Arc::clone(&finished);
-        drop(lifecycle.spawn_owned(async move {
-            loop_shutdown.wait().await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            loop_finished.store(true, Ordering::SeqCst);
-        }));
-        let bound = bind(
-            &lifecycle,
+            critical_grace: Duration::from_secs(5),
+            metrics_addr: ops.then(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+        })
+    }
+
+    async fn bind_test_service(lifecycle: &Lifecycle) -> BoundFlowService {
+        bind(
+            lifecycle,
             FlowService {
                 name: "test",
                 port: 0,
                 app: Router::new(),
-                metrics: None,
+                metrics: Some(test_handle()),
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    fn local(addr: SocketAddr) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    }
+
+    /// `GET path` over a fresh connection; returns the status line.
+    async fn status_line(addr: SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response.lines().next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn run_joins_background_loops_during_drain() {
+        let lifecycle = test_lifecycle(false);
+        let finished = Arc::new(AtomicBool::new(false));
+        let loop_shutdown = lifecycle.shutdown().clone();
+        let loop_finished = Arc::clone(&finished);
+        drop(lifecycle.spawn_background(async move {
+            loop_shutdown.wait().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            loop_finished.store(true, Ordering::SeqCst);
+        }));
+        let bound = bind_test_service(&lifecycle).await;
         assert_ne!(bound.addr().port(), 0);
         let trigger = lifecycle.shutdown().clone();
         tokio::spawn(async move {
@@ -451,12 +475,61 @@ mod tests {
         });
         bound.run().await.unwrap();
         assert!(finished.load(Ordering::SeqCst));
-        assert!(lifecycle.ops_shutdown().is_triggered());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_listener_answers_503_through_the_drain_and_stops_with_run() {
+        let lifecycle = test_lifecycle(true);
+        let bound = bind_test_service(&lifecycle).await;
+        let main = local(bound.addr());
+        let ops = local(bound.ops_addr().expect("ops listener"));
+        // Keep the drain open so the ops listener can be probed during it.
+        let hold = lifecycle.spawn_background({
+            let shutdown = lifecycle.shutdown().clone();
+            async move {
+                shutdown.wait().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+        let run = tokio::spawn(bound.run());
+        assert_eq!(status_line(ops, "/ready").await, "HTTP/1.1 200 OK");
+
+        lifecycle.shutdown().trigger();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::net::TcpStream::connect(main).await.is_err(),
+            "the main listener closes during the drain"
+        );
+        assert_eq!(
+            status_line(ops, "/ready").await,
+            "HTTP/1.1 503 Service Unavailable"
+        );
+
+        hold.await.unwrap();
+        run.await.unwrap().unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(ops).await.is_err(),
+            "the ops listener stops when run returns"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_run_stops_the_ops_listener() {
+        let lifecycle = test_lifecycle(true);
+        let bound = bind_test_service(&lifecycle).await;
+        let ops = local(bound.ops_addr().expect("ops listener"));
+        let run = tokio::spawn(bound.run());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::net::TcpStream::connect(ops).await.is_ok());
+        run.abort();
+        let _ = run.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(tokio::net::TcpStream::connect(ops).await.is_err());
     }
 
     #[tokio::test]
     async fn startup_abandoned_by_a_signal_exits_cleanly() {
-        let lifecycle = Lifecycle::new(LifecycleConfig::default());
+        let lifecycle = test_lifecycle(false);
         lifecycle.shutdown().trigger();
         serve_after_startup(&lifecycle, std::future::pending::<Result<FlowService>>())
             .await

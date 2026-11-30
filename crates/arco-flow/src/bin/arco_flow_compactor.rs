@@ -844,8 +844,8 @@ fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
 
     let app = build_router(state.clone(), internal_auth);
     if repair_automation.mode != RepairAutomationMode::Disabled {
-        // Owned by the lifecycle: the drain joins it, the deadline cancels it.
-        drop(lifecycle.spawn_owned(run_repair_automation_loop(
+        // Tracked by the lifecycle: the drain joins it after its current pass.
+        drop(lifecycle.spawn_background(run_repair_automation_loop(
             state,
             lifecycle.shutdown().clone(),
         )));

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use arco_api::config::{Config, Posture};
 use arco_api::server::Server;
-use arco_core::lifecycle::{Lifecycle, LifecycleConfig};
+use arco_core::lifecycle::{DEADLINE_EXIT_CODE, Lifecycle, LifecycleConfig};
 use arco_core::storage::{MemoryBackend, StorageBackend};
 use arco_proto::arco::controlplane::v1::GetCatalogTransactionRequest;
 use arco_proto::arco::controlplane::v1::control_plane_transaction_service_client::ControlPlaneTransactionServiceClient;
@@ -109,12 +109,12 @@ async fn in_flight_request_completes_after_shutdown_while_new_connections_are_re
         .expect("server exits after the drain")
         .expect("run task")
         .expect("drained server returns Ok");
-    assert!(lifecycle.ops_shutdown().is_triggered());
+    // The operations listener stops with `run`.
     wait_until_refused(ops).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn drain_deadline_disconnects_a_stuck_request() {
+async fn deadline_watchdog_exits_with_a_stuck_request_in_flight() {
     let storage = GatedBackend::gating_ready_check();
     let shared: Arc<dyn StorageBackend> = storage.clone();
     let lifecycle = lifecycle(Duration::from_millis(300), false);
@@ -124,6 +124,14 @@ async fn drain_deadline_disconnects_a_stuck_request() {
         .expect("bind");
     let http = local(bound.http_addr());
     let run = spawn_run(bound);
+    // The process-level watchdog, minus the process exit.
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || {
+            let verdict = lifecycle.wait_for_deadline();
+            (verdict, Instant::now())
+        })
+    };
 
     let stuck = tokio::spawn({
         let client = client();
@@ -133,33 +141,99 @@ async fn drain_deadline_disconnects_a_stuck_request() {
         .await
         .expect("GET /ready reached storage");
 
-    let started = Instant::now();
     lifecycle.shutdown().trigger();
-    tokio::time::timeout(Duration::from_secs(5), run)
+    let triggered = lifecycle.shutdown().triggered_at().expect("triggered");
+    let (verdict, exited) = tokio::task::spawn_blocking(move || watchdog.join().expect("join"))
         .await
-        .expect("drain deadline must bound shutdown")
-        .expect("run task")
-        .expect("a deadline drain still exits cleanly");
-    let elapsed = started.elapsed();
+        .expect("watchdog");
+    let elapsed = exited.duration_since(triggered);
     assert!(
         elapsed >= Duration::from_millis(300),
-        "returned before the drain window: {elapsed:?}"
+        "exited before the deadline: {elapsed:?}"
     );
     assert!(
         elapsed < Duration::from_secs(3),
-        "drain window not enforced: {elapsed:?}"
+        "deadline not enforced: {elapsed:?}"
+    );
+    assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
+    assert!(
+        verdict.in_flight.contains(&("http", 1)),
+        "the stuck request is reported: {verdict:?}"
+    );
+    assert_eq!(verdict.critical_at_deadline, 0);
+    assert!(!run.is_finished(), "the drain itself is still stuck");
+
+    // Clean up the in-process server.
+    storage.release();
+    let _ = stuck.await;
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("server exits once released")
+        .expect("run task")
+        .expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http1_is_refused_on_the_grpc_port() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let lifecycle = lifecycle(Duration::from_secs(5), false);
+    let bound = dev_server(Arc::new(MemoryBackend::new()))
+        .bind(lifecycle.clone())
+        .await
+        .expect("bind");
+    let http = local(bound.http_addr());
+    let grpc = local(bound.grpc_addr().expect("grpc listener"));
+    let run = spawn_run(bound);
+
+    let exchange = |addr: SocketAddr| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write");
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("the server answers or closes");
+        response
+    };
+    // The HTTP listener speaks HTTP/1.1...
+    assert!(exchange(http).await.starts_with(b"HTTP/1.1 200"));
+    // ...the gRPC listener is HTTP/2 only, as tonic serves it.
+    let refused = exchange(grpc).await;
+    assert!(
+        !refused.starts_with(b"HTTP/1."),
+        "gRPC port answered HTTP/1.x: {:?}",
+        String::from_utf8_lossy(&refused)
     );
 
-    // `run` returned only after the connection task was cancelled, so the
-    // blocked client is disconnected without a response instead of hanging
-    // until its own 10 s timeout.
-    let outcome = tokio::time::timeout(Duration::from_secs(2), stuck)
+    lifecycle.shutdown().trigger();
+    tokio::time::timeout(Duration::from_secs(5), run)
         .await
-        .expect("the stuck client is disconnected at the deadline")
-        .expect("client task");
-    let error = outcome.expect_err("no response may arrive after the deadline");
-    assert!(!error.is_timeout(), "disconnected, not timed out: {error}");
-    storage.release();
+        .expect("server exits")
+        .expect("run task")
+        .expect("clean exit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_run_stops_the_ops_listener() {
+    let lifecycle = lifecycle(Duration::from_secs(5), true);
+    let bound = dev_server(Arc::new(MemoryBackend::new()))
+        .bind(lifecycle.clone())
+        .await
+        .expect("bind");
+    let ops = local(bound.ops_addr().expect("ops listener"));
+    let run = spawn_run(bound);
+    let ready = client()
+        .get(format!("http://{ops}/ready"))
+        .send()
+        .await
+        .expect("ops /ready");
+    assert_eq!(ready.status(), reqwest::StatusCode::OK);
+    run.abort();
+    let _ = run.await;
+    wait_until_refused(ops).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -293,6 +367,7 @@ async fn metrics_listener_bind_failure_fails_startup() {
     let occupied = StdTcpListener::bind("127.0.0.1:0").expect("occupy a port");
     let lifecycle = Lifecycle::new(LifecycleConfig {
         shutdown_timeout: Duration::from_secs(1),
+        critical_grace: Duration::from_secs(1),
         metrics_addr: Some(occupied.local_addr().expect("addr")),
     });
     let err = dev_server(Arc::new(MemoryBackend::new()))
@@ -362,6 +437,10 @@ struct ApiProcess {
 
 impl ApiProcess {
     fn spawn() -> Self {
+        Self::spawn_with_timeout(5)
+    }
+
+    fn spawn_with_timeout(shutdown_timeout_secs: u64) -> Self {
         let logs = tempfile::NamedTempFile::new().expect("log file");
         let log_handle = || {
             std::fs::OpenOptions::new()
@@ -376,7 +455,10 @@ impl ApiProcess {
             .env("ARCO_HTTP_PORT", "0")
             .env("ARCO_GRPC_PORT", "0")
             .env("ARCO_METRICS_ADDR", "127.0.0.1:0")
-            .env("ARCO_SHUTDOWN_TIMEOUT_SECONDS", "5")
+            .env(
+                "ARCO_SHUTDOWN_TIMEOUT_SECONDS",
+                shutdown_timeout_secs.to_string(),
+            )
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
             .stdout(log_handle())
@@ -501,6 +583,66 @@ fn assert_signal_drains_and_exits_zero(signal: &str) {
         healthcheck(&["--port", &http_port, "--timeout-secs", "1"]),
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn stuck_request_makes_the_process_exit_at_the_deadline() {
+    let mut api = ApiProcess::spawn_with_timeout(1);
+    let (http, _grpc, ops) = api.ports();
+    let http_port = http.to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "arco-api never became healthy: {}",
+            api.logs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // A request whose body never finishes: the handler waits for it forever.
+    let mut stuck = StdTcpStream::connect(("127.0.0.1", http)).expect("connect");
+    write!(
+        stuck,
+        "POST /api/v1/catalogs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Tenant-Id: tenant-stuck\r\nX-Workspace-Id: workspace-stuck\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{{\"name\":"
+    )
+    .expect("write partial request");
+    std::thread::sleep(Duration::from_millis(500));
+
+    let signalled = Instant::now();
+    api.signal("TERM");
+    std::thread::sleep(Duration::from_millis(200));
+    // The operations listener keeps answering, with 503, during the drain.
+    let ready = http_get(ops, "/ready");
+    assert!(
+        ready.starts_with("HTTP/1.1 503"),
+        "ops /ready during the drain: {ready}"
+    );
+
+    let status = api.wait_exit(Duration::from_secs(15));
+    let elapsed = signalled.elapsed();
+    assert_eq!(
+        status.code(),
+        Some(DEADLINE_EXIT_CODE),
+        "a stuck drain must exit non-zero at the deadline: {}",
+        api.logs()
+    );
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "exited before the deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "deadline not enforced: {elapsed:?}"
+    );
+    let logs = api.logs();
+    assert!(logs.contains("drain deadline reached"), "{logs}");
+    assert!(
+        logs.contains(r#"("http", 1)"#),
+        "the stuck request is logged: {logs}"
+    );
+    drop(stuck);
 }
 
 #[cfg(unix)]

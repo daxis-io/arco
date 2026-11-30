@@ -27,9 +27,8 @@ jwt-aws-lc = ["jsonwebtoken/aws_lc_rs", "jsonwebtoken/use_pem"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["dep:proptest", "dep:tempfile"]
 sync-compaction = []
-# Connection-owning HTTP/1, HTTP/2 and gRPC server for service binaries
-# (`arco_core::lifecycle::serve_connections`).
-http-server = ["dep:hyper", "dep:hyper-util", "dep:http-body", "dep:tower-service"]
+# `arco_core::lifecycle::InFlight` as a tower layer, for axum and tonic.
+tower = ["dep:tower-layer", "dep:tower-service"]
 
 [dependencies]
 # Serialization
@@ -73,9 +72,7 @@ proptest = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
 http = { workspace = true }
-http-body = { version = "1", optional = true }
-hyper = { version = "1", features = ["server", "http1", "http2"], optional = true }
-hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"], optional = true }
+tower-layer = { version = "0.3", optional = true }
 tower-service = { version = "0.3", optional = true }
 
 [dev-dependencies]

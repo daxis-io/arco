@@ -67,12 +67,13 @@ async fn main() -> Result<ExitCode> {
 
     init_logging(choose_log_format(&config));
 
-    // Validate ARCO_SHUTDOWN_TIMEOUT_SECONDS / ARCO_METRICS_ADDR before any
-    // other startup work, and drain cleanly even if a signal arrives during it.
+    // Validate the lifecycle settings before any other startup work, then
+    // install the signal handlers and the process-level deadline watchdog,
+    // so a signal during startup is drained (or bounded) like any other.
     let lifecycle = Lifecycle::from_env()?;
     lifecycle
-        .install_signal_handlers()
-        .context("install shutdown signal handlers")?;
+        .install_for_process()
+        .context("install shutdown handling")?;
 
     let storage: Arc<dyn StorageBackend> = if let Some(bucket) = config.storage.bucket.as_deref() {
         let backend = if bucket.trim().starts_with("s3://") || bucket.trim().starts_with("s3a://") {

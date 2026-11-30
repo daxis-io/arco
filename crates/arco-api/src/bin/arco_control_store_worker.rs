@@ -27,9 +27,9 @@
 //!
 //! On `SIGTERM`/`SIGINT` the current run keeps going for up to
 //! `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30) and then exits with its normal
-//! status. A run still going when that window closes is abandoned: the
-//! process exits non-zero so the scheduler records an incomplete run, and the
-//! next run resumes from the persisted job identity as it does after a kill.
+//! status. A run still going at that deadline is abandoned: the process exits
+//! 1 so the scheduler records an incomplete run, and the next run resumes the
+//! persisted maintenance job by its exact identity, as it does after a kill.
 
 use std::time::Instant;
 
@@ -1685,9 +1685,11 @@ fn log_format_from_env() -> LogFormat {
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
     let lifecycle = Lifecycle::from_env()?;
+    // Signal handlers plus the process-level watchdog: at the deadline the
+    // run below is abandoned (exit 1) even if the runtime is stalled.
     lifecycle
-        .install_signal_handlers()
-        .context("install shutdown signal handlers")?;
+        .install_for_process()
+        .context("install shutdown handling")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let tenant = required_env("ARCO_CATALOG_CONTROL_V1_TENANT_ID")?;
     let workspace = required_env("ARCO_CATALOG_CONTROL_V1_WORKSPACE_ID")?;

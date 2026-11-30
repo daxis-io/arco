@@ -3,17 +3,23 @@
 //! Service mode drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose
 //! `/metrics` on the internal `ARCO_METRICS_ADDR` listener.
 //!
-//! A `/dispatch` has two phases. Until its first durable write (validation
-//! and the `started` callback) it may be abandoned: once shutdown begins new
-//! dispatches are refused with 503, and the drain deadline cancels one that
-//! has not reached its first write. From the first object write through the
-//! completion callback it is a critical section
-//! ([`Lifecycle::spawn_critical`]): the drain deadline never cancels it, its
-//! connection stays open so the dispatcher still gets the response, and each
-//! API request in it is bounded by [`API_REQUEST_TIMEOUT`]. A hard kill
-//! (`SIGKILL`, or the platform's grace period expiring) can still interrupt
-//! it; a redelivered dispatch then fails at the `DoesNotExist` data write,
-//! as it always has. Making redelivery resume instead is separate work.
+//! Once shutdown begins, new dispatches are refused with 503 before anything
+//! durable happens, so the dispatcher redelivers them. An admitted dispatch
+//! is a durable-write critical section ([`Lifecycle::enter_critical`]) from
+//! before its `started` callback through its completion callback: `TaskStarted`
+//! marks the attempt Running and prunes its outbox row, so the attempt must
+//! reach its completion callback. The section runs in its own task, so a
+//! dropped connection does not cancel it. The process-level deadline
+//! watchdog waits for it up to `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after
+//! the signal. Inside it, each API request is bounded by
+//! [`API_REQUEST_TIMEOUT`] and the data-file write by the storage adapter's
+//! own request limits.
+//!
+//! A hard kill (`SIGKILL`, the critical grace expiring, or the platform's
+//! grace period expiring) can still interrupt it. That hazard predates
+//! graceful shutdown: a redelivered dispatch then fails at the
+//! `DoesNotExist` data write. Making redelivery resume instead is separate
+//! work.
 
 use std::{io::Write as _, sync::Arc};
 
@@ -21,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use axum::extract::{Extension, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -36,7 +42,7 @@ use tokio::time::{Duration, Instant, sleep};
 use uuid::Uuid;
 
 use arco_core::ScopedStorage;
-use arco_core::lifecycle::{ConnectionShield, Lifecycle};
+use arco_core::lifecycle::Lifecycle;
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::storage::WritePrecondition;
 use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
@@ -221,39 +227,39 @@ async fn health_handler() -> StatusCode {
 
 async fn dispatch_handler(
     State(state): State<AppState>,
-    shield: Option<Extension<ConnectionShield>>,
     Json(envelope): Json<WorkerDispatchEnvelope>,
 ) -> Result<Json<DispatchResponse>, WorkerError> {
-    if state.lifecycle.shutdown().is_triggered() {
+    // Admission: once shutdown has begun nothing is started, so the
+    // dispatcher redelivers the dispatch.
+    let Some(critical) = state.lifecycle.enter_critical() else {
         return Err(WorkerError::unavailable(
             "worker is shutting down; redeliver the dispatch",
         ));
-    }
-
-    // Abandonable phase: nothing durable has been written yet.
-    validate_envelope_scope(&state.config, &envelope)?;
-    post_started(&state.client, &envelope, &state.config).await?;
-
-    // Critical section: from the first durable write through the completion
-    // callback. Hold the connection's shield until the response is returned
-    // so a drain deadline that passes meanwhile does not close it.
-    let _shield = shield.map(|Extension(shield)| shield.hold());
-    let critical = {
-        let state = state.clone();
-        state
-            .lifecycle
-            .clone()
-            .spawn_critical(async move { complete_dispatch(&state, &envelope).await })
-    }
-    .ok_or_else(|| {
-        WorkerError::unavailable(
-            "drain deadline passed before the first durable write; redeliver the dispatch",
-        )
-    })?;
-    let response = critical
+    };
+    // Critical section from here, before the `started` callback. It runs in
+    // its own task so a dropped connection cannot cancel it; the handler
+    // keeps its own guard until it has the result to return.
+    let task_critical = critical.clone();
+    let task = tokio::spawn(async move {
+        let _critical = task_critical;
+        execute_dispatch(&state, &envelope).await
+    });
+    let response = task
         .await
-        .map_err(|error| anyhow!("dispatch critical section failed: {error}"))??;
+        .map_err(|error| anyhow!("dispatch task failed: {error}"))??;
+    drop(critical);
     Ok(Json(response))
+}
+
+/// Posts `started`, writes and commits the output, and posts the completion
+/// callback.
+async fn execute_dispatch(
+    state: &AppState,
+    envelope: &WorkerDispatchEnvelope,
+) -> Result<DispatchResponse> {
+    validate_envelope_scope(&state.config, envelope)?;
+    post_started(&state.client, envelope, &state.config).await?;
+    complete_dispatch(state, envelope).await
 }
 
 /// Writes the output, commits it, and posts the completion callback.
@@ -1281,14 +1287,15 @@ mod tests {
         assert!(payload.ends_with('\n'));
     }
 
-    /// A fake Arco API for the worker: records callbacks, and holds the first
-    /// catalog request (the first API call after the data file is written)
-    /// until `release` is notified.
+    /// A fake Arco API for the worker: records callbacks (and when the
+    /// completion arrived), and holds the `started` callback until `release`
+    /// is notified.
     #[derive(Clone, Default)]
     struct FakeApi {
-        catalog_entered: Arc<tokio::sync::Notify>,
+        started_entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         callbacks: Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        completed_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     }
 
     async fn fake_api_handler(
@@ -1298,16 +1305,19 @@ mod tests {
     ) -> Response {
         let path = uri.path().to_string();
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        if path.ends_with("/started") || path.ends_with("/completed") {
+        if path.ends_with("/started") {
             api.callbacks.lock().expect("callbacks").push((path, body));
+            // TaskStarted is now durable on the API side; hold the response.
+            api.started_entered.notify_one();
+            api.release.notified().await;
             return StatusCode::OK.into_response();
         }
-        if path == "/api/v1/catalogs" {
-            api.catalog_entered.notify_one();
-            api.release.notified().await;
-            return (StatusCode::CREATED, Json(json!({}))).into_response();
+        if path.ends_with("/completed") {
+            api.callbacks.lock().expect("callbacks").push((path, body));
+            *api.completed_at.lock().expect("completed_at") = Some(std::time::Instant::now());
+            return StatusCode::OK.into_response();
         }
-        if path.ends_with("/schemas") {
+        if path == "/api/v1/catalogs" || path.ends_with("/schemas") {
             return (StatusCode::CREATED, Json(json!({}))).into_response();
         }
         if path.ends_with("/tables") {
@@ -1354,6 +1364,14 @@ mod tests {
         }
     }
 
+    fn test_lifecycle(shutdown_timeout: Duration, critical_grace: Duration) -> Lifecycle {
+        Lifecycle::new(arco_core::lifecycle::LifecycleConfig {
+            shutdown_timeout,
+            critical_grace,
+            metrics_addr: None,
+        })
+    }
+
     async fn spawn_worker(
         state: AppState,
         lifecycle: &Lifecycle,
@@ -1376,6 +1394,9 @@ mod tests {
         (addr, tokio::spawn(bound.run()))
     }
 
+    /// A real SIGTERM where available: this binary's other tests use no
+    /// signals. Only the signal handlers are installed, not the process
+    /// watchdog, so the test drives the watchdog itself.
     fn send_shutdown_signal(lifecycle: &Lifecycle) {
         #[cfg(unix)]
         {
@@ -1394,16 +1415,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn shutdown_during_dispatch_after_first_write_still_completes_callback() {
+    async fn shutdown_right_after_the_started_callback_still_completes_the_dispatch() {
         let api = FakeApi::default();
         let api_url = spawn_fake_api(api.clone()).await;
-        let lifecycle = Lifecycle::new(arco_core::lifecycle::LifecycleConfig {
-            shutdown_timeout: Duration::from_millis(200),
-            metrics_addr: None,
-        });
+        let lifecycle = test_lifecycle(Duration::from_millis(200), Duration::from_secs(10));
         let state = worker_state(&api_url, &lifecycle);
         let storage = state.storage.clone();
         let (worker, run) = spawn_worker(state, &lifecycle).await;
+        // The process-level deadline watchdog, minus the process exit.
+        let watchdog = {
+            let lifecycle = lifecycle.clone();
+            std::thread::spawn(move || {
+                let verdict = lifecycle.wait_for_deadline();
+                (verdict, std::time::Instant::now())
+            })
+        };
 
         let mut envelope = envelope_fixture(Some("task-1".to_string()));
         envelope.callback_base_url.clone_from(&api_url);
@@ -1414,41 +1440,56 @@ mod tests {
                 .send()
                 .await
         });
-
-        tokio::time::timeout(Duration::from_secs(10), api.catalog_entered.notified())
+        tokio::time::timeout(Duration::from_secs(10), api.started_entered.notified())
             .await
-            .expect("dispatch reached the catalog call");
-        let (data_path, _) = smoke_output_paths("run-1", "pipeline.orders_smoke");
-        assert!(
-            storage.head_raw(&data_path).await.expect("head").is_some(),
-            "the dispatch is past its first durable write"
-        );
+            .expect("dispatch posted its started callback");
 
-        // A real SIGTERM (no other test in this binary uses signals), then
-        // let the drain deadline pass while the critical section is blocked.
+        // Shutdown right after TaskStarted became durable; then let the drain
+        // deadline pass while the dispatch is still in its critical section.
         send_shutdown_signal(&lifecycle);
         tokio::time::timeout(Duration::from_secs(5), lifecycle.shutdown().wait())
             .await
             .expect("the signal triggered the shutdown");
+        assert_eq!(lifecycle.critical_sections(), 2, "task and handler guards");
         sleep(Duration::from_millis(400)).await;
-        assert!(lifecycle.deadline_passed());
         assert!(
-            !run.is_finished(),
-            "the drain must wait for the critical section"
+            !watchdog.is_finished(),
+            "the exit must wait for the dispatch"
+        );
+        assert!(!run.is_finished(), "the drain must wait for the dispatch");
+        let (data_path, _) = smoke_output_paths("run-1", "pipeline.orders_smoke");
+        assert!(
+            storage.head_raw(&data_path).await.expect("head").is_none(),
+            "nothing written yet: the dispatch is right after its started callback"
         );
 
         api.release.notify_one();
         let response = dispatch
             .await
             .expect("dispatch task")
-            .expect("the shielded connection still delivers the response");
+            .expect("the dispatcher still gets the response");
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(storage.head_raw(&data_path).await.expect("head").is_some());
 
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
-            .expect("drain ends once the critical section is done")
+            .expect("drain ends once the dispatch is done")
             .expect("run task")
             .expect("clean exit");
+        let (verdict, exited) = tokio::task::spawn_blocking(move || watchdog.join().expect("join"))
+            .await
+            .expect("watchdog");
+        assert_eq!(verdict.critical_at_deadline, 2, "{verdict:?}");
+        assert_eq!(verdict.critical_abandoned, 0, "{verdict:?}");
+        let completed_at = api
+            .completed_at
+            .lock()
+            .expect("completed_at")
+            .expect("completion callback posted");
+        assert!(
+            completed_at <= exited,
+            "the process exits only after the completion callback"
+        );
         let callbacks = api.callbacks.lock().expect("callbacks").clone();
         let completed: Vec<_> = callbacks
             .iter()
@@ -1462,10 +1503,7 @@ mod tests {
     async fn dispatch_is_refused_once_shutdown_begins() {
         let api = FakeApi::default();
         let api_url = spawn_fake_api(api.clone()).await;
-        let lifecycle = Lifecycle::new(arco_core::lifecycle::LifecycleConfig {
-            shutdown_timeout: Duration::from_secs(5),
-            metrics_addr: None,
-        });
+        let lifecycle = test_lifecycle(Duration::from_secs(5), Duration::from_secs(5));
         let router = worker_router(worker_state(&api_url, &lifecycle));
         lifecycle.shutdown().trigger();
 

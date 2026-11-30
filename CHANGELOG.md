@@ -10,20 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Graceful shutdown for every service binary (`arco-api`, `arco-compactor serve`, the Flow dispatcher, sweeper, timer ingest, automation reconciler and orchestration compactor, and `arco_flow_worker`):
   - On `SIGTERM` or `SIGINT`, one drain deadline starts, `ARCO_SHUTDOWN_TIMEOUT_SECONDS` later (default 30, 1 to 3600, validated at startup). A signal during startup abandons the startup.
-  - Listeners stop accepting connections, including the API's gRPC listener, and in-flight HTTP requests and gRPC calls finish.
-  - Background compaction and repair loops start no new cycle; accepted `POST /compact` cycles still run.
-  - At the deadline, every connection, request and background cycle still running is cancelled, and the process exits 0. A second signal exits immediately.
-  - `arco_flow_worker` never cancels a dispatch once its first durable write has started: it runs through the completion callback, and new dispatches get 503 once shutdown begins. A hard kill still has the pre-existing partial-dispatch hazard.
-  - `arco_control_store_worker` lets its current run finish before the same deadline. An abandoned run exits non-zero and is resumed from its persisted job identity (`docs/guide/src/reference/configuration.md`).
+  - Listeners stop accepting connections (`axum` and `tonic` graceful shutdown, including the API's gRPC listener), and in-flight HTTP requests and gRPC calls finish.
+  - Background compaction and repair loops start no new cycle, including one whose tick is already queued on the compaction lock. A `POST /compact` that was answered 202 still runs.
+  - A drained process exits 0. If work is still in flight at the deadline, a watchdog thread logs it (in-flight requests per listener, background tasks, critical sections) and exits the process with status 1. A second signal exits immediately with status 1.
+  - `arco_flow_worker` treats an admitted dispatch as a critical section from before its `started` callback through its completion callback. The exit waits for it, up to `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal (default 60). New dispatches get 503 once shutdown begins. A hard kill still has the pre-existing partial-dispatch hazard.
+  - `arco_control_store_worker` lets its current run finish before the same deadline. An abandoned run exits 1 and is resumed from its persisted job identity (`docs/guide/src/reference/configuration.md`).
 - `arco-api healthcheck` and `arco-compactor healthcheck` subcommands probe the local `/health` (`--ready` for `/ready`) with a short timeout. They exit 0 when healthy, 1 otherwise, and 2 for invalid arguments, and need no `curl` in the image.
-- Optional internal operations listener `ARCO_METRICS_ADDR` (off by default) in every service binary, serving `/metrics`, `/health` and `/ready`. In `Posture::Public` it is the scrape path for API metrics, while the API listener keeps returning 404 for `/metrics`. `ARCO_METRICS_SECRET` gates `/metrics` on it in every service, the Flow binaries included. Bind it to an internal interface only (`docs/runbooks/metrics-access.md`).
+- Optional internal operations listener `ARCO_METRICS_ADDR` (off by default) in every service binary, serving `/metrics`, `/health` and `/ready`:
+  - In `Posture::Public` it is the scrape path for API metrics, while the API listener keeps returning 404 for `/metrics`.
+  - `ARCO_METRICS_SECRET` gates `/metrics` on it in every service, the Flow binaries included.
+  - It answers until the process exits, with `/ready` at 503 during the drain.
+  - Bind it to an internal interface only (`docs/runbooks/metrics-access.md`).
 - `GET /ready` on the Flow service binaries: 200 while serving, 503 once shutdown has begun.
 - `arco_api::server::Server::bind` and `BoundServer` bind listeners (port 0 allowed) and run under an explicit `arco_core::lifecycle::Lifecycle`.
-- `arco_core::lifecycle` provides the shared shutdown token, the drain deadline, task ownership, the critical sections and the healthcheck probe. With the new `http-server` feature it also provides a connection-owning HTTP/gRPC server. `arco_flow::service` wires the Flow binaries.
+- `arco_core::lifecycle` provides the shutdown token, the deadline watchdog, critical sections, tracked background tasks, in-flight request counters (a tower layer with the new `tower` feature) and the healthcheck probe. `arco_flow::service` wires the Flow binaries.
 
 ### Changed
-- `Server::serve` now reads `ARCO_SHUTDOWN_TIMEOUT_SECONDS` and `ARCO_METRICS_ADDR`, installs signal handlers, and returns `Ok(())` after a drain instead of running until the process is killed.
-- The API's HTTP and gRPC listeners are served by `arco_core::lifecycle::serve_connections` instead of `axum::serve` and `tonic`'s server, so the drain deadline can close connections. gRPC keeps `TCP_NODELAY` and the `grpc-timeout` header (`CANCELLED: Timeout expired`).
+- `Server::serve` now reads the lifecycle settings, installs the signal handlers and the deadline watchdog, and returns `Ok(())` after a drain instead of running until the process is killed. gRPC is still served by `tonic` with its previous transport settings.
 
 ## [0.3.0] - 2026-10-21
 

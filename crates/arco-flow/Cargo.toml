@@ -30,7 +30,7 @@ jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "http-client", "dep:proptest", "dep:tempfile"]
 
 [dependencies]
-arco-core = { path = "../arco-core", default-features = false, features = ["http-server"] }
+arco-core = { path = "../arco-core", default-features = false, features = ["tower"] }
 arco-proto = { path = "../arco-proto" }
 arco-worker-contract = { path = "../arco-worker-contract" }
 arco-storage = { path = "../arco-storage" }

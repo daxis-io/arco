@@ -154,8 +154,9 @@ scheduler trigger is additionally gated on `background_automation_enabled`.
 On `SIGTERM` or `SIGINT` the run keeps going until
 `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30, 1 to 3600) after the signal. A
 run that finishes in that window exits with its normal status. A run still
-going at the deadline is abandoned and exits non-zero, so the execution is
-recorded as incomplete. A second signal exits at once with status 1.
+going at the deadline is abandoned: the process logs it and exits 1, so the
+execution is recorded as incomplete. A watchdog thread enforces the deadline
+even if the run is stuck. A second signal exits at once with status 1.
 
 Abandoning a run is safe because it leaves the same state as a kill. Before
 it activates a maintenance job, the worker persists the job's identity under

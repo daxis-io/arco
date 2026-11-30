@@ -35,12 +35,13 @@ Canonical config source:
 These variables apply to every long-running service binary: `arco-api`,
 `arco-compactor serve`, `arco_flow_dispatcher`, `arco_flow_sweeper`,
 `arco_flow_timer_ingest`, `arco_flow_automation_reconciler`,
-`arco_flow_compactor` and `arco_flow_worker`. Both are validated at startup;
+`arco_flow_compactor` and `arco_flow_worker`. All are validated at startup;
 an invalid value stops the process before any listener binds.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ARCO_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Drain deadline after `SIGTERM` or `SIGINT`, in whole seconds from 1 to 3600. |
+| `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` | `60` | Hard cap, in whole seconds from 1 to 3600 after the signal, on how long the exit waits for durable-write critical sections (worker dispatches). |
 | `ARCO_METRICS_ADDR` | unset (off) | `IP:PORT` of the internal operations listener, for example `127.0.0.1:9464` or `[::1]:9464`. Host names are rejected. Port 0 binds an ephemeral port, which is logged as `ops_addr`. |
 
 Shutdown sequence on `SIGTERM` or `SIGINT`:
@@ -50,39 +51,53 @@ Shutdown sequence on `SIGTERM` or `SIGINT`:
    example while cloud credentials are being discovered, abandons the startup
    and the process exits 0 without serving.
 2. The service listeners stop accepting connections, so new connections are
-   refused. This covers the API's HTTP and gRPC listeners. Idle keep-alive
-   connections close at once. Busy connections close after their in-flight
-   requests finish, including in-flight gRPC calls.
+   refused. This covers the API's HTTP and gRPC listeners. In-flight HTTP
+   requests and gRPC calls finish; idle keep-alive connections close.
 3. Background loops start no new cycle, even when a tick is due at the same
-   moment. A compaction cycle or repair pass that is already running, or a
-   `POST /compact` cycle that was accepted, finishes first. New
-   `POST /compact` and worker `/dispatch` requests get 503.
-4. At the deadline, the connections, requests and background cycles still
-   running are cancelled, and their clients see the connection close. Commit
-   and publication paths use compare-and-swap and idempotent replay, so a
-   cancelled request is safe to retry.
-5. The process exits 0. A second signal exits immediately with status 1.
+   moment or a tick is already queued on the compaction lock. A compaction
+   cycle or repair pass that is already running, and a `POST /compact` that
+   was answered 202, finish first. New `POST /compact` and worker
+   `/dispatch` requests get 503.
+4. When everything has drained, the process exits 0.
+5. If work is still in flight at the deadline, the process logs what is
+   still running and exits 1: in-flight requests per listener, background
+   tasks and critical sections. Commit and publication paths use
+   compare-and-swap and idempotent replay, so an interrupted request is safe
+   to retry. The exit first waits for active critical sections, but never
+   past `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal.
+6. A second signal exits immediately with status 1.
 
-Set the drain deadline below your platform's grace period, which is the time
-between `SIGTERM` and a forced kill. Otherwise the platform kills the process
-before the drain finishes.
+The deadline is enforced by a watchdog on its own OS thread, so it applies
+even if the async runtime is stalled. The process therefore exits at most
+`max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
+after the signal. Set both below your platform's grace period, which is the
+time between `SIGTERM` and a forced kill. Otherwise the platform kills the
+process before the drain finishes.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Drained, or a signal arrived during startup. |
+| 1 | Drain deadline or critical-section cap reached, a second signal, or a startup or listener error. |
 
 ### Worker dispatches
 
-`arco_flow_worker` splits a `/dispatch` into two phases:
+`arco_flow_worker` treats an admitted `/dispatch` as a durable-write critical
+section from before its `started` callback through its completion callback.
+The `started` callback (`TaskStarted`) marks the attempt Running and prunes
+its outbox row. From then on, the attempt must reach its completion callback
+or it is stranded.
 
-- **Before the first durable write** (scope validation and the `started`
-  callback), the dispatch may be abandoned. Once shutdown begins, new
-  dispatches are refused with 503, so the dispatcher redelivers them. The
-  drain deadline cancels a dispatch that has not reached its first write.
-- **From the first data-file write through the completion callback**, the
-  dispatch is a critical section. The drain deadline never cancels it, and its
-  connection stays open, so the dispatcher still gets the response. Each API
-  request inside it has a 60-second timeout, and the process exits as soon as
-  the critical section ends.
+- Once shutdown begins, new dispatches are refused with 503 before anything
+  durable happens, so the dispatcher redelivers them.
+- An admitted dispatch runs in its own task, so a dropped connection does not
+  cancel it. The exit waits for it, up to
+  `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS` after the signal, and then gives its
+  response a moment to reach the dispatcher.
+- Inside it, each API request has a 60-second timeout. The data-file write is
+  bounded by the storage adapter's own request limits.
 
-A hard kill (`SIGKILL`, or the platform's grace period expiring) can still
-interrupt a critical section. This hazard predates graceful shutdown. A
+The critical-grace cap, `SIGKILL`, or the platform's grace period expiring can
+still interrupt a dispatch. This hazard predates graceful shutdown. A
 redelivered dispatch then fails at its `DoesNotExist` data write, and its
 Delta commit would use a fresh idempotency key. Making redelivery resume the
 interrupted dispatch is separate, tracked work.
@@ -91,8 +106,8 @@ interrupted dispatch is separate, tracked work.
 
 `arco_control_store_worker` honours the same deadline. A run that finishes
 before the deadline exits with its normal status. A run still going at the
-deadline exits non-zero, so the scheduler records an incomplete run. This is
-safe because the worker persists a maintenance job's identity under `locks/`
+deadline exits 1, so the scheduler records an incomplete run. This is safe
+because the worker persists a maintenance job's identity under `locks/`
 before it activates the job. The next run therefore resumes that exact job
 first, or recovers it when it cannot resume directly, as it does after a kill
 (`docs/runbooks/control-store-worker.md`). The job serves no listener and
@@ -112,9 +127,8 @@ address:
 - `GET /health`: liveness, always 200.
 - `GET /ready`: the service's readiness check. It returns
   `503 {"ready":false,"message":"shutting down"}` once a shutdown signal has
-  arrived. This listener keeps accepting until the main drain ends, so probes
-  and scrapes keep working while the service drains. It shares the same drain
-  deadline.
+  arrived. This listener never stops accepting, so probes and scrapes keep
+  working until the process exits.
 
 Bind it to an internal interface only: loopback, a pod or private network
 address, or a port your ingress and load balancer do not expose. `/metrics` is

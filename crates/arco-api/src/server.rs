@@ -2,7 +2,7 @@
 //!
 //! Provides health, ready, and API endpoints for the Arco catalog.
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
+use tonic::transport::Server as GrpcServer;
 use tower::ServiceBuilder;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -45,7 +46,7 @@ use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
 use arco_core::Result;
 use arco_core::audit::AuditEmitter;
-use arco_core::lifecycle::{Lifecycle, Protocol, Shutdown, serve_connections};
+use arco_core::lifecycle::{AbortOnDrop, Lifecycle, Shutdown, incoming_until_shutdown};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
@@ -1186,21 +1187,23 @@ impl Server {
 
     /// Starts the server and blocks until a shutdown signal drains it.
     ///
-    /// Reads `ARCO_SHUTDOWN_TIMEOUT_SECONDS` and `ARCO_METRICS_ADDR`, installs
-    /// `SIGTERM`/`SIGINT` handlers, then [binds](Self::bind) and
-    /// [runs](BoundServer::run) the server. A signal during startup aborts
-    /// the startup and returns `Ok(())`.
+    /// Reads the lifecycle settings (`ARCO_SHUTDOWN_TIMEOUT_SECONDS`,
+    /// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`, `ARCO_METRICS_ADDR`), installs
+    /// the `SIGTERM`/`SIGINT` handlers and the process-level deadline
+    /// watchdog, then [binds](Self::bind) and [runs](BoundServer::run) the
+    /// server. A signal during startup aborts the startup and returns
+    /// `Ok(())`. At the drain deadline the watchdog exits the process.
     ///
     /// # Errors
     ///
-    /// Returns an error if the configuration is invalid, the signal handlers
-    /// cannot be installed, or a listener cannot bind.
+    /// Returns an error if the configuration is invalid, the shutdown
+    /// handling cannot be installed, or a listener cannot bind.
     pub async fn serve(&self) -> Result<()> {
         let lifecycle = Lifecycle::from_env()?;
         lifecycle
-            .install_signal_handlers()
+            .install_for_process()
             .map_err(|e| arco_core::Error::Internal {
-                message: format!("failed to install shutdown signal handlers: {e}"),
+                message: format!("failed to install shutdown handling: {e}"),
             })?;
         match lifecycle
             .unless_shutdown(self.bind(lifecycle.clone()))
@@ -1220,8 +1223,9 @@ impl Server {
     ///
     /// Shutdown is driven by `lifecycle`: triggering
     /// [`Lifecycle::shutdown`] (the signal handlers do) closes the HTTP and
-    /// gRPC listeners and drains in-flight requests until the lifecycle's
-    /// deadline, which then closes the connections still open.
+    /// gRPC listeners and drains in-flight requests with `axum` and `tonic`
+    /// graceful shutdown. The deadline is enforced by the process-level
+    /// watchdog ([`Lifecycle::enforce_deadline_on_process`]).
     ///
     /// # Errors
     ///
@@ -1303,9 +1307,7 @@ impl Server {
         }
 
         let grpc_addr = SocketAddr::from(([0, 0, 0, 0], self.config.grpc_port));
-        let grpc_service = GrpcTimeout {
-            inner: tonic::service::Routes::new(grpc_transactions::service(state)),
-        };
+        let grpc_service = grpc_transactions::service(state);
         let grpc_listener = tokio::net::TcpListener::bind(grpc_addr)
             .await
             .map_err(|e| arco_core::Error::Internal {
@@ -1371,138 +1373,7 @@ fn local_addr(listener: &tokio::net::TcpListener) -> Result<SocketAddr> {
         })
 }
 
-/// Enforces the `grpc-timeout` request header, as `tonic`'s server does:
-/// a call still running when it elapses is dropped and answered with
-/// `CANCELLED: Timeout expired`.
-#[derive(Clone, Debug)]
-struct GrpcTimeout<S> {
-    inner: S,
-}
-
-type GrpcResponse = axum::http::Response<tonic::body::Body>;
-
-impl<S, B> tower::Service<Request<B>> for GrpcTimeout<S>
-where
-    S: tower::Service<Request<B>, Response = GrpcResponse, Error = std::convert::Infallible>,
-    S::Future: Send + 'static,
-{
-    type Response = GrpcResponse;
-    type Error = std::convert::Infallible;
-    type Future = Pin<
-        Box<
-            dyn Future<Output = std::result::Result<GrpcResponse, std::convert::Infallible>> + Send,
-        >,
-    >;
-
-    fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Request<B>) -> Self::Future {
-        let timeout = request
-            .headers()
-            .get("grpc-timeout")
-            .and_then(parse_grpc_timeout);
-        let call = self.inner.call(request);
-        Box::pin(async move {
-            match timeout {
-                Some(timeout) => tokio::time::timeout(timeout, call)
-                    .await
-                    .unwrap_or_else(
-                        |_| Ok(tonic::Status::cancelled("Timeout expired").into_http()),
-                    ),
-                None => call.await,
-            }
-        })
-    }
-}
-
-/// Parses a `grpc-timeout` value: at most 8 digits and a unit of `H`, `M`,
-/// `S`, `m`, `u` or `n`. Invalid values impose no timeout, as in `tonic`.
-fn parse_grpc_timeout(value: &HeaderValue) -> Option<Duration> {
-    let value = value.to_str().ok()?;
-    let unit_at = value.len().checked_sub(1)?;
-    let (amount, unit) = value.split_at(unit_at);
-    if amount.is_empty() || amount.len() > 8 {
-        return None;
-    }
-    let amount = amount.parse::<u64>().ok()?;
-    match unit {
-        "H" => Some(Duration::from_secs(amount.saturating_mul(3600))),
-        "M" => Some(Duration::from_secs(amount.saturating_mul(60))),
-        "S" => Some(Duration::from_secs(amount)),
-        "m" => Some(Duration::from_millis(amount)),
-        "u" => Some(Duration::from_micros(amount)),
-        "n" => Some(Duration::from_nanos(amount)),
-        _ => None,
-    }
-}
-
-type GrpcService = GrpcTimeout<tonic::service::Routes>;
-
-#[cfg(test)]
-mod grpc_timeout_tests {
-    use super::*;
-
-    #[test]
-    fn grpc_timeout_header_parses_every_unit_like_tonic() {
-        let parse = |raw: &'static str| parse_grpc_timeout(&HeaderValue::from_static(raw));
-        assert_eq!(parse("2H"), Some(Duration::from_secs(7200)));
-        assert_eq!(parse("3M"), Some(Duration::from_secs(180)));
-        assert_eq!(parse("5S"), Some(Duration::from_secs(5)));
-        assert_eq!(parse("250m"), Some(Duration::from_millis(250)));
-        assert_eq!(parse("7u"), Some(Duration::from_micros(7)));
-        assert_eq!(parse("9n"), Some(Duration::from_nanos(9)));
-        for invalid in ["", "S", "5", "5s", "123456789S", "-1S", "1.5S"] {
-            assert_eq!(parse(invalid), None, "{invalid:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn grpc_timeout_cancels_a_call_that_outlives_the_header() {
-        #[derive(Clone)]
-        struct Slow;
-        impl tower::Service<Request<()>> for Slow {
-            type Response = GrpcResponse;
-            type Error = std::convert::Infallible;
-            type Future = Pin<
-                Box<
-                    dyn Future<Output = std::result::Result<GrpcResponse, std::convert::Infallible>>
-                        + Send,
-                >,
-            >;
-
-            fn poll_ready(
-                &mut self,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _: Request<()>) -> Self::Future {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                    Ok(GrpcResponse::default())
-                })
-            }
-        }
-
-        let mut service = GrpcTimeout { inner: Slow };
-        let request = Request::builder()
-            .header("grpc-timeout", "50m")
-            .body(())
-            .expect("request");
-        let response = tower::Service::call(&mut service, request)
-            .await
-            .expect("infallible");
-        let status = tonic::Status::from_header_map(response.headers()).expect("grpc status");
-        assert_eq!(status.code(), tonic::Code::Cancelled);
-        assert_eq!(status.message(), "Timeout expired");
-    }
-}
+type GrpcService = arco_proto::arco::controlplane::v1::control_plane_transaction_service_server::ControlPlaneTransactionServiceServer<grpc_transactions::GrpcControlPlaneTransactionService>;
 
 /// An API server whose listeners are bound but not yet serving.
 ///
@@ -1556,10 +1427,17 @@ impl BoundServer {
 
     /// Serves until shutdown, drains in-flight requests, and returns.
     ///
-    /// Every connection is a task owned by the lifecycle: at the drain
-    /// deadline the ones still open are closed, and this returns only after
-    /// they are gone. A drain that hit the deadline still returns `Ok(())`
-    /// (the cancelled requests are logged).
+    /// HTTP uses `axum` graceful shutdown. gRPC keeps `tonic`'s server with
+    /// its default transport settings (HTTP/2 only, no stream limit, no
+    /// `TCP_NODELAY` on accepted sockets) and drains through
+    /// `serve_with_incoming_shutdown`, over an accept stream that closes the
+    /// socket on shutdown so new connections are refused. The operations
+    /// listener keeps answering, with `/ready` at 503, until this returns or
+    /// is dropped.
+    ///
+    /// In the `arco-api` binary the process-level watchdog bounds the drain.
+    /// An embedder that cancels this future on a runtime it keeps should
+    /// expect `axum`/`tonic` connection tasks to finish on their own.
     ///
     /// # Errors
     ///
@@ -1572,29 +1450,50 @@ impl BoundServer {
             ops,
             ..
         } = self;
-        if let Some((listener, router)) = ops {
-            drop(lifecycle.spawn_owned(serve_connections(
-                &lifecycle,
-                listener,
-                router,
-                lifecycle.ops_shutdown().clone(),
-                Protocol::Http,
-            )));
-        }
-        let stop = lifecycle.shutdown().clone();
-        let serve_http =
-            serve_connections(&lifecycle, http.0, http.1, stop.clone(), Protocol::Http);
-        let serve_grpc = grpc.map(|(listener, service)| {
-            serve_connections(&lifecycle, listener, service, stop, Protocol::Grpc)
-        });
-        let work = async move {
-            match serve_grpc {
-                Some(serve_grpc) => {
-                    tokio::join!(serve_http, serve_grpc);
+        let _ops = ops.map(|(listener, router)| {
+            AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, router).await {
+                    tracing::warn!(error = %error, "operations listener failed");
                 }
-                None => serve_http.await,
+            }))
+        });
+
+        let shutdown = lifecycle.shutdown().clone();
+        let (http_listener, router) = http;
+        let serve_http = axum::serve(http_listener, router.layer(lifecycle.in_flight("http")))
+            .with_graceful_shutdown(shutdown.wait())
+            .into_future();
+        let serve_http = async move {
+            serve_http.await.map_err(|e| arco_core::Error::Internal {
+                message: format!("http server error: {e}"),
+            })
+        };
+        let work: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match grpc {
+            None => Box::pin(serve_http),
+            Some((listener, service)) => {
+                // Once its own shutdown signal fires, tonic stops polling its
+                // incoming stream but keeps it alive, so the socket would stay
+                // bound for the whole drain. Instead the stream ends on
+                // shutdown and closes the socket, and tonic, seeing the end,
+                // drains its open connections. tonic's own signal never
+                // fires; passing one only enables that graceful drain.
+                let incoming = incoming_until_shutdown(listener, shutdown);
+                let in_flight = lifecycle.in_flight("grpc");
+                let serve_grpc = async move {
+                    GrpcServer::builder()
+                        .layer(in_flight)
+                        .add_service(service)
+                        .serve_with_incoming_shutdown(incoming, std::future::pending::<()>())
+                        .await
+                        .map_err(|e| arco_core::Error::Internal {
+                            message: format!("gRPC server error: {e}"),
+                        })
+                };
+                Box::pin(async move {
+                    tokio::try_join!(serve_http, serve_grpc)?;
+                    Ok(())
+                })
             }
-            Ok(())
         };
         lifecycle.run("arco-api", work).await
     }

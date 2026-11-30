@@ -112,9 +112,12 @@ together with the control-store operator routes:
 - The API's storage identity needs the access that native commits already use:
   create and compare-and-swap writes under `delta/coordinator/`, create under
   `delta/idempotency/`, reads under `delta/staging/`, and read, create and list
-  under each migrated table's `_delta_log/`, including the default
-  `tables/{table_id}/_delta_log/` when you relocate logs. For a table placed
-  under the managed Delta root, the same applies under that root.
+  under each migrated table's `_delta_log/`. For every table registered outside
+  `tables/{table_id}`, it also needs list access under the default
+  `tables/{table_id}/_delta_log/`, which every migration of such a table
+  inventories whether or not it relocates logs, and read access there to
+  relocate them. For a table placed under the managed Delta root, the same
+  applies under that root.
   `docs/guide/src/reference/storage-access-contract.md` lists these families.
 
 ## 5) Mint an operator token
@@ -265,7 +268,7 @@ returns 404.
 | 409 `delta_root_migration_inflight_live` | A reservation is still within its time to live, and a 0.3.0 replica may still finalize it | Finish the drained cutover, wait until the reservation expires, and re-run |
 | 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit |
 | 409 `delta_root_migration_legacy_logs_present` | Logs exist under `tables/{table_id}` for a table registered elsewhere | Review a dry run with `relocate_legacy_logs`, then apply with it |
-| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | A log beyond the head was written outside the coordinator, and the request path refuses it too: confirm that it is not part of the table's history, archive it outside `_delta_log/`, remove it, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
+| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | A log beyond the head was written outside the coordinator. The request path refuses only a log at the version it would reserve next, so a foreign log further ahead would block a later commit instead: confirm that it is not part of the table's history, archive it outside `_delta_log/`, remove it, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | With no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
 | 409 `delta_root_migration_digest_mismatch` | A log no longer matches the digest recorded when it was committed | Restore the original log bytes from backup; never edit the recorded digests |
 | 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | Register the table at a new location, or confirm that the log is not needed, archive it outside `_delta_log/` and remove it |
@@ -275,6 +278,8 @@ returns 404.
 | 409 `delta_root_migration_owner_root_mismatch` | An event-stream or Usage table whose registered location does not resolve to `tables/{table_id}` in catalog storage; its owner never commits anywhere else, so binding that location would lock the owner out | Correct the table's registration so that it resolves to `tables/{table_id}`, then re-run |
 | 409 `delta_coordinator_root_mismatch` | The coordinator is already bound to a different root | The table's location changed after binding; the migration never rebinds a root |
 | 403 | The caller lacks the operator group, or no operator group is configured | See sections 4 and 5 |
+| 403 `event_stream_table_requires_owner_api` or `usage_table_requires_owner_api` | The table's registered location is `tables/{other_table_id}`, the default root of an event-stream or Usage table | Correct the table's registered location, then re-run |
+| 503 `CATALOG_AUTHORITY_TABLE_COMMIT_DISABLED` | The workspace uses the `control/v1` catalog authority, which serves no table-format commits | The migration does not apply to that workspace |
 | 404 | The route is not mounted, or the table is not in the catalog | Enable the route (section 4). A dropped table has no registered root to bind |
 
 ## Known limits
@@ -311,9 +316,11 @@ returns 404.
   `delta_root_migration_inflight_unrecoverable` or
   `delta_root_migration_log_conflict`.
 - **Log-only history.** A log under `tables/{table_id}` without coordinator
-  state is refused on the request path and by the migration, even when a new
-  write would match it byte for byte, as an event-stream bootstrap log at
-  version 0 does.
+  state is refused by the migration whatever it holds, and on the request path
+  when it holds version 0 or a `_last_checkpoint` pointer, even when a new write
+  would match it byte for byte, as an event-stream bootstrap log at version 0
+  does. The request path reads only those two keys there, so it does not detect
+  a log that holds neither, which no Delta reader can open either.
 - **No self-healing on the request path.** The request path still adopts at most
   64 unbound commits and never finalizes an unbound reservation. Tables outside
   that limit need this migration.

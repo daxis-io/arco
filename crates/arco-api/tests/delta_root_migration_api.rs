@@ -140,25 +140,24 @@ struct Harness {
     audit: Arc<TestAuditSink>,
 }
 
+/// The server configuration of the harness, with or without the operator routes.
+fn config(operator_endpoints: bool) -> Config {
+    let mut config = Config {
+        debug: true,
+        posture: Posture::Dev,
+        ..Config::default()
+    };
+    config.control_store_operator_endpoints = operator_endpoints;
+    config.control_store_operator_group = operator_endpoints.then(|| OPERATOR_GROUP.to_string());
+    config
+}
+
 impl Harness {
     async fn new(operator_endpoints: bool) -> Self {
         let backend = Arc::new(FaultyStorage::default());
         let audit = Arc::new(TestAuditSink::new());
-        let mut config = Config {
-            debug: true,
-            posture: Posture::Dev,
-            ..Config::default()
-        };
-        config.control_store_operator_endpoints = operator_endpoints;
-        config.control_store_operator_group =
-            operator_endpoints.then(|| OPERATOR_GROUP.to_string());
         let shared: Arc<dyn StorageBackend> = backend.clone();
-        let router = ServerBuilder::new()
-            .config(config)
-            .storage_backend(Arc::clone(&shared))
-            .audit_emitter(Arc::new(AuditEmitter::with_test_sink(audit.clone())))
-            .build()
-            .test_router();
+        let router = Self::router(&backend, &audit, config(operator_endpoints));
         let storage = ScopedStorage::new(shared, TENANT, WORKSPACE).expect("scoped storage");
         let harness = Self {
             router,
@@ -174,6 +173,25 @@ impl Harness {
             assert_eq!(status, StatusCode::CREATED, "{body}");
         }
         harness
+    }
+
+    fn router(
+        backend: &Arc<FaultyStorage>,
+        audit: &Arc<TestAuditSink>,
+        config: Config,
+    ) -> axum::Router {
+        let shared: Arc<dyn StorageBackend> = backend.clone();
+        ServerBuilder::new()
+            .config(config)
+            .storage_backend(shared)
+            .audit_emitter(Arc::new(AuditEmitter::with_test_sink(audit.clone())))
+            .build()
+            .test_router()
+    }
+
+    /// Serves the same storage and audit sink with `config`.
+    fn reconfigure(&mut self, config: Config) {
+        self.router = Self::router(&self.backend, &self.audit, config);
     }
 
     async fn post(
@@ -710,6 +728,49 @@ async fn owner_tables_must_resolve_to_the_default_root() {
     assert_eq!(report["outcome"], "bound");
     assert_eq!(report["table_root"], format!("tables/{table_id}"));
     assert_eq!(report["verified_versions"], 70);
+}
+
+#[tokio::test]
+async fn configured_owner_tables_must_resolve_to_the_default_root() {
+    let mut harness = Harness::new(true).await;
+    let activity = harness
+        .create_table("configured_activity", Some("warehouse/owners/activity"))
+        .await;
+    let usage = harness
+        .create_table("configured_usage", Some("warehouse/owners/usage"))
+        .await;
+    // Owner bindings in configuration, before either owner has written the
+    // durable marker it leaves on first use.
+    let mut configured = config(true);
+    let mut activity_tables = serde_json::Map::new();
+    activity_tables.insert(format!("{TENANT}/{WORKSPACE}"), json!(activity));
+    configured.unity_catalog.activity_tables =
+        serde_json::from_value(Value::Object(activity_tables)).expect("activity binding");
+    configured.usage_bindings = serde_json::from_value(json!([{
+        "tenant": TENANT,
+        "workspace": WORKSPACE,
+        "table_id": usage,
+        "transform_sha256": "0".repeat(64),
+    }]))
+    .expect("usage binding");
+    harness.reconfigure(configured);
+
+    for table_id in [activity, usage] {
+        let before = harness.objects().await;
+        let (status, _, refusal) = harness
+            .migrate(
+                &table_id.to_string(),
+                &json!({ "apply": true }),
+                Some(OPERATOR_GROUP),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert_eq!(
+            refusal["message"],
+            "delta_root_migration_owner_root_mismatch"
+        );
+        assert_eq!(harness.objects().await, before);
+    }
 }
 
 #[tokio::test]

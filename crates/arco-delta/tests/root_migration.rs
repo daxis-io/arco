@@ -549,46 +549,30 @@ async fn live_inflight_and_broken_histories_are_refused_without_writes() {
     )
     .await;
 
+    // Unbound history committed through `latest`, with logs for `versions` only.
+    let history = |latest: i64, versions: Vec<i64>| {
+        let storage = storage.clone();
+        let paths = table();
+        async move {
+            let state = DeltaCoordinatorState {
+                latest_version: latest,
+                inflight: None,
+            };
+            seed_v030_state(&storage, &paths, &state).await;
+            for version in versions {
+                put_log(&storage, &paths, version, log(version)).await;
+            }
+            paths
+        }
+    };
     // A committed version missing from the history.
-    let gap = table();
-    seed_v030_state(
-        &storage,
-        &gap,
-        &DeltaCoordinatorState {
-            latest_version: 2,
-            inflight: None,
-        },
-    )
-    .await;
-    put_log(&storage, &gap, 0, log(0)).await;
-    put_log(&storage, &gap, 2, log(2)).await;
-
+    let gap = history(2, vec![0, 2]).await;
+    // The log of the committed head itself is missing.
+    let headless = history(2, vec![0, 1]).await;
     // A log beyond the committed head.
-    let beyond = table();
-    seed_v030_state(
-        &storage,
-        &beyond,
-        &DeltaCoordinatorState {
-            latest_version: 1,
-            inflight: None,
-        },
-    )
-    .await;
-    for version in [0, 1, 3] {
-        put_log(&storage, &beyond, version, log(version)).await;
-    }
-
+    let beyond = history(1, vec![0, 1, 3]).await;
     // More history than one call verifies.
-    let long = table();
-    seed_v030_state(
-        &storage,
-        &long,
-        &DeltaCoordinatorState {
-            latest_version: MAX_ROOT_MIGRATION_VERSIONS,
-            inflight: None,
-        },
-    )
-    .await;
+    let long = history(MAX_ROOT_MIGRATION_VERSIONS, Vec::new()).await;
 
     // A reservation that does not follow the committed head.
     let skipped = table();
@@ -624,6 +608,7 @@ async fn live_inflight_and_broken_histories_are_refused_without_writes() {
     for (paths, code) in [
         (&live, "delta_root_migration_inflight_live"),
         (&gap, "delta_root_migration_history_incomplete"),
+        (&headless, "delta_root_migration_history_incomplete"),
         (&beyond, "delta_root_migration_log_conflict"),
         (&long, "delta_root_migration_history_too_long"),
         (&skipped, "delta_root_migration_state_invalid"),

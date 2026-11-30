@@ -41,25 +41,28 @@ A worker that holds no storage credentials can let Arco store its output.
 of one Parquet file as the request body and is authenticated only by the
 task-scoped bearer token:
 
-- An upload is allowed exactly when the completion callback would accept
-  and verify a descriptor for the attempt right now. That is one rule, shared
-  by every check:
-  - the task exists in the token's tenant and workspace (otherwise 404), and
-    the token is for the current attempt (otherwise 401, which covers a
-    superseded attempt);
-  - `attempt` and `attemptId` name the current attempt (otherwise 409, as
-    for completion);
-  - and either the attempt is dispatched or running, or it already
-    `SUCCEEDED` with no publication bound. The second case is late
-    publication: the completion callback accepts and verifies a descriptor
-    when that attempt replays its successful completion.
-- Every other state is refused with the callbacks' answers:
-  - a failed, cancelled or skipped task gets 409 `task_already_terminal`;
-  - a succeeded attempt that already has a publication gets 409
-    `publication_already_bound`;
-  - a task in `RETRY_WAIT` gets 409 `attempt_already_completed`, as the
-    started callback answers;
-  - a task with no executing attempt gets 409 `attempt_not_active`.
+- One rule decides every check. The task must exist in the token's tenant
+  and workspace (otherwise 404), and the token must be for the current
+  attempt (otherwise 401, which covers a superseded attempt). After that,
+  the upload follows what the completion callback does with a successful
+  completion carrying the attempt's own descriptor:
+
+  | Task state | Upload | Completion with that descriptor |
+  |---|---|---|
+  | `attempt` or `attemptId` not current | 409 mismatch | 409 mismatch |
+  | dispatched or running | allowed | accepted |
+  | `SUCCEEDED`, no publication bound | allowed (late publication) | accepted on a replay of that completion |
+  | `SUCCEEDED`, the same publication bound at this attempt's key | allowed (an identical re-upload returns the bound descriptor) | accepted |
+  | `SUCCEEDED`, a different publication bound | 409 `publication_already_bound` | 409 |
+  | failed, cancelled or skipped | 409 `task_already_terminal` | 409 `task_already_terminal` |
+  | `RETRY_WAIT` | 409 `attempt_already_completed` | recorded |
+  | planned, blocked or ready | 409 `attempt_not_active` | recorded |
+
+- The last two rows are a deliberate subset. In `RETRY_WAIT` the attempt has
+  already reported its result: the started callback refuses it, and whether
+  a second completion takes effect depends on the retry profile. A task that
+  is not dispatched or running has no executing attempt. An upload for either
+  could only race a retry, so it is refused.
 - A cancellation request does not stop uploads while the attempt is still
   running, because its successful completion is still accepted.
 - The rule is checked three times:
@@ -70,15 +73,34 @@ task-scoped bearer token:
   If the third check fails, the descriptor is withheld and the same refusal
   is returned.
 - The object stored in that case is an orphan that can never be bound. No
-  descriptor for it was handed out. The uploading attempt can no longer
-  publish. The completion callback also refuses, with 409, any descriptor
-  that names another attempt's key in this family, so no other attempt can
-  bind it either, even with a descriptor rebuilt from the bytes. Collection
-  of such orphans under `outputs/` is tracked in issue #532.
+  descriptor for it was handed out, and the uploading attempt can no longer
+  publish. No other attempt can bind it either, even with a descriptor
+  rebuilt from the bytes, because the completion callback checks every
+  descriptor path before any verification:
+  - It must be canonical (otherwise 400): non-empty segments, no `.` or `..`
+    segments, no leading, trailing or doubled `/`, and only printable ASCII
+    other than the characters an object-store adapter rewrites (backslash,
+    `{`, `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`,
+    `*`, `?`). Adapters drop empty segments and percent-encode the rest, so
+    a non-canonical path could resolve to a different spelling's object.
+  - A path in the reserved shape
+    `outputs/{run}/{task}/attempt-*/part-*.parquet`, matched without regard
+    to ASCII case, must be exactly the completing attempt's own key
+    (otherwise 409).
+
+  Collection of such orphans under `outputs/` is tracked in issue #532.
+- Keys of that shape are reserved for this route. A worker that writes its
+  own output to a key of that shape for some other attempt can no longer
+  publish it.
+- This binding covers only the reserved shape. General binding of every
+  publication path to its attempt is deferred (A-2c). Canonical-path checks
+  in `ScopedStorage` itself are also a follow-up; they would affect catalog
+  paths too.
 - Arco chooses the key from the current attempt:
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet`
-  under the workspace root. An identifier that is not plain path-safe text is
-  encoded as `~<base64url>`. The worker cannot choose the key.
+  under the workspace root. The key is always canonical: an identifier that
+  is not a canonical path segment, or that starts with `@`, is encoded as
+  `@<base64url>`. The worker cannot choose the key.
 - The body must start and end with the Parquet magic bytes. A body over the
   API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap gets 413 `payload_too_large`,
   before it is buffered in full. The error body carries the cap as

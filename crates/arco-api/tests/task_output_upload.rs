@@ -445,6 +445,29 @@ async fn uploaded_output_completes_the_run_through_the_unchanged_verifier() -> R
         inspected["publication"]["objectVersion"],
         uploaded["publication"]["objectVersion"]
     );
+
+    // Once bound, the attempt may only re-upload the identical output, which
+    // returns the bound descriptor; a completion replay of it is accepted.
+    let (status, replayed) = harness
+        .upload(&token, harness.attempt, &harness.attempt_id, body)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["created"], false);
+    assert_eq!(replayed["publication"], uploaded["publication"]);
+    let (status, replay) = harness
+        .replay_success(&token, Some(replayed["publication"].clone()))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    let (status, different) = harness
+        .upload(
+            &token,
+            harness.attempt,
+            &harness.attempt_id,
+            parquet_bytes(&[9]),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{different}");
+    assert!(different.get("publication").is_none(), "{different}");
     Ok(())
 }
 
@@ -1534,5 +1557,141 @@ async fn upload_permits_are_released_on_every_exit() -> Result<()> {
         StatusCode::CREATED,
         "every permit came back: {response}"
     );
+    Ok(())
+}
+
+/// The real object-store adapter over the object store's in-memory store,
+/// which normalises object paths the way the cloud adapters do.
+fn object_store_backend() -> Arc<dyn StorageBackend> {
+    let store: Arc<object_store::DynObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    Arc::new(
+        arco_storage_object_store::ObjectStoreBackend::new_with_ordered_listing_and_conditional_write_store(
+            Arc::clone(&store),
+            store,
+            None,
+        ),
+    )
+}
+
+#[tokio::test]
+async fn alias_paths_cannot_bind_another_attempts_output_through_the_object_store_adapter()
+-> Result<()> {
+    let backend = object_store_backend();
+    let harness = Harness::new(Arc::clone(&backend), DEFAULT_CAP).await?;
+    let token = harness.token();
+    let body = parquet_bytes(&[1, 2, 3]);
+
+    // Attempt 1 uploads its output, then fails retryably and is superseded.
+    let (status, uploaded) = harness
+        .upload(&token, harness.attempt, &harness.attempt_id, body.clone())
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let attempt_one = uploaded.get("publication").cloned().context("descriptor")?;
+    harness.complete(&token, "FAILED", true).await?;
+    harness.dispatch_next_attempt("att-superseding").await?;
+    let next = harness.token_for(&harness.task_id, harness.attempt + 1, "att-superseding");
+
+    // Through this adapter an alias spelling reads attempt 1's object.
+    let key = harness.output_key();
+    let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    let alias = key.replacen("outputs/", "outputs//", 1);
+    let canonical_meta = storage.head_raw(&key).await?.context("attempt 1 object")?;
+    let alias_meta = storage.head_raw(&alias).await?.context("alias resolves")?;
+    assert_eq!(alias_meta.version, canonical_meta.version);
+
+    let complete_next = |object_path: String| {
+        let mut publication = attempt_one.clone();
+        if let Some(fields) = publication.as_object_mut() {
+            fields.insert("objectPath".to_string(), Value::String(object_path));
+        }
+        json!({
+            "attempt": harness.attempt + 1,
+            "attemptId": "att-superseding",
+            "workerId": "worker-2",
+            "outcome": "SUCCEEDED",
+            "output": {"rowCount": 3, "publication": publication},
+        })
+    };
+    let segments: Vec<&str> = key.split('/').collect();
+    let mut cases = vec![
+        ("attempt 1's own key", key.clone(), StatusCode::CONFLICT),
+        ("leading slash", format!("/{key}"), StatusCode::BAD_REQUEST),
+        ("trailing slash", format!("{key}/"), StatusCode::BAD_REQUEST),
+        (
+            "dot segment",
+            key.replacen("outputs/", "outputs/./", 1),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "dot-dot segment",
+            key.replacen("outputs/", "outputs/x/../", 1),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "upper-case prefix",
+            key.replacen("outputs/", "OUTPUTS/", 1),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "upper-case attempt segment",
+            key.replacen("/attempt-", "/ATTEMPT-", 1),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "tilde-encoded run identity",
+            key.replacen(segments[1], &format!("~{}", segments[1]), 1),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "percent-encoded run identity",
+            key.replacen(segments[1], &format!("%{}", segments[1]), 1),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+    // An extra slash in every position of the key.
+    for position in 1..segments.len() {
+        let mut parts = segments.clone();
+        parts.insert(position, "");
+        cases.push(("doubled slash", parts.join("/"), StatusCode::BAD_REQUEST));
+    }
+    for (name, path, expected) in cases {
+        let (status, refused) = harness
+            .callback_with("completed", &next, complete_next(path.clone()))
+            .await?;
+        assert_eq!(status, expected, "{name} {path}: {refused}");
+    }
+    assert_ne!(harness.run_state().await?, "SUCCEEDED");
+
+    // A legitimate path outside the reserved shape, written by a worker that
+    // holds storage credentials, is still accepted and verified.
+    let legacy = "outputs/legacy-worker/result.parquet";
+    let WriteResult::Success { .. } = storage
+        .put_raw(legacy, body.clone(), WritePrecondition::DoesNotExist)
+        .await?
+    else {
+        anyhow::bail!("legacy object already exists");
+    };
+    let legacy_meta = storage.head_raw(legacy).await?.context("legacy object")?;
+    let descriptor = PublicationDescriptor::parquet_v1(
+        legacy,
+        legacy_meta.version,
+        hex::encode(Sha256::digest(&body)),
+        body.len() as u64,
+    );
+    let (status, accepted) = harness
+        .callback_with(
+            "completed",
+            &next,
+            json!({
+                "attempt": harness.attempt + 1,
+                "attemptId": "att-superseding",
+                "workerId": "worker-2",
+                "outcome": "SUCCEEDED",
+                "output": {"rowCount": 3, "publication": descriptor},
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(harness.run_state().await?, "SUCCEEDED");
     Ok(())
 }

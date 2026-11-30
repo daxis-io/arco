@@ -112,6 +112,8 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
+arco-storage-object-store = { path = "../arco-storage-object-store" }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
+object_store = { workspace = true }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }

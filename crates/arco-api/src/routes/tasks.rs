@@ -36,7 +36,7 @@ use crate::server::AppState;
 
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
-    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult,
+    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
     ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
     TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
     handle_task_started, prepare_task_output, store_task_output,
@@ -767,24 +767,61 @@ pub(crate) async fn task_completed(
     callback_result_response(result)
 }
 
-/// Loads current orchestration state and fences an upload to its attempt.
-async fn authorize_upload(
-    ctx: &RequestContext,
-    state: &AppState,
+/// Reads an upload body within `limit_bytes` and validates it as Parquet.
+///
+/// `Err` carries the response to send: 413 over the cap, 400 for an
+/// unreadable or non-Parquet body.
+async fn read_prepared_output(
+    body: Body,
+    limit_bytes: u64,
+) -> Result<PreparedTaskOutput, Result<axum::response::Response, ApiError>> {
+    let bytes = match read_output_body(body, limit_bytes).await {
+        Ok(bytes) => bytes,
+        Err(OutputBodyError::TooLarge) => return Err(Ok(output_too_large_response(limit_bytes))),
+        Err(OutputBodyError::Unreadable(reason)) => {
+            return Err(callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "body",
+                    &format!("the upload body could not be read: {reason}"),
+                ),
+            )));
+        }
+    };
+    match prepare_task_output(bytes) {
+        CallbackResult::Ok(prepared) => Ok(prepared),
+        rejected => Err(callback_result_response(without_payload(rejected))),
+    }
+}
+
+/// The request scope an upload is checked against.
+struct UploadScope<'a> {
+    ctx: &'a RequestContext,
+    state: &'a AppState,
     run_id_scope: Option<String>,
-    task_id: &str,
-    token: &str,
-    query: &TaskOutputUploadQuery,
-) -> Result<CallbackResult<AuthorizedTaskOutput>, ApiError> {
-    let (callback_ctx, lookup) = build_callback_dependencies(ctx, state, run_id_scope).await?;
-    Ok(authorize_task_output_upload(
-        callback_ctx.token_validator.as_ref(),
-        task_id,
-        token,
-        query,
-        &lookup,
-    )
-    .await)
+    task_id: &'a str,
+    token: &'a str,
+    query: &'a TaskOutputUploadQuery,
+}
+
+impl UploadScope<'_> {
+    /// Loads current orchestration state and applies the publication rule,
+    /// with `candidate` the stored object's descriptor once it exists.
+    async fn authorize(
+        &self,
+        candidate: Option<&PublicationDescriptor>,
+    ) -> Result<CallbackResult<AuthorizedTaskOutput>, ApiError> {
+        let (callback_ctx, lookup) =
+            build_callback_dependencies(self.ctx, self.state, self.run_id_scope.clone()).await?;
+        Ok(authorize_task_output_upload(
+            callback_ctx.token_validator.as_ref(),
+            self.task_id,
+            self.token,
+            self.query,
+            &lookup,
+            candidate,
+        )
+        .await)
+    }
 }
 
 /// Raw bytes of the one Parquet file a task attempt uploads.
@@ -794,10 +831,12 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
 
 /// Uploads the single Parquet output of the task's current attempt.
 ///
-/// Authenticated only by the task token. An upload is allowed exactly when the
-/// completion callback would accept and verify a descriptor for the attempt:
-/// the attempt is dispatched or running, or it already succeeded with no
-/// publication bound. The rule is checked before the body is read, again on
+/// Authenticated only by the task token. An upload is allowed when the
+/// completion callback would accept the resulting descriptor for the attempt:
+/// the attempt is dispatched or running, it already succeeded with no
+/// publication bound, or it succeeded with this same publication bound (an
+/// identical re-upload). An attempt awaiting retry or not yet executing is
+/// refused, a deliberate subset. The rule is checked before the body is read, again on
 /// fresh state immediately before the write, and a third time after the write
 /// before the descriptor is returned. Arco chooses the object key from the
 /// attempt scope, writes it create-only through workspace storage, and returns
@@ -879,13 +918,20 @@ pub(crate) async fn upload_task_output(
         return Ok(output_too_large_response(limit_bytes));
     }
 
+    let scope = UploadScope {
+        ctx: &ctx,
+        state: &state,
+        run_id_scope,
+        task_id: &task_id,
+        token: &token,
+        query: &query,
+    };
+
     // Fence the attempt before reading any bytes: a stale worker never uploads.
-    let authorized =
-        match authorize_upload(&ctx, &state, run_id_scope.clone(), &task_id, &token, &query).await?
-        {
-            CallbackResult::Ok(authorized) => authorized,
-            rejected => return callback_result_response(without_payload(rejected)),
-        };
+    let authorized = match scope.authorize(None).await? {
+        CallbackResult::Ok(authorized) => authorized,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
 
     // Bound the memory held by buffered bodies: at most `limit_bytes` per
     // permit. The permit is released when this request finishes.
@@ -895,34 +941,19 @@ pub(crate) async fn upload_task_output(
         ));
     };
 
-    let bytes = match read_output_body(body, limit_bytes).await {
-        Ok(bytes) => bytes,
-        Err(OutputBodyError::TooLarge) => return Ok(output_too_large_response(limit_bytes)),
-        Err(OutputBodyError::Unreadable(reason)) => {
-            return callback_result_response(CallbackResult::<()>::BadRequest(
-                CallbackError::invalid_argument(
-                    "body",
-                    &format!("the upload body could not be read: {reason}"),
-                ),
-            ));
-        }
-    };
-
-    let prepared = match prepare_task_output(bytes) {
-        CallbackResult::Ok(prepared) => prepared,
-        rejected => return callback_result_response(without_payload(rejected)),
+    let prepared = match read_prepared_output(body, limit_bytes).await {
+        Ok(prepared) => prepared,
+        Err(rejection) => return rejection,
     };
 
     // Second check, on freshly loaded state immediately before the write. A
     // body can stream for a long time; an attempt that lost its publication
     // authority meanwhile is rejected as the first check would reject it, and
     // nothing is written.
-    let current =
-        match authorize_upload(&ctx, &state, run_id_scope.clone(), &task_id, &token, &query).await?
-        {
-            CallbackResult::Ok(current) => current,
-            rejected => return callback_result_response(without_payload(rejected)),
-        };
+    let current = match scope.authorize(None).await? {
+        CallbackResult::Ok(current) => current,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
     if current.object_path != authorized.object_path {
         return callback_result_response(CallbackResult::<()>::Conflict(
             CallbackError::attempt_id_mismatch(&current.attempt_id, &authorized.attempt_id),
@@ -936,13 +967,15 @@ pub(crate) async fn upload_task_output(
     };
 
     // Third check, after the write and metadata read and before the
-    // descriptor leaves the API. If the attempt lost its publication authority
-    // while the object was being stored, the descriptor is withheld and the
-    // caller gets the same refusal. The stored object is then an orphan: no
-    // descriptor for it was handed out, completion binds a key of this family
-    // only for the attempt that owns it, and that attempt can no longer
-    // publish. Orphan collection of `outputs/` is tracked in issue #532.
-    match authorize_upload(&ctx, &state, run_id_scope, &task_id, &token, &query).await? {
+    // descriptor leaves the API, with the stored object's descriptor as the
+    // candidate (a succeeded attempt's bound publication may only be replayed
+    // identically). If the attempt lost its publication authority while the
+    // object was being stored, the descriptor is withheld and the caller gets
+    // the same refusal. The stored object is then an orphan: no descriptor for
+    // it was handed out, completion binds a key of this family only for the
+    // attempt that owns it, and that attempt can no longer publish. Orphan
+    // collection of `outputs/` is tracked in issue #532.
+    match scope.authorize(Some(&response.publication)).await? {
         CallbackResult::Ok(still) if still.object_path == current.object_path => {}
         CallbackResult::Ok(still) => {
             return callback_result_response(CallbackResult::<()>::Conflict(

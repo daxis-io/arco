@@ -66,8 +66,10 @@ const COMPARE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 ///
 /// The key is a pure function of the attempt scope taken from current
 /// orchestration state after the task token was checked, so a worker cannot
-/// choose where its bytes land. Identifier segments that are not plain
-/// path-safe text are encoded injectively as `~<base64url>`.
+/// choose where its bytes land. Every key is canonical (see
+/// [`is_canonical_object_path`]): an identifier that is not a canonical path
+/// segment, or that starts with `@`, is encoded injectively as
+/// `@<base64url>`.
 #[must_use]
 pub fn task_output_path(run_id: &str, task_key: &str, attempt: u32, attempt_id: &str) -> String {
     let run = key_segment(run_id);
@@ -77,17 +79,60 @@ pub fn task_output_path(run_id: &str, task_key: &str, attempt: u32, attempt_id: 
 }
 
 fn key_segment(value: &str) -> String {
-    let plain = !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'='));
-    if plain {
+    if is_canonical_segment(value) && !value.starts_with(KEY_ESCAPE) {
         value.to_string()
     } else {
-        format!("~{}", URL_SAFE_NO_PAD.encode(value.as_bytes()))
+        format!("{KEY_ESCAPE}{}", URL_SAFE_NO_PAD.encode(value.as_bytes()))
     }
+}
+
+/// Marks an encoded key segment. It is canonical and is never the first
+/// byte of a segment kept as-is, so the encoding is injective.
+const KEY_ESCAPE: char = '@';
+
+/// Whether `path` is a canonical scope-relative object path: one that every
+/// storage adapter stores and reads under exactly this spelling.
+///
+/// A canonical path is one or more `/`-separated segments, each non-empty,
+/// not `.` or `..`, made of printable ASCII, and free of the characters an
+/// object-store adapter percent-encodes inside a segment: backslash, `{`,
+/// `^`, `}`, `%`, backtick, `]`, `"`, `>`, `[`, `~`, `<`, `#`, `|`, `*` and
+/// `?`. So there are no leading, trailing or doubled slashes. Adapters drop
+/// empty segments and rewrite the rest, so a non-canonical path can name the
+/// same stored object as a different
+/// spelling. Publication descriptors must use canonical paths, and task
+/// output keys always are canonical.
+#[must_use]
+pub fn is_canonical_object_path(path: &str) -> bool {
+    !path.is_empty() && path.split('/').all(is_canonical_segment)
+}
+
+fn is_canonical_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment.bytes().all(|byte| {
+            (b' '..=b'~').contains(&byte)
+                && !matches!(
+                    byte,
+                    b'/' | b'\\'
+                        | b'{'
+                        | b'^'
+                        | b'}'
+                        | b'%'
+                        | b'`'
+                        | b']'
+                        | b'"'
+                        | b'>'
+                        | b'['
+                        | b'~'
+                        | b'<'
+                        | b'#'
+                        | b'|'
+                        | b'*'
+                        | b'?'
+                )
+        })
 }
 
 /// Why an attempt may still publish an output.
@@ -99,40 +144,42 @@ pub enum PublicationAuthority {
     /// The same attempt already succeeded without a publication. A completion
     /// replay of that attempt binds the descriptor (late publication).
     LatePublication,
+    /// The same attempt already succeeded with a publication at its own task
+    /// output key. Only an identical re-upload is allowed; it yields the bound
+    /// descriptor again, which a completion replay accepts.
+    BoundReplay,
 }
 
-/// The single rule for whether an attempt may publish a task output now.
+/// The rule for whether an attempt may publish a task output now.
 ///
-/// It is the publication authority of the completion callback
-/// ([`super::handle_task_completed`]), applied after the task token has been
-/// checked against the current attempt:
+/// Applied after the task token has been checked against the current attempt
+/// (401 otherwise), it matches the completion callback's acceptance of a
+/// successful completion carrying `candidate`, a canonical descriptor for this
+/// attempt's own task output key. `candidate` is `None` before the bytes are
+/// stored, when the question is whether any such descriptor could be
+/// accepted.
 ///
-/// - the requested attempt and attempt identifier must be the current ones
-///   (409 `attempt_mismatch` or `attempt_id_mismatch`, as the completion
-///   callback answers);
-/// - a dispatched or running attempt may publish
-///   ([`PublicationAuthority::ActiveAttempt`]);
-/// - a `SUCCEEDED` attempt with no publication bound may publish, because the
-///   completion callback accepts and verifies a descriptor on a successful
-///   replay of that attempt ([`PublicationAuthority::LatePublication`]);
-/// - a `SUCCEEDED` attempt with a publication already bound may not (409
-///   `publication_already_bound`);
-/// - any other terminal state may not (409 `task_already_terminal`, as the
-///   completion callback answers);
-/// - a task in `RETRY_WAIT` has already completed this attempt (409
-///   `attempt_already_completed`, as the started callback answers), and a
-///   task that is not dispatched or running has no executing attempt (409
-///   `attempt_not_active`).
+/// | State | Upload | Completion with the descriptor |
+/// |---|---|---|
+/// | `attempt` or `attemptId` not current | 409 mismatch | 409 mismatch |
+/// | `DISPATCHED`, `RUNNING` | allowed | accepted |
+/// | `SUCCEEDED`, nothing bound | allowed (late publication) | accepted |
+/// | `SUCCEEDED`, same claim bound at this key | allowed (replay) | accepted |
+/// | `SUCCEEDED`, another claim bound | 409 `publication_already_bound` | 409 |
+/// | `FAILED`, `CANCELLED`, `SKIPPED` | 409 `task_already_terminal` | 409 `task_already_terminal` |
+/// | `RETRY_WAIT` | 409 `attempt_already_completed` | recorded |
+/// | `PLANNED`, `BLOCKED`, `READY` | 409 `attempt_not_active` | recorded |
+///
+/// The last two rows are a deliberate subset. In `RETRY_WAIT` the attempt has
+/// already reported its result: the started callback refuses it, and whether
+/// a second completion is folded depends on the retry profile (the Rivers
+/// profile ignores it; the legacy fold would overwrite the recorded failure).
+/// A task that is not dispatched or running has no executing attempt to
+/// produce an output. Uploads for either could only race a retry, so they are
+/// refused.
 ///
 /// A pending cancellation does not stop a running attempt from publishing,
 /// just as its successful completion is still accepted.
-///
-/// The upload route applies this rule three times: before reading the body,
-/// immediately before the write, and after the write and metadata read
-/// before returning the descriptor. A descriptor is only ever handed out
-/// while this rule holds, and the completion callback binds only a
-/// descriptor naming the completing attempt's own key in this family (see
-/// [`publication_names_another_attempt`]).
 ///
 /// # Errors
 ///
@@ -142,6 +189,7 @@ pub fn task_output_publication_authority(
     attempt: u32,
     attempt_id: &str,
     bound_publication: Option<&PublicationDescriptor>,
+    candidate: Option<&PublicationDescriptor>,
 ) -> Result<PublicationAuthority, Box<CallbackError>> {
     if attempt != state.attempt {
         return Err(Box::new(CallbackError::attempt_mismatch(
@@ -157,8 +205,23 @@ pub fn task_output_publication_authority(
     }
     match state.state.as_str() {
         "DISPATCHED" | "RUNNING" => Ok(PublicationAuthority::ActiveAttempt),
-        "SUCCEEDED" if bound_publication.is_none() => Ok(PublicationAuthority::LatePublication),
-        "SUCCEEDED" => Err(Box::new(CallbackError::publication_already_bound())),
+        "SUCCEEDED" => {
+            bound_publication.map_or(Ok(PublicationAuthority::LatePublication), |bound| {
+                let own_key = task_output_path(
+                    &state.run_id,
+                    &state.task_key,
+                    state.attempt,
+                    &state.attempt_id,
+                );
+                let replay = bound.object_path == own_key
+                    && candidate.is_none_or(|candidate| candidate.same_immutable_claim(bound));
+                if replay {
+                    Ok(PublicationAuthority::BoundReplay)
+                } else {
+                    Err(Box::new(CallbackError::publication_already_bound()))
+                }
+            })
+        }
         "RETRY_WAIT" => Err(Box::new(CallbackError::attempt_already_completed(
             &state.state,
             state.attempt,
@@ -170,14 +233,45 @@ pub fn task_output_publication_authority(
     }
 }
 
-/// Whether `publication` names a key in the task output family that is not
-/// the completing attempt's own.
+/// Refuses a publication path the completion callback must not bind.
 ///
-/// Keys of this family are written only by the upload route, at the key of
-/// the attempt that uploaded them. Refusing any other attempt's key at
+/// Checked before any verification:
+/// - a non-canonical path ([`is_canonical_object_path`]) is a 400, because a
+///   storage adapter could resolve it to another spelling's object;
+/// - a path in the reserved task output key shape that is not the completing
+///   attempt's own key is a 409 (see [`publication_names_another_attempt`]).
+#[must_use]
+pub fn publication_path_refusal<T>(
+    publication: &PublicationDescriptor,
+    state: &TaskState,
+) -> Option<CallbackResult<T>> {
+    if !is_canonical_object_path(&publication.object_path) {
+        return Some(CallbackResult::BadRequest(CallbackError::invalid_argument(
+            "output.publication.objectPath",
+            "must be a canonical object path: non-empty segments without '.' or '..', \
+             no leading, trailing or doubled '/', and none of the characters a storage \
+             adapter rewrites",
+        )));
+    }
+    if publication_names_another_attempt(publication, state) {
+        return Some(CallbackResult::Conflict(CallbackError::invalid_argument(
+            "output.publication.objectPath",
+            "names another attempt's task output",
+        )));
+    }
+    None
+}
+
+/// Whether `publication` names a key in the reserved task output shape that
+/// is not exactly the completing attempt's own key.
+///
+/// Keys of this shape are reserved for the upload route, which writes each
+/// at the key of the attempt that uploaded it. Refusing any other such key at
 /// completion means an object left behind by an attempt that can no longer
-/// publish is never bound by another attempt. Paths outside the family's key
-/// shape are not affected.
+/// publish is never bound by another attempt. This is a family-specific
+/// binding; general path binding for every publication is deferred (A-2c).
+/// Expects a canonical path ([`is_canonical_object_path`]); the completion
+/// callback checks that first.
 #[must_use]
 pub fn publication_names_another_attempt(
     publication: &PublicationDescriptor,
@@ -193,9 +287,11 @@ pub fn publication_names_another_attempt(
             )
 }
 
-/// Whether `path` has the shape of a task output key:
-/// `outputs/{run}/{task}/attempt-{n}-{id}/part-00000.parquet`.
+/// Whether `path` has the reserved task output key shape,
+/// `outputs/{run}/{task}/attempt-*/part-*.parquet`, compared without regard
+/// to ASCII case so that a case-folding store cannot alias it.
 fn is_task_output_key(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
     let Some(rest) = path.strip_prefix(TASK_OUTPUT_PREFIX) else {
         return false;
     };
@@ -206,7 +302,8 @@ fn is_task_output_key(path: &str) -> bool {
             if !run.is_empty()
                 && !task.is_empty()
                 && attempt.starts_with("attempt-")
-                && *object == TASK_OUTPUT_OBJECT_NAME
+                && object.starts_with("part-")
+                && object.ends_with(".parquet")
     )
 }
 
@@ -231,7 +328,8 @@ pub struct AuthorizedTaskOutput {
 ///
 /// The task must exist (404) and the task token must match the current
 /// attempt scope (401, so a token for a superseded attempt fails here), as in
-/// every callback. The rest is [`task_output_publication_authority`].
+/// every callback. The rest is [`task_output_publication_authority`], with
+/// `candidate` the stored object's descriptor once it exists.
 #[tracing::instrument(
     skip(validator, task_token, lookup),
     fields(task_id = %task_id, attempt = query.attempt, attempt_id = %query.attempt_id)
@@ -242,6 +340,7 @@ pub async fn authorize_task_output_upload<V, L>(
     task_token: &str,
     query: &TaskOutputUploadQuery,
     lookup: &L,
+    candidate: Option<&PublicationDescriptor>,
 ) -> CallbackResult<AuthorizedTaskOutput>
 where
     V: TaskTokenValidator,
@@ -294,6 +393,7 @@ where
         query.attempt,
         &query.attempt_id,
         bound_publication.as_ref(),
+        candidate,
     ) {
         Ok(authority) => authority,
         Err(refusal) => return finish_callback(HANDLER, CallbackResult::Conflict(*refusal)),
@@ -688,6 +788,7 @@ mod tests {
             "token",
             &query(2, "att-2"),
             &Lookup::with(task_state("RUNNING")),
+            None,
         )
         .await;
         let CallbackResult::Ok(authorized) = result else {
@@ -703,8 +804,15 @@ mod tests {
             (
                 "zero attempt",
                 400,
-                authorize_task_output_upload(&VALID, TASK_ID, "t", &query(0, "att-2"), &running())
-                    .await,
+                authorize_task_output_upload(
+                    &VALID,
+                    TASK_ID,
+                    "t",
+                    &query(0, "att-2"),
+                    &running(),
+                    None,
+                )
+                .await,
             ),
             (
                 "unknown task",
@@ -715,6 +823,7 @@ mod tests {
                     "t",
                     &query(2, "att-2"),
                     &running(),
+                    None,
                 )
                 .await,
             ),
@@ -729,6 +838,7 @@ mod tests {
                     "t",
                     &query(2, "att-2"),
                     &running(),
+                    None,
                 )
                 .await,
             ),
@@ -741,20 +851,35 @@ mod tests {
                     "t",
                     &query(2, "att-2"),
                     &Lookup::with(task_state("FAILED")),
+                    None,
                 )
                 .await,
             ),
             (
                 "stale attempt number",
                 409,
-                authorize_task_output_upload(&VALID, TASK_ID, "t", &query(1, "att-2"), &running())
-                    .await,
+                authorize_task_output_upload(
+                    &VALID,
+                    TASK_ID,
+                    "t",
+                    &query(1, "att-2"),
+                    &running(),
+                    None,
+                )
+                .await,
             ),
             (
                 "stale attempt id",
                 409,
-                authorize_task_output_upload(&VALID, TASK_ID, "t", &query(2, "att-1"), &running())
-                    .await,
+                authorize_task_output_upload(
+                    &VALID,
+                    TASK_ID,
+                    "t",
+                    &query(2, "att-1"),
+                    &running(),
+                    None,
+                )
+                .await,
             ),
             (
                 "state read error",
@@ -769,6 +894,7 @@ mod tests {
                         publication: None,
                         fail: true,
                     },
+                    None,
                 )
                 .await,
             ),
@@ -785,33 +911,46 @@ mod tests {
     #[tokio::test]
     async fn only_an_attempt_that_can_still_publish_may_upload() {
         let own_key = task_output_path("run-1", "analytics.daily", 2, "att-2");
+        let elsewhere = "outputs/run-1/result.parquet";
         for (state, bound, expected, code) in [
-            ("DISPATCHED", false, 200, ""),
-            ("RUNNING", false, 200, ""),
-            ("SUCCEEDED", false, 200, ""),
-            ("SUCCEEDED", true, 409, "publication_already_bound"),
-            ("FAILED", false, 409, "task_already_terminal"),
-            ("CANCELLED", false, 409, "task_already_terminal"),
-            ("SKIPPED", false, 409, "task_already_terminal"),
-            ("RETRY_WAIT", false, 409, "attempt_already_completed"),
-            ("READY", false, 409, "attempt_not_active"),
-            ("PLANNED", false, 409, "attempt_not_active"),
-            ("BLOCKED", false, 409, "attempt_not_active"),
+            ("DISPATCHED", None, 200, ""),
+            ("RUNNING", None, 200, ""),
+            ("SUCCEEDED", None, 200, ""),
+            ("SUCCEEDED", Some(own_key.as_str()), 200, ""),
+            (
+                "SUCCEEDED",
+                Some(elsewhere),
+                409,
+                "publication_already_bound",
+            ),
+            ("FAILED", None, 409, "task_already_terminal"),
+            ("CANCELLED", None, 409, "task_already_terminal"),
+            ("SKIPPED", None, 409, "task_already_terminal"),
+            ("RETRY_WAIT", None, 409, "attempt_already_completed"),
+            ("READY", None, 409, "attempt_not_active"),
+            ("PLANNED", None, 409, "attempt_not_active"),
+            ("BLOCKED", None, 409, "attempt_not_active"),
         ] {
             let mut lookup = Lookup::with(task_state(state));
-            if bound {
-                lookup = lookup.bound(descriptor_at(&own_key));
+            if let Some(path) = bound {
+                lookup = lookup.bound(descriptor_at(path));
             }
-            let result =
-                authorize_task_output_upload(&VALID, TASK_ID, "t", &query(2, "att-2"), &lookup)
-                    .await;
-            assert_eq!(result.status_code(), expected, "{state} bound={bound}");
+            let result = authorize_task_output_upload(
+                &VALID,
+                TASK_ID,
+                "t",
+                &query(2, "att-2"),
+                &lookup,
+                None,
+            )
+            .await;
+            assert_eq!(result.status_code(), expected, "{state} bound={bound:?}");
             match result {
                 CallbackResult::Ok(authorized) => {
-                    let authority = if state == "SUCCEEDED" {
-                        PublicationAuthority::LatePublication
-                    } else {
-                        PublicationAuthority::ActiveAttempt
+                    let authority = match (state, bound) {
+                        ("SUCCEEDED", None) => PublicationAuthority::LatePublication,
+                        ("SUCCEEDED", Some(_)) => PublicationAuthority::BoundReplay,
+                        _ => PublicationAuthority::ActiveAttempt,
                     };
                     assert_eq!(authorized.authority, authority, "{state}");
                 }
@@ -819,6 +958,20 @@ mod tests {
                 _ => panic!("{state}: unexpected result"),
             }
         }
+
+        // With a bound publication, only the identical claim may be returned.
+        let bound = descriptor_at(&own_key);
+        let state = task_state("SUCCEEDED");
+        assert_eq!(
+            task_output_publication_authority(&state, 2, "att-2", Some(&bound), Some(&bound))
+                .expect("identical replay"),
+            PublicationAuthority::BoundReplay
+        );
+        let different = PublicationDescriptor::parquet_v1(&own_key, "v2", "cd".repeat(32), 10);
+        let refusal =
+            task_output_publication_authority(&state, 2, "att-2", Some(&bound), Some(&different))
+                .expect_err("a different claim");
+        assert_eq!(refusal.error, "publication_already_bound");
 
         // A pending cancellation does not stop a running attempt, just as its
         // successful completion is still accepted.
@@ -830,9 +983,58 @@ mod tests {
             "t",
             &query(2, "att-2"),
             &Lookup::with(cancelling),
+            None,
         )
         .await;
         assert_eq!(result.status_code(), 200);
+    }
+
+    #[test]
+    fn only_canonical_paths_are_canonical() {
+        for canonical in [
+            "outputs/run-1/analytics.daily/attempt-1-att_1/part-00000.parquet",
+            "warehouse/pipeline_smoke/run/extract/part-00000-run.parquet",
+            "a",
+            "date=2026-01-01/file.parquet",
+            "with space/@at/plus+comma,colon:/file.parquet",
+        ] {
+            assert!(is_canonical_object_path(canonical), "{canonical}");
+        }
+        for alias in [
+            "",
+            "/outputs/run/task/attempt-1-a/part-00000.parquet",
+            "outputs//run/task/attempt-1-a/part-00000.parquet",
+            "outputs/run//task/attempt-1-a/part-00000.parquet",
+            "outputs/run/task//attempt-1-a/part-00000.parquet",
+            "outputs/run/task/attempt-1-a//part-00000.parquet",
+            "outputs/run/task/attempt-1-a/part-00000.parquet/",
+            "outputs/./run/task/attempt-1-a/part-00000.parquet",
+            "outputs/run/../run/task/attempt-1-a/part-00000.parquet",
+            "outputs/~run/task/attempt-1-a/part-00000.parquet",
+            "outputs/%7Erun/task/attempt-1-a/part-00000.parquet",
+            "outputs/run/task\\x/attempt-1-a/part-00000.parquet",
+            "outputs/r\u{e9}n/task/attempt-1-a/part-00000.parquet",
+            "outputs/run/ta\tsk/attempt-1-a/part-00000.parquet",
+            "outputs/run/task#/attempt-1-a/part-00000.parquet",
+        ] {
+            assert!(!is_canonical_object_path(alias), "{alias:?}");
+        }
+    }
+
+    #[test]
+    fn task_output_keys_are_canonical_and_injective() {
+        let weird = [
+            "", ".", "..", "a/b", "~x", "@x", "100%", "r\u{e9}", "a b", "x#y",
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for run in weird {
+            for task in ["analytics.daily", "@analytics.daily"] {
+                let key = task_output_path(run, task, 1, "att 1");
+                assert!(is_canonical_object_path(&key), "{key}");
+                assert!(is_task_output_key(&key), "{key}");
+                assert!(keys.insert(key), "duplicate key for {run:?}/{task:?}");
+            }
+        }
     }
 
     #[test]
@@ -851,6 +1053,17 @@ mod tests {
         ));
         assert!(publication_names_another_attempt(
             &descriptor_at(&other_task),
+            &state
+        ));
+        // The reserved shape is matched without regard to ASCII case.
+        let upper = own.replacen("outputs/", "OUTPUTS/", 1);
+        assert!(publication_names_another_attempt(
+            &descriptor_at(&upper),
+            &state
+        ));
+        let part = own.replace("part-00000.parquet", "part-00001.parquet");
+        assert!(publication_names_another_attempt(
+            &descriptor_at(&part),
             &state
         ));
         // Paths outside the family's key shape are not this rule's concern.

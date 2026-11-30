@@ -808,7 +808,9 @@ class DispatchWorker:
         try:
             response = self._send_output(payload, data, task_token)
         except ApiError as err:
-            limit = (err.body or {}).get("limitBytes")
+            body = err.body or {}
+            limit = body.get("limitBytes")
+            code = body.get("error")
             raise TaskOutputUploadError.from_status(
                 payload.task_key,
                 err.status_code,
@@ -817,6 +819,7 @@ class DispatchWorker:
                 limit_bytes=limit
                 if isinstance(limit, int) and not isinstance(limit, bool)
                 else None,
+                error_code=code if isinstance(code, str) else None,
             ) from err
         except httpx.HTTPError as err:
             msg = f"Output upload for asset {payload.task_key} did not reach Arco: {err}"

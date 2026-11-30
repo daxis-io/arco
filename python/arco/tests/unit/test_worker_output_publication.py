@@ -281,7 +281,35 @@ def test_serialize_parquet_without_pyarrow_explains_the_extra(
             "upload limit of the API or of a proxy in front of it",
             id="too-large-at-a-proxy",
         ),
-        pytest.param(ApiError(503, "503: unavailable"), "INFRASTRUCTURE", True, "503", id="5xx"),
+        pytest.param(ApiError(502, "502: bad gateway"), "INFRASTRUCTURE", True, "502", id="5xx"),
+        pytest.param(
+            ApiError(409, "409: bound", {"error": "publication_already_bound"}),
+            "INFRASTRUCTURE",
+            False,
+            "can no longer publish",
+            id="409-publication-already-bound",
+        ),
+        pytest.param(
+            ApiError(409, "409: terminal", {"error": "task_already_terminal"}),
+            "INFRASTRUCTURE",
+            False,
+            "task_already_terminal",
+            id="409-task-already-terminal",
+        ),
+        pytest.param(
+            ApiError(409, "409: stale", {"error": "attempt_id_mismatch"}),
+            "INFRASTRUCTURE",
+            False,
+            "attempt_id_mismatch",
+            id="409-other-attempt",
+        ),
+        pytest.param(
+            ApiError(409, "409: different bytes", {"error": "output_conflict"}),
+            "INFRASTRUCTURE",
+            True,
+            "different bytes",
+            id="409-output-conflict-is-transient",
+        ),
         pytest.param(
             ApiError(400, "400: not a Parquet file"), "INFRASTRUCTURE", False, "400", id="4xx"
         ),

@@ -24,6 +24,22 @@ PARQUET_EXTRA_HINT = "Install the Parquet extra with: pip install 'arco-flow[par
 HTTP_PAYLOAD_TOO_LARGE = 413
 HTTP_SERVER_ERROR = 500
 RETRYABLE_UPLOAD_STATUSES = frozenset({408, 409, 429})
+HTTP_CONFLICT = 409
+
+# 409 codes that say this attempt can never publish: a new attempt cannot fix
+# the attempt that asked, so the failure must not be retried. Any other 409
+# (for example `output_conflict`, different bytes already stored for this
+# attempt) is retryable, because a new attempt writes a new key.
+PERMANENT_UPLOAD_CONFLICTS = frozenset(
+    {
+        "publication_already_bound",
+        "task_already_terminal",
+        "attempt_already_completed",
+        "attempt_not_active",
+        "attempt_mismatch",
+        "attempt_id_mismatch",
+    }
+)
 
 _DATAFRAME_HINT = (
     "pandas and polars DataFrames are not converted automatically: return "
@@ -63,6 +79,7 @@ class TaskOutputUploadError(RuntimeError):
         *,
         output_bytes: int,
         limit_bytes: int | None = None,
+        error_code: str | None = None,
     ) -> TaskOutputUploadError:
         """Classify an HTTP rejection of the upload route.
 
@@ -74,6 +91,7 @@ class TaskOutputUploadError(RuntimeError):
             limit_bytes: Arco's upload limit from a ``payload_too_large`` body;
                 None when the rejection did not say, for example because a
                 proxy in front of the API refused the request.
+            error_code: The ``error`` code of Arco's JSON error body, if any.
 
         Returns:
             The classified error. An oversized output (413) is the asset's to
@@ -93,6 +111,13 @@ class TaskOutputUploadError(RuntimeError):
                 "operator to raise ARCO_FLOW_TASK_OUTPUT_MAX_BYTES on the API, as far as "
                 "every proxy in front of it accepts.",
                 category="USER_CODE",
+                retryable=False,
+            )
+        if status_code == HTTP_CONFLICT and error_code in PERMANENT_UPLOAD_CONFLICTS:
+            return cls(
+                f"Arco refused the output upload for asset {asset_key} because this attempt "
+                f"can no longer publish ({error_code}: {detail}).",
+                category="INFRASTRUCTURE",
                 retryable=False,
             )
         retryable = status_code >= HTTP_SERVER_ERROR or status_code in RETRYABLE_UPLOAD_STATUSES

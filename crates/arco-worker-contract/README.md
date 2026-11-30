@@ -46,12 +46,14 @@ types, but should not redefine dispatch or callback payloads locally.
   up to the API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap (default 4 MiB). Larger bodies get
   `413` with `limitBytes` in the error body. Each API process bounds concurrent uploads and
   answers excess ones with `503` and `Retry-After`. It is authenticated only by the task token
-  and allowed exactly when the completion callback would accept and verify a descriptor for the
-  attempt: it is dispatched or running, or it already succeeded with no publication bound
-  (late publication by replaying that completion). The rule is checked before the body is
-  read, immediately before the write, and after the write; when the last check fails the
-  descriptor is withheld. Completion refuses a descriptor that names another attempt's key in
-  this family. Arco chooses the key,
+  and allowed when the completion callback would accept the resulting descriptor for the
+  attempt: it is dispatched or running, it already succeeded with no publication bound (late
+  publication), or it succeeded with that same publication bound (an identical re-upload).
+  An attempt in `RETRY_WAIT` or with no executing attempt is refused, a documented subset.
+  The rule is checked before the body is read, immediately before the write, and after the
+  write; when the last check fails the descriptor is withheld. Completion requires canonical
+  descriptor paths (400 otherwise) and refuses another attempt's key in the reserved
+  `outputs/{run}/{task}/attempt-*/part-*.parquet` shape. Arco chooses the key,
   `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the
   workspace root, writes it create-only through its own storage adapter, and returns
   `TaskOutputUploadResponse { created, publication }`. The worker sends `publication`

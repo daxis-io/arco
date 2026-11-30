@@ -1149,6 +1149,7 @@ mod tests {
             execution_location_id: None,
             partition_key: None,
             heartbeat_timeout_sec: Some(300),
+            requires_visible_output: None,
             worker_queue: "default-queue".to_string(),
             callback_base_url: "https://api.example".to_string(),
             task_token: "token".to_string(),

@@ -136,6 +136,14 @@ pub struct WorkerDispatchEnvelope {
     /// from older control planes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_timeout_sec: Option<u32>,
+    /// Whether the control plane holds this task's success as `RUNNING` until
+    /// an owner-verified publication is recorded for the attempt. When `true`,
+    /// a worker must upload the task's output through
+    /// `PUT /api/v1/tasks/{taskId}/output` and send the returned descriptor
+    /// in its completion callback, or report the attempt as failed. Absent for
+    /// envelopes from older control planes, which do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_visible_output: Option<bool>,
     /// Target worker queue.
     pub worker_queue: String,
     /// Base URL workers use for task callbacks.
@@ -176,6 +184,8 @@ struct RawWorkerDispatchEnvelope {
     partition_key: Option<String>,
     #[serde(default, alias = "heartbeat_timeout_sec")]
     heartbeat_timeout_sec: Option<u32>,
+    #[serde(default, alias = "requires_visible_output")]
+    requires_visible_output: Option<bool>,
     #[serde(alias = "worker_queue")]
     worker_queue: String,
     #[serde(alias = "callback_base_url")]
@@ -238,6 +248,7 @@ impl<'de> Deserialize<'de> for WorkerDispatchEnvelope {
             execution_location_id: raw.execution_location_id,
             partition_key: raw.partition_key,
             heartbeat_timeout_sec: raw.heartbeat_timeout_sec,
+            requires_visible_output: raw.requires_visible_output,
             worker_queue: raw.worker_queue,
             callback_base_url: raw.callback_base_url,
             task_token: raw.task_token,
@@ -445,6 +456,35 @@ pub struct PublicationDescriptor {
 }
 
 impl PublicationDescriptor {
+    /// Builds the version-1 Parquet descriptor for one stored object.
+    ///
+    /// `object_version` must be the storage adapter's own opaque version for
+    /// the object, and `checksum_sha256` the lowercase hex digest of its exact
+    /// bytes. The manifest identity and schema reference are derived from the
+    /// checksum as the version-1 profile requires. Owner evidence is absent:
+    /// only the storage owner's verifier mints it.
+    #[must_use]
+    pub fn parquet_v1(
+        object_path: impl Into<String>,
+        object_version: impl Into<String>,
+        checksum_sha256: impl Into<String>,
+        byte_size: u64,
+    ) -> Self {
+        let checksum_sha256 = checksum_sha256.into();
+        let manifest_id = format!("sha256:{checksum_sha256}");
+        Self {
+            version: 1,
+            schema_ref: format!("{manifest_id}#parquet-schema"),
+            manifest_id,
+            object_path: object_path.into(),
+            object_version: object_version.into(),
+            checksum_sha256,
+            byte_size,
+            format: "parquet".to_string(),
+            owner_evidence: None,
+        }
+    }
+
     /// Returns whether two descriptors name the same immutable publication.
     ///
     /// Owner evidence is deliberately excluded because it is minted after the
@@ -460,6 +500,38 @@ impl PublicationDescriptor {
             && self.format == other.format
             && self.schema_ref == other.schema_ref
     }
+}
+
+/// Query parameters of `PUT /api/v1/tasks/{taskId}/output`.
+///
+/// The request body is the task's single Parquet object. The attempt identity
+/// is fenced against current orchestration state exactly like the callbacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskOutputUploadQuery {
+    /// One-indexed attempt number the upload belongs to.
+    #[schema(minimum = 1)]
+    pub attempt: u32,
+    /// Attempt identifier used for stale-worker protection.
+    #[serde(alias = "attempt_id")]
+    pub attempt_id: String,
+}
+
+/// Response of `PUT /api/v1/tasks/{taskId}/output`.
+///
+/// The server chooses the object key from the task token's scope, writes the
+/// object create-only through the workspace storage adapter, and reports the
+/// adapter's own version for it. The worker sends `publication` unchanged in
+/// its successful completion callback; Arco then verifies it like any other
+/// descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskOutputUploadResponse {
+    /// `true` when this request stored the object, `false` when an identical
+    /// object was already stored for the same attempt.
+    pub created: bool,
+    /// Unverified version-1 descriptor for the stored object.
+    pub publication: PublicationDescriptor,
 }
 
 /// Evidence minted by the workspace storage owner after exact verification.
@@ -606,6 +678,10 @@ pub struct CallbackErrorResponse {
     /// Received attempt id, when relevant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received_attempt_id: Option<String>,
+    /// Largest accepted request body in bytes, on a `payload_too_large` (413)
+    /// rejection of a task output upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
 }
 
 fn deserialize_progress_pct<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>

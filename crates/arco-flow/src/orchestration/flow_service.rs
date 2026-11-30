@@ -20,7 +20,7 @@ use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
-use crate::compaction_client::compact_orchestration_events_fenced;
+use crate::compaction_client::{compact_empty_fenced, compact_orchestration_events_fenced};
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::MicroCompactor;
@@ -38,6 +38,60 @@ use crate::orchestration_compaction_lock_path;
 fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
     let lock_path = orchestration_compaction_lock_path();
     DistributedLock::new(storage.backend().clone(), lock_path)
+}
+
+/// Publishes the reader rollout marker for an idle workspace when enabled.
+///
+/// A `true` result means a refresh was attempted; callers must reload the
+/// selected manifest to determine whether its compactor declared support.
+///
+/// # Errors
+///
+/// Returns an error when the fenced compaction cannot be made visible.
+pub async fn refresh_lease_expiry_support(
+    storage: &ScopedStorage,
+    orch_compactor_url: Option<&str>,
+    manifest: &OrchestrationManifest,
+) -> Result<bool> {
+    let enabled = std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    refresh_lease_expiry_support_if_enabled(storage, orch_compactor_url, manifest, enabled).await
+}
+
+async fn refresh_lease_expiry_support_if_enabled(
+    storage: &ScopedStorage,
+    orch_compactor_url: Option<&str>,
+    manifest: &OrchestrationManifest,
+    enabled: bool,
+) -> Result<bool> {
+    if manifest.lease_expiry_fold_supported || !enabled {
+        return Ok(false);
+    }
+    let lock_path = orchestration_compaction_lock_path();
+    let guard = orchestration_compaction_lock(storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let fence = guard.fencing_token().sequence();
+    let result = if let Some(url) = orch_compactor_url {
+        compact_empty_fenced(url, fence, lock_path)
+            .await
+            .map(|result| result.visibility_status.as_str() == "visible")
+    } else {
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(enabled)
+            .compact_events_fenced(vec![], fence, lock_path)
+            .await
+            .map(|result| result.visibility_status.as_str() == "visible")
+    };
+    if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after feature refresh");
+    }
+    if !result? {
+        return Err(crate::error::Error::dispatch(
+            "feature refresh did not become visible",
+        ));
+    }
+    Ok(true)
 }
 
 /// Appends orchestration events and triggers compaction (when configured).
@@ -403,9 +457,18 @@ pub(crate) mod test_support {
         inner: Arc<MemoryBackend>,
         denied_reads: Mutex<BTreeSet<String>>,
         operations: Mutex<Vec<String>>,
+        paused_lock_read: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
 
     impl ListDeniedBackend {
+        /// Pauses the next lock read until the returned release signal is sent.
+        pub fn pause_next_lock_read(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.paused_lock_read.lock().expect("lock read hook") =
+                Some((reached.clone(), release.clone()));
+            (reached, release)
+        }
         /// The same objects, with listing and every read allowed.
         pub fn full_access(&self) -> Arc<MemoryBackend> {
             Arc::clone(&self.inner)
@@ -456,6 +519,13 @@ pub(crate) mod test_support {
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.record("get", path);
             self.check_read(path)?;
+            if path == crate::orchestration_compaction_lock_path() {
+                let pause = self.paused_lock_read.lock().expect("lock read hook").take();
+                if let Some((reached, release)) = pause {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            }
             self.inner.get(path).await
         }
 
@@ -704,6 +774,39 @@ mod tests {
             .acquire(DEFAULT_LOCK_TTL, 1)
             .await
             .expect("acquire the orchestration compaction lock")
+    }
+
+    #[tokio::test]
+    async fn idle_rollout_refresh_publishes_marker_only_when_enabled() {
+        let storage = memory_storage();
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        compactor
+            .compact_events(vec![])
+            .await
+            .expect("initial manifest");
+        let before = load_manifest(&storage).await;
+        assert!(!before.lease_expiry_fold_supported);
+        assert!(
+            !refresh_lease_expiry_support_if_enabled(&storage, None, &before, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            refresh_lease_expiry_support_if_enabled(&storage, None, &before, true)
+                .await
+                .unwrap()
+        );
+        let after = load_manifest(&storage).await;
+        assert!(after.lease_expiry_fold_supported);
+        assert_eq!(
+            before.watermarks.last_processed_at,
+            after.watermarks.last_processed_at
+        );
+        acquire(&storage)
+            .await
+            .release()
+            .await
+            .expect("refresh released lock");
     }
 
     /// #337: the flow controller identity may read and create objects but not

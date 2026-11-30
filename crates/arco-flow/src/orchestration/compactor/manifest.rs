@@ -132,6 +132,10 @@ pub struct OrchestrationManifest {
     /// Schema version for forward compatibility.
     pub schema_version: u32,
 
+    /// Whether the deployed compactor fleet understands lease-expiry facts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease_expiry_fold_supported: bool,
+
     /// Unique revision identifier (ULID) for CAS operations.
     pub revision_ulid: String,
 
@@ -170,6 +174,7 @@ impl OrchestrationManifest {
             epoch: 0,
             previous_manifest_path: None,
             schema_version: MANIFEST_SCHEMA_VERSION_LEGACY,
+            lease_expiry_fold_supported: false,
             revision_ulid: revision_ulid.into(),
             published_at: Utc::now(),
             watermarks: Watermarks::default(),
@@ -812,6 +817,15 @@ pub struct L0Delta {
     /// Number of deleted keys recorded in the deletions artifact.
     #[serde(default)]
     pub deletion_count: u32,
+
+    /// Whether task-related rows in this delta follow selected-chain order.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub task_acceptance_ordered: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde's skip predicate takes a reference.
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Event range covered by a delta or snapshot.
@@ -1119,6 +1133,15 @@ impl Default for L0Limits {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lease_expiry_fold_marker_survives_manifest_roundtrip() {
+        let manifest = OrchestrationManifest::new("revision");
+        let mut json = serde_json::to_value(manifest).unwrap();
+        json["lease_expiry_fold_supported"] = serde_json::json!(true);
+        let decoded: OrchestrationManifest = serde_json::from_value(json).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+        assert_eq!(encoded["lease_expiry_fold_supported"], true);
+    }
     use super::*;
     use chrono::Duration;
 
@@ -1190,6 +1213,7 @@ mod tests {
             },
             deletions: None,
             deletion_count: 0,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
 
@@ -1321,6 +1345,7 @@ mod tests {
             },
             deletions: None,
             deletion_count: 0,
+            task_acceptance_ordered: false,
         };
 
         manifest.l0_deltas.push(delta);
@@ -1354,6 +1379,7 @@ mod tests {
             row_counts: RowCounts::default(),
             deletions: Some(TableArtifact::legacy("l0/delta-01/deletions.json")),
             deletion_count: 3,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
         manifest
@@ -1417,6 +1443,7 @@ mod tests {
         let delta: L0Delta = serde_json::from_str(json).expect("legacy delta parses");
         assert!(delta.deletions.is_none());
         assert_eq!(delta.deletion_count, 0);
+        assert!(!delta.task_acceptance_ordered);
 
         // A legacy manifest that never declared the channel folds forward.
         let mut legacy_manifest = OrchestrationManifest::new("01HQXYZ123REV");
@@ -1564,6 +1591,7 @@ mod tests {
             row_counts: RowCounts::default(),
             deletions: None,
             deletion_count: 6,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
 

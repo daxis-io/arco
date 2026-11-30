@@ -21,7 +21,7 @@ use crate::orchestration::compactor::fold::DispatchOutboxRow;
 use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
 use crate::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness,
+    append_events_and_compact, orchestration_ledger_freshness, refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
@@ -62,6 +62,7 @@ pub struct SweeperServiceState {
     dispatch_target_audience: String,
     callback_base_url: String,
     task_token_config: TaskTokenConfig,
+    max_reaps: usize,
     clock: SweeperClock,
 }
 
@@ -83,6 +84,21 @@ impl SweeperServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
+        let max_reaps = match std::env::var("ARCO_FLOW_MAX_REAPS_PER_ACTIVATION") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| {
+                    Error::configuration("invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION")
+                })?,
+            Err(std::env::VarError::NotPresent) => 100,
+            Err(_) => {
+                return Err(Error::configuration(
+                    "invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION",
+                ));
+            }
+        };
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -96,6 +112,7 @@ impl SweeperServiceState {
             dispatch_target_audience: config.dispatch_target_audience,
             callback_base_url: config.callback_base_url,
             task_token_config: config.task_token_config,
+            max_reaps,
             clock: SweeperClock::system(),
         })
     }
@@ -203,13 +220,25 @@ pub fn router(state: SweeperServiceState) -> Router {
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
+    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
     if manifest.uses_worker_pull() {
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }
-    let sweeper = AntiEntropySweeper::with_defaults();
+    if refresh_lease_expiry_support(
+        &state.storage,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        &manifest,
+    )
+    .await?
+    {
+        (manifest, fold_state) = state.compactor.load_state().await?;
+    }
+    let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
 
-    let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    let mut tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    tasks.sort_by(|left, right| {
+        (&left.run_id, &left.task_key).cmp(&(&right.run_id, &right.task_key))
+    });
     let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
     let outbox_by_id: HashMap<String, DispatchOutboxRow> = outbox
         .iter()
@@ -224,12 +253,13 @@ async fn run_handler(
     // compaction lock after `load_state`, so an acquisition that starts
     // between the two reads shows as a newer sequence and reports Stale.
     let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
-    let repairs = sweeper.scan_with_ledger_freshness(
+    let repairs = sweeper.scan_with_lease_expiry(
         &manifest.watermarks,
         ledger_freshness,
         &tasks,
         &outbox,
         now,
+        manifest.lease_expiry_fold_supported,
     );
 
     let mut events = Vec::new();
@@ -396,28 +426,43 @@ async fn run_handler(
                 task_key,
                 attempt,
                 attempt_id,
+                observed_row_version,
+                observed_last_heartbeat_at,
+                heartbeat_timeout_sec,
                 reason,
             } => {
                 events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
-                    OrchestrationEventData::TaskFinished {
-                        run_id,
-                        task_key,
-                        attempt,
-                        attempt_id,
-                        worker_id: "anti-entropy".to_string(),
-                        outcome: TaskOutcome::Failed,
-                        materialization_id: None,
-                        error_message: Some(reason),
-                        output: None,
-                        error: None,
-                        metrics: None,
-                        cancelled_during_phase: None,
-                        partial_progress_json: None,
-                        asset_key: None,
-                        partition_key: None,
-                        code_version: None,
+                    if manifest.lease_expiry_fold_supported {
+                        OrchestrationEventData::TaskLeaseExpired {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            observed_row_version,
+                            observed_last_heartbeat_at,
+                            heartbeat_timeout_sec,
+                        }
+                    } else {
+                        OrchestrationEventData::TaskFinished {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            worker_id: "anti-entropy".to_string(),
+                            outcome: TaskOutcome::Failed,
+                            materialization_id: None,
+                            error_message: Some(reason),
+                            output: None,
+                            error: None,
+                            metrics: None,
+                            cancelled_during_phase: None,
+                            partial_progress_json: None,
+                            asset_key: None,
+                            partition_key: None,
+                            code_version: None,
+                        }
                     },
                 ));
 
@@ -597,6 +642,7 @@ mod tests {
                 audience: Some("audience".to_string()),
                 ttl_seconds: 3_600,
             },
+            max_reaps: 100,
             clock,
         }
     }
@@ -1004,7 +1050,7 @@ mod tests {
         let (attempt, attempt_id) = dispatch_first_attempt(state).await;
         append_and_compact(
             state,
-            vec![OrchestrationEvent::new(
+            vec![OrchestrationEvent::new_with_timestamp(
                 TENANT,
                 WORKSPACE,
                 OrchestrationEventData::TaskStarted {
@@ -1014,6 +1060,7 @@ mod tests {
                     attempt_id: attempt_id.clone(),
                     worker_id: "worker-1".to_string(),
                 },
+                Utc::now() - chrono::Duration::seconds(400),
             )],
         )
         .await;
@@ -1038,6 +1085,113 @@ mod tests {
         );
         append_and_compact(state, vec![heartbeat]).await;
         heartbeat_at
+    }
+
+    #[tokio::test]
+    async fn sweeper_reaps_crashed_worker_after_one_hour_idle() {
+        let storage = memory_storage();
+        let state = test_state(storage, SweeperClock::system());
+        append_and_compact(&state, vec![run_triggered()]).await;
+        append_and_compact(&state, vec![plan_created(300)]).await;
+        let (attempt, attempt_id) = dispatch_first_attempt(&state).await;
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskStarted {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt,
+                    attempt_id,
+                    worker_id: "worker-1".to_string(),
+                },
+            )],
+        )
+        .await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, running) = state.compactor.load_state().await.expect("load state");
+        assert!(manifest.lease_expiry_fold_supported);
+        assert!(task_row(&running, TASK_KEY).last_heartbeat_at.is_none());
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (status, summary) = post_run_summary(at(&state, now)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        let row = task_row(&folded, TASK_KEY);
+        assert_eq!(row.state, TaskState::RetryWait);
+        assert_eq!(row.error_message.as_deref(), Some("lease_expired"));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_accepted_after_sweeper_load_wins_over_expiry() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        seed_stale_running_task(&state).await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, folded) = state.compactor.load_state().await.expect("load state");
+        assert!(manifest.lease_expiry_fold_supported);
+        let task = task_row(&folded, TASK_KEY);
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (reached, release) = backend.pause_next_lock_read();
+        let running = tokio::spawn(post_run_summary(at(&state, now)));
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+            .await
+            .expect("sweeper reached the lock read");
+        let observed_id = Ulid::from_string(&task.row_version).expect("observed ULID");
+        let mut heartbeat = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt: task.attempt,
+                attempt_id: task.attempt_id.expect("attempt id"),
+                worker_id: "worker-1".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        heartbeat.event_id =
+            Ulid(observed_id.0.checked_sub(1_000_000).expect("older ULID")).to_string();
+        let heartbeat_id = heartbeat.event_id.clone();
+        append_events_and_compact(
+            &LedgerWriter::new(inspection.clone()),
+            None,
+            vec![heartbeat],
+        )
+        .await
+        .expect("accept heartbeat");
+        let (_, renewed) = state
+            .compactor
+            .load_state()
+            .await
+            .expect("load renewed task");
+        assert_eq!(task_row(&renewed, TASK_KEY).row_version, heartbeat_id);
+        release.notify_one();
+        let (status, _) = running.await.expect("sweeper task");
+        assert_eq!(status, StatusCode::OK);
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&folded, TASK_KEY).state, TaskState::Running);
+        assert!(
+            read_ledger_events(&inspection)
+                .await
+                .iter()
+                .any(|event| matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }))
+        );
     }
 
     /// Compacts every ledger event, mirroring a compactor catching up.

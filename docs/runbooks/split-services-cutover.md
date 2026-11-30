@@ -64,6 +64,32 @@ payloads and envelopes that predate these members.
 
 ## Rollback
 
+For lease-expiry rollout, deploy all compactor readers before enabling expiry
+emitters and before upgrading heartbeat writers to emit version 2 events.
+Version 1 heartbeat events retain their original timestamp overwrite behavior
+on replay; version 2 events fold the maximum timestamp. Then set
+`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every compactor
+including any in-process compactor in the API or a controller, and on the
+sweeper and automation reconciler. An activation publishes the
+marker by fenced empty compaction when needed; confirm the selected workspace
+manifest declares support. A missing marker
+keeps the guarded legacy reap. Do not roll a compactor back to a reader that
+does not understand expiry while emitters can publish it. Monitor unknown-event
+folds, failed expiry preconditions, and the per-activation reap limit. A
+precondition failure can mean a heartbeat or completion won the race; a later
+activation checks the current row again. An old watermark by itself does not
+mean that an idle workspace is behind.
+
+Keep the reaper and callback clocks synchronized: the 30-second grace bounds
+how far the reaper may be ahead of the heartbeat receiver. A retry can overlap
+an expired worker, so external operations need stable run, task, and operation
+idempotency keys rather than attempt IDs.
+
+`ARCO_FLOW_MAX_REAPS_PER_ACTIVATION` and `ARCO_FLOW_DISPATCH_BURST_CAP` each
+default to 100 and accept positive integers. Lower these limits to reduce the
+blast radius of a callback outage; subsequent activations reconsider the
+remaining work.
+
 Rollback must treat dispatcher/sweeper and worker images as a compatibility unit.
 
 1. Roll back `arco_flow_dispatcher` and `arco_flow_sweeper` together.

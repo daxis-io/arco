@@ -1983,6 +1983,7 @@ mod tests {
 
         let events = ledger.events.lock().unwrap();
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_version, 2);
         if let OrchestrationEventData::TaskHeartbeat { heartbeat_at, .. } = &events[0].data {
             let heartbeat_at = heartbeat_at.expect("heartbeat_at should be set");
             assert_eq!(heartbeat_at, events[0].timestamp);

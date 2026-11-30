@@ -144,6 +144,19 @@ runtime wiring is owned by the orchestration service layer.
   Rows written before the deadline field existed are treated as due immediately
   so an upgrade cannot preserve a stranded `RETRY_WAIT` task.
 
+## Acceptance and lease expiry addendum
+
+[ADR-046](adr-046-flow-acceptance-frontier.md) defines acceptance as folding
+into the pointer-selected manifest chain. Lease expiry is a checked proposal:
+the fold applies it only to the unchanged running attempt. A heartbeat or
+completion accepted first wins; once expiry is accepted, the old attempt is
+stale and a retry can overlap it. Watermark age is not the safety check for
+this proposal. The heartbeat deadline starts at attempt start and uses the
+later of that time and the last heartbeat, plus timeout and grace.
+Heartbeat event version 1 retains its original overwrite semantics on replay;
+version 2 folds timestamps monotonically. Upgrade readers before writers emit
+version 2, as described in ADR-046.
+
 ## Related ADRs
 
 - ADR-018: Tier-1 Write Path Architecture (sole writer pattern)

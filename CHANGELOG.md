@@ -42,6 +42,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+- Flow lease expiry is checked against the observed running attempt and row
+  version when folded. A heartbeat or completion accepted first wins; a retry
+  can overlap an expired attempt, so execution is at least once. Use stable
+  run + task + operation idempotency keys for side effects, never `attempt_id`.
+  The 30-second clock-skew budget is one-sided: it limits how far the reaper
+  clock may be ahead of the heartbeat receiver. Deploy all compactor readers
+  before enabling the manifest feature marker and before upgrading heartbeat
+  writers. New heartbeat events use version 2 and fold timestamps monotonically;
+  version 1 retains its original overwrite behavior on replay. Dispatch creations and expiry
+  proposals now default to at most 100 per activation; operators can adjust
+  `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
+  Once enabled, new task-related deltas merge in selected-chain order; older
+  deltas keep their original row-version ordering. The marker is sticky, so
+  do not roll back to a compactor that does not understand it.
+- Retry timers wait until the task's persisted retry deadline before emitting
+  a dispatch request. Late timer requests cannot shorten an expiry retry.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.
 - The Flow sweeper no longer lists the orchestration ledger to tell an idle workspace from a lagging one. It reads the orchestration compaction lock record, `locks/orchestration.compaction.lock.json` at the root of the bucket, by exact key and compares its fencing sequence with the epoch of the workspace's visible manifest, so it needs read access to that object and no list permission; the storage access contract no longer lists the sweeper as a lister. Once that read is granted, an idle workspace's due retries run and its stuck READY and DISPATCHED tasks are re-driven instead of waiting for unrelated activity, and a stale RUNNING task can be force-failed as `heartbeat_timeout_anti_entropy` where a denied listing used to block that repair. Without the read the sweeper keeps its compaction-lag guard, as it did whenever its listing was denied. The record is shared by every workspace in the bucket, so another workspace's acquisition keeps an idle workspace stale until that workspace publishes again; where the old listing was allowed, a bucket with several orchestration workspaces loses idle-workspace retries this way until the lock is scoped to each workspace. Never delete the record: `docs/runbooks/split-services-topology.md` describes how to recover a deleted or corrupted one (#337).
 - Deployment infrastructure (Terraform, Cloud Build, and the deploy, rollback, revision-refresh and repair scripts) and credentialed live-cloud qualification (the provider workflows that read cloud secrets, the deployed IAM smoke job and the deployed UAT modes) moved to private operations tooling. Arco is cloud-neutral: operators deploy it with their own infrastructure (`docs/guide/src/operations/deploying.md`), the live provider suites stay public as `#[ignore]`d tests that run against a bucket and credentials you supply (`docs/guide/src/operations/live-provider-suites.md`), and provider adapters are covered in CI by the emulator-backed lanes (#504). A repository-hygiene guard now rejects tracked Terraform, Cloud Build and `infra/` files, and workflows that read secrets other than `GITHUB_TOKEN`, read repository variables, declare deployment environments or request OIDC tokens outside the allowlist.
@@ -82,6 +98,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- `OrchestrationManifest` adds `lease_expiry_fold_supported`, `L0Delta` adds
+  `task_acceptance_ordered`, and
+  `Repair::FailStaleRunningTask` adds the observed row version, heartbeat, and
+  timeout. Dispatch controller lag constructor arguments remain accepted but
+  no longer suppress dispatch; configure the burst cap instead.
 - `Config` wraps `metrics_secret`, `compactor_url`, and `orchestration_compactor_url`. `JwtConfig` wraps `hs256_secret` and `rs256_public_key_pem`. `CompactorAuthConfig` wraps `static_bearer_token` and `metadata_url`. `AuditConfig` wraps `actor_hmac_key`. `ControlV1CursorKeyConfig` no longer implements `Serialize`.
 - `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
 - `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.

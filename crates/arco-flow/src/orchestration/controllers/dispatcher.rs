@@ -94,26 +94,30 @@ pub enum DispatchResult {
 /// Our deterministic `cloud_task_id` ensures repeated reconciliation produces
 /// the same Cloud Tasks, which are deduplicated by the Cloud Tasks API.
 pub struct DispatcherController {
-    /// Maximum compaction lag before skipping dispatch.
-    ///
-    /// If the Parquet projection is too stale, we skip dispatching to avoid
-    /// making decisions based on outdated state.
-    max_compaction_lag: chrono::Duration,
+    burst_cap: usize,
 }
 
 const DEFAULT_MAX_COMPACTION_LAG: chrono::Duration = chrono::Duration::minutes(5);
 
 impl DispatcherController {
-    /// Creates a new dispatcher controller.
+    /// Creates a dispatcher. The lag argument is retained for compatibility
+    /// and no longer suppresses dispatch.
     #[must_use]
-    pub fn new(max_compaction_lag: chrono::Duration) -> Self {
-        Self { max_compaction_lag }
+    pub fn new(_max_compaction_lag: chrono::Duration) -> Self {
+        Self { burst_cap: 100 }
     }
 
     /// Creates a dispatcher with default settings.
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new(DEFAULT_MAX_COMPACTION_LAG)
+    }
+
+    /// Limits dispatch creations in one reconciliation.
+    #[must_use]
+    pub const fn with_burst_cap(mut self, burst_cap: usize) -> Self {
+        self.burst_cap = burst_cap;
+        self
     }
 
     /// Reconciles the `dispatch_outbox` and returns actions to execute.
@@ -132,7 +136,7 @@ impl DispatcherController {
     #[must_use]
     pub fn reconcile(
         &self,
-        manifest: &OrchestrationManifest,
+        _manifest: &OrchestrationManifest,
         outbox_rows: &[DispatchOutboxRow],
     ) -> Vec<DispatchAction> {
         let _guard = TimingGuard::new(|duration| {
@@ -143,21 +147,22 @@ impl DispatcherController {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness
-        let actions: Vec<DispatchAction> = if manifest.watermarks.is_fresh(self.max_compaction_lag)
-        {
-            outbox_rows.iter().map(Self::reconcile_row).collect()
-        } else {
-            // Compaction is behind - skip dispatching to avoid stale decisions
-            outbox_rows
-                .iter()
-                .filter(|row| row.status == DispatchStatus::Pending)
-                .map(|row| DispatchAction::Skip {
-                    dispatch_id: row.dispatch_id.clone(),
-                    reason: "compaction_lag".to_string(),
-                })
-                .collect()
-        };
+        let mut pending = 0;
+        let actions: Vec<DispatchAction> = outbox_rows
+            .iter()
+            .map(|row| {
+                if row.status == DispatchStatus::Pending {
+                    if pending >= self.burst_cap {
+                        return DispatchAction::Skip {
+                            dispatch_id: row.dispatch_id.clone(),
+                            reason: "burst_cap".to_string(),
+                        };
+                    }
+                    pending += 1;
+                }
+                Self::reconcile_row(row)
+            })
+            .collect();
 
         let count = u64::try_from(actions.len()).unwrap_or(0);
         counter!(
@@ -296,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatcher_guards_against_compaction_lag() {
+    fn dispatcher_dispatches_after_idle() {
         let dispatcher = DispatcherController::with_defaults();
         let manifest = stale_manifest();
 
@@ -307,14 +312,33 @@ mod tests {
 
         let actions = dispatcher.reconcile(&manifest, &outbox_rows);
 
-        // Should skip due to compaction lag
         assert_eq!(actions.len(), 1);
-        match &actions[0] {
-            DispatchAction::Skip { reason, .. } => {
-                assert_eq!(reason, "compaction_lag");
-            }
-            _ => panic!("Expected Skip action due to compaction lag"),
-        }
+        assert!(matches!(actions[0], DispatchAction::CreateCloudTask { .. }));
+    }
+
+    #[test]
+    fn dispatch_burst_is_bounded_per_activation() {
+        let rows: Vec<_> = (0..101)
+            .map(|i| make_outbox_row(&format!("dispatch:run:task{i}:1"), DispatchStatus::Pending))
+            .collect();
+        let actions = DispatcherController::with_defaults().reconcile(&fresh_manifest(), &rows);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(action, DispatchAction::CreateCloudTask { .. }))
+                .count(),
+            100
+        );
+        let limited = DispatcherController::with_defaults()
+            .with_burst_cap(2)
+            .reconcile(&fresh_manifest(), &rows);
+        assert_eq!(
+            limited
+                .iter()
+                .filter(|action| matches!(action, DispatchAction::CreateCloudTask { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]

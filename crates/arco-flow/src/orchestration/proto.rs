@@ -699,6 +699,11 @@ fn event_data_to_proto(
                 changed_by: changed_by.clone(),
             })
         }
+        OrchestrationEventData::TaskLeaseExpired { .. } => {
+            return Err(OrchestrationProtoError::UnsupportedEventKind {
+                kind: "TaskLeaseExpired",
+            });
+        }
         OrchestrationEventData::Unknown => {
             return Err(OrchestrationProtoError::UnsupportedEventKind { kind: "Unknown" });
         }

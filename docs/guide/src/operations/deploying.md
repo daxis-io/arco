@@ -120,6 +120,27 @@ families, operations and conditional-write requirements for each component.
 - Keep the compactors and the internal routes on a private network, and keep
   `/metrics` internal (see `docs/runbooks/metrics-access.md`).
 
+## Flow compactor reconciliation
+
+The flow compactor starts with periodic repair automation disabled. To inspect
+orphans without starting a resident loop, send an authenticated `POST` to
+`/internal/reconcile` with JSON body `{"repair":false}`. The response reports
+orphan manifests, base directories and L0 directories. An external scheduler
+may invoke this report using the internal authentication described above.
+The endpoint does not update `arco_flow_orch_repair_backlog_count` or
+`arco_flow_orch_repair_backlog_age_seconds`; only the periodic loop does. Each
+check adds its full orphan count to `arco_flow_orch_reconciler_orphans_total`,
+so scheduled calls provide reports, not backlog alerting.
+
+Orphans accumulate under the default: on-demand reports do not delete them.
+Set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run` to restore periodic
+diagnostics, or `enforce` to opt into the existing periodic repair attempts.
+The latter does not currently provide effective orphan GC: each pass creates a
+fresh report, and deletion is deferred until that report has aged for an hour.
+Durable quarantine and fenced, bounded deletion are future work; do not rely
+on the loop for orphan deletion. The endpoint's explicit `repair:true` option
+has the same fresh-report quarantine limitation.
+
 ## Monitoring
 
 `monitoring/` holds the Prometheus alert rules, their `promtool` drills, a

@@ -102,6 +102,7 @@ impl MetastoreState {
                 self.workspace_bindings
                     .insert(record.binding_id.clone(), record.clone());
             }
+            MetastoreMutation::AppendAborted => {}
         }
         self.ledger_watermark = Some(event.event_id.clone());
     }

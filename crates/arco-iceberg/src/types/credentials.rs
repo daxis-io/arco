@@ -7,7 +7,7 @@ use std::collections::HashMap;
 ///
 /// Returned in `LoadTableResponse` when `X-Iceberg-Access-Delegation: vended-credentials`
 /// header is present.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StorageCredential {
     /// The storage prefix this credential applies to.
     ///
@@ -22,6 +22,17 @@ pub struct StorageCredential {
     /// - S3: `s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`
     /// - ADLS: `adls.sas-token`, `adls.sas-token-expires-at`
     pub config: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for StorageCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let config: std::collections::BTreeMap<_, _> =
+            self.config.keys().map(|key| (key, "[REDACTED]")).collect();
+        f.debug_struct("StorageCredential")
+            .field("prefix", &self.prefix)
+            .field("config", &config)
+            .finish()
+    }
 }
 
 /// Response from `GET /credentials` endpoint.
@@ -145,6 +156,25 @@ pub struct CredentialsQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_debug_keeps_config_keys_and_redacts_values() {
+        let token = "iceberg-vended-token-sentinel";
+        let expires = "iceberg-vended-expiry-sentinel";
+        let credential = StorageCredential::gcs("gs://bucket/warehouse/", token, expires);
+        let debug = format!("{credential:?}");
+        for (key, value) in [
+            ("gcs.oauth2.token", token),
+            ("gcs.oauth2.token-expires-at", expires),
+        ] {
+            assert!(debug.contains(key), "{key} is missing from Debug");
+            assert!(!debug.contains(value), "{key} leaked its value in Debug");
+            assert_eq!(
+                serde_json::to_value(&credential).unwrap()["config"][key],
+                value
+            );
+        }
+    }
 
     #[test]
     fn test_gcs_credential() {

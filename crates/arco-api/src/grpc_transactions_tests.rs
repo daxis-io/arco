@@ -741,7 +741,7 @@ async fn grpc_accepts_bearer_jwt_in_production_mode() -> Result<()> {
         debug: false,
         posture: Posture::Private,
         jwt: crate::config::JwtConfig {
-            hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+            hs256_secret: Some(TEST_JWT_SECRET.into()),
             issuer: Some(TEST_JWT_ISSUER.to_string()),
             audience: Some(TEST_JWT_AUDIENCE.to_string()),
             ..crate::config::JwtConfig::default()

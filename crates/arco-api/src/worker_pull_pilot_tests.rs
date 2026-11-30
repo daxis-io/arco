@@ -123,11 +123,17 @@ impl Fixture {
         config.jwt.hs256_secret = Some(JWT_KEY.into());
         config.task_token.hs256_secret = TASK_KEY.into();
         config.storage.bucket = Some("s3://test-pilot".into());
-        let mut config_json = serde_json::to_value(config).unwrap();
         if pilot {
-            config_json["worker_pull_pilot_path"] = json!(self.file.path());
+            let mut input = serde_json::to_value(&config).unwrap();
+            input["worker_pull_pilot_path"] = json!(self.file.path());
+            config.worker_pull_pilot_path = Some(self.file.path().to_path_buf());
+            assert_eq!(
+                serde_json::from_value::<Config>(input)
+                    .unwrap()
+                    .worker_pull_pilot_path,
+                config.worker_pull_pilot_path
+            );
         }
-        let config = serde_json::from_value(config_json).unwrap();
         Server::with_storage_backend(config, self.backend.clone()).test_router()
     }
 }
@@ -682,7 +688,7 @@ async fn pilot_rejects_unkeyed_and_legacy_writes_before_creating_objects() {
             &router,
             Method::POST,
             "/api/v1/tasks/legacy-task/started",
-            &task_token.token,
+            task_token.token.expose_str(),
             None,
             Value::Null
         )

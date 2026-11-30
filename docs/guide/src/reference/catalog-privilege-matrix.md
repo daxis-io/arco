@@ -9,13 +9,20 @@ states otherwise.
 
 ## Principles
 
-- Stable object IDs are enforcement keys.
+- Stable object IDs, qualified by securable type, are enforcement keys. A grant
+  applies only to the securable whose type and ID it names, and to that
+  securable's descendants. A parent reference resolves over the typed chain
+  (metastore, catalog, schema, table), so an ID shared by securables of
+  different types never makes a parent ambiguous.
 - Names are mutable lookup aliases.
 - Deny by default for unknown principals, unknown objects, stale compiled
   permissions, ambiguous paths, and credential-provider failures.
 - Owner semantics, grant option, inherited grants, and group revision have
   focused generic compiler tests. Admin override behavior must be tested before
   any domain is marked `Implemented`.
+- `CREATE_CATALOG` and `CREATE_SCHEMA` exist only in the ADR-045 model library.
+  Today's compiled permissions ignore grants that name them, and no route
+  requires them yet.
 
 ## Securable Hierarchy
 

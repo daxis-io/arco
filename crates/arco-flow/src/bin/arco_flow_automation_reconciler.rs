@@ -42,7 +42,7 @@ struct AppState {
     workspace_id: String,
     compactor: MicroCompactor,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<arco_core::Redacted<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -177,8 +177,15 @@ async fn run_handler(
 
     summary.total_events = pending.len();
     if !pending.is_empty() {
-        append_events_and_compact(&state.ledger, state.orch_compactor_url.as_deref(), pending)
-            .await?;
+        append_events_and_compact(
+            &state.ledger,
+            state
+                .orch_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+            pending,
+        )
+        .await?;
     }
 
     Ok(Json(summary))
@@ -398,7 +405,7 @@ fn start() -> Result<FlowService> {
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let port = resolve_port()?;
-    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL");
+    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
 
     let backend = from_bucket(&bucket)?;
     let storage = ScopedStorage::new(backend, tenant_id.clone(), workspace_id.clone())?;

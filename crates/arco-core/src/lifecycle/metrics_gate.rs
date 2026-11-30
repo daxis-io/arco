@@ -1,20 +1,22 @@
 //! The `ARCO_METRICS_SECRET` gate for `/metrics` on the operations listener.
 
 use std::fmt;
-use std::sync::Arc;
 
 use http::{HeaderMap, header};
+
+use crate::observability::Redacted;
 
 /// Environment variable holding the shared `/metrics` secret.
 const METRICS_SECRET_ENV: &str = "ARCO_METRICS_SECRET";
 
-/// Trims a configured `/metrics` secret; blank means no gate.
+/// Trims a configured `/metrics` secret; blank means no gate. The secret is
+/// kept `Redacted`, so it never reaches `Debug` or `Display` output.
 #[must_use]
-fn normalize_metrics_secret(secret: Option<&str>) -> Option<Arc<str>> {
+fn normalize_metrics_secret(secret: Option<&str>) -> Option<Redacted<String>> {
     secret
         .map(str::trim)
         .filter(|secret| !secret.is_empty())
-        .map(Arc::from)
+        .map(|secret| Redacted::new(secret.to_string()))
 }
 
 /// Whether `headers` carry `secret` as `X-Metrics-Secret: <secret>` or
@@ -52,7 +54,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// The `ARCO_METRICS_SECRET` gate for `/metrics`: open when no secret is set.
 #[derive(Clone, Default)]
 pub struct MetricsGate {
-    secret: Option<Arc<str>>,
+    secret: Option<Redacted<String>>,
 }
 
 impl fmt::Debug for MetricsGate {
@@ -84,12 +86,13 @@ impl MetricsGate {
         self.secret.is_some()
     }
 
-    /// Whether a request with `headers` may read `/metrics`.
+    /// Whether a request with `headers` may read `/metrics`. The secret is
+    /// exposed only for the constant-time comparison.
     #[must_use]
     pub fn allows(&self, headers: &HeaderMap) -> bool {
         self.secret
-            .as_deref()
-            .is_none_or(|secret| metrics_request_authorized(headers, secret))
+            .as_ref()
+            .is_none_or(|secret| metrics_request_authorized(headers, secret.expose_str()))
     }
 }
 

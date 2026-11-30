@@ -15,7 +15,7 @@ use crate::orchestration::compactor::fold::TaskRow;
 /// key the catalog will record as materialized (issue #339) and the
 /// heartbeat timeout the worker must beat (issue #367) — cannot silently be
 /// dropped at any single construction site.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DispatchEnvelopeSpec {
     /// Tenant identifier.
     pub tenant_id: String,
@@ -39,6 +39,20 @@ pub struct DispatchEnvelopeSpec {
     pub task_token: String,
     /// Token expiry timestamp.
     pub token_expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for DispatchEnvelopeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchEnvelopeSpec")
+            .field("tenant_id", &self.tenant_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("run_id", &self.run_id)
+            .field("task_key", &self.task_key)
+            .field("attempt", &self.attempt)
+            .field("dispatch_id", &self.dispatch_id)
+            .field("task_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Builds the canonical dispatch envelope for a planned task attempt.
@@ -80,6 +94,21 @@ pub fn dispatch_envelope_for_attempt(
 mod tests {
     use super::*;
     use crate::orchestration::compactor::fold::TaskState;
+
+    #[test]
+    fn dispatch_spec_debug_redacts_task_token() {
+        let mut spec = spec();
+        let sentinel = "dispatch-spec-token-sentinel";
+        spec.task_token = sentinel.into();
+        assert!(
+            !format!("{spec:?}").contains(sentinel),
+            "task_token leaked from dispatch spec Debug"
+        );
+        assert_eq!(
+            dispatch_envelope_for_attempt(spec, None).task_token,
+            sentinel
+        );
+    }
 
     fn spec() -> DispatchEnvelopeSpec {
         DispatchEnvelopeSpec {

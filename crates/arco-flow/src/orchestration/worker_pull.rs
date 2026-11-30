@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use arco_core::{DistributedLock, ScopedStorage, lock::DEFAULT_LOCK_TTL};
+use arco_core::{DistributedLock, Redacted, ScopedStorage, lock::DEFAULT_LOCK_TTL};
 use arco_worker_contract::WorkerDispatchEnvelope;
 use chrono::{DateTime, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
@@ -61,19 +61,19 @@ type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 type PullResult<T> = Result<T, PullError>;
 
 /// Configuration for an explicitly scoped, operator-owned pull host.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkerPullConfig {
     /// Maximum simultaneous execution authorizations.
     pub permits: usize,
     /// Base URL for the host's existing worker callback paths.
-    pub callback_base_url: String,
+    pub callback_base_url: Redacted<String>,
     /// Stable secret used to derive claim capabilities across host restarts.
-    pub claim_key: [u8; 32],
+    pub claim_key: Redacted<[u8; 32]>,
     /// Bearer credential for manual control invocations.
-    pub control_token: String,
+    pub control_token: Redacted<String>,
     /// Worker session IDs and their distinct bearer credentials.
-    pub sessions: BTreeMap<String, String>,
+    pub sessions: BTreeMap<String, Redacted<String>>,
 }
 
 /// Outcome of a scoped pull operation.
@@ -426,13 +426,21 @@ impl WorkerPull {
     ///
     /// Rejects invalid permit, credential or callback configuration.
     pub fn new(storage: ScopedStorage, config: WorkerPullConfig) -> PullResult<Self> {
-        let uri = config.callback_base_url.parse::<axum::http::Uri>().ok();
+        let uri = config
+            .callback_base_url
+            .expose_str()
+            .parse::<axum::http::Uri>()
+            .ok();
         let endpoint = uri.as_ref().is_some_and(|uri| {
             matches!(uri.scheme_str(), Some("http" | "https"))
                 && uri.authority().is_some()
                 && uri.query().is_none()
         });
-        let credentials = config.sessions.values().chain([&config.control_token]);
+        let credentials = config
+            .sessions
+            .values()
+            .chain([&config.control_token])
+            .map(Redacted::expose_str);
         let mut unique_tokens = BTreeSet::new();
         if !(1..=MAX_PERMITS).contains(&config.permits)
             || storage.scope().workspace_id().is_none()
@@ -445,10 +453,10 @@ impl WorkerPull {
         {
             return Err(PullError::Invalid("invalid worker-pull host configuration"));
         }
-        let mut mac = hmac(&config.claim_key);
+        let mut mac = hmac(config.claim_key.expose());
         mac.update(b"arco/flow/worker-pull/config/v1");
         mac.update(&config.permits.to_be_bytes());
-        mac.update(config.callback_base_url.as_bytes());
+        mac.update(config.callback_base_url.expose_str().as_bytes());
         Ok(Self {
             compactor: MicroCompactor::new(storage.clone())
                 .with_delta_tombstones(DeltaTombstoneMode::Emit),
@@ -463,7 +471,7 @@ impl WorkerPull {
     /// Enables native publication to one operator-configured table in a fresh workspace.
     #[must_use]
     pub fn with_native_delta_table(mut self, table_id: String) -> Self {
-        let mut mac = hmac(&self.config.claim_key);
+        let mut mac = hmac(self.config.claim_key.expose());
         mac.update(b"arco/flow/worker-pull/native-delta/v1");
         mac.update(self.config_id.as_bytes());
         mac.update(table_id.as_bytes());
@@ -832,7 +840,7 @@ impl WorkerPull {
                 attempt_id: row.attempt_id.clone(),
                 dispatch_id: row.dispatch_id.clone(),
                 worker_queue: row.worker_queue.clone(),
-                callback_base_url: self.config.callback_base_url.clone(),
+                callback_base_url: self.config.callback_base_url.expose().clone(),
                 task_token: self.capability(receipt),
                 token_expires_at,
             },
@@ -854,7 +862,7 @@ impl WorkerPull {
     }
 
     fn capability_mac(&self, receipt: &Receipt) -> Hmac<Sha256> {
-        let mut mac = hmac(&self.config.claim_key);
+        let mut mac = hmac(self.config.claim_key.expose());
         mac.update(b"arco/flow/worker-pull/capability/v1");
         mac.update(&receipt.generation.to_be_bytes());
         mac.update(&receipt.dispatch.attempt.to_be_bytes());
@@ -1147,6 +1155,7 @@ fn validate_pull_plan(plan: &AcceptedRunPlan) -> PullResult<PullPlan<'_>> {
                 && target
                     .analytical_location
                     .as_ref()
+                    .map(Redacted::expose_str)
                     .is_none_or(|location| location.len() <= 1024 && location.starts_with("s3://"))
         },
     );

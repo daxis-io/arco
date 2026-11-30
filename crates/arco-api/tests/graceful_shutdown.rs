@@ -41,10 +41,10 @@ fn public_config() -> Config {
         ..Config::default()
     };
     config.storage.bucket = Some("s3://arco-lifecycle-test".to_string());
-    config.jwt.hs256_secret = Some("lifecycle-test-jwt-secret-0123456789".to_string());
+    config.jwt.hs256_secret = Some("lifecycle-test-jwt-secret-0123456789".into());
     config.jwt.issuer = Some("https://issuer.example".to_string());
     config.jwt.audience = Some("arco-lifecycle-test".to_string());
-    config.task_token.hs256_secret = "lifecycle-test-task-token-secret-012345".to_string();
+    config.task_token.hs256_secret = "lifecycle-test-task-token-secret-012345".into();
     config.task_token.issuer = Some("https://issuer.example".to_string());
     config.task_token.audience = Some("arco-lifecycle-test".to_string());
     config
@@ -304,7 +304,7 @@ async fn in_flight_grpc_call_completes_after_shutdown_while_new_connections_are_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_listener_serves_metrics_in_public_posture_while_public_listener_404s() {
     let mut config = public_config();
-    config.metrics_secret = Some("ops-scrape-secret".to_string());
+    config.metrics_secret = Some("ops-scrape-secret".into());
     let server = Server::with_storage_backend(config, Arc::new(MemoryBackend::new()));
     let lifecycle = lifecycle(Duration::from_secs(5), true);
     let bound = server
@@ -454,6 +454,10 @@ impl ApiProcess {
     }
 
     fn spawn_with(shutdown_timeout_secs: u64, rust_log: &str) -> Self {
+        Self::spawn_with_env(shutdown_timeout_secs, rust_log, &[])
+    }
+
+    fn spawn_with_env(shutdown_timeout_secs: u64, rust_log: &str, env: &[(&str, &str)]) -> Self {
         let logs = tempfile::NamedTempFile::new().expect("log file");
         let log_handle = || {
             std::fs::OpenOptions::new()
@@ -474,6 +478,7 @@ impl ApiProcess {
             )
             .env("RUST_LOG", rust_log)
             .env("NO_COLOR", "1")
+            .envs(env.iter().copied())
             .stdout(log_handle())
             .stderr(log_handle())
             .spawn()
@@ -563,18 +568,71 @@ impl Drop for ApiProcess {
 }
 
 fn http_get(port: u16, path: &str) -> String {
+    http_get_with(port, path, &[])
+}
+
+fn http_get_with(port: u16, path: &str, headers: &[(&str, &str)]) -> String {
     let mut stream = StdTcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
+    let mut extra = String::new();
+    for (name, value) in headers {
+        extra.push_str(name);
+        extra.push_str(": ");
+        extra.push_str(value);
+        extra.push_str("\r\n");
+    }
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Connection: close\r\n\r\n"
     )
     .expect("write request");
     let mut response = String::new();
     stream.read_to_string(&mut response).expect("read response");
     response
+}
+
+/// The ops listener gates `/metrics` with the `Redacted` secret and never
+/// prints it: not at startup, not on a rejected or accepted scrape, not
+/// while draining.
+#[cfg(unix)]
+#[test]
+fn ops_listener_never_prints_the_metrics_secret() {
+    const SENTINEL: &str = "ops-metrics-secret-sentinel-5f2c";
+    let mut api = ApiProcess::spawn_with_env(5, "debug", &[("ARCO_METRICS_SECRET", SENTINEL)]);
+    let (http, _grpc, ops) = api.ports();
+    let http_port = http.to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "arco-api never became healthy: {}",
+            api.logs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let denied = http_get(ops, "/metrics");
+    assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+    let scraped = http_get_with(
+        ops,
+        "/metrics",
+        &[("Authorization", &format!("Bearer {SENTINEL}"))],
+    );
+    assert!(scraped.starts_with("HTTP/1.1 200"), "{scraped}");
+    let custom = http_get_with(ops, "/metrics", &[("X-Metrics-Secret", SENTINEL)]);
+    assert!(custom.starts_with("HTTP/1.1 200"), "{custom}");
+    assert!(!denied.contains(SENTINEL));
+
+    api.signal("TERM");
+    let status = api.wait_exit(Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "{}", api.logs());
+    let logs = api.logs();
+    assert!(
+        !logs.contains(SENTINEL),
+        "the metrics secret leaked into the process output"
+    );
 }
 
 #[cfg(unix)]

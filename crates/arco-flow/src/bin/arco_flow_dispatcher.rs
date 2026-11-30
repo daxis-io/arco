@@ -71,7 +71,7 @@ fn task_token_config_from_parts(
     task_timeout_secs: u64,
 ) -> Result<TaskTokenConfig> {
     let config = TaskTokenConfig {
-        hs256_secret,
+        hs256_secret: hs256_secret.into(),
         issuer,
         audience,
         ttl_seconds,
@@ -152,7 +152,7 @@ async fn start() -> Result<FlowService> {
     let dispatch_target_url = required_env("ARCO_FLOW_DISPATCH_TARGET_URL")?;
     let dispatch_target_audience_env = optional_env("ARCO_FLOW_DISPATCH_TARGET_AUDIENCE");
     let callback_base_url = required_env("ARCO_FLOW_CALLBACK_BASE_URL")?;
-    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL");
+    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
     let transport =
         optional_env("ARCO_FLOW_WORKER_TRANSPORT").unwrap_or_else(|| "cloud_tasks".to_string());
     let timer_target_url = if transport == "http" {
@@ -223,7 +223,7 @@ async fn start() -> Result<FlowService> {
         task_queue,
         DispatcherServiceConfig {
             orch_compactor_url,
-            worker_dispatch_headers,
+            worker_dispatch_headers: worker_dispatch_headers.into(),
             dispatch_target_url,
             dispatch_target_audience,
             callback_base_url,

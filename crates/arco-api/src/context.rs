@@ -214,8 +214,12 @@ fn jwt_decoding_key(
     request_id: &str,
 ) -> Result<(DecodingKey, Algorithm), ApiError> {
     match (
-        jwt.hs256_secret.as_deref(),
-        jwt.rs256_public_key_pem.as_deref(),
+        jwt.hs256_secret
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
+        jwt.rs256_public_key_pem
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
     ) {
         (Some(secret), None) => Ok((
             DecodingKey::from_secret(secret.as_bytes()),

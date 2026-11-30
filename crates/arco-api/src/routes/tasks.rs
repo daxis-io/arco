@@ -7,6 +7,7 @@
 //! - `POST /tasks/{task_id}/started` - Worker started execution
 //! - `POST /tasks/{task_id}/heartbeat` - Worker heartbeat (progress updates)
 //! - `POST /tasks/{task_id}/completed` - Worker finished execution
+//! - `PUT /tasks/{task_id}/output` - Worker uploads the attempt's Parquet output
 //!
 //! ## Authentication
 //!
@@ -16,13 +17,14 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -34,9 +36,10 @@ use crate::server::AppState;
 
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
-    CallbackContext, CallbackError, CallbackResult, ScopedStoragePublicationVerifier,
-    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, handle_heartbeat,
-    handle_task_completed, handle_task_started,
+    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
+    ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
+    TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
+    handle_task_started, prepare_task_output, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -45,8 +48,8 @@ use arco_worker_contract::parse_callback_task_id;
 pub use arco_worker_contract::{
     CallbackErrorResponse, ErrorCategory, HeartbeatRequest, HeartbeatResponse,
     PublicationDescriptor, PublicationOwnerEvidence, TaskCompletedRequest, TaskCompletedResponse,
-    TaskError, TaskMetrics, TaskOutput, TaskOutputVisibilityState, TaskStartedRequest,
-    TaskStartedResponse, WorkerOutcome,
+    TaskError, TaskMetrics, TaskOutput, TaskOutputUploadQuery, TaskOutputUploadResponse,
+    TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse, WorkerOutcome,
 };
 use ulid::Ulid;
 
@@ -308,6 +311,7 @@ fn callback_error_response(error: CallbackError) -> CallbackErrorResponse {
         received_attempt: error.received_attempt,
         expected_attempt_id: error.expected_attempt_id,
         received_attempt_id: error.received_attempt_id,
+        limit_bytes: error.limit_bytes,
     }
 }
 
@@ -342,6 +346,65 @@ where
     };
 
     Ok(response)
+}
+
+/// Drops a callback result's success payload so its error variants can be rendered.
+fn without_payload<T>(result: CallbackResult<T>) -> CallbackResult<()> {
+    match result {
+        CallbackResult::Ok(_) => CallbackResult::Ok(()),
+        CallbackResult::BadRequest(error) => CallbackResult::BadRequest(error),
+        CallbackResult::Conflict(error) => CallbackResult::Conflict(error),
+        CallbackResult::Gone(error) => CallbackResult::Gone(error),
+        CallbackResult::Unauthorized(error) => CallbackResult::Unauthorized(error),
+        CallbackResult::NotFound(error) => CallbackResult::NotFound(error),
+        CallbackResult::InternalError(message) => CallbackResult::InternalError(message),
+    }
+}
+
+fn upload_capacity_exhausted_response(max_concurrent: usize) -> axum::response::Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(callback_error_response(
+            CallbackError::output_upload_capacity_exhausted(max_concurrent),
+        )),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from_static("1"),
+    );
+    response
+}
+
+fn output_too_large_response(limit_bytes: u64) -> axum::response::Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(callback_error_response(CallbackError::output_too_large(
+            limit_bytes,
+        ))),
+    )
+        .into_response()
+}
+
+enum OutputBodyError {
+    TooLarge,
+    Unreadable(String),
+}
+
+/// Buffers an upload body, refusing it as soon as it grows past `limit_bytes`.
+async fn read_output_body(body: Body, limit_bytes: u64) -> Result<Bytes, OutputBodyError> {
+    use futures::StreamExt as _;
+
+    let mut stream = body.into_data_stream();
+    let mut buffer = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| OutputBodyError::Unreadable(error.to_string()))?;
+        if (buffer.len() as u64).saturating_add(chunk.len() as u64) > limit_bytes {
+            return Err(OutputBodyError::TooLarge);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer.freeze())
 }
 
 fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -712,6 +775,232 @@ pub(crate) async fn task_completed(
     callback_result_response(result)
 }
 
+/// Reads an upload body within `limit_bytes` and validates it as Parquet.
+///
+/// `Err` carries the response to send: 413 over the cap, 400 for an
+/// unreadable or non-Parquet body.
+async fn read_prepared_output(
+    body: Body,
+    limit_bytes: u64,
+) -> Result<PreparedTaskOutput, Result<axum::response::Response, ApiError>> {
+    let bytes = match read_output_body(body, limit_bytes).await {
+        Ok(bytes) => bytes,
+        Err(OutputBodyError::TooLarge) => return Err(Ok(output_too_large_response(limit_bytes))),
+        Err(OutputBodyError::Unreadable(reason)) => {
+            return Err(callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "body",
+                    &format!("the upload body could not be read: {reason}"),
+                ),
+            )));
+        }
+    };
+    match prepare_task_output(bytes) {
+        CallbackResult::Ok(prepared) => Ok(prepared),
+        rejected => Err(callback_result_response(without_payload(rejected))),
+    }
+}
+
+/// The request scope an upload is checked against.
+struct UploadScope<'a> {
+    ctx: &'a RequestContext,
+    state: &'a AppState,
+    run_id_scope: Option<String>,
+    task_id: &'a str,
+    token: &'a str,
+    query: &'a TaskOutputUploadQuery,
+}
+
+impl UploadScope<'_> {
+    /// Loads current orchestration state and applies the publication rule,
+    /// with `candidate` the stored object's descriptor once it exists.
+    async fn authorize(
+        &self,
+        candidate: Option<&PublicationDescriptor>,
+    ) -> Result<CallbackResult<AuthorizedTaskOutput>, ApiError> {
+        let (callback_ctx, lookup) =
+            build_callback_dependencies(self.ctx, self.state, self.run_id_scope.clone()).await?;
+        Ok(authorize_task_output_upload(
+            callback_ctx.token_validator.as_ref(),
+            self.task_id,
+            self.token,
+            self.query,
+            &lookup,
+            candidate,
+        )
+        .await)
+    }
+}
+
+/// Raw bytes of the one Parquet file a task attempt uploads.
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct TaskOutputParquetBody(pub Vec<u8>);
+
+/// Uploads the single Parquet output of the task's current attempt.
+///
+/// Authenticated only by the task token. An upload is allowed when the
+/// completion callback would accept the resulting descriptor for the attempt:
+/// the attempt is dispatched or running, it already succeeded with no
+/// publication bound, or it succeeded with this same publication bound (an
+/// identical re-upload). An attempt awaiting retry or not yet executing is
+/// refused, a deliberate subset. The rule is checked before the body is read, again on
+/// fresh state immediately before the write, and a third time after the write
+/// before the descriptor is returned. Arco chooses the object key from the
+/// attempt scope, writes it create-only through workspace storage, and returns
+/// the unverified version-1 publication descriptor with the storage adapter's
+/// own object version. The worker sends the descriptor in its completion
+/// callback, where the owner verifier checks it unchanged. Each API process
+/// serves a bounded number of uploads at once.
+#[utoipa::path(
+    put,
+    path = "/api/v1/tasks/{task_id}/output",
+    params(
+        ("task_id" = String, Path, description = "Opaque task ID from the dispatch envelope"),
+        ("attempt" = u32, Query, description = "Current one-indexed attempt number"),
+        ("attemptId" = String, Query, description = "Current attempt identifier"),
+    ),
+    request_body(
+        content = inline(TaskOutputParquetBody),
+        content_type = "application/vnd.apache.parquet",
+        description = "One Parquet file, no larger than ARCO_FLOW_TASK_OUTPUT_MAX_BYTES"
+    ),
+    responses(
+        (status = 201, description = "Output stored for this attempt", body = TaskOutputUploadResponse),
+        (status = 200, description = "Identical output was already stored for this attempt", body = TaskOutputUploadResponse),
+        (status = 400, description = "Missing attempt identity or not a Parquet file", body = CallbackErrorResponse),
+        (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
+        (status = 404, description = "Task not found", body = CallbackErrorResponse),
+        (status = 409, description = "The attempt can no longer publish (mismatch, terminal without a bindable success, awaiting retry, not executing, or publication already bound), or different bytes are already stored for it", body = CallbackErrorResponse),
+        (status = 413, description = "Output exceeds the upload limit", body = CallbackErrorResponse),
+        (status = 500, description = "Internal error", body = ApiErrorBody),
+        (status = 503, description = "Concurrent upload limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn upload_task_output(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    query: Result<Query<TaskOutputUploadQuery>, QueryRejection>,
+    body: Body,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            return callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "query",
+                    &format!("attempt and attemptId are required: {rejection}"),
+                ),
+            ));
+        }
+    };
+    tracing::info!(
+        task_id = %task_id,
+        attempt = query.attempt,
+        "Task output upload"
+    );
+
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(run_id_scope) => run_id_scope,
+        Err(error) => {
+            return callback_result_response(CallbackResult::<()>::Unauthorized(*error));
+        }
+    };
+
+    let limit_bytes = state.config.task_output_max_bytes();
+    let declared_length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared_length.is_some_and(|length| length > limit_bytes) {
+        return Ok(output_too_large_response(limit_bytes));
+    }
+
+    let scope = UploadScope {
+        ctx: &ctx,
+        state: &state,
+        run_id_scope,
+        task_id: &task_id,
+        token: &token,
+        query: &query,
+    };
+
+    // Fence the attempt before reading any bytes: a stale worker never uploads.
+    let authorized = match scope.authorize(None).await? {
+        CallbackResult::Ok(authorized) => authorized,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Bound the memory held by buffered bodies: at most `limit_bytes` per
+    // permit. The permit is released when this request finishes.
+    let Ok(_permit) = state.task_output_upload_permits().try_acquire_owned() else {
+        return Ok(upload_capacity_exhausted_response(
+            state.config.task_output_max_concurrent_uploads(),
+        ));
+    };
+
+    let prepared = match read_prepared_output(body, limit_bytes).await {
+        Ok(prepared) => prepared,
+        Err(rejection) => return rejection,
+    };
+
+    // Second check, on freshly loaded state immediately before the write. A
+    // body can stream for a long time; an attempt that lost its publication
+    // authority meanwhile is rejected as the first check would reject it, and
+    // nothing is written.
+    let current = match scope.authorize(None).await? {
+        CallbackResult::Ok(current) => current,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+    if current.object_path != authorized.object_path {
+        return callback_result_response(CallbackResult::<()>::Conflict(
+            CallbackError::attempt_id_mismatch(&current.attempt_id, &authorized.attempt_id),
+        ));
+    }
+
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let response = match store_task_output(&storage, &current, prepared).await {
+        CallbackResult::Ok(response) => response,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Third check, after the write and metadata read and before the
+    // descriptor leaves the API, with the stored object's descriptor as the
+    // candidate (a succeeded attempt's bound publication may only be replayed
+    // identically). If the attempt lost its publication authority while the
+    // object was being stored, the descriptor is withheld and the caller gets
+    // the same refusal. The stored object is then an orphan: no descriptor for
+    // it was handed out, completion binds a key of this family only for the
+    // attempt that owns it, and that attempt can no longer publish. Orphan
+    // collection of `outputs/` is tracked in issue #532.
+    match scope.authorize(Some(&response.publication)).await? {
+        CallbackResult::Ok(still) if still.object_path == current.object_path => {}
+        CallbackResult::Ok(still) => {
+            return callback_result_response(CallbackResult::<()>::Conflict(
+                CallbackError::attempt_id_mismatch(&still.attempt_id, &current.attempt_id),
+            ));
+        }
+        rejected => return callback_result_response(without_payload(rejected)),
+    }
+
+    let status = if response.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(response)).into_response())
+}
+
 /// Owner-verified publication descriptor for one completed task attempt.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -802,6 +1091,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/tasks/:task_id/heartbeat", post(task_heartbeat))
         .route("/tasks/:task_id/completed", post(task_completed))
         .route("/tasks/:task_id/publication", get(inspect_publication))
+        .route("/tasks/:task_id/output", put(upload_task_output))
 }
 
 #[cfg(test)]

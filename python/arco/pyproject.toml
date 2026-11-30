@@ -35,7 +35,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Publishes tabular asset output (pyarrow Table / RecordBatch) as Parquet.
+parquet = [
+    "pyarrow>=18.1.0",
+]
 dev = [
+    "pyarrow>=18.1.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
@@ -101,3 +106,8 @@ show_error_codes = true
 [[tool.mypy.overrides]]
 module = "tests.*"
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+# pyarrow ships no type information.
+module = ["pyarrow", "pyarrow.*"]
+ignore_missing_imports = true

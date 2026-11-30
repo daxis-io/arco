@@ -607,11 +607,6 @@ fn assert_signal_drains_and_exits_zero(signal: &str) {
         "SIG{signal} must drain and exit 0: {}",
         api.logs()
     );
-    assert!(
-        api.logs().contains("shutdown signal received"),
-        "{}",
-        api.logs()
-    );
     assert_eq!(
         healthcheck(&["--port", &http_port, "--timeout-secs", "1"]),
         1

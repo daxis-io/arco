@@ -67,13 +67,15 @@ Shutdown sequence on `SIGTERM` or `SIGINT`:
    running: in-flight requests per listener, background tasks and critical
    sections. Commit and publication paths use compare-and-swap and
    idempotent replay, so an interrupted request is safe to retry.
-6. A second signal exits immediately with status 1.
+6. A second signal exits immediately with status 1, including during the
+   wait for critical sections.
 
 A watchdog on its own OS thread enforces the deadline, so the deadline still
 applies if the async runtime stalls after the signal. The clean exit and the
 forced exit are settled by a single atomic claim, so exactly one of them ends
 the process with one status. A clean exit can claim only before the
-deadline.
+deadline. A `main` that finishes after the deadline exits 1 itself, even
+when the watchdog has not acted yet.
 
 Neither path does structured logging. A clean exit with an error and the
 forced exit each write one best-effort stderr line with a bounded wait, and

@@ -23,7 +23,8 @@
 //!      `max(ARCO_SHUTDOWN_TIMEOUT_SECONDS, ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS)`
 //!      after the signal, and exits. Its only output is one best-effort line
 //!      on stderr (at most 100 ms of waiting).
-//! 4. A second signal takes the forced path immediately.
+//! 4. A second signal takes the forced path immediately, and also ends the
+//!    watchdog's wait for critical sections when it already owns the exit.
 //!
 //! Library entry points (for example `arco_api::server::Server::serve`)
 //! install signal handlers but never arm the process exit: an embedder that
@@ -422,6 +423,22 @@ const EXIT_FORCED: u8 = 2;
 struct ExitArbiter {
     state: AtomicU8,
     armed: AtomicBool,
+    /// Set by a second signal: the watchdog's critical-section wait ends at
+    /// once, so the exit owner exits now.
+    hurry: AtomicBool,
+}
+
+/// Outcome of [`Lifecycle::claim_exit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitClaim {
+    /// Claimed before the drain deadline: exit with `main`'s status.
+    Clean,
+    /// The drain deadline had passed: the caller now owns the forced exit
+    /// and exits with [`DEADLINE_EXIT_CODE`].
+    Forced,
+    /// Another owner (the deadline watchdog or a second signal) holds the
+    /// exit; the caller must not exit.
+    Taken,
 }
 
 impl ExitArbiter {
@@ -448,26 +465,41 @@ impl ProcessExit {
     /// best-effort stderr line written with the same bounded wait as the
     /// forced exit, so a blocked stderr never keeps the process alive.
     ///
-    /// The clean claim succeeds only before the drain deadline. Once the
-    /// deadline watchdog claimed the forced exit, this never returns and
-    /// does nothing, and the watchdog exits with [`DEADLINE_EXIT_CODE`].
-    /// Exactly one of the two exits the process.
+    /// The claim is deadline-aware ([`Lifecycle::claim_exit`]). Before the
+    /// drain deadline it wins the clean exit. Once the deadline has passed,
+    /// `main` finishing late is still a failure: if the watchdog has not
+    /// claimed yet (it woke late), this takes the forced exit itself and
+    /// exits with [`DEADLINE_EXIT_CODE`]. If the watchdog or a second signal
+    /// already owns the exit, this never returns and does nothing. Exactly
+    /// one path exits the process.
     ///
     /// Both outcomes end with [`std::process::exit`]: the explicit drain has
     /// already finished, so runtime teardown and destructors are skipped on
     /// purpose. Nothing that remains can then hold the exit up.
     pub fn finish<E: fmt::Debug>(self, result: std::result::Result<(), E>) -> ! {
-        if !self.lifecycle.claim_clean_exit() {
-            loop {
+        match self.lifecycle.claim_exit() {
+            ExitClaim::Clean => match result {
+                Ok(()) => std::process::exit(0),
+                Err(error) => {
+                    report_best_effort(format!("Error: {error:?}"));
+                    std::process::exit(1)
+                }
+            },
+            ExitClaim::Forced => {
+                let timeout = self.lifecycle.config.shutdown_timeout.as_secs();
+                report_best_effort(match result {
+                    Ok(()) => format!(
+                        "arco shutdown: drain finished after the {timeout}s deadline; exiting {DEADLINE_EXIT_CODE}"
+                    ),
+                    Err(error) => format!(
+                        "Error: {error:?} (after the {timeout}s drain deadline); exiting {DEADLINE_EXIT_CODE}"
+                    ),
+                });
+                std::process::exit(DEADLINE_EXIT_CODE)
+            }
+            ExitClaim::Taken => loop {
                 std::thread::park();
-            }
-        }
-        match result {
-            Ok(()) => std::process::exit(0),
-            Err(error) => {
-                report_best_effort(format!("Error: {error:?}"));
-                std::process::exit(1)
-            }
+            },
         }
     }
 }
@@ -537,9 +569,11 @@ impl Lifecycle {
     /// arrives right after is not lost. On the first signal the token is
     /// triggered, which starts the deadline clock, and the signal is logged
     /// from a separate OS thread, so a blocked stdout never delays the wait
-    /// for a second signal. A second signal takes the forced exit at once
-    /// (status 1, no logging) when the process exit is armed; otherwise it
-    /// is ignored.
+    /// for a second signal. A second signal ends the process at once
+    /// (status 1, no logging) when the process exit is armed: it takes the
+    /// forced exit itself, or, when the watchdog already owns it and is
+    /// waiting for critical sections, ends that wait so the watchdog exits
+    /// now. Without an armed exit it is ignored.
     ///
     /// Must be called from within a Tokio runtime. The handler runs as a
     /// Tokio task, so a runtime already stalled when the signal arrives
@@ -566,6 +600,9 @@ impl Lifecycle {
                 });
             loop {
                 let _second = signals.recv().await;
+                // Tell an exit owner already waiting for critical sections to
+                // stop waiting, then try to become the owner.
+                lifecycle.request_immediate_exit();
                 if lifecycle.exit.armed.load(Ordering::Acquire) && lifecycle.claim_forced_exit() {
                     std::process::exit(DEADLINE_EXIT_CODE);
                 }
@@ -604,15 +641,68 @@ impl Lifecycle {
         })
     }
 
-    /// Claims the clean exit. Returns `false` when the forced exit was
-    /// claimed first; exactly one claim ever succeeds.
-    #[must_use]
-    pub fn claim_clean_exit(&self) -> bool {
-        self.exit.claim(EXIT_CLEAN)
+    /// Test hook: arms the process exit without starting the deadline
+    /// watchdog, so a test can play a watchdog that wakes late.
+    #[doc(hidden)]
+    pub fn arm_process_exit_without_watchdog(&self) -> ProcessExit {
+        self.exit.armed.store(true, Ordering::Release);
+        ProcessExit {
+            lifecycle: self.clone(),
+        }
     }
 
-    /// Claims the forced exit. Returns `false` when the clean exit was
-    /// claimed first; exactly one claim ever succeeds.
+    /// Claims the exit for `main`, aware of the drain deadline.
+    ///
+    /// - Before the deadline, the first claim wins [`ExitClaim::Clean`].
+    /// - Once the deadline has passed (from the stored trigger instant), a
+    ///   clean exit is no longer possible: the caller gets
+    ///   [`ExitClaim::Forced`] if it can still take the forced exit (the
+    ///   watchdog woke late), or [`ExitClaim::Taken`].
+    /// - A clean claim that lands just as the deadline passes is converted to
+    ///   [`ExitClaim::Forced`]; the caller still owns the exit.
+    ///
+    /// Exactly one owner ever exits the process.
+    #[must_use]
+    pub fn claim_exit(&self) -> ExitClaim {
+        if self.deadline_passed() {
+            return if self.claim_forced_exit() {
+                ExitClaim::Forced
+            } else {
+                ExitClaim::Taken
+            };
+        }
+        if !self.exit.claim(EXIT_CLEAN) {
+            return ExitClaim::Taken;
+        }
+        if self.deadline_passed() {
+            // This caller owns the exit; crossing the deadline makes it forced.
+            self.exit.state.store(EXIT_FORCED, Ordering::Release);
+            return ExitClaim::Forced;
+        }
+        ExitClaim::Clean
+    }
+
+    /// Whether the forced exit has been claimed (by the watchdog, a second
+    /// signal, or a late `main`).
+    #[must_use]
+    pub fn forced_exit_claimed(&self) -> bool {
+        self.exit.state.load(Ordering::Acquire) == EXIT_FORCED
+    }
+
+    fn deadline_passed(&self) -> bool {
+        self.deadline_at()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// What a second signal does: ends the exit owner's critical-section
+    /// wait at once.
+    pub(crate) fn request_immediate_exit(&self) {
+        self.exit.hurry.store(true, Ordering::Release);
+    }
+
+    /// Claims the forced exit (the watchdog and the second-signal path use
+    /// this). Returns `false` when the exit was already claimed; exactly one
+    /// claim ever succeeds.
     #[must_use]
     pub fn claim_forced_exit(&self) -> bool {
         self.exit.claim(EXIT_FORCED)
@@ -621,7 +711,9 @@ impl Lifecycle {
     /// The watchdog's decision. Blocks until the shutdown token fires and
     /// the drain deadline passes, then claims the forced exit.
     ///
-    /// Returns `None` when `main` claimed the clean exit before the deadline.
+    /// Returns `None` when another owner holds the exit: `main` claimed the
+    /// clean exit before the deadline, or (watchdog woke late) `main` or a
+    /// second signal already took the forced exit.
     /// Otherwise crossing the deadline is a failure, and the outcome is fixed:
     /// the forced claim is taken *at* the deadline, before the wait for
     /// critical sections. A critical section that finishes during the grace
@@ -806,12 +898,16 @@ impl Lifecycle {
     fn wait_for_critical_sections(&self, cap: Instant) -> usize {
         loop {
             let active = self.critical_sections();
+            let hurry = self.exit.hurry.load(Ordering::Acquire);
             if active == 0 {
-                // Let the finished handler's response reach its caller.
-                sleep_until((Instant::now() + CRITICAL_RESPONSE_LINGER).min(cap));
+                // Let the finished handler's response reach its caller,
+                // unless a second signal asked to exit now.
+                if !hurry {
+                    sleep_until((Instant::now() + CRITICAL_RESPONSE_LINGER).min(cap));
+                }
                 return 0;
             }
-            if Instant::now() >= cap {
+            if hurry || Instant::now() >= cap {
                 return active;
             }
             std::thread::sleep(WATCHDOG_POLL.min(cap.saturating_duration_since(Instant::now())));

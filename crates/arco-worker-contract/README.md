@@ -37,6 +37,32 @@ types, but should not redefine dispatch or callback payloads locally.
   unpartitioned.
 - The orchestration-owned `heartbeatTimeoutSec` is the task's liveness budget; workers
   accept `heartbeat_timeout_sec` while old envelopes use the worker's documented fallback.
+- The orchestration-owned `requiresVisibleOutput` says whether the attempt's success stays
+  `RUNNING` in public run state until an owner-verified publication is recorded. When it is
+  `true`, a successful attempt must send a publication descriptor, or report `FAILED`.
+  Workers accept `requires_visible_output`. Envelopes from older control planes omit the
+  field, and workers must not guess it.
+- `PUT /api/v1/tasks/{taskId}/output?attempt=<n>&attemptId=<id>` accepts one Parquet object,
+  up to the API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap (default 4 MiB). Larger bodies get
+  `413` with `limitBytes` in the error body. Each API process bounds concurrent uploads and
+  answers excess ones with `503` and `Retry-After`. It is authenticated only by the task token
+  and allowed when the completion callback would accept the resulting descriptor for the
+  attempt: it is dispatched or running, it already succeeded with no publication bound (late
+  publication), or it succeeded with that same publication bound (an identical re-upload, which returns the
+  same immutable claim without owner evidence).
+  An attempt in `RETRY_WAIT` or with no executing attempt is refused, a documented subset.
+  The rule is checked before the body is read, immediately before the write, and after the
+  write; when the last check fails the descriptor is withheld. A completion descriptor whose
+  path resolves, as the object-store adapter resolves it, into the reserved
+  `outputs/{run}/{task}/attempt-*/part-*.parquet` shape must be exactly the attempt's own key
+  (400 for a non-canonical spelling, 409 for another key); other paths are unchanged. Arco chooses the key,
+  `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the
+  workspace root, writes it create-only through its own storage adapter, and returns
+  `TaskOutputUploadResponse { created, publication }`. The worker sends `publication`
+  unchanged in its completion callback, so a worker never needs storage credentials.
+  Re-uploading identical bytes for the same attempt returns the same descriptor with
+  `created: false`; different bytes conflict with `409`. Verification of the descriptor is
+  unchanged.
 - Heartbeat cancellation is cooperative. The embedded synchronous Python worker stops publishing
   success after cancellation is observed, but it cannot preempt an asset function that has not
   returned.
@@ -61,8 +87,7 @@ let envelope = WorkerDispatchEnvelope {
     execution_location_id: None,
     partition_key: Some("date=d:2026-01-01".to_string()),
     heartbeat_timeout_sec: Some(300),
-    partition_key: None,
-    heartbeat_timeout_sec: Some(300),
+    requires_visible_output: Some(true),
     worker_queue: "default-queue".to_string(),
     callback_base_url: "https://api.arco.dev".to_string(),
     task_token: "<task-scoped-jwt>".to_string(),

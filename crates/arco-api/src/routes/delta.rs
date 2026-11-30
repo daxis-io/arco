@@ -22,8 +22,9 @@ use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome
 use arco_catalog::authz::ownership::request_replay_bindings;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::delta_replay_index::{
-    DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayIndexEntryV1, DeltaReplayReservation,
-    VersionedDeltaReplayEntry, complete_delta_replay_index, load_delta_replay_index,
+    DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayAbort, DeltaReplayEntryState,
+    DeltaReplayIndexEntryV1, DeltaReplayReservation, VersionedDeltaReplayEntry,
+    abort_delta_replay_index, complete_delta_replay_index, load_delta_replay_index,
     reserve_delta_replay_index,
 };
 use arco_catalog::idempotency::canonical_request_hash;
@@ -298,8 +299,16 @@ pub(crate) struct CommitRequest {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct CommitResponse {
+    /// The committed Delta version.
     version: i64,
-    delta_log_path: String,
+    /// The committed Delta log path. Absent in a status-only replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_log_path: Option<String>,
+    /// `"committed"` in a status-only replay (ADR-045 section 7.3): the key's
+    /// commit is durable, and its table or placement is gone, so no current
+    /// read authorization can admit the protected fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
 }
 
 /// Commit a staged Delta payload with current table MODIFY.
@@ -372,28 +381,58 @@ pub(crate) async fn commit_staged(
     };
     let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
         require_delta_modify(&state, &ctx, table_id).await?;
-        // The binding is durable before any result can be committed or
-        // replayed: a key reserved by another request is refused here.
-        let reserved = replay.reserve().await?;
+        // Validate everything cheap before anything durable: placement
+        // resolution and the request's key and staged path. A malformed
+        // request never leaves a reservation behind.
         let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
             .await?
             .coordinator;
-        let committed =
-            if let Some(replayed) = coordinator.replay_committed(&commit_request).await? {
-                replayed
-            } else {
-                coordinator.commit(commit_request, Utc::now()).await?
-            };
-        replay
-            .complete(reserved.as_ref(), committed.version)
-            .await?;
-        committed
+        coordinator.validate_commit_request(&commit_request)?;
+        // The binding is durable before any result can be committed or
+        // replayed: a key reserved by another request is refused here.
+        let reserved = replay.reserve().await?;
+        match drive_commit(&coordinator, commit_request.clone()).await {
+            Ok(committed) => {
+                replay
+                    .complete(reserved.as_ref(), committed.version)
+                    .await?;
+                committed
+            }
+            Err(error) => {
+                if let Some(committed) = replay
+                    .settle_failure(&coordinator, &commit_request, reserved.as_ref(), &error)
+                    .await?
+                {
+                    committed
+                } else {
+                    return Err(error.into());
+                }
+            }
+        }
     } else {
         let not_found = || ApiError::not_found(format!("table not found: {table_id}"));
         require_delta_modify(&state, &ctx, table_id)
             .await
             .map_err(|_| not_found())?;
-        replay.admit().await?;
+        // The table is gone: the replay index answers from catalog scope
+        // storage alone (ADR-045 section 7.2).
+        match replay.lookup().await? {
+            Some(DeltaReplayEntryState::Completed { committed_version }) => {
+                return Ok((
+                    StatusCode::OK,
+                    Json(CommitResponse {
+                        version: committed_version,
+                        delta_log_path: None,
+                        status: Some("committed".to_string()),
+                    }),
+                ));
+            }
+            Some(DeltaReplayEntryState::Pending) => {
+                return Err(ApiError::delta_commit_outcome_unavailable());
+            }
+            Some(DeltaReplayEntryState::Aborted { .. }) => return Err(not_found()),
+            None => {}
+        }
         if managed_delta::has_placement(&storage, table_id).await? {
             return Err(not_found());
         }
@@ -407,9 +446,33 @@ pub(crate) async fn commit_staged(
         StatusCode::OK,
         Json(CommitResponse {
             version: committed.version,
-            delta_log_path: committed.delta_log_path,
+            delta_log_path: Some(committed.delta_log_path),
+            status: None,
         }),
     ))
+}
+
+/// Replays the key's commit receipt, or commits.
+async fn drive_commit(
+    coordinator: &arco_delta::DeltaCommitCoordinator,
+    request: arco_delta::CommitDeltaRequest,
+) -> arco_delta::Result<arco_delta::CommitDeltaResponse> {
+    if let Some(replayed) = coordinator.replay_committed(&request).await? {
+        return Ok(replayed);
+    }
+    coordinator.commit(request, Utc::now()).await
+}
+
+/// The stable abort code of a coordinator failure that refused the request
+/// itself, or `None` for an ambiguous failure (storage or serialization),
+/// whose outcome is unknown.
+fn definitive_refusal_code(error: &arco_delta::DeltaError) -> Option<&'static str> {
+    match error {
+        arco_delta::DeltaError::BadRequest { .. } => Some("delta_commit_bad_request"),
+        arco_delta::DeltaError::NotFound { .. } => Some("delta_commit_not_found"),
+        arco_delta::DeltaError::Conflict { .. } => Some("delta_commit_conflict"),
+        _ => None,
+    }
 }
 
 /// Caller binding of one keyed native Delta commit (ADR-045 sections 7.1
@@ -417,11 +480,29 @@ pub(crate) async fn commit_staged(
 ///
 /// After the scope's format-capability marker, a request with a principal
 /// reserves the key, bound to itself, *before* the coordinator commits or
-/// replays, and completes the reservation with the committed version after.
+/// replays, and settles the reservation afterwards (the entry lifecycle is
+/// documented in [`arco_catalog::delta_replay_index`]):
+///
+/// - **committed:** the reservation is completed with the committed version;
+/// - **definitive pre-commit failure:** the coordinator refused the request
+///   itself (bad request, not found, conflict) *and* no commit receipt exists
+///   for the key, so nothing committed: the reservation is aborted, and an
+///   identical retry by the same principal re-opens it;
+/// - **ambiguous failure** (storage or serialization): the reservation stays
+///   pending. It is never reclaimed because of its age; an identical retry
+///   by the same principal re-drives the coordinator, which is idempotent by
+///   key, and settles it.
+///
 /// A crash, a failed completion or a concurrent request therefore never
-/// leaves a committed result that another principal can replay: the pending
-/// reservation already binds the key, and a pending reservation never
-/// reports a completion. Either index write failing fails the request.
+/// leaves a committed result that another principal can replay. A failed
+/// reservation or completion write fails the request with 503
+/// `DELTA_REPLAY_INDEX_UNAVAILABLE`.
+///
+/// When the table is gone, the index answers alone: a completed entry
+/// replays status only (`{"version", "status": "committed"}`, without the
+/// log path, since no current read authorization can admit it); a pending
+/// entry is 409 `DELTA_COMMIT_OUTCOME_UNAVAILABLE`, because whether it
+/// committed cannot be proven; an aborted entry is the table's 404.
 ///
 /// It changes no allow or deny decision: it runs after today's `MODIFY`
 /// check, and only refuses a request whose key is bound to another request.
@@ -438,7 +519,7 @@ impl DeltaReplayBinding {
     /// checks an existing binding.
     async fn reserve(&self) -> Result<Option<VersionedDeltaReplayEntry>, ApiError> {
         let Some(binding) = self.bindings.record.clone() else {
-            self.admit().await?;
+            self.lookup().await?;
             return Ok(None);
         };
         let pending = DeltaReplayIndexEntryV1::reserve(
@@ -447,29 +528,31 @@ impl DeltaReplayBinding {
             &self.idempotency_key,
             Utc::now().timestamp_millis(),
         )
-        .map_err(ApiError::from)?;
+        .map_err(|error| self.index_unavailable("reservation", &error))?;
         match reserve_delta_replay_index(&self.storage, &pending, &self.idempotency_key)
             .await
-            .map_err(ApiError::from)?
+            .map_err(|error| self.index_unavailable("reservation", &error))?
         {
             DeltaReplayReservation::Reserved(reserved) => Ok(Some(*reserved)),
             DeltaReplayReservation::Mismatch(_) => Err(replay_conflict()),
         }
     }
 
-    /// A key bound by an earlier commit answers only the same scope,
-    /// principal, operation family and request. Every mismatch is the same
-    /// conflict as a reused key with another body, and discloses no status.
-    async fn admit(&self) -> Result<(), ApiError> {
+    /// The state of the key's entry, if any, after replay admission: a key
+    /// bound by another request answers only the same scope, principal,
+    /// operation family and request. Every mismatch is the same conflict as a
+    /// reused key with another body, and discloses no status.
+    async fn lookup(&self) -> Result<Option<DeltaReplayEntryState>, ApiError> {
         let entry = load_delta_replay_index(&self.storage, &self.table_id, &self.idempotency_key)
             .await
-            .map_err(ApiError::from)?;
-        match entry {
-            Some(entry) if entry.admit_replay(self.bindings.request.as_ref()).is_err() => {
-                Err(replay_conflict())
-            }
-            _ => Ok(()),
-        }
+            .map_err(|error| self.index_unavailable("lookup", &error))?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        entry
+            .admit_replay(self.bindings.request.as_ref())
+            .map_err(|_| replay_conflict())?;
+        Ok(Some(entry.state()))
     }
 
     /// Completes the reservation with the committed version. The commit is
@@ -492,14 +575,67 @@ impl DeltaReplayBinding {
             Utc::now().timestamp_millis(),
         )
         .await
-        .map_err(|error| {
-            tracing::warn!(
+        .map_err(|error| self.index_unavailable("completion", &error))
+    }
+
+    /// Settles the reservation after a failed commit. Returns the commit when
+    /// the key turns out to be committed (a sibling attempt committed it), so
+    /// the caller answers with it.
+    ///
+    /// The reservation is aborted only on proof that nothing committed: the
+    /// coordinator refused the request itself, and no commit receipt exists
+    /// for the key. Anything else leaves it pending.
+    async fn settle_failure(
+        &self,
+        coordinator: &arco_delta::DeltaCommitCoordinator,
+        request: &arco_delta::CommitDeltaRequest,
+        reserved: Option<&VersionedDeltaReplayEntry>,
+        error: &arco_delta::DeltaError,
+    ) -> Result<Option<arco_delta::CommitDeltaResponse>, ApiError> {
+        let Some(reserved) = reserved else {
+            return Ok(None);
+        };
+        if reserved.entry.state() != DeltaReplayEntryState::Pending {
+            return Ok(None);
+        }
+        let Some(code) = definitive_refusal_code(error) else {
+            return Ok(None);
+        };
+        match coordinator.replay_committed(request).await {
+            Ok(Some(committed)) => {
+                self.complete(Some(reserved), committed.version).await?;
+                return Ok(Some(committed));
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        match abort_delta_replay_index(
+            &self.storage,
+            reserved,
+            &self.idempotency_key,
+            code,
+            Utc::now().timestamp_millis(),
+        )
+        .await
+        {
+            Ok(DeltaReplayAbort::Aborted | DeltaReplayAbort::Superseded) => {}
+            Err(abort_error) => tracing::warn!(
                 table_id = %self.table_id,
-                error = %error,
-                "Delta replay index completion failed after the commit; the key stays bound"
-            );
-            ApiError::from_status_and_message(503, "delta_replay_index_unavailable")
-        })
+                error = %abort_error,
+                "Delta replay index abort failed; the reservation stays pending"
+            ),
+        }
+        Ok(None)
+    }
+
+    fn index_unavailable(&self, step: &str, error: &arco_catalog::CatalogError) -> ApiError {
+        tracing::warn!(
+            table_id = %self.table_id,
+            step,
+            error = %error,
+            "Delta replay index unavailable"
+        );
+        ApiError::delta_replay_index_unavailable()
     }
 }
 
@@ -837,28 +973,6 @@ mod adr045_replay_binding_tests {
                 .expect_err("binding mismatch");
             assert_eq!(error.status(), StatusCode::CONFLICT);
         }
-    }
-
-    /// A completion that cannot be written fails the request; the pending
-    /// reservation keeps the key bound.
-    #[tokio::test]
-    async fn a_failed_completion_fails_the_request_and_keeps_the_binding() {
-        let storage = storage();
-        publish_marker(&storage).await;
-        let alice = replay(&storage, Some("alice")).await;
-        let mut reserved = alice.reserve().await.expect("reserve").expect("reserved");
-        reserved.object_version = "stale".into();
-        let error = alice
-            .complete(Some(&reserved), 4)
-            .await
-            .expect_err("stale completion");
-        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let error = replay(&storage, Some("bob"))
-            .await
-            .reserve()
-            .await
-            .expect_err("still bound");
-        assert_eq!(error.status(), StatusCode::CONFLICT);
     }
 
     /// Contract item 2 for native Delta commits.

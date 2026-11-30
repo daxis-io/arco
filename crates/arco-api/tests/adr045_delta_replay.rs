@@ -14,21 +14,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arco_api::server::ServerBuilder;
 use arco_catalog::authz::formats::{
     FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
 };
 use arco_catalog::delta_replay_index::{
-    DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayIndexEntryV1, delta_replay_index_path,
-    load_delta_replay_index,
+    DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayEntryState, DeltaReplayIndexEntryV1,
+    delta_replay_index_path, load_delta_replay_index,
 };
 use arco_catalog::idempotency::canonical_request_hash;
 use arco_catalog::metastore::events::{
     GrantRecord, LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
 };
 use arco_catalog::metastore::ledger::MetastoreLedger;
-use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
 use arco_core::{AuthorityScope, ControlPlaneScope, ReplayBinding, ScopedStorage};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -46,6 +50,87 @@ struct Fixture {
     table_id: String,
     commit_path: String,
     commit_body: Value,
+    faults: Arc<Faults>,
+    inner: Arc<MemoryBackend>,
+}
+
+/// Faults the wrapping backend injects at the real write boundaries.
+#[derive(Default)]
+struct Faults {
+    /// Fail the replay index reservation write (`DoesNotExist`).
+    fail_reservation: AtomicBool,
+    /// Fail the replay index completion write.
+    fail_completion: AtomicBool,
+    /// Never return from the replay index completion write, so the request is
+    /// interrupted between the coordinator commit and the completion.
+    hang_completion: AtomicBool,
+    /// Fail the next Delta log write once: an ambiguous coordinator failure.
+    fail_log_once: AtomicBool,
+}
+
+struct FaultBackend {
+    inner: Arc<MemoryBackend>,
+    faults: Arc<Faults>,
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for FaultBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<bytes::Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(
+        &self,
+        path: &str,
+        range: std::ops::Range<u64>,
+    ) -> arco_core::Result<bytes::Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: bytes::Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        let index = path.contains("delta/replay-index/");
+        let completion = index && String::from_utf8_lossy(&data).contains("committedVersion");
+        if index
+            && matches!(precondition, WritePrecondition::DoesNotExist)
+            && self.faults.fail_reservation.load(Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage("injected reservation failure"));
+        }
+        if completion && self.faults.fail_completion.load(Ordering::SeqCst) {
+            return Err(arco_core::Error::storage("injected completion failure"));
+        }
+        if completion && self.faults.hang_completion.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        if path.contains("_delta_log/")
+            && matches!(precondition, WritePrecondition::DoesNotExist)
+            && self.faults.fail_log_once.swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage("injected Delta log failure"));
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
 }
 
 async fn call(
@@ -145,7 +230,12 @@ async fn publish_marker(storage: &ScopedStorage) {
 /// A Delta table that both `alice` and `bob` may modify, with one staged
 /// commit, optionally after the scope's format-capability marker.
 async fn fixture(marker: bool) -> Fixture {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let inner = Arc::new(MemoryBackend::new());
+    let faults = Arc::new(Faults::default());
+    let backend: Arc<dyn StorageBackend> = Arc::new(FaultBackend {
+        inner: Arc::clone(&inner),
+        faults: Arc::clone(&faults),
+    });
     let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).expect("storage");
     let router = ServerBuilder::new()
         .debug(true)
@@ -198,10 +288,79 @@ async fn fixture(marker: bool) -> Fixture {
         table_id,
         commit_path,
         commit_body,
+        faults,
+        inner,
     }
 }
 
 impl Fixture {
+    /// Stages another payload and returns its commit body at `read_version`.
+    async fn stage(&self, read_version: i64) -> Value {
+        let (status, staged) = call(
+            &self.router,
+            &format!("{}/stage", self.commit_path),
+            Some("alice"),
+            None,
+            json!({"payload": "{\"commitInfo\":{\"timestamp\":43}}\n"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{staged}");
+        json!({
+            "read_version": read_version,
+            "staged_path": staged["staged_path"],
+            "staged_version": staged["staged_version"],
+        })
+    }
+
+    async fn commit_body(
+        &self,
+        principal: Option<&str>,
+        key: &str,
+        body: &Value,
+    ) -> (StatusCode, Value) {
+        call(
+            &self.router,
+            &self.commit_path,
+            principal,
+            Some(key),
+            body.clone(),
+        )
+        .await
+    }
+
+    /// Drops the table through the native API: its placement is gone.
+    async fn drop_table(&self) {
+        let request = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/v1/namespaces/sales/tables/orders")
+            .header("X-Tenant-Id", TENANT)
+            .header("X-Workspace-Id", WORKSPACE)
+            .header("X-User-Id", "alice")
+            .body(Body::empty())
+            .expect("request");
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    /// Whether any Delta log version was written.
+    async fn committed_any_log(&self) -> bool {
+        self.inner
+            .list("")
+            .await
+            .expect("list")
+            .iter()
+            .any(|meta| meta.path.contains("_delta_log/"))
+    }
+
+    async fn state(&self, key: &str) -> Option<DeltaReplayEntryState> {
+        self.entry(key).await.map(|entry| entry.state())
+    }
+
     async fn commit(&self, principal: Option<&str>, key: &str) -> (StatusCode, Value) {
         call(
             &self.router,
@@ -244,6 +403,13 @@ impl Fixture {
             )
             .await
             .expect("write pending");
+    }
+
+    /// After the drop, an anonymous request is the table's 404: today's
+    /// `MODIFY` check runs first and discloses nothing.
+    async fn assert_anonymous_refused_after_drop(&self, key: &str) {
+        let (status, body) = self.commit(None, key).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     /// An anonymous request has no `MODIFY`, so today's check refuses it
@@ -354,4 +520,215 @@ async fn before_the_marker_nothing_is_bound_and_replays_are_unchanged() {
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed, committed);
     assert!(fixture.entry(&key).await.is_none());
+}
+
+/// Review round 2, blockers 5 and 6: a failed reservation write fails the
+/// request with the index error, before anything is committed.
+#[tokio::test]
+async fn a_failed_reservation_write_fails_the_request_before_the_commit() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    fixture
+        .faults
+        .fail_reservation
+        .store(true, Ordering::SeqCst);
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "DELTA_REPLAY_INDEX_UNAVAILABLE");
+    assert!(fixture.entry(&key).await.is_none());
+    assert!(!fixture.committed_any_log().await, "nothing is committed");
+
+    fixture
+        .faults
+        .fail_reservation
+        .store(false, Ordering::SeqCst);
+    let (status, committed) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Completed {
+            committed_version: 0
+        })
+    );
+}
+
+/// Review round 2, blockers 5 and 6: a failed completion write fails the
+/// request with the same index error. The commit is durable, the key stays
+/// bound, and the same principal's identical retry completes it.
+#[tokio::test]
+async fn a_failed_completion_write_fails_the_request_and_keeps_the_key_bound() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    fixture.faults.fail_completion.store(true, Ordering::SeqCst);
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "DELTA_REPLAY_INDEX_UNAVAILABLE");
+    assert!(fixture.committed_any_log().await, "the commit is durable");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    fixture
+        .faults
+        .fail_completion
+        .store(false, Ordering::SeqCst);
+    let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["version"], 0);
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Completed {
+            committed_version: 0
+        })
+    );
+}
+
+/// Review round 2, blockers 4 and 6: a request interrupted between the
+/// coordinator commit and the index completion leaves the key bound and
+/// pending. Once the table is gone, its outcome is unavailable rather than
+/// reported as complete, and another principal still learns nothing.
+#[tokio::test]
+async fn an_interrupted_completion_leaves_the_outcome_unavailable_after_the_drop() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    fixture.faults.hang_completion.store(true, Ordering::SeqCst);
+    let interrupted =
+        tokio::time::timeout(Duration::from_secs(2), fixture.commit(Some("alice"), &key)).await;
+    assert!(interrupted.is_err(), "the request is interrupted");
+    fixture
+        .faults
+        .hang_completion
+        .store(false, Ordering::SeqCst);
+    assert!(fixture.committed_any_log().await, "the commit is durable");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    fixture.drop_table().await;
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "DELTA_COMMIT_OUTCOME_UNAVAILABLE");
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "CONFLICT");
+    fixture.assert_anonymous_refused_after_drop(&key).await;
+}
+
+/// Review round 2, blocker 4: once the table and its placement are gone, a
+/// completed key replays status only for its own principal: the committed
+/// version, without the log path.
+#[tokio::test]
+async fn a_completed_commit_replays_status_only_after_its_table_is_gone() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    let (status, committed) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert!(committed.get("delta_log_path").is_some());
+
+    fixture.drop_table().await;
+    let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, json!({"version": 0, "status": "committed"}));
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    fixture.assert_anonymous_refused_after_drop(&key).await;
+}
+
+/// Review round 2, blocker 3: a definitive pre-commit failure (a stale read
+/// version) aborts the reservation. The identical retry re-opens it and
+/// fails the same way, another principal or another payload under the key
+/// is still a conflict, and a corrected retry under a new key commits.
+#[tokio::test]
+async fn a_definitive_pre_commit_failure_aborts_the_reservation() {
+    let fixture = fixture(true).await;
+    let first = Uuid::now_v7().to_string();
+    let (status, body) = fixture.commit(Some("alice"), &first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let stale = fixture.stage(-1).await;
+    let key = Uuid::now_v7().to_string();
+    let (status, body) = fixture.commit_body(Some("alice"), &key, &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Aborted {
+            code: "delta_commit_conflict".into()
+        })
+    );
+    // The identical retry re-drives and fails the same way.
+    let (status, body) = fixture.commit_body(Some("alice"), &key, &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(matches!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Aborted { .. })
+    ));
+    // Another principal, and another payload under the same key, conflict.
+    let (status, body) = fixture.commit_body(Some("bob"), &key, &stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["message"],
+        "Idempotency-Key already used with different request body"
+    );
+    let corrected = fixture.stage(0).await;
+    let (status, body) = fixture.commit_body(Some("alice"), &key, &corrected).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["message"],
+        "Idempotency-Key already used with different request body"
+    );
+    // The corrected retry under a new key commits.
+    let fresh = Uuid::now_v7().to_string();
+    let (status, body) = fixture.commit_body(Some("alice"), &fresh, &corrected).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["version"], 1);
+}
+
+/// Review round 2, blocker 3: a malformed request is refused before any
+/// reservation is written.
+#[tokio::test]
+async fn a_malformed_request_writes_no_reservation() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    let bad = json!({
+        "read_version": -1,
+        "staged_path": "delta/staging/someone-else/payload.json",
+        "staged_version": "1",
+    });
+    let (status, body) = fixture.commit_body(Some("alice"), &key, &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(fixture.entry(&key).await.is_none());
+}
+
+/// Review round 2, blocker 3: an ambiguous failure (a storage error while
+/// writing the Delta log) leaves the reservation pending; it is never aborted,
+/// another principal is still refused, and the same principal's identical
+/// retry resolves it.
+#[tokio::test]
+async fn an_ambiguous_failure_stays_pending_until_the_same_principal_retries() {
+    let fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    fixture.faults.fail_log_once.store(true, Ordering::SeqCst);
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
+    let (status, body) = fixture.commit(Some("bob"), &key).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, committed) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Completed {
+            committed_version: 0
+        })
+    );
 }

@@ -112,11 +112,13 @@ jobs:
 
       - name: Stack posture (loopback only, bearer JWT required)
         run: |
-          published="$(docker compose port arco-api 8080)"
-          echo "arco-api published at ${published}"
-          test "$published" = "127.0.0.1:8181"
-          if docker compose port s3 9000 2>/dev/null | grep -q .; then
-            echo "the S3 emulator must not be published" >&2
+          # Every host port binding in the project, by service.
+          mapfile -t containers < <(docker compose ps --all --quiet)
+          bindings="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{json .HostConfig.PortBindings}}' "${containers[@]}")"
+          echo "$bindings"
+          test "$(grep '^arco-api ' <<<"$bindings")" = 'arco-api {"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8181"}]}'
+          if grep -v '^arco-api ' <<<"$bindings" | grep -vE ' (\{\}|null)$'; then
+            echo "only arco-api may publish a port" >&2
             exit 1
           fi
           base=http://127.0.0.1:8181/iceberg

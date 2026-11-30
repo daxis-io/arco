@@ -147,6 +147,25 @@ jobs:
         if: matrix.engine == 'pyiceberg'
         run: docker compose run --rm pyiceberg
 
+      # The commands docs/guide/src/getting-started/quickstart.md gives for
+      # calling the API directly.
+      - name: Documented direct API call
+        if: matrix.engine == 'pyiceberg'
+        run: |
+          docker compose run --rm arco-token
+          TOKEN="$(docker compose run --rm --no-deps -T --entrypoint cat pyiceberg /run/arco-token/arco.jwt)"
+          python3 - "$TOKEN" <<'PY'
+          import base64, json, sys
+          payload = sys.argv[1].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          print({key: claims[key] for key in ("iss", "aud", "sub", "tenant", "workspace")})
+          assert (claims["tenant"], claims["workspace"]) == ("local", "quickstart"), claims
+          assert claims["exp"] - claims["iat"] == 3600, claims
+          PY
+          namespaces="$(curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8181/iceberg/v1/arco/namespaces)"
+          echo "$namespaces"
+          jq -e 'any(.namespaces[]; . == ["quickstart"])' <<<"$namespaces"
+
       - name: Run the Spark smoke twice
         if: matrix.engine == 'spark'
         run: |

@@ -32,6 +32,7 @@
 - [Catalog API Contract](./reference/catalog-api-contract.md)
 - [Schema Evolution Policy](./reference/schema-evolution-policy.md)
 - [Credential Vending Security](./reference/credential-vending-security.md)
+- [Storage Access Contract](./reference/storage-access-contract.md)
 - [Metastore Scope Architecture](./reference/metastore-scope-architecture.md)
 - [Object-Native Catalog Architecture](./reference/object-native-catalog-architecture.md)
 - [Configuration](./reference/configuration.md)

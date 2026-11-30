@@ -233,25 +233,29 @@ quarantine fails the same way, without deleting anything, when the report or sto
 snapshot.
 
 First check whether the workspace uses the opt-in worker-pull pilot: its snapshots then carry a
-`worker_pull` section. Such a workspace does not wait for an operator after a lost pointer. Its
-next pull request, even a worker's idle claim poll, starts over from empty state: it publishes a
-snapshot with an id above every existing one and no `previous_manifest_path`, and writes a new
-pointer. Accepted runs, permits and receipts are lost, the check passes again, and the old chain is
-reported as orphans. So stop the workspace's workers and take the pilot out of service on the API
-(`ARCO_FLOW_WORKER_PULL_PILOT_PATH`) before anything else, delete nothing, and escalate; the
-restore below does not apply there. If the check passes while its report lists older snapshots
-with a `worker_pull` section as orphans and the current snapshot has no `previous_manifest_path`,
-such a reset has already happened: delete nothing and escalate. A first proposal abandoned before
-its pointer write also leaves a snapshot without a pointer, and the next publish clears that error;
-when you cannot tell it from a lost pointer, treat it as one.
+`worker_pull` section. Such a workspace does not wait for an operator after a lost pointer (#542).
+Its next worker-pull request, even a worker's idle claim poll, starts over from empty state: it
+publishes a snapshot with an id above every existing one and no `previous_manifest_path`, and
+writes a new pointer. Accepted runs, permits and receipts are lost, the check passes again, and
+the old chain is reported as orphans. So before anything else, stop the workspace's workers and
+stop or scale down the API deployment that serves the pilot (the one that sets
+`ARCO_FLOW_WORKER_PULL_PILOT_PATH`), or block its worker-pull and run routes. Do not just unset
+the variable: that re-enables the legacy orchestration routes, which compact the workspace
+outside the pilot, and moves every API root when the pilot file sets a storage prefix. Then delete
+nothing and escalate; the restore below does not apply there.
+
+A reset can also have happened already. Follow `previous_manifest_path` from the current snapshot
+back to the first snapshot of its chain. Orphans with a `worker_pull` section and a lower id than
+that first snapshot mean a reset, or a first proposal abandoned before its pointer write: delete
+nothing and escalate.
 
 In any other workspace, restore the pointer instead of running a repair. It must select the newest
-snapshot, the first one the message names. The pointer changes on every publish, so a backup, or any object version but
-the latest, is almost always older than the head. A pointer that selects an older snapshot passes
-the check, but the visible orchestration state rolls back, the check reports the newer snapshots
-and the directories only they reference as orphans, and compactions keep failing with
-`immutable manifest snapshot already exists`. Deleting those orphans drops every run published
-after the selected snapshot.
+snapshot, the first one the message names. The pointer changes on every publish, so a backup, or
+any object version but the latest, is almost always older than the head. A pointer that selects
+an older snapshot passes the check, but the visible orchestration state rolls back, the check
+reports the newer snapshots and the directories only they reference as orphans, and compactions
+keep failing with `immutable manifest snapshot already exists`. Deleting those orphans drops every
+run published after the selected snapshot.
 
 - If object versioning keeps the pointer's latest version, restore that version only when its
   `manifest_path` is the newest snapshot and its `manifest_id` is that snapshot's id.

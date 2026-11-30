@@ -6,11 +6,12 @@ The Arco maintainers take security seriously. We appreciate your efforts to resp
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.2.x   | :white_check_mark: |
-| 0.1.x   | :white_check_mark: |
-| 0.0.x   | :x: |
+| 0.3.x   | :white_check_mark: |
+| 0.2.x   | :x:                |
+| 0.1.x   | :x:                |
+| 0.0.x   | :x:                |
 
-We maintain security updates for the active supported release lines and will expand this matrix as additional supported lines exist.
+While Arco is pre-1.0, only the latest minor release line receives security fixes. The 0.2.x and 0.1.x lines are end of life; upgrade to the latest release.
 
 ## Reporting a Vulnerability
 

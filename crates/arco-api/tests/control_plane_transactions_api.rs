@@ -1745,7 +1745,7 @@ async fn commit_orchestration_batch_rejects_repair_pending_replay_with_different
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let url = spawn_compacts_then_errors_server(backend.clone()).await;
     let mut config = arco_api::config::Config {
-        orchestration_compactor_url: Some(url),
+        orchestration_compactor_url: Some(url.into()),
         ..arco_api::config::Config::default()
     };
     config.idempotency_stale_timeout_secs = 0;

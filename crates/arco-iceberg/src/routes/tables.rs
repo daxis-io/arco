@@ -51,8 +51,8 @@ use crate::transactions::TransactionStoreImpl;
 use crate::types::{
     AccessDelegation, CommitTableRequest, CommitTableResponse, CreateTableRequest,
     CredentialsQuery, DropTableQuery, ListTablesQuery, ListTablesResponse, LoadTableQuery,
-    LoadTableResponse, NamespaceIdent, RegisterTableRequest, ReportMetricsRequest, SnapshotsFilter,
-    TableCredentialsResponse, TableIdent, TableMetadata,
+    LoadTableResponse, NamespaceIdent, PartitionSpec, RegisterTableRequest, ReportMetricsRequest,
+    SnapshotsFilter, SortOrder, TableCredentialsResponse, TableIdent, TableMetadata,
 };
 
 /// Creates table routes.
@@ -334,11 +334,21 @@ async fn create_table(
         metadata_log: vec![],
         properties: req.properties,
         default_spec_id: req.partition_spec.as_ref().map_or(0, |s| s.spec_id),
-        partition_specs: req.partition_spec.map(|s| vec![s]).unwrap_or_default(),
+        // The REST spec makes `partition-spec` and `write-order` optional on
+        // create; a missing one means unpartitioned or unsorted. Table
+        // metadata must still list a default spec and sort order: the Java
+        // client rejects metadata whose lists are empty.
+        partition_specs: vec![req.partition_spec.unwrap_or_else(|| PartitionSpec {
+            spec_id: 0,
+            fields: Vec::new(),
+        })],
         last_partition_id: 0,
         refs: HashMap::new(),
         default_sort_order_id: req.write_order.as_ref().map_or(0, |s| s.order_id),
-        sort_orders: req.write_order.map(|s| vec![s]).unwrap_or_default(),
+        sort_orders: vec![req.write_order.unwrap_or_else(|| SortOrder {
+            order_id: 0,
+            fields: Vec::new(),
+        })],
     };
 
     let metadata_bytes = serde_json::to_vec(&metadata).map_err(|e| IcebergError::Internal {
@@ -2892,6 +2902,55 @@ mod tests {
             .await
             .expect("get table");
         assert!(table.is_some(), "the table should be created");
+    }
+
+    #[tokio::test]
+    async fn test_create_table_without_spec_or_order_defaults_to_unpartitioned_unsorted() {
+        let state = build_state_with_table_crud_and_write_enabled();
+        seed_namespace_only(&state, "defaults").await;
+
+        // The Java client omits `write-order` for an unsorted table.
+        let create_body = serde_json::json!({
+            "name": "defaults_table",
+            "schema": {
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {"id": 1, "name": "id", "required": false, "type": "long"}
+                ]
+            }
+        });
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/defaults/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&create_body).unwrap()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let metadata = &payload["metadata"];
+        assert_eq!(
+            metadata["partition-specs"],
+            serde_json::json!([{"spec-id": 0, "fields": []}])
+        );
+        assert_eq!(metadata["default-spec-id"], 0);
+        assert_eq!(
+            metadata["sort-orders"],
+            serde_json::json!([{"order-id": 0, "fields": []}])
+        );
+        assert_eq!(metadata["default-sort-order-id"], 0);
     }
 
     #[tokio::test]

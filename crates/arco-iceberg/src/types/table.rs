@@ -703,7 +703,7 @@ mod tests {
     }
 
     fn drop_query(query: &str) -> Result<DropTableQuery, String> {
-        let uri: axum::http::Uri = format!("http://catalog/v1/t?{query}")
+        let uri: http::Uri = format!("http://catalog/v1/t?{query}")
             .parse()
             .expect("valid uri");
         axum::extract::Query::<DropTableQuery>::try_from_uri(&uri)

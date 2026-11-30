@@ -168,6 +168,33 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
 new work after legacy mirror and catalog commit-record removal.
 
+## Orchestration Manifest Chain Cycle
+
+The orchestration check walks the manifest chain from the snapshot that the pointer selects,
+through each predecessor link, and protects everything it reaches. When a link leads back to a
+manifest the walk already read, the check and the repair fail with:
+
+```
+cycle detected in orchestration manifest chain at <path>: current manifest <path>, <n> hops: hop 1 <path> (manifest_id <id>, revision <revision>, epoch <epoch>) -> ... -> <path>, which is hop <i>
+```
+
+Repair automation counts the run as `check_failed`, so `ArcoControlPlaneRepairAutomationFailures`
+fires, and nothing is deleted while the cycle remains. On chains longer than 16 hops the message
+names the first eight, the last eight and the revisited hop, and counts the rest.
+
+- **Chains started by v0.1.0 through v0.1.4 no longer fail this way (#500).** Those builds linked
+  their first pointer-layout snapshot to the retired legacy root manifest,
+  `state/orchestration/manifest.json`, and overwrote that object with each head they published.
+  The walk now ends there, whether or not the object still exists, and no action is needed. Once
+  the check passes again it reports any orphans that accumulated while it was failing, so the
+  repair backlog metrics can rise after the upgrade.
+- **Any other cycle means a create-only snapshot was rewritten.** Writers link each snapshot to the
+  one the pointer selected when it was published, which has a smaller manifest id, so manifest ids
+  decrease along an intact chain. The hop whose link breaks that order, usually the looping hop
+  (the last one named), is the rewritten snapshot. Do not delete or edit snapshots while
+  investigating. Restore that snapshot's original content, for example from object versioning or a
+  backup, then rerun the dry-run reconcile command above and confirm the check passes.
+
 ## Retention Mutation Epoch Recovery
 
 Every operation that can mutate retention-visible state — catalog GC, reconciler repair, workspace

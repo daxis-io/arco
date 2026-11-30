@@ -147,9 +147,8 @@ const MAX_TAKEOVER_ATTEMPTS: usize = 3;
 /// attempts.
 const MAX_COMMITTED_MARKER_FINALIZE_ATTEMPTS: usize = 4;
 /// Bound on a stale takeover's pointer fence attempts. A takeover fences
-/// again only after its fence lost to a write that kept the table state, such
-/// as another attempt's fence, while it still owned the key, so every retry
-/// follows a pointer write by another writer.
+/// again only after its fence lost to another pointer write while it still
+/// owned the key, so every retry follows a pointer write by another writer.
 const MAX_TAKEOVER_FENCE_ATTEMPTS: usize = 3;
 const COMMIT_ENDPOINT: &str = "/v1/{prefix}/namespaces/{namespace}/tables/{table}";
 const COMMIT_METHOD: &str = "POST";
@@ -223,9 +222,10 @@ enum FenceOutcome {
 enum FenceConflict {
     /// The superseded attempt landed before the fence; the key now records it.
     Reconciled(CommitTableResponse),
-    /// Only writes that kept the table state, such as another attempt's
-    /// fence, moved the pointer, and this takeover still owns the key. It
-    /// fences again from this pointer, at this version.
+    /// This takeover still owns the key, and the pointer names neither the
+    /// superseded attempt's location nor a newer one that carries the key's
+    /// hash. It fences again from this pointer, at this version, before it
+    /// commits or caches a conflict.
     Refence(Box<IcebergTablePointer>, ObjectVersion),
 }
 
@@ -889,11 +889,16 @@ impl<S: StorageBackend> CommitService<S> {
     /// content, an identical rewrite would leave the old token valid and
     /// fence nothing.
     ///
-    /// An earlier attempt's own fence can still land after this takeover
-    /// loaded the pointer, if that attempt stalled between its marker CAS and
-    /// its fence. That attempt then holds the newest version and could commit
-    /// under the key, so the takeover fences again from the reloaded pointer
-    /// while it still owns the key (see [`Self::reconcile_fence_conflict`]).
+    /// The pointer can move between the takeover's load and its fence, and an
+    /// earlier attempt can then hold a version the fence never reached. An
+    /// earlier attempt's own fence can land first, if that attempt stalled
+    /// between its marker CAS and its fence. A commit can land first too,
+    /// after which a superseded attempt may load the newer pointer and only
+    /// then claim the key. So after a lost fence the takeover fences again
+    /// from the reloaded pointer while it still owns the key (see
+    /// [`Self::reconcile_fence_conflict`]). Once a fence lands, it commits if
+    /// the fenced pointer keeps the table state it loaded, and otherwise
+    /// caches the conflict its commit CAS would have hit.
     async fn fence_stale_takeover(
         &self,
         context: TakeoverFenceContext<'_>,
@@ -909,7 +914,17 @@ impl<S: StorageBackend> CommitService<S> {
                 .compare_and_swap(&context.table_uuid, &base_version, &fenced_pointer)
                 .await?
             {
-                CasResult::Success { new_version } => return Ok(FenceOutcome::Fenced(new_version)),
+                CasResult::Success { new_version } if keeps_table_state(context.pointer, &base) => {
+                    return Ok(FenceOutcome::Fenced(new_version));
+                }
+                // Another write, such as a commit, changed the table state
+                // after this takeover loaded the pointer, so its own commit
+                // CAS would conflict. The fence has shut out every earlier
+                // attempt that had not landed, so none of them can land under
+                // the key after the conflict is cached.
+                CasResult::Success { .. } => {
+                    return Err(self.cache_takeover_conflict(&context).await);
+                }
                 CasResult::Conflict { .. } => {
                     metrics::record_cas_conflict(COMMIT_ENDPOINT, COMMIT_METHOD, "takeover_fence");
                     match self
@@ -927,9 +942,9 @@ impl<S: StorageBackend> CommitService<S> {
                 }
             }
         }
-        // Other fences kept winning. This takeover holds no fenced version, so
-        // it cannot commit, and it caches no verdict: the attempt whose fence
-        // won may still land and record the key itself.
+        // Other pointer writes kept winning. This takeover holds no fenced
+        // version, so it cannot commit, and it caches no verdict: an earlier
+        // attempt may still hold the current version and land under the key.
         Err(CommitError::RetryAfter {
             seconds: self.retry_after_seconds(),
         })
@@ -940,20 +955,23 @@ impl<S: StorageBackend> CommitService<S> {
     /// - The pointer names the superseded attempt's exact metadata location:
     ///   that attempt landed before the fence, and the takeover records it
     ///   (see [`Self::record_superseded_commit`]).
-    /// - The pointer keeps the table state this takeover loaded: only writes
-    ///   that change nothing else, such as another attempt's fence, moved it.
-    ///   No commit landed, but an attempt whose fence won could still commit.
-    ///   While this takeover owns the key it fences again from the reloaded
-    ///   pointer, which shuts that attempt out. Once a later takeover owns the
-    ///   key, this one answers 503 and leaves the key to it.
     /// - A newer metadata location carries this key's hash: an attempt under
     ///   this key may have landed. Only the superseded location is
     ///   marker-owned provenance, so this is no proof of a commit, but it
     ///   rules out caching a failure. The takeover answers 503 and leaves its
     ///   in-progress marker for the landed attempt to overwrite when it
     ///   records its commit.
-    /// - Otherwise an unrelated commit landed, and the takeover caches the
-    ///   conflict its commit CAS would have hit.
+    /// - A later takeover owns the key, or the key was settled: the takeover
+    ///   answers 503 and leaves the key alone. Fencing now would shut out the
+    ///   key's owner.
+    /// - Otherwise the takeover fences again, from the pointer it reloaded,
+    ///   whether a write that kept the table state, such as another fence, or
+    ///   a commit moved the pointer. Every earlier attempt loaded its pointer
+    ///   before it claimed or took over the key, so before this takeover's
+    ///   marker CAS and this reload, and a fence that lands on the reloaded
+    ///   version shuts all of them out. A late fence by an earlier takeover
+    ///   can still move the pointer first; the next fence then loses and
+    ///   settles here again.
     async fn reconcile_fence_conflict(
         &self,
         pointer_store: &PointerStoreImpl<S>,
@@ -978,21 +996,6 @@ impl<S: StorageBackend> CommitService<S> {
                 .await
                 .map(FenceConflict::Reconciled);
         }
-        if keeps_table_state(context.pointer, &current_pointer) {
-            if Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
-                tracing::info!(
-                    table_uuid = %context.table_uuid,
-                    "Stale takeover lost its fence to a write that kept the table state; fencing again"
-                );
-                return Ok(FenceConflict::Refence(
-                    Box::new(current_pointer),
-                    current_version,
-                ));
-            }
-            return Err(CommitError::RetryAfter {
-                seconds: self.retry_after_seconds(),
-            });
-        }
         if effective.metadata_location != context.pointer.current_metadata_location
             && names_attempt_for_key(
                 &effective.metadata_location,
@@ -1008,16 +1011,39 @@ impl<S: StorageBackend> CommitService<S> {
                 seconds: self.retry_after_seconds(),
             });
         }
+        if !Self::still_owns_marker(&idempotency_store, context.takeover_marker).await? {
+            return Err(CommitError::RetryAfter {
+                seconds: self.retry_after_seconds(),
+            });
+        }
+        tracing::info!(
+            table_uuid = %context.table_uuid,
+            table_state_kept = keeps_table_state(context.pointer, &current_pointer),
+            "Stale takeover lost its pointer fence; fencing the reloaded pointer"
+        );
+        Ok(FenceConflict::Refence(
+            Box::new(current_pointer),
+            current_version,
+        ))
+    }
 
+    /// Caches the commit conflict for a takeover whose fence landed on a
+    /// pointer whose table state changed after the takeover loaded it (#360).
+    async fn cache_takeover_conflict(&self, context: &TakeoverFenceContext<'_>) -> CommitError {
+        let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let err = IcebergError::commit_conflict("Table pointer was updated by another writer");
-        self.finalize_failed_marker(
-            &idempotency_store,
-            context.takeover_marker,
-            context.takeover_marker_version,
-            &err,
-        )
-        .await?;
-        Err(err.into())
+        if let Err(finalize_err) = self
+            .finalize_failed_marker(
+                &idempotency_store,
+                context.takeover_marker,
+                context.takeover_marker_version,
+                &err,
+            )
+            .await
+        {
+            return finalize_err;
+        }
+        err.into()
     }
 
     /// Records the superseded attempt's landed commit for the key (#360).

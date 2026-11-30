@@ -174,10 +174,16 @@ passed (10 G0 cases plus the self-check), 7 ignored**. The ignored run gives
 - 2 entry-point limitations;
 - 2 proposed-requirement cases, covering 2 ids.
 
-Both runs used the same commands as below, after merging the change onto
-`f4e5ba26`, and after touching every changed source file and
-`arco-worker-contract`. The two `G0-PUB-GATE` rows in the table below record
-that post-change run; every other row is the `551f1c49` baseline.
+Both runs used the same commands as below, on the change merged with main
+after #530 landed (`b025d200`), and after touching every changed source file
+and `arco-worker-contract`. The two `G0-PUB-GATE` rows in the table below
+record that post-change run; every other row is the `551f1c49` baseline.
+
+The same change adds one harness step. After deploying the definition,
+`Harness::deploy` publishes the workspace's initial orchestration manifest with
+one empty compaction, as an upgraded compactor does. New runs bind the rule
+only when the visible manifest advertises the fold capability, and a fresh
+in-memory workspace has no manifest before its first compaction.
 
 **Evidence boundary for these figures.**
 
@@ -213,7 +219,7 @@ self-check.
 | (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,981 ms in the recorded run; the value varies by a few milliseconds per run). Timing is judged from reliable action times, not from when a call returned (see "Retry timing" below). Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`. The sweeper activation after the deadline was `ON-TIME`, with `DispatchRequested` 1,516 ms after the deadline. Dispatch and delivery was `ON-TIME`, with `DispatchEnqueued` and the queue handoff both 1,551 ms after it. Run result: **CONCLUSIVE**, meaning no window was `INCONCLUSIVE`. Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
 | (e) | `g0_e_missing_publication_cannot_complete_run` | PASS | The aggregate reported success with no publication. Read after the workflow quiesced: run `RUNNING`, task `SUCCEEDED`, output visibility `PENDING`. This matches the publication contract (`docs/guide/src/reference/publication-contract-030.md`): required-output computation with no publication state remains pending in public run inspection |
 | (e) | `g0_e_forged_publication_cannot_complete_run` | PASS | The aggregate claimed a checksum that does not match its object. Read after quiescence: visibility `FAILED`, `publishError = "publication checksum mismatch"`, run `FAILED` |
-| (e) | `g0_e_forged_upstream_publication_holds_downstream` | PASS `G0-PUB-GATE` (adopted; previously PROPOSED) | `g0.src_a` reported a forged descriptor; its visibility was `FAILED`. Only `g0.src_a` and `g0.src_b` were dispatched. `g0.joined` and `g0.region_totals` were `SKIPPED` with `errorMessage = "upstream_output_unverified: upstream task g0.src_a output failed verification"`, and the run was `FAILED`. At `551f1c49`, `g0.joined` and then `g0.region_totals` were dispatched and the run ended `FAILED` |
+| (e) | `g0_e_forged_upstream_publication_holds_downstream` | PASS `G0-PUB-GATE` (adopted; previously PROPOSED) | `g0.src_a` reported a forged descriptor; its visibility was `FAILED` and the task `FAILED`. Only `g0.src_a` and `g0.src_b` were dispatched. `g0.joined` and `g0.region_totals` were `SKIPPED` with `errorMessage = "upstream_output_unverified: upstream task g0.src_a output failed verification"`, and the run was `FAILED`. At `551f1c49`, `g0.joined` and then `g0.region_totals` were dispatched and the run ended `FAILED` |
 | (e) | `g0_e_missing_upstream_publication_holds_downstream` | PASS `G0-PUB-GATE` (adopted; previously PROPOSED) | `g0.src_a` reported success with no descriptor; its visibility stayed `PENDING`. Only `g0.src_a` and `g0.src_b` were dispatched. `g0.joined` and `g0.region_totals` stayed `PENDING`, and the run stayed `RUNNING`. At `551f1c49`, `g0.joined` and then `g0.region_totals` were dispatched |
 | (f) | `g0_f_schedule_tick_runs_the_representative_workflow` | LIMITATION `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks carry no partition selection. The first scheduled run's shape was `[(None, {"g0.region_totals": []})]`, against the baseline's three keyed aggregates over the full graph. The worker's execution log shows one aggregate attempt with partition `None`, not one per key. Driven through the worker, it broke dependency order: `g0.joined` was dispatched before both sources succeeded, and `g0.region_totals` before `g0.joined`. The run still reached `SUCCEEDED` |
 | (f) | `g0_f_schedule_tick_plans_and_runs_the_representative_graph` | KNOWN-GAP `G0-AUTO-DEPS` | This case covers what a schedule can express, an asset selection over the four assets. The scheduled run's graph was `{"g0.joined": [], "g0.region_totals": [], "g0.src_a": [], "g0.src_b": []}`, while the baseline graph has the representative edges. Driven through the worker, it showed the same three order violations, and the run ended `SUCCEEDED` |
@@ -382,15 +388,20 @@ owner adopted the requirement, with these terms:
 - **Computation-only upstreams.** An upstream declared with
   `publishes_output=False` releases its dependents on computation success. This
   is the per-asset opt-out the "Against" list below asked for.
-- **Failed verification.** It is treated as an upstream failure: dependents
-  are `SKIPPED` with an `upstream_output_unverified` reason, and the run ends
-  `FAILED`.
+- **Failed verification.** A definitive rejection is treated as an upstream
+  failure: the upstream task fails, dependents are `SKIPPED` with an
+  `upstream_output_unverified` reason, and the run ends `FAILED`. Transient
+  owner I/O records no verdict, so the output stays `Pending` until a
+  completion replay verifies it.
 - **Pending verification.** Dependents wait, and the run stays `RUNNING`.
   There is no publication deadline yet; that is backlog (section 10).
-- **Versioning.** The rule is bound to the accepted plan through the
-  server-owned run label `arco.dependency_release: verified-output-v1` (ADR-020
-  addendum). Runs accepted earlier, and automation-planned runs, which have no
-  accepted plan, keep releasing dependencies on computation success.
+- **Versioning.** The rule is bound per run by the server-authored fold
+  capability `dependency_release.verified_output.v1` on the frozen run event.
+  The API binds it only when the visible orchestration manifest advertises the
+  capability, and the first bound fold raises the manifest to the
+  fold-capability barrier (ADR-020 addenda). Runs accepted earlier, and
+  automation-planned runs, which have no accepted plan, keep releasing
+  dependencies on computation success.
 
 The publication contract and the orchestration product contract
 (`docs/guide/src/reference/orchestration-product-contract.md`, "Dependency

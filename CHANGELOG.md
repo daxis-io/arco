@@ -60,19 +60,35 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   upstream output. An upstream that requires a visible output releases its
   dependents only once that output is `Visible`, including when the publication
   is verified later through a completion replay. Computation-only upstreams
-  still release on computation success. An upstream output that fails
-  verification now skips its dependents with an `upstream_output_unverified`
-  error message and fails the run, instead of letting them run. While
-  verification is pending, dependents wait and the run stays `RUNNING`. There
-  is no publication deadline yet. Only `Visible` outputs record
-  `last_materialization_*` in partition status. The API binds the rule in the
-  accepted plan as the server-owned run label
-  `arco.dependency_release: verified-output-v1`, so runs accepted before this
-  release, and automation-created runs, keep their previous behavior. Clients
-  that sent a label named `arco.dependency_release` now receive 400.
-  Migration: deploy the updated compactors before the API so that no run
-  carrying the binding is folded under the previous rule. Workers that report
-  success before publishing now delay their dependents until they publish.
+  still release on computation success. A definitive verification failure now
+  fails the upstream task, skips its dependents with an
+  `upstream_output_unverified` error message and fails the run, instead of
+  letting them run. The run projection and catalog run index then report
+  `FAILED` like the API, and rerun-from-failure plans the unverified upstream
+  again. While verification is pending, dependents wait and the run stays
+  `RUNNING`, in the run projection too. There is no publication deadline yet.
+  Only `Visible` outputs record `last_materialization_*` in partition status.
+  The rule is bound per run by the server-authored fold capability
+  `dependency_release.verified_output.v1` on the frozen run event, never by a run
+  label. Runs accepted before this release and automation-created runs keep
+  their previous behavior, as do runs accepted while the workspace's visible
+  orchestration manifest does not yet advertise the capability.
+  Migration: deploy every compactor, and every binary that compacts in process,
+  before the API. Once a bound run has been folded, the workspace's
+  orchestration manifest moves to schema version 4 and records the capability
+  as required. Older compactors then refuse to compact that workspace instead
+  of folding it under the old rules, so a compactor rollback halts its
+  compaction until the compactor is upgraded again. Remote compaction requests
+  for bound runs carry `required_fold_capabilities`, which older compactors
+  reject. Workers that report success before publishing now delay their
+  dependents until they publish.
+- Owner verification of a publication claim now separates a definitive
+  rejection from an unavailable owner. A storage read error or a verification
+  timeout no longer records `Failed`. The output stays `Pending`, and the
+  completion callback returns a retryable 500, so the worker replays the
+  completion and the same claim is verified again. The `PublicationVerifier`
+  trait now returns `PublicationVerificationError::{Rejected, Unavailable}`
+  instead of a `String`.
 - The flow compactor no longer starts periodic repair automation by default. Deployments that need the previous diagnostic loop must set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run`; set `enforce` explicitly for the existing repair attempts. If the mode is unset while its interval or scope is set, startup warns that the loop is disabled. Without the loop, `arco_flow_orch_repair_backlog_count`, `arco_flow_orch_repair_backlog_age_seconds`, `arco_flow_orch_repair_automation_runs_total`, `arco_flow_orch_repair_automation_findings_total`, `arco_flow_orch_repair_completion_latency_seconds`, and `arco_flow_orch_repair_repeat_findings_total` receive no loop updates. The flow branches of `ArcoControlPlaneRepairAutomationFailures`, `ArcoControlPlaneRepairBacklogAgeHigh`, and `ArcoControlPlaneRepairBacklogCountHigh` consequently lose their input series. Orphans accumulate by default, and enforcement does not provide effective orphan GC because each fresh report is quarantined. Use the authenticated `/internal/reconcile` report to inspect findings.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.
 - The Flow sweeper no longer lists the orchestration ledger to tell an idle workspace from a lagging one. It reads the orchestration compaction lock record, `locks/orchestration.compaction.lock.json` at the root of the bucket, by exact key and compares its fencing sequence with the epoch of the workspace's visible manifest, so it needs read access to that object and no list permission; the storage access contract no longer lists the sweeper as a lister. Once that read is granted, an idle workspace's due retries run and its stuck READY and DISPATCHED tasks are re-driven instead of waiting for unrelated activity, and a stale RUNNING task can be force-failed as `heartbeat_timeout_anti_entropy` where a denied listing used to block that repair. Without the read the sweeper keeps its compaction-lag guard, as it did whenever its listing was denied. The record is shared by every workspace in the bucket, so another workspace's acquisition keeps an idle workspace stale until that workspace publishes again; where the old listing was allowed, a bucket with several orchestration workspaces loses idle-workspace retries this way until the lock is scoped to each workspace. Never delete the record: `docs/runbooks/split-services-topology.md` describes how to recover a deleted or corrupted one (#337).

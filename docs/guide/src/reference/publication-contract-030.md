@@ -39,18 +39,26 @@ dependents on computation success. Computation-only partitions update
 version is created. A native publication destination conflicts with a
 computation-only declaration and is rejected.
 
-For runs whose accepted plan binds the verified-output dependency-release rule,
-which the API binds for every new manual run and rerun, an upstream that
-requires a readable output releases its dependents only once verification marks
-that output `Visible`. A completion replay that verifies the output later
-releases them at that point. A `Failed` verification skips the dependents with
-an `upstream_output_unverified` reason and fails the run, and it is final for
-the attempt. A pending verification holds them, and no publication deadline
-exists yet. Only a `Visible` output records `last_materialization_*` for its
-partition. Runs accepted before this rule existed release dependencies on
-computation success. The
+For runs bound to the verified-output dependency-release rule, which the API
+binds for new manual runs and reruns once the compactor advertises it, an
+upstream that requires a readable output releases its dependents only once
+verification marks that output `Visible`. A completion replay that verifies the
+output later releases them at that point. A definitive `Failed` verification
+fails the upstream task, skips the dependents with an
+`upstream_output_unverified` reason and fails the run, and it is final for the
+attempt. A pending verification holds them, and no publication deadline exists
+yet. Only a `Visible` output records `last_materialization_*` for its partition.
+Runs accepted before this rule existed release dependencies on computation
+success. The
 [orchestration product contract](./orchestration-product-contract.md#dependency-release)
 defines the rule.
+
+Verification distinguishes a definitive verdict from an unavailable owner. An
+invalid descriptor, a missing object, or a version, size, checksum, header,
+schema or format mismatch records `Failed`. A storage read error or the 30-second
+deadline records nothing: the output stays `Pending`, and the completion
+callback returns a retryable server error so the worker replays the same
+completion and the same immutable claim is verified again.
 
 Scheduled, sensor, and backfill runs still require verified output, even for
 assets that opt out, until automation runs are planned from the manifest.

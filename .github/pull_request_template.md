@@ -10,7 +10,7 @@
 
 - [ ] Tests added/updated
 - [ ] `cargo test --workspace` passes
-- [ ] `cargo clippy --workspace` passes
+- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings` passes
 
 ---
 

@@ -34,7 +34,7 @@ cargo check --workspace --all-features
 4. Run local verification:
    ```bash
    cargo fmt --check
-   cargo clippy --workspace --all-features -- -D warnings
+   cargo clippy --workspace --all-targets --all-features -- -D warnings
    cargo xtask adr-check
    cargo xtask parity-matrix-check
    cargo check --workspace --all-features

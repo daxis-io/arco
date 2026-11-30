@@ -335,11 +335,14 @@ fn run_ci() -> Result<()> {
 
     run_cmd("cargo", &["check", "--workspace", "--all-features"])?;
     run_cmd("cargo", &["fmt", "--all", "--check"])?;
+    // Same command as the CI clippy job: --all-targets keeps test, bench and
+    // example code inside the lint gate (#331).
     run_cmd(
         "cargo",
         &[
             "clippy",
             "--workspace",
+            "--all-targets",
             "--all-features",
             "--",
             "-D",

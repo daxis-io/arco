@@ -18,7 +18,9 @@ Call operator-authenticated `POST /run` on the pull router for one control invoc
 
 The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
 
-## Managed Delta root revocation
+## Managed Delta root lifecycle
+
+Use `PUT /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to register the workspace location derived from `ARCO_MANAGED_DELTA_ROOT`. Use a canonical UUIDv7 for the root ID. A new root returns `201`, and repeating the same request returns the existing active record with `200`. The UC-compatible PUT invokes the same Arco Catalog operation.
 
 Use `DELETE /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to revoke a managed root, including when the UC API is disabled. The UC-compatible DELETE invokes the same Arco Catalog operation.
 
@@ -43,3 +45,11 @@ python3 crates/arco-flow/examples/operator_owned_worker_pull/qualify.py \
 ```
 
 The supervisor invokes the pull router in a fresh process for each request. Each invocation reopens the same local disk fixture. The driver exercises backlog progress across multiple bounded calls, admission with no wake registration, a later deadline hint that would hide newly ready work, and an earlier hint made stale by a committed heartbeat. The file fixture supports sequential process ownership. Provider operation, live rollout, cross-attempt native writes, and native publication receipts remain outside this qualification.
+
+The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO.
+
+```sh
+python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
+  /path/to/arco-api /path/to/worker_pull_delta_fixture /path/to/new/lifecycle-proof \
+  --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
+```

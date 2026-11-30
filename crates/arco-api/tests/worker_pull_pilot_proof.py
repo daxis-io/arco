@@ -64,12 +64,15 @@ def records(log):
             if line.endswith("\n")]
 
 
-def request(origin, path, token=None, body=None, expected=200, log=None, method=None):
+def request(origin, path, token=None, body=None, expected=200, log=None, method=None,
+            idempotency_key=None):
     started = utc()
     tick = time.monotonic()
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     query = Request(origin + path, data=None if body is None else json.dumps(body).encode(),
                     headers=headers, method=method)
     try:

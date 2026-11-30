@@ -57,10 +57,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("the fixture requires its dedicated analytical MinIO bucket".into());
     }
-    let artifact_dir = std::env::args()
-        .nth(1)
-        .ok_or("fixture directory is required")?;
+    let mut args = std::env::args().skip(1);
+    let artifact_dir = args.next().ok_or("fixture directory is required")?;
     let storage = ScopedStorage::new(arco_storage::from_bucket(BUCKET)?, TENANT, WORKSPACE)?;
+    if let Some(mode) = args.next() {
+        if configured_root.as_deref() != Some(ANALYTICAL_ROOT) {
+            return Err("native API fixture requires the dedicated analytical MinIO root".into());
+        }
+        return match (mode.as_str(), args.next(), args.next()) {
+            ("--prepare-native-authorization", None, None) => {
+                prepare_native_authorization(&storage, Path::new(&artifact_dir)).await
+            }
+            ("--grant-native-table", Some(table), None) => {
+                grant_native_table(&storage, &table).await
+            }
+            _ => Err("invalid native API fixture invocation".into()),
+        };
+    }
     let catalog = CatalogWriter::new(storage.clone())
         .with_sync_compactor(Arc::new(Tier1Compactor::new(storage.clone())));
     catalog.initialize().await?;
@@ -88,20 +101,61 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .commit_owner_append(&Uuid::now_v7().to_string(), initial, Utc::now())
         .await?;
     assert_eq!(version.version, 0);
-    parquet(
-        Path::new(&artifact_dir).join("attempt-a.parquet"),
-        table.columns,
-        10,
-    )?;
-    parquet(
-        Path::new(&artifact_dir).join("attempt-b.parquet"),
-        table.columns,
-        20,
-    )?;
+    write_attempt_files(Path::new(&artifact_dir), table.columns)?;
     let fixture = json!({"tableId":table.id,"tableRoot":paths.table_root(),"seedVersion":0,
                          "location":table.location,"managedRootId":table.root_id});
     writeln!(std::io::stdout().lock(), "{fixture}")?;
     Ok(())
+}
+
+async fn prepare_native_authorization(
+    storage: &ScopedStorage,
+    directory: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let schema = format!("{}.{}", managed_delta::CATALOG, managed_delta::SCHEMA);
+    publish(
+        storage,
+        1,
+        [
+            principal(),
+            object(WORKSPACE, "METASTORE", WORKSPACE),
+            grant("native-root-manage", WORKSPACE, "METASTORE", "MANAGE"),
+            object(&schema, "SCHEMA", &schema),
+            grant("native-create-table", &schema, "SCHEMA", "CREATE_TABLE"),
+        ],
+    )
+    .await?;
+    write_attempt_files(directory, &managed_delta::TABLE_COLUMNS)
+}
+
+async fn grant_native_table(storage: &ScopedStorage, table_id: &str) -> Result<(), Box<dyn Error>> {
+    let table = CatalogReader::new(storage.clone())
+        .get_table_in_schema(
+            managed_delta::CATALOG,
+            managed_delta::SCHEMA,
+            managed_delta::TABLE,
+        )
+        .await?
+        .filter(|table| table.id == table_id)
+        .ok_or("native API did not allocate the expected fixture table")?;
+    let table_name = format!(
+        "{}.{}.{}",
+        managed_delta::CATALOG,
+        managed_delta::SCHEMA,
+        managed_delta::TABLE
+    );
+    let sequence = MetastoreLedger::new(storage.clone())?
+        .next_sequence()
+        .await?;
+    publish(
+        storage,
+        sequence,
+        [
+            object(&table.id, "TABLE", &table_name),
+            grant("native-output-modify", &table.id, "TABLE", "MODIFY"),
+        ],
+    )
+    .await
 }
 
 async fn seed_placement(
@@ -287,6 +341,11 @@ fn grant(id: &str, object: &str, kind: &str, privilege: &str) -> MetastoreMutati
         properties: BTreeMap::new(),
         identity_cut: None,
     })
+}
+
+fn write_attempt_files(directory: &Path, columns: &[&str]) -> Result<(), Box<dyn Error>> {
+    parquet(directory.join("attempt-a.parquet"), columns, 10)?;
+    parquet(directory.join("attempt-b.parquet"), columns, 20)
 }
 
 fn parquet(path: impl AsRef<Path>, names: &[&str], value: i64) -> Result<(), Box<dyn Error>> {

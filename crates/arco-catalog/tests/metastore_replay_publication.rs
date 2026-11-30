@@ -11,7 +11,7 @@ mod spy_backend;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_catalog::metastore::events::{
@@ -19,7 +19,11 @@ use arco_catalog::metastore::events::{
     MetastoreMutation, PrincipalKind, PrincipalRecord, StorageCredentialRecord,
     WorkspaceBindingRecord,
 };
-use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerWatermark};
+use arco_catalog::metastore::ledger::{
+    MAX_AUTOMATIC_SETTLE_SLOTS, MetastoreLedger, MetastoreLedgerHeadStatus,
+    MetastoreLedgerRepairAction, MetastoreLedgerRepairKind, MetastoreLedgerSlotState,
+    MetastoreLedgerWatermark,
+};
 use arco_catalog::metastore::projections::{
     METASTORE_OBJECTS_PROJECTION, ProjectionRegistry, ProjectionSet, STORAGE_GOVERNANCE_PROJECTION,
     build_projection_set, write_metastore_objects,
@@ -672,9 +676,11 @@ async fn optional_storage_governance_load_fails_closed_once_configured() -> Resu
     Ok(())
 }
 
+/// A landed event whose watermark update was lost is rolled forward, so the
+/// reader sees the newer ledger and vending still denies closed, now because
+/// the published projection is stale, until the projection is republished.
 #[tokio::test]
-async fn storage_governance_projection_denies_when_latest_watermark_update_is_pending() -> Result<()>
-{
+async fn storage_governance_projection_denies_when_a_landed_event_is_unpublished() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
     let ledger = MetastoreLedger::new(storage.clone())?;
@@ -699,8 +705,42 @@ async fn storage_governance_projection_denies_when_latest_watermark_update_is_pe
 
     let err = load_published_storage_governance(&storage)
         .await
-        .expect_err("pending latest-watermark update must fail closed");
+        .expect_err("an unpublished landed event must keep vending deny-closed");
+    assert_projection_stale(err);
+
+    publish_current_metastore_projection(&storage, &ProjectionRegistry::default()).await?;
+    let loaded = load_published_storage_governance(&storage).await?;
+    assert_eq!(loaded.ledger_watermark, "event_005");
+    Ok(())
+}
+
+/// Inside the abandonment bound an append that has not landed keeps readers
+/// deny-closed, and no reader fences its slot.
+#[tokio::test]
+async fn storage_governance_projection_denies_while_an_append_is_in_flight() -> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    for event in scoped_storage_governance_events(&scope) {
+        ledger.append_event(&event).await?;
+    }
+    publish_current_metastore_projection(&storage, &ProjectionRegistry::default()).await?;
+    reserve_metastore_sequence(&storage, 5, "event_005").await?;
+    write_pending_watermark(&storage, "event_005", 5).await?;
+
+    let err = load_published_storage_governance(&storage)
+        .await
+        .expect_err("an in-flight append must keep vending deny-closed");
     assert_latest_watermark_pending(err);
+    assert!(
+        storage
+            .head_raw("ledger/metastore/event_005.json")
+            .await?
+            .is_none(),
+        "a reader must not fence an append inside its bound"
+    );
     Ok(())
 }
 
@@ -771,41 +811,1310 @@ async fn metastore_ledger_does_not_advance_latest_over_lower_pending_sequence() 
         .await
         .expect_err("lower pending sequence must keep readers fail-closed");
     assert_latest_watermark_pending(err);
+    assert!(
+        storage
+            .head_raw("ledger/metastore/event_005.json")
+            .await?
+            .is_none(),
+        "a fresh lower reservation must not be fenced"
+    );
+
+    let aged = Arc::new(LedgerFaultBackend::new(Arc::clone(storage.backend())));
+    aged.age_heads(SEQUENCE_MARKERS);
+    let aged_storage = ScopedStorage::new(aged, "tenant1", "workspace1")?;
+    let watermark = MetastoreLedger::new(aged_storage.clone())?
+        .latest_watermark()
+        .await?
+        .expect("an idle lower reservation is settled");
+    assert_eq!(watermark, watermark_at("event_006", 6));
+    assert_append_aborted(
+        &read_ledger_json(&aged_storage, "ledger/metastore/event_005.json").await?,
+        "event_005",
+        5,
+    );
     Ok(())
 }
 
+/// A failed event write consumes its sequence with a no-op instead of leaving
+/// the pending marker ahead of the watermark, so reads stay available at once.
 #[tokio::test]
-async fn metastore_ledger_recovers_stale_pending_after_event_write_failure() -> Result<()> {
-    let backend = Arc::new(FailOncePutBackend::new(Arc::new(MemoryBackend::new())));
+async fn metastore_ledger_event_write_failure_aborts_its_slot_and_keeps_reads_available()
+-> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
     let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
     let ledger = MetastoreLedger::new(storage.clone())?;
     let scope = test_scope();
     let first = scoped_storage_credential_event(&scope, "event_001", 1, "cred_01");
     let failed = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
-    let retry = scoped_storage_credential_event(&scope, "event_002_retry", 2, "cred_02_retry");
 
     ledger.append_event(&first).await?;
-    backend.fail_put_once("ledger/metastore/event_002.json");
+    backend.inject(Fault::FailPut, "ledger/metastore/event_002.json");
     let err = ledger
         .append_event(&failed)
         .await
-        .expect_err("event write failure should leave a recoverable pending marker");
-    assert!(matches!(err, CatalogError::Storage { .. }));
-    assert!(
-        storage
-            .head_raw("ledger/metastore-sequences/00000000000000000002.event_id")
-            .await?
-            .is_none(),
-        "failed append should release the sequence reservation"
-    );
+        .expect_err("an event write failure must fail the append");
+    assert!(matches!(err, CatalogError::Storage { .. }), "{err:?}");
 
-    ledger.append_event(&retry).await?;
     let watermark = ledger
         .latest_watermark()
         .await?
-        .expect("retry should repair stale pending marker");
-    assert_eq!(watermark.event_id, retry.event_id);
-    assert_eq!(watermark.sequence, retry.sequence);
+        .expect("reads stay available after the failed append");
+    assert_eq!(watermark, watermark_at("event_002", 2));
+    assert_eq!(
+        storage
+            .get_raw("ledger/metastore-sequences/00000000000000000002.event_id")
+            .await?,
+        Bytes::from_static(b"event_002"),
+        "the failed append keeps its reservation"
+    );
+    assert_append_aborted(
+        &read_ledger_json(&storage, "ledger/metastore/event_002.json").await?,
+        "event_002",
+        2,
+    );
+    let state = ledger.replay().await?;
+    assert_eq!(
+        state.storage_credentials.keys().collect::<Vec<_>>(),
+        vec!["cred_01"]
+    );
+    assert_eq!(state.ledger_watermark.as_deref(), Some("event_002"));
+
+    let reuse = scoped_storage_credential_event(&scope, "event_002_retry", 2, "cred_02_retry");
+    assert_already_reserved(
+        ledger
+            .append_event(&reuse)
+            .await
+            .expect_err("the aborted sequence is consumed"),
+    );
+    let next = scoped_storage_credential_event(&scope, "event_003", 3, "cred_02_retry");
+    ledger.append_event(&next).await?;
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_003", 3))
+    );
+    Ok(())
+}
+
+/// An event PUT whose object landed before the call reported an error is the
+/// writer's own commit: the append succeeds and no abort takes its slot.
+#[tokio::test]
+async fn metastore_ledger_commits_an_event_put_that_landed_before_its_error() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let landed = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    backend.inject(Fault::LandThenFailPut, "ledger/metastore/event_002.json");
+    ledger.append_event(&landed).await?;
+
+    let stored: MetastoreEvent =
+        serde_json::from_slice(&storage.get_raw("ledger/metastore/event_002.json").await?)
+            .expect("stored event parses");
+    assert_eq!(stored, landed);
+    assert_eq!(backend.creates("ledger/metastore/event_002.json"), 1);
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_002", 2)
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    assert!(
+        ledger
+            .replay()
+            .await?
+            .storage_credentials
+            .contains_key("cred_02")
+    );
+    Ok(())
+}
+
+/// Only byte-identical content counts as the writer's own commit. A different
+/// event at the same ID and sequence fails the append when the reread after a
+/// read fault finds it, and also when both reads fail and the writer falls
+/// back to fencing the slot.
+#[tokio::test]
+async fn metastore_ledger_never_acknowledges_different_content_after_a_read_fault() -> Result<()> {
+    for (fault, times) in [
+        (Fault::FailHead, 1),
+        (Fault::FailHead, 2),
+        (Fault::FailGet, 1),
+        (Fault::FailGet, 2),
+    ] {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+        let committed = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+        let conflicting = scoped_storage_credential_event(&scope, "event_002", 2, "cred_other");
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        ledger.append_event(&committed).await?;
+        for _ in 0..times {
+            backend.inject(fault.clone(), "ledger/metastore/event_002.json");
+        }
+        let err = ledger
+            .append_event(&conflicting)
+            .await
+            .expect_err("different content at the slot must never be acknowledged");
+        assert!(
+            err.to_string()
+                .contains("already exists with different content"),
+            "{fault:?} x{times}: unexpected error: {err}"
+        );
+
+        let stored: MetastoreEvent =
+            serde_json::from_slice(&storage.get_raw("ledger/metastore/event_002.json").await?)
+                .expect("stored event parses");
+        assert_eq!(stored, committed, "{fault:?} x{times}");
+        let state = ledger.replay().await?;
+        assert!(state.storage_credentials.contains_key("cred_02"));
+        assert!(!state.storage_credentials.contains_key("cred_other"));
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2))
+        );
+    }
+    Ok(())
+}
+
+/// A landed event whose watermark update was lost is rolled forward by the
+/// next reader with no bound wait.
+#[tokio::test]
+async fn metastore_ledger_rolls_forward_a_landed_event_whose_watermark_update_was_lost()
+-> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    for event in scoped_storage_governance_events(&scope) {
+        ledger.append_event(&event).await?;
+    }
+    write_metastore_event_with_pending_watermark(
+        &storage,
+        &scoped_storage_credential_event(&scope, "event_005", 5, "cred_02"),
+    )
+    .await?;
+
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_005", 5))
+    );
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_005", 5)
+    );
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_006",
+            6,
+            "cred_03",
+        ))
+        .await?;
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_006", 6))
+    );
+    Ok(())
+}
+
+/// After the pending bound the next reader fences an append that never
+/// landed, and the original event can never land afterwards.
+#[tokio::test]
+async fn metastore_ledger_aborts_an_abandoned_pending_append_after_the_bound() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let original = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    reserve_metastore_sequence(&storage, 2, "event_002").await?;
+    write_pending_watermark(&storage, "event_002", 2).await?;
+    assert_latest_watermark_pending(
+        ledger
+            .latest_watermark()
+            .await
+            .expect_err("a fresh append stays deny-closed"),
+    );
+
+    backend.age_heads(PENDING_WATERMARK);
+    backend.age_heads(SEQUENCE_MARKERS);
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    let aborted = read_ledger_json(&storage, "ledger/metastore/event_002.json").await?;
+    assert_append_aborted(&aborted, "event_002", 2);
+
+    assert_append_was_aborted(
+        ledger
+            .append_event(&original)
+            .await
+            .expect_err("a late original write must not land"),
+    );
+    assert_eq!(
+        read_ledger_json(&storage, "ledger/metastore/event_002.json").await?,
+        aborted
+    );
+    assert!(
+        !ledger
+            .replay()
+            .await?
+            .storage_credentials
+            .contains_key("cred_02")
+    );
+    Ok(())
+}
+
+/// A reservation that never reached the pending marker blocks only writers at
+/// its sequence; once idle past its bound the next colliding writer fences it.
+#[tokio::test]
+async fn metastore_ledger_next_writer_settles_an_abandoned_reservation() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let colliding = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    reserve_metastore_sequence(&storage, 2, "event_orphan").await?;
+
+    assert_already_reserved(
+        ledger
+            .append_event(&colliding)
+            .await
+            .expect_err("a fresh reservation keeps its sequence"),
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_001", 1))
+    );
+    assert!(
+        storage
+            .head_raw("ledger/metastore/event_orphan.json")
+            .await?
+            .is_none()
+    );
+
+    backend.age_heads(SEQUENCE_MARKERS);
+    assert_already_reserved(
+        ledger
+            .append_event(&colliding)
+            .await
+            .expect_err("the colliding writer still loses its sequence"),
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_orphan", 2))
+    );
+    assert_append_aborted(
+        &read_ledger_json(&storage, "ledger/metastore/event_orphan.json").await?,
+        "event_orphan",
+        2,
+    );
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_003",
+            3,
+            "cred_03",
+        ))
+        .await?;
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_003", 3))
+    );
+    Ok(())
+}
+
+/// The removed delete-on-error path left a pending marker without its
+/// reservation. Settlement restores the reservation and fences the slot.
+#[tokio::test]
+async fn metastore_ledger_settles_legacy_pending_without_a_reservation() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    write_pending_watermark(&storage, "event_002", 2).await?;
+    backend.age_heads(PENDING_WATERMARK);
+
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    assert_eq!(
+        storage
+            .get_raw("ledger/metastore-sequences/00000000000000000002.event_id")
+            .await?,
+        Bytes::from_static(b"event_002")
+    );
+    assert_append_aborted(
+        &read_ledger_json(&storage, "ledger/metastore/event_002.json").await?,
+        "event_002",
+        2,
+    );
+    Ok(())
+}
+
+/// Concurrent readers that all find the same abandoned slot converge on one
+/// abort object and one watermark, under many interleavings.
+#[tokio::test]
+async fn metastore_ledger_concurrent_settlers_converge_on_one_abort() -> Result<()> {
+    for seed in 1..=16 {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        reserve_metastore_sequence(&storage, 2, "event_002").await?;
+        write_pending_watermark(&storage, "event_002", 2).await?;
+        backend.age_heads(PENDING_WATERMARK);
+        backend.age_heads(SEQUENCE_MARKERS);
+        backend.interleave(seed);
+
+        let readers = futures::future::join_all((0..8).map(|_| ledger.latest_watermark())).await;
+        for watermark in readers {
+            assert_eq!(
+                watermark?,
+                Some(watermark_at("event_002", 2)),
+                "seed {seed}"
+            );
+        }
+        assert_eq!(
+            backend.creates("ledger/metastore/event_002.json"),
+            1,
+            "seed {seed}"
+        );
+        assert_append_aborted(
+            &read_ledger_json(&storage, "ledger/metastore/event_002.json").await?,
+            "event_002",
+            2,
+        );
+        assert_eq!(
+            read_durable_watermark(&storage).await?,
+            watermark_at("event_002", 2)
+        );
+    }
+    Ok(())
+}
+
+/// A settling reader racing the late original write leaves exactly one winner
+/// in the slot, and the writer's result agrees with it.
+#[tokio::test]
+async fn metastore_ledger_settlement_and_late_writer_race_has_one_winner() -> Result<()> {
+    let mut outcomes = BTreeMap::new();
+    for seed in 1..=24 {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+        let original = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        reserve_metastore_sequence(&storage, 2, "event_002").await?;
+        write_pending_watermark(&storage, "event_002", 2).await?;
+        backend.age_heads(PENDING_WATERMARK);
+        backend.age_heads(SEQUENCE_MARKERS);
+        backend.interleave(seed);
+
+        let (reader, writer) =
+            tokio::join!(ledger.latest_watermark(), ledger.append_event(&original));
+        assert_eq!(reader?, Some(watermark_at("event_002", 2)), "seed {seed}");
+        let slot = read_ledger_json(&storage, "ledger/metastore/event_002.json").await?;
+        let committed = ledger
+            .replay()
+            .await?
+            .storage_credentials
+            .contains_key("cred_02");
+        if slot["mutation"]["kind"] == "append_aborted" {
+            assert_append_was_aborted(writer.expect_err("the fenced writer must fail"));
+            assert!(!committed, "seed {seed}");
+            *outcomes.entry("aborted").or_insert(0) += 1;
+        } else {
+            writer.unwrap_or_else(|err| panic!("seed {seed}: the winning writer failed: {err}"));
+            assert_eq!(
+                serde_json::from_value::<MetastoreEvent>(slot).expect("event parses"),
+                original
+            );
+            assert!(committed, "seed {seed}");
+            *outcomes.entry("committed").or_insert(0) += 1;
+        }
+        assert_eq!(backend.creates("ledger/metastore/event_002.json"), 1);
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2))
+        );
+    }
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "the schedules must exercise both winners: {outcomes:?}"
+    );
+    Ok(())
+}
+
+/// A reservation whose event key holds an event for another slot can never be
+/// settled automatically: readers fail closed and the object is untouched.
+#[tokio::test]
+async fn metastore_ledger_mismatched_slot_fails_closed_without_overwrite() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    let foreign = serde_json::to_vec_pretty(&scoped_storage_credential_event(
+        &scope, "event_x", 7, "cred_07",
+    ))
+    .expect("event serializes");
+    storage
+        .put_raw(
+            "ledger/metastore/event_x.json",
+            Bytes::from(foreign.clone()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    reserve_metastore_sequence(&storage, 2, "event_x").await?;
+    write_pending_watermark(&storage, "event_x", 2).await?;
+    backend.age_heads(PENDING_WATERMARK);
+    backend.age_heads(SEQUENCE_MARKERS);
+
+    assert_latest_watermark_pending(
+        ledger
+            .latest_watermark()
+            .await
+            .expect_err("a mismatched slot must fail closed"),
+    );
+    let head = ledger.inspect_head().await?;
+    assert_eq!(head.status, MetastoreLedgerHeadStatus::Blocked);
+    assert_eq!(head.slots.len(), 1);
+    assert_eq!(head.slots[0].state, MetastoreLedgerSlotState::Mismatch);
+    let forced = ledger
+        .clone()
+        .with_abandon_after(Duration::ZERO)
+        .repair_head()
+        .await?;
+    assert!(forced.actions.is_empty(), "{forced:?}");
+    assert_eq!(forced.after.status, MetastoreLedgerHeadStatus::Blocked);
+    assert_eq!(
+        storage.get_raw("ledger/metastore/event_x.json").await?,
+        Bytes::from(foreign)
+    );
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_001", 1)
+    );
+    Ok(())
+}
+
+/// Head inspection reports each reserved slot above the latest watermark.
+/// Repair with the default bounds takes no step an ordinary read would not,
+/// and a zero bound fences an append that is still inside its bound.
+#[tokio::test]
+async fn metastore_ledger_inspect_and_repair_report_head_state() -> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    let head = ledger.inspect_head().await?;
+    assert_eq!(head.status, MetastoreLedgerHeadStatus::Clean);
+    assert!(head.slots.is_empty());
+    assert_eq!(head.watermark, Some(watermark_at("event_001", 1)));
+    assert_eq!(head.pending_abandon_after_seconds, 60);
+    assert_eq!(head.reserved_abandon_after_seconds, 300);
+
+    reserve_metastore_sequence(&storage, 2, "event_002").await?;
+    write_pending_watermark(&storage, "event_002", 2).await?;
+    let head = ledger.inspect_head().await?;
+    assert_eq!(head.status, MetastoreLedgerHeadStatus::InFlight);
+    assert_eq!(head.slots.len(), 1);
+    assert_eq!(head.slots[0].sequence, 2);
+    assert_eq!(head.slots[0].event_id, "event_002");
+    assert_eq!(head.slots[0].state, MetastoreLedgerSlotState::InFlight);
+    assert!(head.slots[0].idle_seconds.is_some_and(|idle| idle < 60));
+
+    let repair = ledger.repair_head().await?;
+    assert!(repair.actions.is_empty(), "{repair:?}");
+    assert_eq!(repair.after.status, MetastoreLedgerHeadStatus::InFlight);
+    assert!(
+        storage
+            .head_raw("ledger/metastore/event_002.json")
+            .await?
+            .is_none()
+    );
+
+    let forced = ledger
+        .clone()
+        .with_abandon_after(Duration::ZERO)
+        .repair_head()
+        .await?;
+    assert_eq!(
+        forced.before.slots[0].state,
+        MetastoreLedgerSlotState::Abandoned
+    );
+    assert_eq!(
+        forced.actions,
+        vec![MetastoreLedgerRepairAction {
+            action: MetastoreLedgerRepairKind::Aborted,
+            sequence: 2,
+            event_id: "event_002".to_string(),
+        }]
+    );
+    assert_eq!(forced.after.status, MetastoreLedgerHeadStatus::Clean);
+    assert_eq!(forced.after.watermark, Some(watermark_at("event_002", 2)));
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    Ok(())
+}
+
+/// While the latest watermark marker exists, a reader settles at most
+/// `MAX_AUTOMATIC_SETTLE_SLOTS` slots per call and fails closed beyond that;
+/// a writer settling up to its own event is not capped.
+#[tokio::test]
+async fn metastore_ledger_caps_reader_settlement_span() -> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let far = MAX_AUTOMATIC_SETTLE_SLOTS + 2;
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    write_metastore_event_with_pending_watermark(
+        &storage,
+        &scoped_storage_credential_event(&scope, "event_far", far, "cred_far"),
+    )
+    .await?;
+    assert_latest_watermark_pending(
+        ledger
+            .latest_watermark()
+            .await
+            .expect_err("a reader must not walk past the span cap"),
+    );
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_next",
+            far + 1,
+            "cred_next",
+        ))
+        .await?;
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_next", far + 1))
+    );
+    Ok(())
+}
+
+/// A watermark CAS that loses to a different event at the same sequence is
+/// a conflict the reader cannot resolve, so it fails closed.
+#[tokio::test]
+async fn metastore_ledger_reader_fails_closed_on_a_conflicting_watermark() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    write_metastore_event_with_pending_watermark(
+        &storage,
+        &scoped_storage_credential_event(&scope, "event_002", 2, "cred_02"),
+    )
+    .await?;
+    backend.inject(
+        Fault::WriteBeforePut(Bytes::from(
+            serde_json::to_vec_pretty(&watermark_at("event_other", 2)).expect("serializes"),
+        )),
+        "ledger/metastore-latest/watermark.json",
+    );
+
+    let err = ledger
+        .latest_watermark()
+        .await
+        .expect_err("a conflicting watermark must fail closed");
+    assert!(
+        matches!(err, CatalogError::InvariantViolation { .. }),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+/// A reader whose watermark write fails with a storage error still serves the
+/// prefix it settled: every slot in it is decided and keeps its reservation,
+/// so the next reader computes and persists the same watermark.
+#[tokio::test]
+async fn metastore_ledger_reader_serves_the_settled_prefix_when_its_watermark_write_fails()
+-> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    write_metastore_event_with_pending_watermark(
+        &storage,
+        &scoped_storage_credential_event(&scope, "event_002", 2, "cred_02"),
+    )
+    .await?;
+    backend.inject(Fault::FailPut, "ledger/metastore-latest/watermark.json");
+
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_001", 1),
+        "the failed write left the marker behind"
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_002", 2)
+    );
+    Ok(())
+}
+
+/// A ledger without a watermark marker is walked from the start however long
+/// it is, so neither readers nor writers are capped on the bootstrap walk.
+#[tokio::test]
+async fn metastore_ledger_bootstraps_a_missing_watermark_over_a_long_ledger() -> Result<()> {
+    let backend = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let length = 1_100;
+
+    for sequence in 1..=length {
+        let event = scoped_principal_event(
+            &scope,
+            &format!("event_{sequence:05}"),
+            sequence,
+            &format!("principal_{sequence:05}"),
+        );
+        storage
+            .put_raw(
+                &format!("ledger/metastore/{}.json", event.event_id),
+                Bytes::from(serde_json::to_vec_pretty(&event).expect("event serializes")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        reserve_metastore_sequence(&storage, sequence, &event.event_id).await?;
+    }
+    write_pending_watermark(&storage, &format!("event_{length:05}"), length).await?;
+
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at(&format!("event_{length:05}"), length))
+    );
+    let next = length + 1;
+    ledger
+        .append_event(&scoped_principal_event(
+            &scope,
+            &format!("event_{next:05}"),
+            next,
+            "principal_next",
+        ))
+        .await?;
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at(&format!("event_{next:05}"), next))
+    );
+    Ok(())
+}
+
+/// Settlement raises the pending watermark over a slot before it writes the
+/// slot's abort. When a writer that fences an idle reservation, or an operator
+/// repair, then fails to advance the latest watermark, the pending watermark
+/// still covers the abort: the next read settles over it and the governance
+/// view targets the next sequence. Without that cover reads stay on their
+/// fast path below the abort, and every governance write fails because replay
+/// is ahead of the latest watermark.
+#[tokio::test]
+async fn metastore_ledger_covers_a_fenced_slot_with_pending_before_its_watermark_write()
+-> Result<()> {
+    for repair in [false, true] {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        reserve_metastore_sequence(&storage, 2, "event_orphan").await?;
+        backend.age_heads(SEQUENCE_MARKERS);
+        backend.inject(Fault::FailPut, LATEST_WATERMARK);
+
+        if repair {
+            ledger
+                .repair_head()
+                .await
+                .expect_err("the failed watermark write fails the repair");
+        } else {
+            assert_already_reserved(
+                ledger
+                    .append_event(&scoped_storage_credential_event(
+                        &scope,
+                        "event_002",
+                        2,
+                        "cred_02",
+                    ))
+                    .await
+                    .expect_err("the colliding writer loses its sequence"),
+            );
+        }
+        assert_append_aborted(
+            &read_ledger_json(&storage, "ledger/metastore/event_orphan.json").await?,
+            "event_orphan",
+            2,
+        );
+        assert_eq!(
+            read_durable_watermark(&storage).await?,
+            watermark_at("event_001", 1),
+            "repair {repair}: the failed write left the latest watermark behind"
+        );
+        assert_eq!(
+            read_pending_watermark(&storage).await?,
+            watermark_at("event_orphan", 2),
+            "repair {repair}: the pending watermark must cover the fenced slot"
+        );
+
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_orphan", 2)),
+            "repair {repair}"
+        );
+        let (state, next) = ledger.governance_mutation_view().await?;
+        assert_eq!(next, 3, "repair {repair}");
+        assert_eq!(state.ledger_watermark.as_deref(), Some("event_orphan"));
+    }
+    Ok(())
+}
+
+/// A writer whose own storage call fails after its reservation and before
+/// its event write decides its slot at once: it raises the pending watermark
+/// over the slot and fences it, so reads settle without waiting for a bound
+/// and the next sequence appends.
+#[tokio::test]
+async fn metastore_ledger_writer_fences_its_own_slot_after_a_fault_before_its_event_write()
+-> Result<()> {
+    let event_key = "ledger/metastore/event_002.json";
+    let cases = vec![
+        (
+            "both reads of the event key fail",
+            vec![(Fault::FailHead, event_key), (Fault::FailHead, event_key)],
+        ),
+        (
+            "the pending write fails",
+            vec![(Fault::FailPut, PENDING_WATERMARK)],
+        ),
+        (
+            "the pending write lands, then reports an error",
+            vec![(Fault::LandThenFailPut, PENDING_WATERMARK)],
+        ),
+    ];
+    for (case, faults) in cases {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        for (fault, suffix) in faults {
+            backend.inject(fault, suffix);
+        }
+        let err = ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_002",
+                2,
+                "cred_02",
+            ))
+            .await
+            .expect_err(case);
+        assert!(
+            matches!(err, CatalogError::Storage { .. }),
+            "{case}: {err:?}"
+        );
+
+        assert_append_aborted(
+            &read_ledger_json(&storage, event_key).await?,
+            "event_002",
+            2,
+        );
+        assert_eq!(
+            read_pending_watermark(&storage).await?,
+            watermark_at("event_002", 2),
+            "{case}: the pending watermark must cover the fenced slot"
+        );
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2)),
+            "{case}: reads settle with no bound wait"
+        );
+        assert!(
+            !ledger
+                .replay()
+                .await?
+                .storage_credentials
+                .contains_key("cred_02"),
+            "{case}"
+        );
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_003",
+                3,
+                "cred_03",
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{case}: the next sequence must append: {err}"));
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_003", 3)),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// A read of an absent event key issues no GET, so a GET fault on that key
+/// first hits the writer's own settlement after its event landed. The append
+/// reports the error, its event stays committed rather than fenced, and the
+/// next read rolls it into the latest watermark with no bound wait.
+#[tokio::test]
+async fn metastore_ledger_rolls_forward_an_event_whose_writer_failed_to_settle_it() -> Result<()> {
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    let scope = test_scope();
+    let landed = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+    ledger
+        .append_event(&scoped_storage_credential_event(
+            &scope,
+            "event_001",
+            1,
+            "cred_01",
+        ))
+        .await?;
+    backend.inject(Fault::FailGet, "ledger/metastore/event_002.json");
+    let err = ledger
+        .append_event(&landed)
+        .await
+        .expect_err("the failed settlement read fails the append");
+    assert!(matches!(err, CatalogError::Storage { .. }), "{err:?}");
+
+    let stored: MetastoreEvent =
+        serde_json::from_slice(&storage.get_raw("ledger/metastore/event_002.json").await?)
+            .expect("stored event parses");
+    assert_eq!(stored, landed, "the writer must not fence its own event");
+    assert_eq!(
+        read_durable_watermark(&storage).await?,
+        watermark_at("event_001", 1)
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2))
+    );
+    assert!(
+        ledger
+            .replay()
+            .await?
+            .storage_credentials
+            .contains_key("cred_02")
+    );
+    Ok(())
+}
+
+/// A reservation write that fails leaves nothing to settle, so a retry at the
+/// same sequence appends. A reservation whose object landed before the call
+/// reported an error counts as this append's own, and the append commits.
+#[tokio::test]
+async fn metastore_ledger_reservation_write_errors_leave_the_head_settled() -> Result<()> {
+    let reservation = "ledger/metastore-sequences/00000000000000000002.event_id";
+    for landed in [false, true] {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+        let event = scoped_storage_credential_event(&scope, "event_002", 2, "cred_02");
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        let fault = if landed {
+            Fault::LandThenFailPut
+        } else {
+            Fault::FailPut
+        };
+        backend.inject(fault, reservation);
+        let appended = ledger.append_event(&event).await;
+        if landed {
+            appended?;
+        } else {
+            let err = appended.expect_err("a failed reservation write fails the append");
+            assert!(matches!(err, CatalogError::Storage { .. }), "{err:?}");
+            assert!(
+                storage.head_raw(reservation).await?.is_none(),
+                "the failed write leaves no reservation"
+            );
+            assert_eq!(
+                read_pending_watermark(&storage).await?,
+                watermark_at("event_001", 1)
+            );
+            assert_eq!(
+                ledger.latest_watermark().await?,
+                Some(watermark_at("event_001", 1))
+            );
+            ledger.append_event(&event).await?;
+        }
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2)),
+            "landed {landed}"
+        );
+        assert!(
+            ledger
+                .replay()
+                .await?
+                .storage_credentials
+                .contains_key("cred_02"),
+            "landed {landed}"
+        );
+    }
+    Ok(())
+}
+
+/// A read fault on the event key is retried before the writer decides its
+/// slot, because deciding the slot raises the pending watermark over it.
+/// When the key already holds another slot's event, as it does for a reused
+/// event ID, the reread finds that event: the append is rejected, its fresh
+/// reservation is released and the pending watermark is untouched, so later
+/// reads and appends are unaffected. Deciding the slot instead would cover it
+/// with a pending watermark whose event key can never hold its event, and
+/// every later read would stop at that slot.
+#[tokio::test]
+async fn metastore_ledger_rereads_the_event_key_before_covering_its_slot() -> Result<()> {
+    let reservation = "ledger/metastore-sequences/00000000000000000002.event_id";
+    for fault in [Fault::FailHead, Fault::FailGet] {
+        let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+        let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        backend.inject(fault.clone(), "ledger/metastore/event_001.json");
+        let err = ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                2,
+                "cred_reused",
+            ))
+            .await
+            .expect_err("a reused event ID must not take a second slot");
+        assert!(
+            err.to_string()
+                .contains("already exists with different content"),
+            "{fault:?}: unexpected error: {err}"
+        );
+        assert!(
+            storage.head_raw(reservation).await?.is_none(),
+            "{fault:?}: the fresh reservation must be released"
+        );
+        assert_eq!(
+            read_pending_watermark(&storage).await?,
+            watermark_at("event_001", 1),
+            "{fault:?}: the pending watermark must stay untouched"
+        );
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_001", 1)),
+            "{fault:?}"
+        );
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_002",
+                2,
+                "cred_02",
+            ))
+            .await?;
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2)),
+            "{fault:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Each abandonment bound applies to its own kind of slot. The slot that the
+/// pending watermark names is fenced once it has been idle for the 60 s
+/// pending bound, measured from the later of its reservation and the pending
+/// watermark. A reservation that the pending watermark does not cover keeps
+/// its sequence until the 300 s reservation bound has passed.
+#[tokio::test]
+async fn metastore_ledger_applies_each_abandonment_bound_to_its_own_slot() -> Result<()> {
+    let idle = chrono::Duration::seconds(120);
+    let scope = test_scope();
+    let first = scoped_storage_credential_event(&scope, "event_001", 1, "cred_01");
+
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    ledger.append_event(&first).await?;
+    reserve_metastore_sequence(&storage, 2, "event_002").await?;
+    write_pending_watermark(&storage, "event_002", 2).await?;
+    backend.age_heads_by(SEQUENCE_MARKERS, idle);
+    assert_latest_watermark_pending(
+        ledger
+            .latest_watermark()
+            .await
+            .expect_err("a pending watermark written just now keeps the slot in flight"),
+    );
+    backend.age_heads_by(PENDING_WATERMARK, idle);
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_002", 2)),
+        "the pending bound has passed for the slot the pending watermark names"
+    );
+    assert_append_aborted(
+        &read_ledger_json(&storage, "ledger/metastore/event_002.json").await?,
+        "event_002",
+        2,
+    );
+
+    let backend = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = ScopedStorage::new(backend.clone(), "tenant1", "workspace1")?;
+    let ledger = MetastoreLedger::new(storage.clone())?;
+    ledger.append_event(&first).await?;
+    reserve_metastore_sequence(&storage, 2, "event_orphan").await?;
+    backend.age_heads_by(SEQUENCE_MARKERS, idle);
+    assert_already_reserved(
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_002",
+                2,
+                "cred_02",
+            ))
+            .await
+            .expect_err("a reservation inside its bound keeps its sequence"),
+    );
+    assert!(
+        storage
+            .head_raw("ledger/metastore/event_orphan.json")
+            .await?
+            .is_none(),
+        "a reservation inside the 300 s bound must not be fenced"
+    );
+    assert_eq!(
+        ledger.latest_watermark().await?,
+        Some(watermark_at("event_001", 1))
+    );
+    Ok(())
+}
+
+/// An older binary's delete-on-error path could delete the reservation of an
+/// event whose write had in fact landed. Settlement restores the reservation
+/// that the pending watermark names and rolls the landed event forward,
+/// whether a read or an operator repair settles it, and the repair reports
+/// both steps.
+#[tokio::test]
+async fn metastore_ledger_rolls_forward_a_landed_event_whose_reservation_was_deleted() -> Result<()>
+{
+    let reservation = "ledger/metastore-sequences/00000000000000000002.event_id";
+    for repair in [false, true] {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = ScopedStorage::new(backend, "tenant1", "workspace1")?;
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let scope = test_scope();
+
+        ledger
+            .append_event(&scoped_storage_credential_event(
+                &scope,
+                "event_001",
+                1,
+                "cred_01",
+            ))
+            .await?;
+        write_metastore_event_with_pending_watermark(
+            &storage,
+            &scoped_storage_credential_event(&scope, "event_002", 2, "cred_02"),
+        )
+        .await?;
+        storage.delete(reservation).await?;
+
+        if repair {
+            let repaired = ledger.repair_head().await?;
+            assert_eq!(repaired.before.slots.len(), 1);
+            assert_eq!(
+                repaired.before.slots[0].state,
+                MetastoreLedgerSlotState::ReservationMissing
+            );
+            assert_eq!(
+                repaired.actions,
+                vec![
+                    MetastoreLedgerRepairAction {
+                        action: MetastoreLedgerRepairKind::ReservationRestored,
+                        sequence: 2,
+                        event_id: "event_002".to_string(),
+                    },
+                    MetastoreLedgerRepairAction {
+                        action: MetastoreLedgerRepairKind::RolledForward,
+                        sequence: 2,
+                        event_id: "event_002".to_string(),
+                    },
+                ]
+            );
+            assert_eq!(repaired.after.status, MetastoreLedgerHeadStatus::Clean);
+        }
+        assert_eq!(
+            ledger.latest_watermark().await?,
+            Some(watermark_at("event_002", 2)),
+            "repair {repair}"
+        );
+        assert_eq!(
+            storage.get_raw(reservation).await?,
+            Bytes::from_static(b"event_002"),
+            "repair {repair}: the reservation is restored"
+        );
+        assert!(
+            ledger
+                .replay()
+                .await?
+                .storage_credentials
+                .contains_key("cred_02"),
+            "repair {repair}"
+        );
+    }
     Ok(())
 }
 
@@ -1546,37 +2855,158 @@ impl StorageBackend for CacheRaceBackend {
     }
 }
 
-struct FailOncePutBackend {
-    inner: Arc<dyn StorageBackend>,
-    fail_put_suffix: std::sync::Mutex<Option<String>>,
+/// Key fragment of the metastore ledger's sequence reservations.
+const SEQUENCE_MARKERS: &str = "ledger/metastore-sequences/";
+/// Key of the metastore ledger's pending watermark.
+const PENDING_WATERMARK: &str = "ledger/metastore-latest/pending.json";
+/// Key of the metastore ledger's latest watermark.
+const LATEST_WATERMARK: &str = "ledger/metastore-latest/watermark.json";
+
+/// A one-shot storage fault on the next operation whose key ends with the
+/// registered suffix.
+#[derive(Clone, Debug)]
+enum Fault {
+    /// The PUT fails without writing.
+    FailPut,
+    /// The PUT writes, then reports an error, as a lost response does.
+    LandThenFailPut,
+    /// The HEAD fails.
+    FailHead,
+    /// The GET fails.
+    FailGet,
+    /// Another writer overwrites the key just before this PUT.
+    WriteBeforePut(Bytes),
 }
 
-impl std::fmt::Debug for FailOncePutBackend {
+/// Storage wrapper for ledger fault tests: one-shot faults, HEAD metadata
+/// that reports chosen keys as idle for a chosen time, and seeded yields
+/// before every operation so concurrent futures interleave at each storage
+/// call.
+struct LedgerFaultBackend {
+    inner: Arc<dyn StorageBackend>,
+    faults: std::sync::Mutex<Vec<(Fault, String)>>,
+    aged: std::sync::Mutex<Vec<(String, chrono::Duration)>>,
+    schedule: AtomicU64,
+    creates: std::sync::Mutex<BTreeMap<String, usize>>,
+}
+
+impl std::fmt::Debug for LedgerFaultBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FailOncePutBackend").finish_non_exhaustive()
+        f.debug_struct("LedgerFaultBackend").finish_non_exhaustive()
     }
 }
 
-impl FailOncePutBackend {
+impl LedgerFaultBackend {
     fn new(inner: Arc<dyn StorageBackend>) -> Self {
         Self {
             inner,
-            fail_put_suffix: std::sync::Mutex::new(None),
+            faults: std::sync::Mutex::new(Vec::new()),
+            aged: std::sync::Mutex::new(Vec::new()),
+            schedule: AtomicU64::new(0),
+            creates: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn fail_put_once(&self, suffix: &str) {
-        *self.fail_put_suffix.lock().expect("fail-put lock") = Some(suffix.to_string());
+    fn inject(&self, fault: Fault, suffix: &str) {
+        self.faults
+            .lock()
+            .expect("fault lock")
+            .push((fault, suffix.to_string()));
+    }
+
+    /// Reports every key containing `fragment` as last modified an hour ago,
+    /// past both abandonment bounds.
+    fn age_heads(&self, fragment: &str) {
+        self.age_heads_by(fragment, chrono::Duration::hours(1));
+    }
+
+    /// Reports every key containing `fragment` as last modified `idle` ago.
+    /// The first matching registration wins.
+    fn age_heads_by(&self, fragment: &str, idle: chrono::Duration) {
+        self.aged
+            .lock()
+            .expect("aged lock")
+            .push((fragment.to_string(), idle));
+    }
+
+    /// Yields a seed-dependent number of times before each later operation.
+    fn interleave(&self, seed: u64) {
+        self.schedule.store(seed, Ordering::SeqCst);
+    }
+
+    /// Successful writes to keys ending with `suffix`.
+    fn creates(&self, suffix: &str) -> usize {
+        self.creates
+            .lock()
+            .expect("creates lock")
+            .iter()
+            .filter(|(path, _)| path.ends_with(suffix))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    fn take_fault(&self, path: &str, applies: impl Fn(&Fault) -> bool) -> Option<Fault> {
+        let mut faults = self.faults.lock().expect("fault lock");
+        let index = faults
+            .iter()
+            .position(|(fault, suffix)| path.ends_with(suffix.as_str()) && applies(fault))?;
+        Some(faults.remove(index).0)
+    }
+
+    async fn step(&self) {
+        let Ok(previous) =
+            self.schedule
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                    (state != 0).then(|| {
+                        let mut next = state;
+                        next ^= next << 13;
+                        next ^= next >> 7;
+                        next ^= next << 17;
+                        next
+                    })
+                })
+        else {
+            return;
+        };
+        for _ in 0..(previous % 4) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn injected(path: &str) -> arco_core::Error {
+        arco_core::Error::Storage {
+            message: format!("injected storage fault: {path}"),
+            source: None,
+        }
+    }
+
+    fn record_create(&self, path: &str, result: &WriteResult) {
+        if matches!(result, WriteResult::Success { .. }) {
+            *self
+                .creates
+                .lock()
+                .expect("creates lock")
+                .entry(path.to_string())
+                .or_insert(0) += 1;
+        }
     }
 }
 
 #[async_trait]
-impl StorageBackend for FailOncePutBackend {
+impl StorageBackend for LedgerFaultBackend {
     async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.step().await;
+        if self
+            .take_fault(path, |fault| matches!(fault, Fault::FailGet))
+            .is_some()
+        {
+            return Err(Self::injected(path));
+        }
         self.inner.get(path).await
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.step().await;
         self.inner.get_range(path, range).await
     }
 
@@ -1586,40 +3016,166 @@ impl StorageBackend for FailOncePutBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
-        let should_fail = {
-            let mut fail_put_suffix = self.fail_put_suffix.lock().expect("fail-put lock");
-            let should_fail = fail_put_suffix
-                .as_ref()
-                .is_some_and(|suffix| path.ends_with(suffix));
-            if should_fail {
-                fail_put_suffix.take();
+        self.step().await;
+        match self.take_fault(path, |fault| {
+            matches!(
+                fault,
+                Fault::FailPut | Fault::LandThenFailPut | Fault::WriteBeforePut(_)
+            )
+        }) {
+            Some(Fault::FailPut) => return Err(Self::injected(path)),
+            Some(Fault::LandThenFailPut) => {
+                let result = self.inner.put(path, data, precondition).await?;
+                self.record_create(path, &result);
+                return Err(Self::injected(path));
             }
-            should_fail
-        };
-        if should_fail {
-            return Err(arco_core::Error::Storage {
-                message: format!("injected put failure: {path}"),
-                source: None,
-            });
+            Some(Fault::WriteBeforePut(other)) => {
+                self.inner.put(path, other, WritePrecondition::None).await?;
+            }
+            _ => {}
         }
-        self.inner.put(path, data, precondition).await
+        let result = self.inner.put(path, data, precondition).await?;
+        self.record_create(path, &result);
+        Ok(result)
     }
 
     async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.step().await;
         self.inner.delete(path).await
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.step().await;
         self.inner.list(prefix).await
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
-        self.inner.head(path).await
+        self.step().await;
+        if self
+            .take_fault(path, |fault| matches!(fault, Fault::FailHead))
+            .is_some()
+        {
+            return Err(Self::injected(path));
+        }
+        let mut meta = self.inner.head(path).await?;
+        let idle = self
+            .aged
+            .lock()
+            .expect("aged lock")
+            .iter()
+            .find(|(fragment, _)| path.contains(fragment.as_str()))
+            .map(|(_, idle)| *idle);
+        if let (Some(idle), Some(meta)) = (idle, meta.as_mut()) {
+            meta.last_modified = Some(chrono::Utc::now() - idle);
+        }
+        Ok(meta)
     }
 
     async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
         self.inner.signed_url(path, expiry).await
     }
+}
+
+fn watermark_at(event_id: &str, sequence: u64) -> MetastoreLedgerWatermark {
+    MetastoreLedgerWatermark {
+        event_id: event_id.to_string(),
+        sequence,
+    }
+}
+
+async fn reserve_metastore_sequence(
+    storage: &ScopedStorage,
+    sequence: u64,
+    event_id: &str,
+) -> Result<()> {
+    storage
+        .put_raw(
+            &format!("ledger/metastore-sequences/{sequence:020}.event_id"),
+            Bytes::copy_from_slice(event_id.as_bytes()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn write_pending_watermark(
+    storage: &ScopedStorage,
+    event_id: &str,
+    sequence: u64,
+) -> Result<()> {
+    let pending =
+        serde_json::to_vec_pretty(&watermark_at(event_id, sequence)).expect("pending serializes");
+    storage
+        .put_raw(
+            PENDING_WATERMARK,
+            Bytes::from(pending),
+            WritePrecondition::None,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn read_ledger_json(storage: &ScopedStorage, path: &str) -> Result<serde_json::Value> {
+    let bytes = storage.get_raw(path).await?;
+    Ok(serde_json::from_slice(&bytes).expect("ledger object is JSON"))
+}
+
+async fn read_durable_watermark(storage: &ScopedStorage) -> Result<MetastoreLedgerWatermark> {
+    let bytes = storage
+        .get_raw("ledger/metastore-latest/watermark.json")
+        .await?;
+    Ok(serde_json::from_slice(&bytes).expect("watermark marker parses"))
+}
+
+async fn read_pending_watermark(storage: &ScopedStorage) -> Result<MetastoreLedgerWatermark> {
+    let bytes = storage.get_raw(PENDING_WATERMARK).await?;
+    Ok(serde_json::from_slice(&bytes).expect("pending marker parses"))
+}
+
+fn assert_append_aborted(object: &serde_json::Value, event_id: &str, sequence: u64) {
+    assert_eq!(
+        object["mutation"],
+        serde_json::json!({ "kind": "append_aborted" }),
+        "unexpected slot object: {object}"
+    );
+    assert_eq!(
+        object["event_id"], event_id,
+        "unexpected slot object: {object}"
+    );
+    assert_eq!(
+        object["sequence"], sequence,
+        "unexpected slot object: {object}"
+    );
+    assert_eq!(
+        object["scope"],
+        serde_json::json!({
+            "tenant_id": "tenant1",
+            "workspace_id": "workspace1",
+            "metastore_id": "workspace1",
+        }),
+        "an abort carries the storage root's scope: {object}"
+    );
+}
+
+fn assert_append_was_aborted(err: CatalogError) {
+    assert!(
+        matches!(
+            &err,
+            CatalogError::PreconditionFailed { message }
+                if message == "metastore append was aborted before its event landed"
+        ),
+        "unexpected aborted-append error: {err:?}"
+    );
+}
+
+fn assert_already_reserved(err: CatalogError) {
+    assert!(
+        matches!(
+            &err,
+            CatalogError::PreconditionFailed { message } if message.ends_with("is already reserved")
+        ),
+        "unexpected reservation error: {err:?}"
+    );
 }
 
 fn storage_governance_projection_bytes_with_external_url(url: &str) -> Result<Bytes> {

@@ -333,6 +333,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "futures",
  "hex",
  "serde",
  "serde_jcs",

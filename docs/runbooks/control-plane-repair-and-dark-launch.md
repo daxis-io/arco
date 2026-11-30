@@ -69,7 +69,7 @@ Repair automation configuration:
 These env vars are read once during service startup. Apply changes through the deployment mechanism
 for the affected service and restart or redeploy before running the probes below.
 
-Catalog repair defaults to `dry_run`; `enforce` enables cleanup with `full` scope. Catalog
+Catalog repair defaults to `dry_run`; `enforce` with `full` scope enables cleanup. Catalog
 deletions hold the workspace retention lock and durable mutation epoch, consult the GC protection
 set (retention pins), and skip objects younger than the minimum-age window (the maximum signed-URL
 TTL). Flow repair defaults to `disabled`; opt in to `dry_run` for periodic diagnostics or `enforce`
@@ -336,11 +336,11 @@ If repair automation itself is the problem but the fenced request contract is ot
 
 ```bash
 export ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run
-export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run
+export ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=disabled
 ```
 
-Redeploy the compactors, then confirm backlog age and count stabilize before deciding whether to
-return to `enforce`.
+Redeploy the compactors, then confirm catalog backlog age and count stabilize before deciding
+whether to return the catalog compactor to `enforce`. Keep flow repair automation disabled.
 
 If the removed compatibility request path itself is the problem:
 

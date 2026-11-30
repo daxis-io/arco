@@ -1,6 +1,9 @@
 //! Arco Flow orchestration micro-compactor service.
+//!
+//! Drains on `SIGTERM`/`SIGINT` (the repair automation loop finishes its
+//! current pass first), serves `/ready`, and can expose `/metrics` on the
+//! internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -20,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use arco_core::lifecycle::{Lifecycle, Shutdown};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::orchestration_compaction::{
     OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
@@ -36,6 +40,7 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
@@ -104,7 +109,7 @@ impl RepairAutomationConfig {
         let config = Self::from_env_reader(|key| std::env::var(key).ok())?;
         if config.warn_implicit_disabled {
             tracing::warn!(
-                "repair automation interval or scope is configured but mode is unset; the repair loop is disabled"
+                "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS or ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE is set but ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE is unset; the repair loop is disabled"
             );
         }
         Ok(config)
@@ -637,7 +642,7 @@ async fn run_repair_automation_once(state: &AppState) {
     record_orch_repair_automation_run(mode, scope, status);
 }
 
-async fn run_repair_automation_loop(state: AppState) {
+async fn run_repair_automation_loop(state: AppState, shutdown: Shutdown) {
     if state.repair_automation.mode == RepairAutomationMode::Disabled {
         return;
     }
@@ -653,7 +658,16 @@ async fn run_repair_automation_loop(state: AppState) {
     interval_timer.tick().await;
 
     loop {
-        interval_timer.tick().await;
+        // Shutdown first: a tick that is ready at the same time must not
+        // start another pass.
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => {
+                tracing::info!("orchestration repair automation stopped for shutdown");
+                return;
+            }
+            _ = interval_timer.tick() => {}
+        }
         run_repair_automation_once(&state).await;
     }
 }
@@ -803,7 +817,14 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start(&lifecycle) }).await)
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
@@ -811,7 +832,7 @@ async fn main() -> Result<()> {
     let tenant_secret = load_tenant_secret()?;
     let internal_auth = build_internal_auth()?;
     let repair_automation = RepairAutomationConfig::from_env()?;
-    init_metrics();
+    let metrics_handle = init_metrics();
     arco_flow::metrics::register_metrics();
 
     let backend = from_bucket(&bucket)?;
@@ -833,17 +854,19 @@ async fn main() -> Result<()> {
 
     let app = build_router(state.clone(), internal_auth);
     if repair_automation.should_spawn_loop() {
-        tokio::spawn(run_repair_automation_loop(state.clone()));
+        // Tracked by the lifecycle: the drain joins it after its current pass.
+        drop(lifecycle.spawn_background(run_repair_automation_loop(
+            state,
+            lifecycle.shutdown().clone(),
+        )));
     }
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    Ok(FlowService {
+        name: "arco-flow-compactor",
+        port,
+        app,
+        metrics: Some(metrics_handle),
+    })
 }
 
 #[cfg(test)]

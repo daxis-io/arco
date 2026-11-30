@@ -2212,14 +2212,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "frozen handle idempotency ownership changed",
                         ));
                     }
+                    // A repair-pending predecessor never relaxes the request-body gate: the
+                    // repair path replays the durably appended events recorded by the original
+                    // request, so accepting a different body here would return a success receipt
+                    // for events that were never appended.
                     if existing.value.request_hash != request_hash {
-                        if matches!(
-                            self.classify_existing_idempotency(domain, &existing.value, policy)
-                                .await?,
-                            ExistingClaimDisposition::RepairPending
-                        ) {
-                            return Ok(IdempotencyClaim::ExistingRepairPending(existing.value));
-                        }
                         return Err(ApiError::conflict(
                             "Idempotency-Key already used with different request body",
                         ));

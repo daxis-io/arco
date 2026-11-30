@@ -577,7 +577,7 @@ async fn verify_usage_run(
     let (code, body) = post_json(
         router,
         &format!("{callback}/started"),
-        &worker,
+        worker.expose_str(),
         json!({"attempt":1,"attemptId":attempt_id,"workerId":"usage-worker"}),
     )
     .await;
@@ -610,7 +610,7 @@ async fn verify_usage_run(
     let (code, body) = post_json(
         router,
         &format!("{callback}/completed"),
-        &worker,
+        worker.expose_str(),
         completion,
     )
     .await;

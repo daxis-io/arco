@@ -99,6 +99,76 @@ async fn production_managed_root_admin_uses_config_and_never_reactivates_revoked
 }
 
 #[tokio::test]
+async fn production_managed_root_creates_through_native_api_without_uc() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let catalog_bucket = "s3://catalog-bucket";
+    let analytical_root = "s3://analytic-bucket/approved/managed";
+    let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).unwrap();
+    seed_root_admin(&storage).await;
+    let ledger = MetastoreLedger::new(storage).unwrap();
+    let before = ledger.latest_watermark().await.unwrap().unwrap();
+    let mut config = production_rs256_config(catalog_bucket);
+    config.storage.managed_delta_root = Some(analytical_root.to_owned());
+    config.unity_catalog.enabled = false;
+    config.unity_catalog.table_reads_enabled = false;
+    let native = ServerBuilder::new()
+        .config(config)
+        .storage_backend(Arc::clone(&backend))
+        .build()
+        .test_router();
+    let admin = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    let root_id = Uuid::now_v7();
+    let suffix = format!("storage-governance/managed-roots/{root_id}");
+    let path = format!("/api/v1/workspaces/{WORKSPACE}/{suffix}");
+    let uc_path = format!("{MANAGED_ROOTS}/{root_id}");
+    for (uri, token, expected) in [
+        (path.clone(), &intruder, StatusCode::FORBIDDEN),
+        (
+            format!("/api/v1/workspaces/other/{suffix}"),
+            &admin,
+            StatusCode::NOT_FOUND,
+        ),
+        (uc_path.clone(), &admin, StatusCode::NOT_FOUND),
+    ] {
+        let (status, body) = root_request(&native, Method::PUT, &uri, token).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(
+        ledger.latest_watermark().await.unwrap(),
+        Some(before.clone())
+    );
+
+    let (status, created) = root_request(&native, Method::PUT, &path, &admin).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["root_id"], root_id.to_string());
+    assert_eq!(created["lifecycle_state"], "active");
+    assert_eq!(created["owner"], READER);
+    assert_eq!(
+        created["url"],
+        format!("{analytical_root}/tenant={TENANT}/workspace={WORKSPACE}/")
+    );
+    let after = ledger.latest_watermark().await.unwrap().unwrap();
+    assert_eq!(after.sequence, before.sequence + 1);
+    let compatible = router(&backend, catalog_bucket, Some(analytical_root));
+    for (route, uri) in [(&native, &path), (&compatible, &uc_path)] {
+        assert_eq!(
+            root_request(route, Method::PUT, uri, &admin).await,
+            (StatusCode::OK, created.clone())
+        );
+    }
+    let sibling = format!(
+        "/api/v1/workspaces/{WORKSPACE}/storage-governance/managed-roots/{}",
+        Uuid::now_v7()
+    );
+    assert_eq!(
+        root_request(&native, Method::PUT, &sibling, &admin).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(ledger.latest_watermark().await.unwrap(), Some(after));
+}
+
+#[tokio::test]
 async fn production_managed_root_revokes_through_native_api_without_uc() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).unwrap();

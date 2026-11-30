@@ -1,6 +1,6 @@
 //! Storage credential metadata.
 
-use std::fmt;
+use arco_core::Redacted;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,10 +41,10 @@ impl StorageCredentialMetadata {
 }
 
 /// Internal storage credential secret material.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialSecret {
-    secret_material_ref: String,
-    encrypted_payload: String,
+    secret_material_ref: Redacted<String>,
+    encrypted_payload: Redacted<String>,
 }
 
 impl CredentialSecret {
@@ -55,29 +55,37 @@ impl CredentialSecret {
         encrypted_payload: impl Into<String>,
     ) -> Self {
         Self {
-            secret_material_ref: secret_material_ref.into(),
-            encrypted_payload: encrypted_payload.into(),
+            secret_material_ref: Redacted::new(secret_material_ref.into()),
+            encrypted_payload: Redacted::new(encrypted_payload.into()),
         }
     }
 
     /// Returns the internal secret reference.
     #[must_use]
     pub fn secret_material_ref(&self) -> &str {
-        &self.secret_material_ref
+        self.secret_material_ref.expose_str()
     }
 
     /// Returns the encrypted payload.
     #[must_use]
     pub fn encrypted_payload(&self) -> &str {
-        &self.encrypted_payload
+        self.encrypted_payload.expose_str()
     }
 }
 
-impl fmt::Debug for CredentialSecret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CredentialSecret")
-            .field("secret_material_ref", &"<redacted>")
-            .field("encrypted_payload", &"<redacted>")
-            .finish()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_diagnostics_redact_material() {
+        let reference = "credential-reference-sentinel";
+        let encrypted = "credential-payload-sentinel";
+        let secret = CredentialSecret::new(reference, encrypted);
+        let debug = format!("{secret:?}");
+        assert!(!debug.contains(reference));
+        assert!(!debug.contains(encrypted));
+        assert_eq!(secret.secret_material_ref(), reference);
+        assert_eq!(secret.encrypted_payload(), encrypted);
     }
 }

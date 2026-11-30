@@ -122,7 +122,7 @@ pub struct GrantRecord {
 }
 
 /// Storage credential metadata used by the replay kernel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageCredentialRecord {
     /// Stable credential ID.
     pub credential_id: String,
@@ -142,6 +142,33 @@ pub struct StorageCredentialRecord {
     pub secret_material_ref: Option<String>,
     /// Internal encrypted payload. Never exposed in projections.
     pub encrypted_payload: Option<String>,
+}
+
+impl std::fmt::Debug for StorageCredentialRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageCredentialRecord")
+            .field("credential_id", &self.credential_id)
+            .field("name", &self.name)
+            .field("cloud", &self.cloud)
+            .field("owner", &self.owner)
+            .field("lifecycle_state", &self.lifecycle_state)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field(
+                "secret_material_ref",
+                &self
+                    .secret_material_ref
+                    .as_ref()
+                    .map(arco_core::Redacted::new),
+            )
+            .field(
+                "encrypted_payload",
+                &self
+                    .encrypted_payload
+                    .as_ref()
+                    .map(arco_core::Redacted::new),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// External location metadata used by the replay kernel.
@@ -341,4 +368,54 @@ pub fn deterministic_hash(value: &impl Serialize) -> Result<String> {
     })?;
     let hash = Sha256::digest(canonical.as_bytes());
     Ok(format!("sha256:{}", hex::encode(hash)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_credential_debug_redacts_record_and_event_with_ledger_roundtrip() {
+        let reference = "ledger-secret-reference-sentinel";
+        let payload = "ledger-encrypted-payload-sentinel";
+        let record = StorageCredentialRecord {
+            credential_id: "cred-1".into(),
+            name: "warehouse".into(),
+            cloud: "s3".into(),
+            owner: "owner".into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 123,
+            properties: BTreeMap::new(),
+            secret_material_ref: Some(reference.into()),
+            encrypted_payload: Some(payload.into()),
+        };
+        let record_debug = format!("{record:?}");
+        let event = MetastoreEvent::new(
+            "event-1",
+            1,
+            MetastoreMutation::StorageCredentialUpserted(record),
+        );
+        let event_debug = format!("{event:?}");
+        for (field, sentinel) in [
+            ("secret_material_ref", reference),
+            ("encrypted_payload", payload),
+        ] {
+            assert!(
+                !record_debug.contains(sentinel),
+                "{field} leaked from credential Debug"
+            );
+            assert!(
+                !event_debug.contains(sentinel),
+                "{field} leaked from event Debug"
+            );
+        }
+        let ledger = serde_json::to_value(&event).expect("event JSON");
+        assert_eq!(ledger["mutation"]["kind"], "storage_credential_upserted");
+        assert_eq!(ledger["mutation"]["secret_material_ref"], reference);
+        assert_eq!(ledger["mutation"]["encrypted_payload"], payload);
+        assert_eq!(
+            serde_json::from_value::<MetastoreEvent>(ledger).unwrap(),
+            event
+        );
+    }
 }

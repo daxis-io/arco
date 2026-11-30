@@ -689,15 +689,11 @@ fn parse_bool_env(key: &str) -> bool {
 fn load_tenant_secret() -> Result<Vec<u8>> {
     let require_secret = parse_bool_env("ARCO_REQUIRE_TENANT_SECRET");
     let raw = std::env::var("ARCO_TENANT_SECRET_B64").ok();
-    let secret = raw.map_or_else(Vec::new, |value| match STANDARD.decode(value.as_bytes()) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "invalid ARCO_TENANT_SECRET_B64; using empty secret"
-            );
+    let secret = raw.map_or_else(Vec::new, |value| {
+        STANDARD.decode(value.as_bytes()).unwrap_or_else(|_| {
+            tracing::warn!("invalid ARCO_TENANT_SECRET_B64; using empty secret");
             Vec::new()
-        }
+        })
     });
 
     if secret.is_empty() {

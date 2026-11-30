@@ -1413,7 +1413,7 @@ fn production_rs256_config(storage_root: &str) -> Config {
     config.unity_catalog.enabled = true;
     config.unity_catalog.table_reads_enabled = true;
     config.jwt = JwtConfig {
-        rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.to_string()),
+        rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.into()),
         issuer: Some(JWT_ISSUER.to_string()),
         audience: Some(JWT_AUDIENCE.to_string()),
         ..JwtConfig::default()

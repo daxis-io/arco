@@ -57,3 +57,4 @@ Each ADR follows this structure:
 | [042](adr-042-lineage-observation-projection.md) | Lineage Observation And Projection Architecture | Proposed |
 | [043](adr-043-s3-state-token-authority.md) | S3 StateToken Authority | Accepted |
 | [044](adr-044-tenant-level-identity-authority.md) | Tenant Level Identity Authority | Accepted |
+| [045](adr-045-catalog-authorization-enforcement.md) | Catalog Authorization Enforcement | Proposed |

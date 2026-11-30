@@ -109,8 +109,18 @@ that changes.
   fencing and publication verification still run.
 - The sweeper's clock cannot be injected from outside its crate, so case (d)
   waits about 30 seconds of real time for the durable retry deadline.
-  Its timing verdicts use reliable action times (section 4), so a slow runner
-  cannot turn an early action into a pass.
+  Its timing verdicts use reliable action times, not call-completion times
+  (section 4). A slow runner therefore cannot hide a *definitively* early
+  action: one with a reliable time before the deadline fails the case. What
+  a pass proves is narrower. It shows no window was definitively EARLY and
+  at least one window was definitively ON-TIME. A window holding an action
+  with no reliable time is INCONCLUSIVE and proves nothing, yet it can
+  coexist with an ON-TIME window in a passing run. When reading CI runs, a
+  passing test is not the same as a proven requirement:
+  - only a run whose printed result is **CONCLUSIVE** (no INCONCLUSIVE
+    window) proves that nothing retried before the deadline;
+  - a passing run whose printed result is **INCONCLUSIVE** leaves the
+    INCONCLUSIVE windows unproven, and must be reported that way.
 - State is read after the workflow quiesces, not continuously.
 - There are no process boundaries, provider queues, crash injection or
   multi-workspace routing. Those belong to later gates.

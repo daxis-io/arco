@@ -47,8 +47,8 @@ impl GcsStorageBackend {
     /// outside `googleapis.com`, such as a storage emulator.
     ///
     /// Compare-and-swap writes match the object generation in the version
-    /// token. A token whose generation is missing or is not a positive 64-bit
-    /// integer cannot match any object: it is answered as a failed
+    /// token. A token whose generation is missing or is not a positive signed
+    /// 64-bit integer cannot match any object: it is answered as a failed
     /// precondition with the current version read back, and the write is not
     /// sent.
     ///

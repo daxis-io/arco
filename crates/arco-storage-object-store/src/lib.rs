@@ -123,14 +123,14 @@ impl ObjectStoreBackend {
     ///
     /// Use this for stores whose conditional writes compare the token's
     /// version with an object generation, such as Google Cloud Storage's
-    /// `x-goog-if-generation-match`. Generations are positive 64-bit
+    /// `x-goog-if-generation-match`. Generations are positive signed 64-bit
     /// integers. Such a store treats `0` as create-if-absent, and GCS is
     /// expected to refuse a value that is not a 64-bit integer as a bad
     /// request (400) rather than a failed precondition (412). A token whose
-    /// version is missing or is not a positive 64-bit integer in canonical
-    /// decimal form cannot match any object, so the adapter reports it as a
-    /// failed precondition with the current version read back, without
-    /// sending the write. Token encoding is unchanged.
+    /// version is missing or is not a positive signed 64-bit integer in
+    /// canonical decimal form cannot match any object, so the adapter reports
+    /// it as a failed precondition with the current version read back,
+    /// without sending the write. Token encoding is unchanged.
     #[must_use]
     pub const fn with_generation_preconditions(mut self) -> Self {
         self.generation_preconditions = true;
@@ -258,8 +258,8 @@ fn is_write_precondition_failure(
 }
 
 /// Returns whether `version` can name an object generation: a positive
-/// 64-bit integer in the canonical decimal form that stores issue, with no
-/// sign and no leading zeros.
+/// signed 64-bit integer in the canonical decimal form that stores issue,
+/// with no sign and no leading zeros.
 fn is_object_generation(version: &str) -> bool {
     version.bytes().all(|byte| byte.is_ascii_digit())
         && !version.starts_with('0')

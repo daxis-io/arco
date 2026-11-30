@@ -95,9 +95,11 @@ A state without `table_root` needs the migration when `latest_version` is 64 or
 more, when `inflight` is true, or when its commits went to `tables/{table_id}`
 while the table is registered at another location (0.3.0 Unity Catalog preview
 commits always went there). The request path adopts the other unbound states on
-first use, and migrating them anyway is harmless: when a request adopts the table
-while the migration verifies it, the migration reports
-`delta_root_migration_state_changed`, and a re-run reports `already_bound`.
+first use. Migrating them anyway is harmless, and it verifies more than first
+use does (see [Identify foreign objects](#identify-foreign-objects)). When a
+request adopts the table while the migration verifies it, the migration reports
+`delta_root_migration_state_changed`; see its remedy under
+[Refusal codes](#refusal-codes).
 
 ## 4) Enable the operator route
 
@@ -272,19 +274,82 @@ returns 404.
 | 409 `delta_root_migration_inflight_live` | A reservation is still within its time to live, and a 0.3.0 replica may still finalize it | Finish the drained cutover, wait until the reservation expires, and re-run |
 | 409 `delta_root_migration_history_incomplete` | A committed version has no log under the registered root, or under the default root for a relocation | Restore the missing log from backup; never write a log the coordinator did not commit. When log cleanup removed it, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_legacy_logs_present` | Logs exist under `tables/{table_id}` for a table registered elsewhere | Review a dry run with `relocate_legacy_logs`, then apply with it |
-| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | Run a fresh dry run before you remove anything. When it reports `already_bound`, a request has adopted the table since the refusal, but a log is the table's own only when the report's `latest_version`, or its `inflight.version`, is at or above the log's version: a dry run of a bound table does not list the log, and the request path adopts a table whose foreign log is two or more versions beyond its head. A log at `inflight.version` must also match the reservation's staged payload, which a dry run checks once the reservation expires. Any other log beyond the head was written outside the coordinator and blocks the commit that reaches its version, also on a bound table: confirm that it is not part of the table's history, archive it outside `_delta_log/`, remove it, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
+| 409 `delta_root_migration_log_conflict` | A log exists beyond the committed head or the reservation's version, a version differs between the two roots, or a log at the reservation's version differs from its staged payload | Before you remove anything, identify the foreign logs as [Identify foreign objects](#identify-foreign-objects) describes. The request path adopts a table whose foreign log is two or more versions beyond its head, so a request may have adopted the table and committed to it since the refusal, and the dry run in that procedure then reports `already_bound`. Archive the foreign logs outside `_delta_log/`, remove them, also on a bound table, and re-run. For versions that differ between roots, see [Known limits](#known-limits) |
 | 409 `delta_root_migration_inflight_unrecoverable` | An expired reservation's staged payload is gone or was replaced, and abandonment was not requested, or a log exists at its version, or a receipt exists for its commit id | With no log and no receipt, re-run with `abandon_unrecoverable_inflight`. With either, the commit may have been acknowledged, so restore the staged payload from backup instead |
 | 409 `delta_root_migration_digest_mismatch` | A log no longer matches the digest recorded when it was committed | Restore the original log bytes from backup; never edit the recorded digests |
-| 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | Run a fresh dry run first. When it reports `already_bound`, a first write has adopted the table since the refusal, as the request path does at `tables/{table_id}` over a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). Every object written before the table's version 0 log is still foreign, for example a checkpoint, or a later version, that a cleaned-up log left without version 0, unless it is a JSON version at or below the report's `latest_version`, which the table has since committed. Archive those objects outside `_delta_log/` and remove them, now while the table is bound. Otherwise register the table at a new location, or confirm that the log is not needed, archive it outside `_delta_log/` and remove it |
+| 409 `delta_root_migration_log_only_history` | Logs exist, but the coordinator has no committed history: a reused location, lost coordinator state, or an orphaned event-stream bootstrap log | Before you remove anything, identify the foreign objects as [Identify foreign objects](#identify-foreign-objects) describes: a first write may have adopted the table since the refusal, as the request path does at `tables/{table_id}` over a log that holds neither version 0 nor `_last_checkpoint` (see [Known limits](#known-limits)). While the table is still unbound, you can instead register it at a new location. Otherwise confirm that the foreign objects are not needed, archive them outside `_delta_log/` and remove them, also on a bound table |
 | 409 `delta_root_migration_history_too_long` | More than 1,000,000 committed versions, or more than 4,000,000 objects under one `_delta_log/` | One call cannot verify the history; the table stays unbound |
 | 409 `delta_root_migration_state_invalid` | The coordinator state breaks the coordinator's invariants: a reservation that does not follow the committed head, a staged path outside the table's staging prefix, or digests for versions that never committed | Inspect the state object, and do not hand-edit it without a reviewed plan |
-| 409 `delta_root_migration_state_changed` | The coordinator state changed while the migration verified the history or bound the root: another migration, a 0.3.0 replica, or a request that adopted the table on first use wrote it | Confirm that no 0.3.0 replica is serving, and re-run. A re-run that reports `already_bound` does not list the log, and a request that adopts the table on first use binds over some foreign logs that the migration refuses, so the state change can hide a `delta_root_migration_log_conflict` or `delta_root_migration_log_only_history` refusal. Check `_delta_log/` as those rows describe: a JSON version above the report's `latest_version` and any `inflight.version` is foreign, and for a table that had no committed history, so is every object written before its version 0 log, other than a JSON version the table has since committed. Archive and remove foreign objects, now while the table is bound. Without them, nothing more is needed |
+| 409 `delta_root_migration_state_changed` | The coordinator state changed while the migration verified the history or bound the root: another migration, a 0.3.0 replica, or a request that adopted the table on first use wrote it | Confirm that no 0.3.0 replica is serving, and re-run. A re-run that reports `already_bound` does not verify the history. When a dry run in this operator window reported `ready` before the state change, the history had verified, and nothing more is needed. Otherwise a request may have adopted the table on first use, which checks less than the migration, so the state change can hide any refusal that first use does not check, such as `delta_root_migration_log_conflict`, `delta_root_migration_log_only_history` or `delta_root_migration_digest_mismatch`: check the table as [Identify foreign objects](#identify-foreign-objects) describes |
 | 409 `delta_root_migration_owner_root_mismatch` | An event-stream or Usage table whose registered location does not resolve to `tables/{table_id}` in catalog storage; its owner never commits anywhere else, so binding that location would lock the owner out | Correct the table's registration so that it resolves to `tables/{table_id}`, then re-run |
 | 409 `delta_coordinator_root_mismatch` | The coordinator is already bound to a different root | The table's location changed after binding; the migration never rebinds a root |
 | 403 | The caller lacks the operator group, or no operator group is configured | See sections 4 and 5 |
 | 403 `event_stream_table_requires_owner_api` or `usage_table_requires_owner_api` | The table's registered location is `tables/{other_table_id}`, the default root of an event-stream or Usage table | Correct the table's registered location, then re-run |
 | 503 `CATALOG_AUTHORITY_TABLE_COMMIT_DISABLED` | The workspace uses the `control/v1` catalog authority, which serves no table-format commits | The migration does not apply to that workspace |
 | 404 | The route is not mounted, or the table is not in the catalog | Enable the route (section 4). A dropped table has no registered root to bind |
+
+### Identify foreign objects
+
+A dry run of a bound table reports `already_bound` without verifying its
+history, and a request that adopts an unbound table on first use checks less
+than the migration. It does not look for a log two or more versions beyond the
+head; at `tables/{table_id}`, for a table without committed history, it reads
+only version 0 and `_last_checkpoint`; and it never compares the recorded
+digests of committed versions. A table that a request adopted after the
+migration refused it, or while the migration verified it, can therefore keep
+foreign objects that the migration would have refused. Requests can adopt an
+unbound table and commit to it at any time, so before you remove anything under
+`_delta_log/`, classify its objects in this order, whether the table is bound or
+not:
+
+1. List the table's `_delta_log/` and, for a table registered outside
+   `tables/{table_id}`, also `tables/{table_id}/_delta_log/`, with each object's
+   last-modified time. Classify only the objects in this listing.
+2. Only then run a dry run, and note its `latest_version` and
+   `inflight.version`. When the dry run refuses, read them from the coordinator
+   state (section 3). The coordinator reserves a version in its state, as
+   `inflight`, before it writes that version's log, and a reservation whose log
+   exists ends only when `latest_version` reaches its version. So every log that
+   the coordinator wrote before this step is at or below `latest_version` or at
+   `inflight.version`. Commits that land after this step add versions above
+   both, which is why the listing comes first.
+3. A log in the listing, such as `00000000000000000004.json`, whose version is
+   above `latest_version` is foreign, unless it is at `inflight.version`. A log
+   at `inflight.version` is the reservation's own unless it differs from the
+   reservation's staged payload. While the reservation is live, which a dry run
+   reports as `live` or refuses with `delta_root_migration_inflight_live`, its
+   commit may still be writing that log, so wait until the reservation expires
+   and repeat from step 1: a dry run then refuses a different log with
+   `delta_root_migration_log_conflict`.
+4. For a table that had no committed history, as after a
+   `delta_root_migration_log_only_history` refusal, every object in the listing
+   is foreign while the dry run in step 2 still refuses with that code. Once a
+   first write has adopted the table, which the request path does at
+   `tables/{table_id}` over a log that holds neither version 0 nor
+   `_last_checkpoint`, every object in the listing that was written before the
+   table's version 0 log is still foreign, for example a checkpoint, or a later
+   version, that a cleaned-up log left without version 0. A log at or below
+   `latest_version` is the exception: the table has since committed that
+   version.
+5. Read the coordinator state (section 3). When it records
+   `canonical_log_sha256`, its entry at position `v`, counting from 0, is the
+   SHA-256 in lowercase hex of version `v`'s log as it was committed. Compare
+   every entry at a position up to the state's `latest_version` with the SHA-256
+   of that log now. A log that differs needs the
+   `delta_root_migration_digest_mismatch` remedy: restore its original bytes
+   from backup.
+6. Archive the foreign objects outside `_delta_log/`, remove them, and re-run
+   the migration. Remove only objects from the listing in step 1 and, where your
+   storage provider supports it, make each removal conditional on the object
+   version that you archived. If time has passed since step 2, repeat steps 1
+   and 2 first.
+
+A foreign log blocks a bound table when its commits reach that version: the
+commit of that version, and every commit after it, fails with the conflict
+`delta log version already exists with different contents`. Once the stuck
+reservation expires, a dry run refuses the log with
+`delta_root_migration_log_conflict`, and after you remove the log, an apply
+finalizes the reservation and reports `recovered`.
 
 ## Known limits
 
@@ -322,8 +387,8 @@ returns 404.
   copying its current snapshot with the engine, and register that location.
 - **Presence, not provenance.** Verification proves that every version is
   present and, where digests exist, unchanged. It cannot tell a correctly named
-  foreign log from the table's own, which is the same standard that first-use
-  adoption applies.
+  foreign log at a committed version from the table's own, and neither can
+  first-use adoption, which checks only that the version is present.
 - **Bound reservations are not abandoned.** A bound table whose reservation
   cannot be finalized, because its staged payload is gone or a different log
   occupies its version, is refused with
@@ -340,7 +405,9 @@ returns 404.
   checkpoint. The request path binds over it: readers then ignore the table's
   new versions below that checkpoint, and the first commit that reaches a
   version the log already holds fails and leaves the table stuck. The migration
-  lists the log and refuses it as `delta_root_migration_log_only_history`.
+  lists the log and refuses it as `delta_root_migration_log_only_history`. Once
+  a request has bound over such a log, a dry run reports `already_bound`; see
+  [Identify foreign objects](#identify-foreign-objects).
 - **No self-healing on the request path.** The request path still adopts at most
   64 unbound commits and never finalizes an unbound reservation. Tables outside
   that limit need this migration.

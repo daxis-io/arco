@@ -20,8 +20,9 @@ states otherwise.
 - Owner semantics, grant option, inherited grants, and group revision have
   focused generic compiler tests. Admin override behavior must be tested before
   any domain is marked `Implemented`.
-- `CREATE_CATALOG` and `CREATE_SCHEMA` are recognized privilege names. No route
-  requires them yet, and on today's rule each implies only itself.
+- `CREATE_CATALOG` and `CREATE_SCHEMA` exist only in the ADR-045 model library.
+  Today's compiled permissions ignore grants that name them, and no route
+  requires them yet.
 
 ## Securable Hierarchy
 

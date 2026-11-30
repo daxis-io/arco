@@ -421,7 +421,7 @@ fn permission_compiler_inherits_only_through_the_named_parent() {
         0
     );
 
-    // A direct grant's path is the securable's own ID, not its ancestry.
+    // A direct grant's path is the securable's ancestry, root first, as on main.
     let bob_schema_use = compiled
         .rows_for_principal_object_privilege(
             "user_bob",
@@ -432,7 +432,10 @@ fn permission_compiler_inherits_only_through_the_named_parent() {
         .collect::<Vec<_>>();
     assert_eq!(bob_schema_use.len(), 1);
     assert_eq!(bob_schema_use[0].source_object_id, "shared_id");
-    assert_eq!(bob_schema_use[0].inheritance_path, "shared_id");
+    assert_eq!(
+        bob_schema_use[0].inheritance_path,
+        "catalog_sales/shared_id"
+    );
     let bob_rows = principal_rows(&compiled, "user_bob");
     assert_eq!(bob_rows.len(), 1, "{bob_rows:?}");
 }
@@ -599,8 +602,11 @@ fn legacy_rows_keep_the_legacy_manage_implication() {
     .expect("compile permissions");
 
     // The owner row is MANAGE, and on the legacy arm MANAGE implies every
-    // privilege, data and storage included.
-    for privilege in Privilege::ALL {
+    // privilege main knew, data and storage included.
+    for privilege in Privilege::ALL
+        .into_iter()
+        .filter(|privilege| privilege.is_legacy())
+    {
         assert_eq!(
             decide(&compiled, "owner_sales", "table_orders", "TABLE", privilege),
             DecisionOutcome::Allow,
@@ -610,7 +616,7 @@ fn legacy_rows_keep_the_legacy_manage_implication() {
 }
 
 #[test]
-fn new_creation_privileges_parse_and_imply_only_themselves_on_the_legacy_arm() {
+fn legacy_compile_ignores_v2_only_creation_privileges_and_the_typed_index_keeps_them() {
     let events = events_with_bob([
         grant(
             "event_011",
@@ -647,23 +653,31 @@ fn new_creation_privileges_parse_and_imply_only_themselves_on_the_legacy_arm() {
     })
     .expect("compile permissions");
 
-    for (object_id, object_type, granted) in [
-        ("catalog_sales", "CATALOG", Privilege::CreateSchema),
-        ("metastore_main", "METASTORE", Privilege::CreateCatalog),
+    // As on main, the legacy compile ignores the rows, so no listing or
+    // decision changes.
+    let bob_rows = principal_rows(&compiled, "user_bob");
+    assert!(bob_rows.is_empty(), "{bob_rows:?}");
+    for (object_id, object_type) in [
+        ("catalog_sales", "CATALOG"),
+        ("metastore_main", "METASTORE"),
     ] {
         for privilege in Privilege::ALL {
-            let expected = if privilege == granted {
-                DecisionOutcome::Allow
-            } else {
-                DecisionOutcome::Deny
-            };
             assert_eq!(
                 decide(&compiled, "user_bob", object_id, object_type, privilege),
-                expected,
-                "{granted} on {object_type} must not imply {privilege}"
+                DecisionOutcome::Deny,
+                "{privilege} on {object_type}"
             );
         }
     }
+
+    // The typed index recognizes them.
+    let index = compile_typed_index(TypedIndexInput::new(&state, "event_012"));
+    let create_schema = index.grants_on("user_bob", &SecurableRef::catalog("catalog_sales"));
+    assert_eq!(create_schema.len(), 1);
+    assert_eq!(create_schema[0].privilege, Privilege::CreateSchema);
+    let create_catalog = index.grants_on("user_bob", &SecurableRef::metastore("metastore_main"));
+    assert_eq!(create_catalog.len(), 1);
+    assert_eq!(create_catalog[0].privilege, Privilege::CreateCatalog);
 }
 
 #[test]
@@ -942,36 +956,60 @@ fn decide(
 /// Legacy-arm parity with `main` (ADR-045 P1 acceptance item 7).
 ///
 /// `main_rows` is a reference copy of the compiler on `origin/main` (54ebafe6,
-/// `crates/arco-catalog/src/authz/compiler.rs:219-337`), which matched grants by
-/// object ID only and did not parse `CREATE_CATALOG` or `CREATE_SCHEMA`. On any
-/// input without a type collision, the legacy compiler must produce the same
-/// rows and the same decision for every privilege `main` knew. The only
-/// additions are rows for the two new privileges, which imply only themselves.
+/// `crates/arco-catalog/src/authz/compiler.rs:219-337`, with `grants.rs:28-44`
+/// and `privileges.rs:73-92`), which matched grants by object ID only. On any
+/// input without a type collision the legacy compiler must produce exactly the
+/// same rows, inheritance paths included, and the same decision for every
+/// privilege `main` knew.
 #[cfg(feature = "test-utils")]
 mod legacy_parity {
     use super::*;
-    use std::collections::{BTreeMap as Map, BTreeSet};
+    use std::collections::BTreeMap as Map;
 
     use proptest::prelude::*;
 
-    const MAIN_PRIVILEGES: [&str; 13] = [
+    /// Privilege spellings the generator uses: canonical names, `main`'s
+    /// space-separated aliases, lowercase forms, the two V2-only privileges
+    /// (which `main` ignored) and an unknown name.
+    const PRIVILEGE_NAMES: [&str; 20] = [
         "SELECT",
-        "MODIFY",
+        "modify",
         "MANAGE",
         "USE_CATALOG",
-        "USE_SCHEMA",
+        "USE SCHEMA",
+        "use_schema",
         "CREATE_TABLE",
-        "CREATE_VOLUME",
+        "create table",
+        "CREATE VOLUME",
         "CREATE_FUNCTION",
-        "CREATE_MODEL",
+        "CREATE MODEL",
         "CREDENTIAL_MINT",
-        "READ_FILES",
-        "WRITE_FILES",
+        "READ FILES",
+        "write_files",
         "BROWSE",
+        "CREATE_CATALOG",
+        "create schema",
+        "CREATE SCHEMA",
+        "OWN",
+        "USE  CATALOG",
     ];
-    const NEW_PRIVILEGES: [&str; 2] = ["CREATE_CATALOG", "CREATE_SCHEMA"];
     const PRINCIPALS: [&str; 5] = ["alice", "bob", "carol", "ext", "grp"];
     const GHOST_TYPES: [&str; 4] = ["TABLE", "SCHEMA", "CONNECTION", "MANAGED_ROOT"];
+    const MAIN_REQUESTS: [Privilege; 13] = [
+        Privilege::Select,
+        Privilege::Modify,
+        Privilege::Manage,
+        Privilege::UseCatalog,
+        Privilege::UseSchema,
+        Privilege::CreateTable,
+        Privilege::CreateVolume,
+        Privilege::CreateFunction,
+        Privilege::CreateModel,
+        Privilege::CredentialMint,
+        Privilege::ReadFiles,
+        Privilege::WriteFiles,
+        Privilege::Browse,
+    ];
 
     /// The fixed hierarchy: unique IDs, typed-consistent parents.
     fn hierarchy(owners: &[usize]) -> Vec<SecurableObject> {
@@ -1010,25 +1048,32 @@ mod legacy_parity {
         grantee: usize,
         active: bool,
         lowercase_type: bool,
+        grant_option: Option<&'static str>,
     }
 
     fn grant_spec() -> impl Strategy<Value = GrantSpec> {
         (
             0..12usize,
             0..GHOST_TYPES.len(),
-            0..(MAIN_PRIVILEGES.len() + NEW_PRIVILEGES.len()),
+            0..PRIVILEGE_NAMES.len(),
             0..PRINCIPALS.len(),
             any::<bool>(),
             any::<bool>(),
+            proptest::option::of(proptest::sample::select(vec![
+                "true", "TRUE", "false", "yes",
+            ])),
         )
             .prop_map(
-                |(target, ghost_type, privilege, grantee, active, lowercase_type)| GrantSpec {
-                    target,
-                    ghost_type,
-                    privilege,
-                    grantee,
-                    active,
-                    lowercase_type,
+                |(target, ghost_type, privilege, grantee, active, lowercase_type, grant_option)| {
+                    GrantSpec {
+                        target,
+                        ghost_type,
+                        privilege,
+                        grantee,
+                        active,
+                        lowercase_type,
+                        grant_option,
+                    }
                 },
             )
     }
@@ -1082,12 +1127,10 @@ mod legacy_parity {
             } else {
                 object_type
             };
-            let privilege = MAIN_PRIVILEGES
-                .iter()
-                .chain(NEW_PRIVILEGES.iter())
-                .nth(spec.privilege)
-                .copied()
-                .unwrap_or("SELECT");
+            let mut properties = BTreeMap::new();
+            if let Some(value) = spec.grant_option {
+                properties.insert("grant_option".to_string(), value.to_string());
+            }
             let grant_id = format!("grant_{index:03}");
             state.grants.insert(
                 grant_id.clone(),
@@ -1100,7 +1143,11 @@ mod legacy_parity {
                         .copied()
                         .unwrap_or("alice")
                         .to_string(),
-                    privilege: privilege.to_string(),
+                    privilege: PRIVILEGE_NAMES
+                        .get(spec.privilege)
+                        .copied()
+                        .unwrap_or("SELECT")
+                        .to_string(),
                     owner: "admin".to_string(),
                     lifecycle_state: if spec.active {
                         LifecycleState::Active
@@ -1108,7 +1155,7 @@ mod legacy_parity {
                         LifecycleState::Deleted
                     },
                     updated_at_ms: 0,
-                    properties: BTreeMap::new(),
+                    properties,
                     identity_cut: None,
                 },
             );
@@ -1116,7 +1163,9 @@ mod legacy_parity {
         state
     }
 
-    type RowKey = (
+    /// Every field of a compiled row except the group snapshot version, which
+    /// both sides take from the same snapshot.
+    type Row = (
         String,
         String,
         String,
@@ -1125,10 +1174,11 @@ mod legacy_parity {
         Option<String>,
         String,
         String,
+        String,
         bool,
     );
 
-    fn key(row: &CompiledPermissionRow) -> RowKey {
+    fn row(row: &CompiledPermissionRow) -> Row {
         (
             row.principal_id.clone(),
             row.object_id.clone(),
@@ -1138,16 +1188,29 @@ mod legacy_parity {
             row.source_grant_id.clone(),
             row.source_principal_id.clone(),
             row.source_object_id.clone(),
+            row.inheritance_path.clone(),
             row.grant_option,
         )
     }
 
-    fn main_parse(name: &str) -> Option<Privilege> {
-        MAIN_PRIVILEGES
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(name))
-            .then(|| name.parse().ok())
-            .flatten()
+    /// `main`'s `Privilege::from_str`, aliases included.
+    fn main_parse(value: &str) -> Option<Privilege> {
+        match value.to_ascii_uppercase().as_str() {
+            "SELECT" => Some(Privilege::Select),
+            "MODIFY" => Some(Privilege::Modify),
+            "MANAGE" => Some(Privilege::Manage),
+            "USE_CATALOG" | "USE CATALOG" => Some(Privilege::UseCatalog),
+            "USE_SCHEMA" | "USE SCHEMA" => Some(Privilege::UseSchema),
+            "CREATE_TABLE" | "CREATE TABLE" => Some(Privilege::CreateTable),
+            "CREATE_VOLUME" | "CREATE VOLUME" => Some(Privilege::CreateVolume),
+            "CREATE_FUNCTION" | "CREATE FUNCTION" => Some(Privilege::CreateFunction),
+            "CREATE_MODEL" | "CREATE MODEL" => Some(Privilege::CreateModel),
+            "CREDENTIAL_MINT" | "CREDENTIAL MINT" => Some(Privilege::CredentialMint),
+            "READ_FILES" | "READ FILES" => Some(Privilege::ReadFiles),
+            "WRITE_FILES" | "WRITE FILES" => Some(Privilege::WriteFiles),
+            "BROWSE" => Some(Privilege::Browse),
+            _ => None,
+        }
     }
 
     fn main_active(state: &MetastoreState, principal_id: &str) -> bool {
@@ -1171,12 +1234,12 @@ mod legacy_parity {
         ancestors
     }
 
-    /// `main`'s rows, with `main`'s inheritance path.
+    /// `main`'s rows.
     fn main_rows(
         state: &MetastoreState,
         identity: &IdentitySnapshot,
         securables: &[SecurableObject],
-    ) -> Vec<(RowKey, String)> {
+    ) -> Vec<Row> {
         let objects = securables
             .iter()
             .map(|object| (object.object_id.clone(), object.clone()))
@@ -1185,18 +1248,16 @@ mod legacy_parity {
         for object in securables {
             if main_active(state, &object.owner_principal_id) {
                 rows.push((
-                    (
-                        object.owner_principal_id.clone(),
-                        object.object_id.clone(),
-                        object.object_type.clone(),
-                        Privilege::Manage,
-                        "owner".to_string(),
-                        None,
-                        object.owner_principal_id.clone(),
-                        object.object_id.clone(),
-                        true,
-                    ),
+                    object.owner_principal_id.clone(),
                     object.object_id.clone(),
+                    object.object_type.clone(),
+                    Privilege::Manage,
+                    "owner".to_string(),
+                    None,
+                    object.owner_principal_id.clone(),
+                    object.object_id.clone(),
+                    object.object_id.clone(),
+                    true,
                 ));
             }
         }
@@ -1207,6 +1268,10 @@ mod legacy_parity {
             let Some(privilege) = main_parse(&record.privilege) else {
                 continue;
             };
+            let grant_option = record
+                .properties
+                .get("grant_option")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
             if !main_active(state, &record.principal_id) {
                 continue;
             }
@@ -1228,18 +1293,16 @@ mod legacy_parity {
                         continue;
                     }
                     rows.push((
-                        (
-                            member,
-                            object.object_id.clone(),
-                            object.object_type.clone(),
-                            privilege,
-                            "grant".to_string(),
-                            Some(record.grant_id.clone()),
-                            record.principal_id.clone(),
-                            record.object_id.clone(),
-                            false,
-                        ),
+                        member,
+                        object.object_id.clone(),
+                        object.object_type.clone(),
+                        privilege,
+                        "grant".to_string(),
+                        Some(record.grant_id.clone()),
+                        record.principal_id.clone(),
+                        record.object_id.clone(),
                         path.join("/"),
+                        grant_option,
                     ));
                 }
             }
@@ -1248,13 +1311,13 @@ mod legacy_parity {
     }
 
     fn main_decide(
-        rows: &[(RowKey, String)],
+        rows: &[Row],
         principal_id: &str,
         object_id: &str,
         object_type: &str,
         requested: Privilege,
     ) -> DecisionOutcome {
-        let allowed = rows.iter().any(|(row, _)| {
+        let allowed = rows.iter().any(|row| {
             row.0 == principal_id
                 && row.1 == object_id
                 && row.2.eq_ignore_ascii_case(object_type)
@@ -1268,7 +1331,7 @@ mod legacy_parity {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(96))]
+        #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
         fn legacy_compiler_matches_main_on_collision_free_inputs(
@@ -1291,47 +1354,20 @@ mod legacy_parity {
             .expect("collision-free hierarchy compiles");
             let expected = main_rows(&state, &identity, &securables);
 
-            let new_privileges = [Privilege::CreateCatalog, Privilege::CreateSchema];
-            let mut actual_keys = compiled
-                .rows()
-                .iter()
-                .filter(|row| !new_privileges.contains(&row.privilege))
-                .map(key)
-                .collect::<Vec<_>>();
-            let mut expected_keys = expected.iter().map(|(row, _)| row.clone()).collect::<Vec<_>>();
-            actual_keys.sort();
-            expected_keys.sort();
-            prop_assert_eq!(&actual_keys, &expected_keys);
-
-            // Inherited rows keep main's path; a direct grant's path is the
-            // securable's own ID (PR #481).
-            let expected_paths = expected
-                .iter()
-                .filter(|(row, _)| row.1 != row.7)
-                .map(|(row, path)| (row.clone(), path.clone()))
-                .collect::<BTreeSet<_>>();
-            let actual_paths = compiled
-                .rows()
-                .iter()
-                .filter(|row| !new_privileges.contains(&row.privilege))
-                .filter(|row| row.object_id != row.source_object_id)
-                .map(|row| (key(row), row.inheritance_path.clone()))
-                .collect::<BTreeSet<_>>();
-            prop_assert_eq!(actual_paths, expected_paths);
-            for row in compiled.rows() {
-                if row.object_id == row.source_object_id {
-                    prop_assert_eq!(&row.inheritance_path, &row.object_id);
-                }
-            }
+            let mut actual_rows = compiled.rows().iter().map(row).collect::<Vec<_>>();
+            let mut expected_rows = expected.clone();
+            actual_rows.sort();
+            expected_rows.sort();
+            prop_assert_eq!(&actual_rows, &expected_rows);
+            prop_assert!(compiled.rows().iter().all(|row| row.group_snapshot_version == "groups-parity"));
 
             for principal in PRINCIPALS {
                 for object in &securables {
-                    for name in MAIN_PRIVILEGES {
-                        let privilege: Privilege = name.parse().expect("main privilege");
+                    for privilege in MAIN_REQUESTS {
                         prop_assert_eq!(
                             decide(&compiled, principal, &object.object_id, &object.object_type, privilege),
                             main_decide(&expected, principal, &object.object_id, &object.object_type, privilege),
-                            "{} {} {}", principal, object.object_id, name
+                            "{} {} {}", principal, object.object_id, privilege
                         );
                     }
                 }

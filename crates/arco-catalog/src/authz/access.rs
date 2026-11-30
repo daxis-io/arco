@@ -284,7 +284,10 @@ impl CatalogOperation {
                 requirements.extend(usage_to_schema);
                 requirements.require(at(T::Schema, &[P::CreateTable]));
                 match placement {
-                    TablePlacement::ServerManaged => requirements.server_managed_placement = true,
+                    TablePlacement::ServerManaged => {
+                        requirements.server_managed_placement = true;
+                        requirements.admit(AdmissionCheck::ServerManagedPlacement);
+                    }
                     TablePlacement::ClientLocation => {
                         requirements.require(at(T::Metastore, &[P::Manage]));
                         requirements.admit(AdmissionCheck::Placement);
@@ -403,6 +406,10 @@ pub struct Requirement {
 /// Admissions beyond privileges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AdmissionCheck {
+    /// The server derived the placement from an approved managed root
+    /// ([`managed_placement`]), and the caller supplied no placement of its
+    /// own.
+    ServerManagedPlacement,
     /// A location must resolve to an approved governed placement.
     Placement,
     /// Registration's source locations must lie under the admitted placement.
@@ -507,6 +514,17 @@ impl Requirements {
         self.needs_destination
     }
 
+    /// The securable type a destination chain must resolve to, when the
+    /// operation needs one: a rename's destination is always a schema.
+    #[must_use]
+    pub const fn destination_type(&self) -> Option<SecurableType> {
+        if self.needs_destination {
+            Some(SecurableType::Schema)
+        } else {
+            None
+        }
+    }
+
     /// Whether the server derives the placement, so the caller must supply no
     /// location.
     #[must_use]
@@ -533,7 +551,12 @@ impl Requirements {
             let (chain, level) = match requirement.anchor {
                 Anchor::Subject(level) => (Some(subject), Some(level)),
                 Anchor::Target => (Some(subject), None),
-                Anchor::Destination(level) => (destination, Some(level)),
+                // A destination must be exactly a securable of that type:
+                // never a container whose grants would cover it from above.
+                Anchor::Destination(level) => (
+                    destination.filter(|destination| destination.target_type() == level),
+                    Some(level),
+                ),
             };
             let held = chain.is_some_and(|chain| {
                 requirement.any_of.iter().any(|&privilege| {
@@ -577,6 +600,15 @@ pub enum AdmissionFailure {
     /// No approved managed root exists for server-managed placement.
     #[error("managed_root_unavailable")]
     ManagedRootUnavailable,
+    /// A server-managed create has no server-derived placement.
+    #[error("managed_placement_missing")]
+    ManagedPlacementMissing,
+    /// A server-managed create carries a caller-supplied placement.
+    #[error("client_placement_on_managed_create")]
+    ClientPlacementOnManagedCreate,
+    /// The server-derived placement was derived for another schema.
+    #[error("managed_placement_schema_mismatch")]
+    ManagedPlacementSchemaMismatch,
     /// No source evidence was supplied.
     #[error("source_missing")]
     SourceMissing,
@@ -606,6 +638,9 @@ impl AdmissionFailure {
             Self::PlacementNotGoverned => "placement_not_governed",
             Self::LocationOutsidePlacement => "location_outside_placement",
             Self::ManagedRootUnavailable => "managed_root_unavailable",
+            Self::ManagedPlacementMissing => "managed_placement_missing",
+            Self::ClientPlacementOnManagedCreate => "client_placement_on_managed_create",
+            Self::ManagedPlacementSchemaMismatch => "managed_placement_schema_mismatch",
             Self::SourceMissing => "source_missing",
             Self::SourceOutsidePlacement => "source_outside_placement",
             Self::DeclaredLocationOutsidePlacement => "declared_location_outside_placement",
@@ -685,19 +720,51 @@ pub fn admit_source(
     Ok(())
 }
 
+/// A placement the server derived for one schema (ADR-045 section 3.6).
+///
+/// Only [`managed_placement`] creates one, so a caller-supplied location can
+/// never stand in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedPlacement {
+    schema: SecurableRef,
+    evidence: PlacementEvidence,
+}
+
+impl ManagedPlacement {
+    /// The schema the placement was derived for.
+    #[must_use]
+    pub const fn schema(&self) -> &SecurableRef {
+        &self.schema
+    }
+
+    /// The bound location and the approved managed root it lies under.
+    #[must_use]
+    pub const fn evidence(&self) -> &PlacementEvidence {
+        &self.evidence
+    }
+}
+
 /// Server-managed placement: the schema's approved managed root, or else the
 /// catalog's, with the table's own directory below it. The caller supplies no
 /// location.
 ///
+/// The roots must be approved managed roots from storage governance; this
+/// function derives and binds the location under them.
+///
 /// # Errors
 ///
 /// Returns [`AdmissionFailure::ManagedRootUnavailable`] without a root, and a
-/// placement failure when the derived location is not governed.
+/// placement failure when the derived location is not governed or is not
+/// exactly one segment below the root.
 pub fn managed_placement(
+    schema: &SecurableRef,
     schema_managed_root: Option<&str>,
     catalog_managed_root: Option<&str>,
     table_id: &str,
-) -> Result<PlacementEvidence, AdmissionFailure> {
+) -> Result<ManagedPlacement, AdmissionFailure> {
+    if schema.securable_type() != SecurableType::Schema {
+        return Err(AdmissionFailure::ManagedPlacementSchemaMismatch);
+    }
     let root = schema_managed_root
         .or(catalog_managed_root)
         .ok_or(AdmissionFailure::ManagedRootUnavailable)?;
@@ -713,7 +780,34 @@ pub fn managed_placement(
     if table_id.is_empty() || table_id.contains('/') || location == root_path {
         return Err(AdmissionFailure::LocationOutsidePlacement);
     }
-    Ok(evidence)
+    Ok(ManagedPlacement {
+        schema: schema.clone(),
+        evidence,
+    })
+}
+
+/// Server-managed placement admission: a server-derived placement for the
+/// subject's schema, re-verified, and no caller-supplied placement.
+///
+/// # Errors
+///
+/// Returns the admission failure.
+pub fn admit_managed_placement(
+    managed: Option<&ManagedPlacement>,
+    client_placement: Option<&PlacementEvidence>,
+    subject: &SecurableChain,
+) -> Result<(), AdmissionFailure> {
+    if client_placement.is_some() {
+        return Err(AdmissionFailure::ClientPlacementOnManagedCreate);
+    }
+    let managed = managed.ok_or(AdmissionFailure::ManagedPlacementMissing)?;
+    let schema = subject
+        .element(SecurableType::Schema)
+        .map(super::securable::ChainElement::securable);
+    if schema != Some(managed.schema()) {
+        return Err(AdmissionFailure::ManagedPlacementSchemaMismatch);
+    }
+    admit_placement(managed.evidence())
 }
 
 #[cfg(test)]
@@ -776,18 +870,31 @@ mod tests {
 
     #[test]
     fn managed_placement_prefers_the_schema_root() {
-        let evidence = managed_placement(Some("s3://b/schema"), Some("s3://b/catalog"), "t1")
-            .expect("placement");
-        assert_eq!(evidence.approved_placement, "s3://b/schema/");
-        assert_eq!(evidence.location, "s3://b/schema/t1/");
-        let catalog = managed_placement(None, Some("s3://b/catalog/"), "t1").expect("placement");
-        assert_eq!(catalog.location, "s3://b/catalog/t1/");
+        let schema = SecurableRef::schema("s");
+        let placement =
+            managed_placement(&schema, Some("s3://b/schema"), Some("s3://b/catalog"), "t1")
+                .expect("placement");
+        assert_eq!(placement.schema(), &schema);
+        assert_eq!(placement.evidence().approved_placement, "s3://b/schema/");
+        assert_eq!(placement.evidence().location, "s3://b/schema/t1/");
+        let catalog =
+            managed_placement(&schema, None, Some("s3://b/catalog/"), "t1").expect("placement");
+        assert_eq!(catalog.evidence().location, "s3://b/catalog/t1/");
         assert_eq!(
-            managed_placement(None, None, "t1"),
+            managed_placement(&schema, None, None, "t1"),
             Err(AdmissionFailure::ManagedRootUnavailable)
         );
-        assert!(managed_placement(Some("s3://b/schema"), None, "a/b").is_err());
-        assert!(managed_placement(Some("s3://b/schema"), None, "..").is_err());
+        assert!(managed_placement(&schema, Some("s3://b/schema"), None, "a/b").is_err());
+        assert!(managed_placement(&schema, Some("s3://b/schema"), None, "..").is_err());
+        assert_eq!(
+            managed_placement(
+                &SecurableRef::catalog("c"),
+                Some("s3://b/schema"),
+                None,
+                "t1"
+            ),
+            Err(AdmissionFailure::ManagedPlacementSchemaMismatch)
+        );
     }
 
     #[test]

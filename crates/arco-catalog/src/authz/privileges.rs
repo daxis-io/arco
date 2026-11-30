@@ -149,6 +149,16 @@ impl Privilege {
             )
     }
 
+    /// Whether the legacy compiler compiles grants of this privilege.
+    ///
+    /// `CREATE_CATALOG` and `CREATE_SCHEMA` exist only in the V2 model, so the
+    /// legacy compile keeps ignoring grants that name them, exactly as before
+    /// they were modeled. Only the typed index recognizes them.
+    #[must_use]
+    pub const fn is_legacy(self) -> bool {
+        !matches!(self, Self::CreateCatalog | Self::CreateSchema)
+    }
+
     /// Returns true when this privilege authorizes `requested` under the
     /// legacy rule, in which `MANAGE` implies every privilege.
     ///

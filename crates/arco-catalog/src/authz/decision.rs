@@ -7,7 +7,7 @@
 
 use std::future::Future;
 
-use super::compiler::{CompiledPermissionSet, GrantProvenance, TypedPermissionIndex};
+use super::compiler::{CompiledPermissionSet, GrantProvenance, TypedPermissionIndex, ViewId};
 use super::privileges::{Privilege, PrivilegeClass};
 use super::securable::{ChainElement, SecurableChain, SecurableRef, SecurableType};
 use crate::error::Result;
@@ -243,11 +243,17 @@ impl PrincipalDenial {
 
 /// A principal that passed admission on one view. Ownership, grants and
 /// replay confer nothing without it (ADR-045 section 3.1).
+///
+/// The value is bound to the arm that admitted it and to the exact view
+/// ([`ViewId`]) and watermark it was admitted on. Only [`admit_principal`]
+/// creates one, and [`ChainRule::new`] refuses it for any other view, or for
+/// V2 evaluation when the legacy arm admitted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedPrincipal {
     principal_id: String,
     kind: PrincipalKind,
     arm: AdmissionArm,
+    view_id: ViewId,
     watermark: String,
 }
 
@@ -274,6 +280,12 @@ impl AdmittedPrincipal {
     #[must_use]
     pub fn watermark(&self) -> &str {
         &self.watermark
+    }
+
+    /// The identity of the view that admitted the principal.
+    #[must_use]
+    pub const fn view_id(&self) -> ViewId {
+        self.view_id
     }
 }
 
@@ -323,6 +335,7 @@ pub fn admit_principal(
         principal_id: principal.principal_id.clone(),
         kind: principal.kind,
         arm,
+        view_id: index.view_id(),
         watermark: index.ledger_watermark().to_string(),
     })
 }
@@ -389,19 +402,52 @@ pub struct ChainRule<'a> {
     basis: Basis,
 }
 
+/// Why [`ChainRule::new`] refused an admitted principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ChainRuleError {
+    /// The legacy arm admitted the principal, but the chain rule is the V2
+    /// rule, which requires new-arm admission and its identity binding.
+    #[error("principal_not_admitted_on_new_arm")]
+    LegacyAdmission,
+    /// The principal was admitted on another view or cut.
+    #[error("principal_admitted_on_another_view")]
+    ViewMismatch,
+}
+
+impl ChainRuleError {
+    /// The stable internal reason code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::LegacyAdmission => "principal_not_admitted_on_new_arm",
+            Self::ViewMismatch => "principal_admitted_on_another_view",
+        }
+    }
+}
+
 impl<'a> ChainRule<'a> {
     /// Creates the rule for one admitted caller on one view.
-    #[must_use]
-    pub const fn new(
+    ///
+    /// # Errors
+    ///
+    /// Refuses a principal admitted on the legacy arm, for every basis, and a
+    /// principal admitted on any view other than `index`.
+    pub fn new(
         index: &'a TypedPermissionIndex,
         principal: &'a AdmittedPrincipal,
         basis: Basis,
-    ) -> Self {
-        Self {
+    ) -> std::result::Result<Self, ChainRuleError> {
+        if principal.arm != AdmissionArm::New {
+            return Err(ChainRuleError::LegacyAdmission);
+        }
+        if principal.view_id != index.view_id() || principal.watermark != index.ledger_watermark() {
+            return Err(ChainRuleError::ViewMismatch);
+        }
+        Ok(Self {
             index,
             principal,
             basis,
-        }
+        })
     }
 
     /// The view.

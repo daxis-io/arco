@@ -37,8 +37,8 @@ use crate::error::Result;
 use crate::state_store::StateToken;
 
 use super::access::{
-    AdmissionCheck, AdmissionFailure, CatalogOperation, PlacementEvidence, Requirements,
-    SourceEvidence, admit_placement, admit_source,
+    AdmissionCheck, AdmissionFailure, CatalogOperation, ManagedPlacement, PlacementEvidence,
+    Requirements, SourceEvidence, admit_managed_placement, admit_placement, admit_source,
 };
 use super::compiler::{CompiledPermissionSet, TypedPermissionIndex};
 use super::decision::{
@@ -200,6 +200,11 @@ pub enum DecisionMode {
     /// Today's decision stands unchanged; the new evaluator only records.
     Shadow,
     /// Release 1 at a guarded consumer: today's allow, or A1.
+    ///
+    /// Caller contract: select `Transition` only at a consumer that is
+    /// guarded today (ADR-045 section 14.2); every other route uses `Shadow`.
+    /// Set `binding_step_passed` only from the scope's recorded binding step.
+    /// The mode proves neither: it trusts the caller for both.
     Transition {
         /// Whether the scope has passed its binding step. A1 applies only
         /// after it.
@@ -210,8 +215,12 @@ pub enum DecisionMode {
 /// Inputs for the operation's admissions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdmissionInputs {
-    /// The location and the approved governed placement it resolved to.
+    /// A caller-supplied location and the approved governed placement it
+    /// resolved to. A server-managed create refuses it.
     pub placement: Option<PlacementEvidence>,
+    /// The placement the server derived for a server-managed create
+    /// ([`super::access::managed_placement`]).
+    pub managed_placement: Option<ManagedPlacement>,
     /// Registration source locations.
     pub source: Option<SourceEvidence>,
     /// The new owner of a transfer.
@@ -578,6 +587,7 @@ pub struct CatalogAuthorizer {
     view: PermissionView,
     mode: DecisionMode,
     requires_identity_cut: bool,
+    identity_configuration: Option<IdentityBinding>,
 }
 
 impl CatalogAuthorizer {
@@ -593,7 +603,20 @@ impl CatalogAuthorizer {
             view,
             mode,
             requires_identity_cut,
+            identity_configuration: None,
         }
+    }
+
+    /// Sets the server's current identity configuration: the issuer and
+    /// claim the server verifies callers with.
+    ///
+    /// A new owner must be bound to this configuration (ADR-045 section 4.3).
+    /// It is passed explicitly so the check never depends on how one caller
+    /// was verified. Without it, every ownership transfer is refused.
+    #[must_use]
+    pub fn with_identity_configuration(mut self, configuration: IdentityBinding) -> Self {
+        self.identity_configuration = Some(configuration);
+        self
     }
 
     /// The view.
@@ -615,6 +638,7 @@ impl CatalogAuthorizer {
             view,
             mode: self.mode,
             requires_identity_cut: self.requires_identity_cut,
+            identity_configuration: self.identity_configuration.clone(),
         }
     }
 
@@ -759,11 +783,14 @@ impl CatalogAuthorizer {
                 .filter(|check| {
                     matches!(
                         check,
-                        AdmissionCheck::Placement | AdmissionCheck::ProfileAllowlist
+                        AdmissionCheck::ServerManagedPlacement
+                            | AdmissionCheck::Placement
+                            | AdmissionCheck::ProfileAllowlist
                     )
                 })
                 .all(|check| {
-                    admission(*check, &request.admissions, self.view.typed(), caller).is_ok()
+                    self.admission(*check, request, request.path.existing())
+                        .is_ok()
                 })
             && legacy(self.view.legacy())
     }
@@ -794,7 +821,8 @@ impl CatalogAuthorizer {
             caller.identity(),
         )
         .map_err(|denial| Refusal::uniform(verb, denial.code(), None))?;
-        let rule = ChainRule::new(self.view.typed(), &principal, basis);
+        let rule = ChainRule::new(self.view.typed(), &principal, basis)
+            .map_err(|error| Refusal::uniform(verb, error.code(), None))?;
         let visibility = Visibility::new(rule);
         let requirements: Requirements = request.operation.requirements();
 
@@ -811,7 +839,18 @@ impl CatalogAuthorizer {
             let path = request.destination.as_ref().ok_or_else(|| {
                 Refusal::uniform(VerbClass::Mutation, "destination_missing", None)
             })?;
-            Some(visibility.classify(path, VerbClass::Mutation)?)
+            let destination = visibility.classify(path, VerbClass::Mutation)?;
+            // A rename's destination must resolve to the securable type the
+            // operation names (a schema), never a container above it.
+            if Some(destination.target_type()) != requirements.destination_type() {
+                return Err(Refusal::new(
+                    RefusalStatus::Forbidden,
+                    "destination_type_mismatch",
+                    Some(destination.target_ref().clone()),
+                )
+                .into());
+            }
+            Some(destination)
         } else {
             None
         };
@@ -822,15 +861,13 @@ impl CatalogAuthorizer {
             });
         }
         for check in requirements.admissions() {
-            admission(*check, &request.admissions, self.view.typed(), caller).map_err(
-                |failure| {
-                    Refusal::new(
-                        RefusalStatus::Forbidden,
-                        failure.code(),
-                        Some(chain.target_ref().clone()),
-                    )
-                },
-            )?;
+            self.admission(*check, request, &chain).map_err(|failure| {
+                Refusal::new(
+                    RefusalStatus::Forbidden,
+                    failure.code(),
+                    Some(chain.target_ref().clone()),
+                )
+            })?;
         }
         Ok(NewAllow { chain, destination })
     }
@@ -907,7 +944,13 @@ impl CatalogAuthorizer {
             request_record_id: caller.request_record_id().to_string(),
             chain: freeze(chain),
             destination: destination.map(freeze).unwrap_or_default(),
-            placement: request.admissions.placement.clone(),
+            placement: request.admissions.placement.clone().or_else(|| {
+                request
+                    .admissions
+                    .managed_placement
+                    .as_ref()
+                    .map(|managed| managed.evidence().clone())
+            }),
             catalog_snapshot: request.catalog_snapshot.clone(),
             permission_watermark: self.view.watermark().to_string(),
             identity_cut: self.view.identity_cut().cloned(),
@@ -916,43 +959,58 @@ impl CatalogAuthorizer {
     }
 }
 
-fn admission(
-    check: AdmissionCheck,
-    inputs: &AdmissionInputs,
-    index: &TypedPermissionIndex,
-    caller: &CatalogCaller,
-) -> std::result::Result<(), AdmissionFailure> {
-    match check {
-        AdmissionCheck::Placement => inputs
-            .placement
-            .as_ref()
-            .ok_or(AdmissionFailure::PlacementMissing)
-            .and_then(admit_placement),
-        AdmissionCheck::Source => {
-            let source = inputs
-                .source
-                .as_ref()
-                .ok_or(AdmissionFailure::SourceMissing)?;
-            let placement = inputs
+impl CatalogAuthorizer {
+    fn admission(
+        &self,
+        check: AdmissionCheck,
+        request: &AccessRequest<'_>,
+        subject: &SecurableChain,
+    ) -> std::result::Result<(), AdmissionFailure> {
+        let inputs = &request.admissions;
+        match check {
+            AdmissionCheck::ServerManagedPlacement => admit_managed_placement(
+                inputs.managed_placement.as_ref(),
+                inputs.placement.as_ref(),
+                subject,
+            ),
+            AdmissionCheck::Placement => inputs
                 .placement
                 .as_ref()
-                .ok_or(AdmissionFailure::PlacementMissing)?;
-            admit_source(source, placement)
-        }
-        AdmissionCheck::ActiveNewOwner => {
-            let new_owner = inputs
-                .new_owner
-                .as_deref()
-                .ok_or(AdmissionFailure::NewOwnerMissing)?;
-            admit_principal(index, new_owner, AdmissionArm::New, caller.identity())
+                .ok_or(AdmissionFailure::PlacementMissing)
+                .and_then(admit_placement),
+            AdmissionCheck::Source => {
+                let source = inputs
+                    .source
+                    .as_ref()
+                    .ok_or(AdmissionFailure::SourceMissing)?;
+                let placement = inputs
+                    .placement
+                    .as_ref()
+                    .ok_or(AdmissionFailure::PlacementMissing)?;
+                admit_source(source, placement)
+            }
+            AdmissionCheck::ActiveNewOwner => {
+                let new_owner = inputs
+                    .new_owner
+                    .as_deref()
+                    .ok_or(AdmissionFailure::NewOwnerMissing)?;
+                // The new owner is checked against the server's current
+                // identity configuration, never the caller's own binding.
+                admit_principal(
+                    self.view.typed(),
+                    new_owner,
+                    AdmissionArm::New,
+                    self.identity_configuration.as_ref(),
+                )
                 .map(|_| ())
                 .map_err(|_| AdmissionFailure::NewOwnerNotAdmitted)
-        }
-        AdmissionCheck::ProfileAllowlist => {
-            if inputs.profile_admits == Some(true) {
-                Ok(())
-            } else {
-                Err(AdmissionFailure::ProfileNotAdmitted)
+            }
+            AdmissionCheck::ProfileAllowlist => {
+                if inputs.profile_admits == Some(true) {
+                    Ok(())
+                } else {
+                    Err(AdmissionFailure::ProfileNotAdmitted)
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Permission compilation from authoritative metastore state.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +253,10 @@ pub(crate) fn compile_permissions_with_active(
         let Some(grant) = ActiveGrant::from_record(record) else {
             continue;
         };
+        // Grants of V2-only privileges stay invisible to the legacy arm.
+        if !grant.privilege.is_legacy() {
+            continue;
+        }
         if !principal_is_active(&grant.principal_id) {
             continue;
         }
@@ -342,9 +347,13 @@ fn parent_chain(index: usize, parents: &[Option<usize>]) -> impl Iterator<Item =
     std::iter::successors(Some(index), move |&at| parents.get(at).copied().flatten())
 }
 
-/// Returns the slash-delimited path from the securable that `grant` names down to the
+/// Returns the slash-delimited inheritance path of the row that `grant` compiles onto the
 /// securable at `index`, or `None` when `grant` names neither that securable nor one of its
 /// ancestors. A pair that does not match allocates nothing.
+///
+/// An inherited row's path runs from the securable the grant names down to the securable. A
+/// direct grant's path is the securable's whole ancestry, root first, as before typed
+/// matching.
 fn grant_inheritance_path(
     grant: &ActiveGrant,
     index: usize,
@@ -356,8 +365,9 @@ fn grant_inheritance_path(
             .get(at)
             .is_some_and(|object| grant_names_securable(grant, object))
     })?;
+    let length = if depth == 0 { usize::MAX } else { depth + 1 };
     let mut path = parent_chain(index, parents)
-        .take(depth + 1)
+        .take(length)
         .filter_map(|at| securables.get(at).map(|object| object.object_id.as_str()))
         .collect::<Vec<_>>();
     path.reverse();
@@ -494,9 +504,12 @@ pub struct TypedIndexInput<'a> {
     pub metastore: &'a MetastoreState,
     /// Ledger watermark the state was replayed at.
     pub ledger_watermark: &'a str,
-    /// Reads a grant row's provenance.
+    /// Reads a grant row's provenance. It must fail closed: any row without
+    /// valid grant-service evidence is [`GrantProvenance::Legacy`], which A1
+    /// never counts.
     pub provenance: &'a dyn Fn(&GrantRecord) -> GrantProvenance,
-    /// Reads a principal's identity binding.
+    /// Reads a principal's identity binding. It must fail closed: a record
+    /// without a valid binding reads as `None`, which the new arm refuses.
     pub identity_binding: &'a dyn Fn(&PrincipalRecord) -> Option<IdentityBinding>,
 }
 
@@ -534,6 +547,23 @@ impl<'a> TypedIndexInput<'a> {
     }
 }
 
+/// The opaque identity of one compiled [`TypedPermissionIndex`].
+///
+/// Every compile, and every change to a view's freshness or identity cut,
+/// gets a new identity. A clone keeps it, because a clone is the same view.
+/// Principal admission records the identity of the view that admitted the
+/// principal, and the chain rule refuses any other view, so an admission can
+/// never be reused on another cut. There is no public constructor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewId(u64);
+
+impl ViewId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// The typed permission index used by the V2 evaluator.
 ///
 /// Grants are indexed by grantee and by the typed securable they name. Unlike
@@ -543,6 +573,7 @@ impl<'a> TypedIndexInput<'a> {
 /// holds no owner rows, and principal admission reads the indexed principals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypedPermissionIndex {
+    view_id: ViewId,
     ledger_watermark: String,
     fresh: bool,
     tenant_identity_cut: Option<StateToken>,
@@ -551,6 +582,12 @@ pub struct TypedPermissionIndex {
 }
 
 impl TypedPermissionIndex {
+    /// The view's opaque identity.
+    #[must_use]
+    pub const fn view_id(&self) -> ViewId {
+        self.view_id
+    }
+
     /// The ledger watermark of this view.
     #[must_use]
     pub fn ledger_watermark(&self) -> &str {
@@ -563,17 +600,20 @@ impl TypedPermissionIndex {
         self.fresh
     }
 
-    /// Marks the view's freshness.
+    /// Marks the view's freshness. The result is a new view.
     #[must_use]
-    pub const fn with_freshness(mut self, fresh: bool) -> Self {
+    pub fn with_freshness(mut self, fresh: bool) -> Self {
         self.fresh = fresh;
+        self.view_id = ViewId::next();
         self
     }
 
-    /// Attach the authenticated tenant principal cut used to compile this view.
+    /// Attach the authenticated tenant principal cut used to compile this
+    /// view. The result is a new view.
     #[must_use]
     pub fn with_tenant_identity_cut(mut self, cut: StateToken) -> Self {
         self.tenant_identity_cut = Some(cut);
+        self.view_id = ViewId::next();
         self
     }
 
@@ -666,6 +706,7 @@ pub fn compile_typed_index(input: TypedIndexInput<'_>) -> TypedPermissionIndex {
     }
 
     TypedPermissionIndex {
+        view_id: ViewId::next(),
         ledger_watermark: input.ledger_watermark.to_string(),
         fresh: true,
         tenant_identity_cut: None,

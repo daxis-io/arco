@@ -13,15 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arco_catalog::authz::access::{
     AdmissionFailure, CatalogOperation, CredentialAccess, ManageVerb, PlacementEvidence,
-    SourceEvidence, TablePlacement, UpdateField,
+    SourceEvidence, TablePlacement, UpdateField, managed_placement,
 };
 use arco_catalog::authz::compiler::{
     CompiledPermissionSet, GrantProvenance, PermissionCompileInput, SecurableObject,
     TypedIndexInput, TypedPermissionIndex, compile_permissions, compile_typed_index,
 };
 use arco_catalog::authz::decision::{
-    AdmissionArm, AuthzDecision, AuthzRequest, Basis, ChainRule, DecisionOutcome, HeldVia,
-    IdentityBinding, PrincipalDenial, RereadOutcome, admit_principal,
+    AdmissionArm, AuthzDecision, AuthzRequest, Basis, ChainRule, ChainRuleError, DecisionOutcome,
+    HeldVia, IdentityBinding, PrincipalDenial, RereadOutcome, admit_principal,
 };
 use arco_catalog::authz::enforce::{
     AccessRequest, AdmissionEvidence, AdmissionInputs, AllowVia, AuthorizationDecision,
@@ -262,7 +262,8 @@ fn with_visibility<R>(
     let index = world.index();
     let admitted = admit_principal(&index, principal, AdmissionArm::New, Some(&binding()))
         .expect("admitted principal");
-    let visibility = Visibility::new(ChainRule::new(&index, &admitted, Basis::Full));
+    let rule = ChainRule::new(&index, &admitted, Basis::Full).expect("rule on the admitting view");
+    let visibility = Visibility::new(rule);
     check(&visibility)
 }
 
@@ -282,6 +283,7 @@ fn caller(principal: &str) -> CatalogCaller {
 
 fn enforce(world: &World, chains: &[&SecurableChain]) -> CatalogAuthorizer {
     CatalogAuthorizer::new(world.view(chains), DecisionMode::Enforce, false)
+        .with_identity_configuration(binding())
 }
 
 fn decide(
@@ -290,14 +292,54 @@ fn decide(
     operation: CatalogOperation,
     subject: &SecurableChain,
 ) -> AuthorizationDecision {
+    decide_with(
+        world,
+        principal,
+        operation,
+        subject,
+        AdmissionInputs::default(),
+    )
+}
+
+fn decide_with(
+    world: &World,
+    principal: &str,
+    operation: CatalogOperation,
+    subject: &SecurableChain,
+    admissions: AdmissionInputs,
+) -> AuthorizationDecision {
     enforce(world, &[subject]).authorize(
         &caller(principal),
         &AccessRequest::new(
             operation,
             ResolvedPath::found(subject.clone()),
             "snapshot_1",
-        ),
+        )
+        .with_admissions(admissions),
     )
+}
+
+/// The placement the server derives for a new table in `sch`.
+fn derived_placement() -> AdmissionInputs {
+    AdmissionInputs {
+        managed_placement: Some(
+            managed_placement(
+                &schema_ref(),
+                Some("s3://bucket/managed/sch"),
+                Some("s3://bucket/managed"),
+                "t_new",
+            )
+            .expect("derived placement"),
+        ),
+        ..AdmissionInputs::default()
+    }
+}
+
+fn refusal_reason(decision: &AuthorizationDecision) -> Option<String> {
+    match decision.verdict() {
+        Verdict::Refuse(refusal) => Some(refusal.internal_reason().to_string()),
+        _ => None,
+    }
 }
 
 fn status(decision: &AuthorizationDecision) -> Option<RefusalStatus> {
@@ -634,12 +676,8 @@ fn an_inherited_manage_holder_cannot_create() {
 #[test]
 fn the_exact_creation_privilege_with_usage_can_create() {
     let table = table();
-    let schema = level(&table, SecurableType::Schema);
     let catalog = level(&table, SecurableType::Catalog);
     let metastore = level(&table, SecurableType::Metastore);
-    let managed = CatalogOperation::CreateTable {
-        placement: TablePlacement::ServerManaged,
-    };
 
     let creator = World::new().grant("alice", &metastore_ref(), "CREATE_CATALOG");
     assert!(
@@ -692,22 +730,56 @@ fn the_exact_creation_privilege_with_usage_can_create() {
         )
         .is_allowed()
     );
+}
 
+#[test]
+fn the_exact_create_table_privilege_with_usage_can_create() {
+    let schema = level(&table(), SecurableType::Schema);
+    let managed = CatalogOperation::CreateTable {
+        placement: TablePlacement::ServerManaged,
+    };
     let table_creator = World::new()
         .grant("alice", &catalog_ref(), "USE_CATALOG")
         .grant("alice", &schema_ref(), "USE_SCHEMA")
         .grant("alice", &schema_ref(), "CREATE_TABLE");
-    assert!(decide(&table_creator, "alice", managed.clone(), &schema).is_allowed());
+    assert!(
+        decide_with(
+            &table_creator,
+            "alice",
+            managed.clone(),
+            &schema,
+            derived_placement()
+        )
+        .is_allowed()
+    );
     // CREATE_TABLE granted on the catalog covers every schema in it.
     let catalog_wide = World::new()
         .grant("alice", &catalog_ref(), "USE_CATALOG")
         .grant("alice", &catalog_ref(), "USE_SCHEMA")
         .grant("alice", &catalog_ref(), "CREATE_TABLE");
-    assert!(decide(&catalog_wide, "alice", managed.clone(), &schema).is_allowed());
+    assert!(
+        decide_with(
+            &catalog_wide,
+            "alice",
+            managed.clone(),
+            &schema,
+            derived_placement()
+        )
+        .is_allowed()
+    );
     let no_schema_usage = World::new()
         .grant("alice", &catalog_ref(), "USE_CATALOG")
         .grant("alice", &schema_ref(), "CREATE_TABLE");
-    assert!(!decide(&no_schema_usage, "alice", managed, &schema).is_allowed());
+    assert!(
+        !decide_with(
+            &no_schema_usage,
+            "alice",
+            managed,
+            &schema,
+            derived_placement()
+        )
+        .is_allowed()
+    );
     // A client-supplied location also needs metastore MANAGE and placement.
     let client = CatalogOperation::CreateTable {
         placement: TablePlacement::ClientLocation,
@@ -1778,4 +1850,316 @@ fn combined_field_updates_and_transfers_meet_every_requirement() {
     assert!(update(&manager, vec![UpdateField::Owner], to("bob")).is_allowed());
     assert!(!update(&manager, vec![UpdateField::Owner], to("disabled")).is_allowed());
     assert!(!update(&manager.unbind("bob"), vec![UpdateField::Owner], to("bob")).is_allowed());
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: admission binding, server-managed placement, rename
+// destinations, the new owner's identity configuration, fail-closed readers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_chain_rule_refuses_a_principal_admitted_on_the_legacy_arm() {
+    let world = World::new()
+        .unbind("bob")
+        .grant("bob", &table_ref(), "SELECT");
+    let index = world.index();
+    let legacy = admit_principal(&index, "bob", AdmissionArm::Legacy, None)
+        .expect("the legacy arm admits an unbound principal");
+    for basis in [Basis::Full, Basis::GrantServiceOnly] {
+        assert_eq!(
+            ChainRule::new(&index, &legacy, basis).err(),
+            Some(ChainRuleError::LegacyAdmission),
+            "{basis:?}"
+        );
+    }
+    // A bound principal admitted on the legacy arm is refused too.
+    let bound = admit_principal(&index, "alice", AdmissionArm::Legacy, None).expect("legacy");
+    assert_eq!(
+        ChainRule::new(&index, &bound, Basis::Full).err(),
+        Some(ChainRuleError::LegacyAdmission)
+    );
+}
+
+#[test]
+fn the_chain_rule_refuses_a_principal_admitted_on_another_cut() {
+    let old = reader(World::new());
+    let old_index = old.index();
+    let admitted = admit_principal(&old_index, "alice", AdmissionArm::New, Some(&binding()))
+        .expect("admitted on the old cut");
+    assert!(ChainRule::new(&old_index, &admitted, Basis::Full).is_ok());
+    // A clone is the same view.
+    let cloned = old_index.clone();
+    assert_eq!(cloned.view_id(), old_index.view_id());
+    assert!(ChainRule::new(&cloned, &admitted, Basis::Full).is_ok());
+
+    // A newer view in which the principal is disabled.
+    let newer = reader(World::new())
+        .set_lifecycle("alice", LifecycleState::Disabled)
+        .at("event_002");
+    let new_index = newer.index();
+    assert!(admit_principal(&new_index, "alice", AdmissionArm::New, Some(&binding())).is_err());
+    assert_eq!(
+        ChainRule::new(&new_index, &admitted, Basis::Full).err(),
+        Some(ChainRuleError::ViewMismatch)
+    );
+    // Another compile of the same state, at the same watermark, is another view,
+    // and so is a change of freshness or identity cut.
+    assert_eq!(
+        ChainRule::new(&old.index(), &admitted, Basis::Full).err(),
+        Some(ChainRuleError::ViewMismatch)
+    );
+    assert_eq!(
+        ChainRule::new(
+            &old_index.clone().with_freshness(true),
+            &admitted,
+            Basis::Full
+        )
+        .err(),
+        Some(ChainRuleError::ViewMismatch)
+    );
+    assert_eq!(admitted.view_id(), old_index.view_id());
+    assert_eq!(admitted.watermark(), "event_001");
+}
+
+#[test]
+fn server_managed_creation_requires_a_server_derived_placement() {
+    let table = table();
+    let schema = level(&table, SecurableType::Schema);
+    let create = CatalogOperation::CreateTable {
+        placement: TablePlacement::ServerManaged,
+    };
+    let creator = World::new()
+        .grant("alice", &catalog_ref(), "USE_CATALOG")
+        .grant("alice", &schema_ref(), "USE_SCHEMA")
+        .grant("alice", &schema_ref(), "CREATE_TABLE");
+
+    let allowed = decide_with(
+        &creator,
+        "alice",
+        create.clone(),
+        &schema,
+        derived_placement(),
+    );
+    assert!(allowed.is_allowed());
+    let evidence = allowed.evidence().and_then(AdmissionEvidence::placement);
+    assert_eq!(
+        evidence.map(|placement| placement.location.as_str()),
+        Some("s3://bucket/managed/sch/t_new/")
+    );
+    assert_eq!(
+        evidence.map(|placement| placement.approved_placement.as_str()),
+        Some("s3://bucket/managed/sch/")
+    );
+
+    let client = PlacementEvidence {
+        location: "s3://bucket/managed/sch/t_new/".into(),
+        approved_placement: "s3://bucket/managed/sch/".into(),
+    };
+    let other_schema = managed_placement(
+        &SecurableRef::schema("other"),
+        Some("s3://bucket/managed/other"),
+        None,
+        "t_new",
+    )
+    .expect("derived for another schema");
+    for (admissions, reason) in [
+        (
+            AdmissionInputs::default(),
+            AdmissionFailure::ManagedPlacementMissing,
+        ),
+        (
+            AdmissionInputs {
+                placement: Some(client.clone()),
+                ..AdmissionInputs::default()
+            },
+            AdmissionFailure::ClientPlacementOnManagedCreate,
+        ),
+        (
+            AdmissionInputs {
+                placement: Some(client),
+                ..derived_placement()
+            },
+            AdmissionFailure::ClientPlacementOnManagedCreate,
+        ),
+        (
+            AdmissionInputs {
+                managed_placement: Some(other_schema),
+                ..AdmissionInputs::default()
+            },
+            AdmissionFailure::ManagedPlacementSchemaMismatch,
+        ),
+    ] {
+        let decision = decide_with(&creator, "alice", create.clone(), &schema, admissions);
+        assert_eq!(
+            status(&decision),
+            Some(RefusalStatus::Forbidden),
+            "{reason:?}"
+        );
+        assert_eq!(refusal_reason(&decision).as_deref(), Some(reason.code()));
+    }
+    assert_eq!(
+        managed_placement(&schema_ref(), None, None, "t_new"),
+        Err(AdmissionFailure::ManagedRootUnavailable)
+    );
+
+    // The placement check is a common check: it also gates the legacy arm.
+    let always = |_: &CompiledPermissionSet| true;
+    let transition = CatalogAuthorizer::new(
+        creator.view(&[&schema]),
+        DecisionMode::Transition {
+            binding_step_passed: true,
+        },
+        false,
+    );
+    let request = |admissions: AdmissionInputs| {
+        AccessRequest::new(create.clone(), ResolvedPath::found(schema.clone()), "s")
+            .with_admissions(admissions)
+            .with_legacy_check(&always)
+    };
+    assert_eq!(
+        transition
+            .authorize(&caller("alice"), &request(AdmissionInputs::default()))
+            .verdict(),
+        &Verdict::LegacyDeny
+    );
+    assert_eq!(
+        verdict_via(&transition.authorize(&caller("alice"), &request(derived_placement()))),
+        Some(AllowVia::Legacy)
+    );
+}
+
+#[test]
+fn a_rename_destination_must_be_a_schema() {
+    let table = table();
+    let catalog = level(&table, SecurableType::Catalog);
+    let destination = catalog
+        .child(ChainElement::unowned(SecurableRef::schema("dest")))
+        .expect("destination schema");
+    // Catalog-wide grants: they cover every schema in the catalog.
+    let mover = World::new()
+        .grant("alice", &catalog_ref(), "USE_CATALOG")
+        .grant("alice", &catalog_ref(), "USE_SCHEMA")
+        .grant("alice", &catalog_ref(), "CREATE_TABLE")
+        .grant("alice", &table_ref(), "MANAGE");
+    let rename = |path: ResolvedPath| {
+        enforce(&mover, &[&table, &destination]).authorize(
+            &caller("alice"),
+            &AccessRequest::new(
+                CatalogOperation::RenameTable,
+                ResolvedPath::found(table.clone()),
+                "s",
+            )
+            .with_destination(path),
+        )
+    };
+    assert!(rename(ResolvedPath::found(destination.clone())).is_allowed());
+
+    let to_catalog = rename(ResolvedPath::found(catalog.clone()));
+    assert_eq!(status(&to_catalog), Some(RefusalStatus::Forbidden));
+    assert_eq!(
+        refusal_reason(&to_catalog).as_deref(),
+        Some("destination_type_mismatch")
+    );
+    let to_metastore = rename(ResolvedPath::found(level(&table, SecurableType::Metastore)));
+    assert_eq!(
+        refusal_reason(&to_metastore).as_deref(),
+        Some("destination_type_mismatch")
+    );
+    let missing =
+        ResolvedPath::missing_child(catalog.clone(), SecurableType::Schema).expect("path");
+    let to_missing = rename(missing);
+    assert!(!to_missing.is_allowed());
+    assert_eq!(status(&to_missing), Some(RefusalStatus::NotFound));
+
+    // The requirement check itself never takes a container for the schema.
+    with_visibility(&mover, "alice", |visibility| {
+        let requirements = CatalogOperation::RenameTable.requirements();
+        assert_eq!(requirements.destination_type(), Some(SecurableType::Schema));
+        assert!(
+            requirements
+                .unmet(visibility.rule(), &table, Some(&catalog))
+                .is_some()
+        );
+        assert!(
+            requirements
+                .unmet(visibility.rule(), &table, Some(&destination))
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn a_transfer_checks_the_new_owner_against_the_servers_identity_configuration() {
+    let table = table();
+    let manager = World::new()
+        .grant("alice", &catalog_ref(), "USE_CATALOG")
+        .grant("alice", &schema_ref(), "USE_SCHEMA")
+        .grant("alice", &table_ref(), "MANAGE");
+    let request = AccessRequest::new(
+        CatalogOperation::TransferOwnership,
+        ResolvedPath::found(table.clone()),
+        "s",
+    )
+    .with_admissions(AdmissionInputs {
+        new_owner: Some("bob".to_string()),
+        ..AdmissionInputs::default()
+    });
+    let authorizer = |configuration: Option<IdentityBinding>| {
+        let authorizer =
+            CatalogAuthorizer::new(manager.view(&[&table]), DecisionMode::Enforce, false);
+        configuration.map_or(authorizer.clone(), |configuration| {
+            authorizer.with_identity_configuration(configuration)
+        })
+    };
+    assert!(
+        authorizer(Some(binding()))
+            .authorize(&caller("alice"), &request)
+            .is_allowed()
+    );
+    // Without the server's configuration, or after it rotated, the transfer is
+    // refused, although the caller itself was verified with `binding()`.
+    for configuration in [
+        None,
+        Some(IdentityBinding::new("https://rotated.example", "sub")),
+    ] {
+        let decision = authorizer(configuration).authorize(&caller("alice"), &request);
+        assert_eq!(
+            refusal_reason(&decision).as_deref(),
+            Some(AdmissionFailure::NewOwnerNotAdmitted.code())
+        );
+    }
+}
+
+#[test]
+fn the_default_provenance_and_binding_readers_fail_closed() {
+    let table = table();
+    let world = World::new()
+        .typed_grant("alice", &catalog_ref(), "USE_CATALOG")
+        .typed_grant("alice", &schema_ref(), "USE_SCHEMA")
+        .typed_grant("alice", &table_ref(), "SELECT");
+    // The default readers: every row is legacy and every principal unbound.
+    let index = compile_typed_index(TypedIndexInput::new(&world.state, "event_001"));
+    assert!(
+        index
+            .grants()
+            .all(|grant| grant.provenance == GrantProvenance::Legacy)
+    );
+    assert_eq!(
+        admit_principal(&index, "alice", AdmissionArm::New, Some(&binding())).err(),
+        Some(PrincipalDenial::IdentityUnbound)
+    );
+    let view =
+        PermissionView::new(Arc::new(world.legacy(&[&table])), Arc::new(index)).expect("one cut");
+    let never = |_: &CompiledPermissionSet| false;
+    let request = load_table_request(&table).with_legacy_check(&never);
+    for mode in [
+        DecisionMode::Enforce,
+        DecisionMode::Transition {
+            binding_step_passed: true,
+        },
+    ] {
+        let decision =
+            CatalogAuthorizer::new(view.clone(), mode, false).authorize(&caller("alice"), &request);
+        assert!(!decision.is_allowed(), "{mode:?}");
+    }
 }

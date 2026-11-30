@@ -51,8 +51,8 @@ use crate::transactions::TransactionStoreImpl;
 use crate::types::{
     AccessDelegation, CommitTableRequest, CommitTableResponse, CreateTableRequest,
     CredentialsQuery, DropTableQuery, ListTablesQuery, ListTablesResponse, LoadTableQuery,
-    LoadTableResponse, NamespaceIdent, RegisterTableRequest, ReportMetricsRequest, SnapshotsFilter,
-    TableCredentialsResponse, TableIdent, TableMetadata,
+    LoadTableResponse, NamespaceIdent, PartitionSpec, RegisterTableRequest, ReportMetricsRequest,
+    SnapshotsFilter, SortOrder, TableCredentialsResponse, TableIdent, TableMetadata,
 };
 
 /// Creates table routes.
@@ -282,8 +282,15 @@ async fn create_table(
     // scopes are untouched.
     validate_location_bearing_table_properties(&storage, &ctx.workspace, &req.properties).await?;
 
-    let delegation_header = headers.get("X-Iceberg-Access-Delegation");
-    if delegation_header.is_some() && state.credential_provider.is_none() {
+    // The header requests vended credentials only when it names a delegation
+    // mode, as on load. PyIceberg sends an empty value to opt out of its
+    // default request; that must not reject the create.
+    let requests_delegation = headers
+        .get("X-Iceberg-Access-Delegation")
+        .and_then(|value| value.to_str().ok())
+        .and_then(AccessDelegation::from_header)
+        .is_some();
+    if requests_delegation && state.credential_provider.is_none() {
         return Err(IcebergError::BadRequest {
             message: "Credential vending is not enabled".to_string(),
             error_type: "BadRequestException",
@@ -327,11 +334,21 @@ async fn create_table(
         metadata_log: vec![],
         properties: req.properties,
         default_spec_id: req.partition_spec.as_ref().map_or(0, |s| s.spec_id),
-        partition_specs: req.partition_spec.map(|s| vec![s]).unwrap_or_default(),
+        // The REST spec makes `partition-spec` and `write-order` optional on
+        // create; a missing one means unpartitioned or unsorted. Table
+        // metadata must still list a default spec and sort order: the Java
+        // client rejects metadata whose lists are empty.
+        partition_specs: vec![req.partition_spec.unwrap_or_else(|| PartitionSpec {
+            spec_id: 0,
+            fields: Vec::new(),
+        })],
         last_partition_id: 0,
         refs: HashMap::new(),
         default_sort_order_id: req.write_order.as_ref().map_or(0, |s| s.order_id),
-        sort_orders: req.write_order.map(|s| vec![s]).unwrap_or_default(),
+        sort_orders: vec![req.write_order.unwrap_or_else(|| SortOrder {
+            order_id: 0,
+            fields: Vec::new(),
+        })],
     };
 
     let metadata_bytes = serde_json::to_vec(&metadata).map_err(|e| IcebergError::Internal {
@@ -2336,6 +2353,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_drop_table_accepts_python_style_purge_false() {
+        let state = build_state_with_table_crud_enabled();
+        seed_table(&state, "sales", "orders").await;
+
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/arco/namespaces/sales/tables/orders?purgeRequested=False")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
     async fn test_drop_table_not_found() {
         let state = build_state_with_table_crud_enabled();
         seed_namespace_only(&state, "sales").await;
@@ -2812,6 +2850,203 @@ mod tests {
             table.is_none(),
             "Table should not exist when credential vending check fails early"
         );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_empty_delegation_header_creates_without_vending() {
+        let state = build_state_with_table_crud_and_write_enabled();
+        seed_namespace_only(&state, "optout").await;
+
+        let create_body = serde_json::json!({
+            "name": "optout_table",
+            "schema": {
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}
+                ]
+            }
+        });
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/optout/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&create_body).unwrap()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            payload
+                .get("storage-credentials")
+                .is_none_or(serde_json::Value::is_null),
+            "an empty delegation header must not vend credentials: {payload}"
+        );
+
+        let storage = ScopedStorage::new(Arc::clone(&state.storage), "acme", "analytics")
+            .expect("scoped storage");
+        let table = CatalogReader::new(storage)
+            .get_table("optout", "optout_table")
+            .await
+            .expect("get table");
+        assert!(table.is_some(), "the table should be created");
+    }
+
+    /// Counts calls and vends a credential, so any call is visible both in
+    /// the count and in the response.
+    #[derive(Default)]
+    struct RecordingCredentialProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::state::CredentialProvider for RecordingCredentialProvider {
+        async fn vended_credentials(
+            &self,
+            _request: CredentialRequest,
+        ) -> IcebergResult<Vec<crate::types::StorageCredential>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![crate::types::StorageCredential::gcs(
+                "gs://recording/",
+                "recorded-token",
+                "2099-01-01T00:00:00Z",
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_table_with_empty_delegation_header_never_calls_provider() {
+        let provider = Arc::new(RecordingCredentialProvider::default());
+        let shared: Arc<dyn crate::state::CredentialProvider> =
+            Arc::<RecordingCredentialProvider>::clone(&provider);
+        let state = build_state_with_table_crud_and_write_enabled().with_credentials(shared);
+        seed_namespace_only(&state, "optout").await;
+
+        let create_body = serde_json::json!({
+            "name": "optout_table",
+            "schema": {
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {"id": 1, "name": "id", "required": true, "type": "long"}
+                ]
+            }
+        });
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/optout/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&create_body).unwrap()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            payload
+                .get("storage-credentials")
+                .is_none_or(serde_json::Value::is_null),
+            "an empty delegation header must not vend credentials: {payload}"
+        );
+        assert!(
+            !payload.to_string().contains("recorded-token"),
+            "no vended credential may reach the response: {payload}"
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the credential provider must not be called"
+        );
+
+        // Control: an explicit vending request does reach the provider, so
+        // the zero count above is not vacuous.
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/arco/namespaces/optout/tables/optout_table")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("X-Iceberg-Access-Delegation", "vended-credentials")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_table_without_spec_or_order_defaults_to_unpartitioned_unsorted() {
+        let state = build_state_with_table_crud_and_write_enabled();
+        seed_namespace_only(&state, "defaults").await;
+
+        // The Java client omits `write-order` for an unsorted table.
+        let create_body = serde_json::json!({
+            "name": "defaults_table",
+            "schema": {
+                "schema-id": 0,
+                "type": "struct",
+                "fields": [
+                    {"id": 1, "name": "id", "required": false, "type": "long"}
+                ]
+            }
+        });
+
+        let response = app(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/arco/namespaces/defaults/tables")
+                    .header("X-Tenant-Id", "acme")
+                    .header("X-Workspace-Id", "analytics")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&create_body).unwrap()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let metadata = &payload["metadata"];
+        assert_eq!(
+            metadata["partition-specs"],
+            serde_json::json!([{"spec-id": 0, "fields": []}])
+        );
+        assert_eq!(metadata["default-spec-id"], 0);
+        assert_eq!(
+            metadata["sort-orders"],
+            serde_json::json!([{"order-id": 0, "fields": []}])
+        );
+        assert_eq!(metadata["default-sort-order-id"], 0);
     }
 
     #[tokio::test]

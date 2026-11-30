@@ -332,7 +332,7 @@ jobs:
           image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ github.token }}
-          format: spdx-json
+          format: spdx-json@2.3
           output-file: arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.spdx.json
           upload-artifact: false
           upload-release-assets: false
@@ -343,7 +343,7 @@ jobs:
           image: ${{ env.IMAGE_NAME }}@${{ env.PLATFORM_DIGEST }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ github.token }}
-          format: cyclonedx-json
+          format: cyclonedx-json@1.6
           output-file: arco-image-${{ env.RELEASE_TAG }}-linux-${{ matrix.arch }}.cyclonedx.json
           upload-artifact: false
           upload-release-assets: false

@@ -274,8 +274,13 @@ pub(crate) async fn resolve_compiled_permissions(
                 }
             }
             Err(error) => {
+                let reason = permission_view_failure_reason(&error);
+                arco_catalog::metrics::record_permission_view_unavailable("uc", reason);
                 tracing::warn!(
                     internal_error = %error,
+                    reason,
+                    tenant = %ctx.tenant,
+                    workspace = %ctx.workspace,
                     request_id = %ctx.request_id,
                     "compiled permission view unavailable; denying closed"
                 );
@@ -289,6 +294,20 @@ pub(crate) async fn resolve_compiled_permissions(
         .tenant_identity_cut()
         .is_none()
         .then(|| Arc::clone(&guard))
+}
+
+/// Stable metric and log label for why a compiled permission view could not
+/// be resolved.
+fn permission_view_failure_reason(error: &CatalogError) -> &'static str {
+    match error {
+        CatalogError::InvariantViolation { .. } => "invariant_violation",
+        CatalogError::Storage { .. } => "storage",
+        CatalogError::Serialization { .. } => "serialization",
+        CatalogError::RequestFailed {
+            http_status: 403, ..
+        } => "denied",
+        _ => "other",
+    }
 }
 
 pub(crate) fn authz_context_denial_reason_for_watermark(
@@ -516,6 +535,52 @@ mod tests {
                 assert!(!message.contains("tenant=acme"));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_view_failure_reasons_are_stable() {
+        for (error, reason) in [
+            (
+                CatalogError::InvariantViolation {
+                    message: "metastore latest watermark update is pending".to_string(),
+                },
+                "invariant_violation",
+            ),
+            (
+                CatalogError::Storage {
+                    message: "unreachable".to_string(),
+                },
+                "storage",
+            ),
+            (
+                CatalogError::Serialization {
+                    message: "corrupt".to_string(),
+                },
+                "serialization",
+            ),
+            (
+                CatalogError::RequestFailed {
+                    http_status: 403,
+                    message: "denied".to_string(),
+                },
+                "denied",
+            ),
+            (
+                CatalogError::RequestFailed {
+                    http_status: 503,
+                    message: "unavailable".to_string(),
+                },
+                "other",
+            ),
+            (
+                CatalogError::Validation {
+                    message: "invalid".to_string(),
+                },
+                "other",
+            ),
+        ] {
+            assert_eq!(permission_view_failure_reason(&error), reason, "{error:?}");
         }
     }
 }

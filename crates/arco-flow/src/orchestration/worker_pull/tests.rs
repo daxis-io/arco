@@ -182,6 +182,29 @@ fn native_plan(run: &str, table: &str) -> AcceptedRunPlan {
     accepted.with_rivers_retry_policy().unwrap()
 }
 
+#[tokio::test]
+async fn native_output_plan_accepts_computation_only_upstream() {
+    let table = "00000000-0000-4000-8000-000000000010";
+    let mut accepted = native_plan("mixed", table);
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    let mut upstream = tasks[0].clone();
+    upstream.key = "upstream".into();
+    upstream.asset_key = Some("upstream".into());
+    upstream.requires_visible_output = false;
+    tasks[0].depends_on.push(upstream.key.clone());
+    tasks.push(upstream);
+    accepted
+        .task_payloads
+        .insert("upstream".into(), serde_json::json!({"work":"upstream"}));
+    WorkerPull::validate_plan(&accepted).unwrap();
+    let host = WorkerPull::new(storage(), config())
+        .unwrap()
+        .with_native_delta_table(table.into());
+    host.accept_plan(&accepted).await.unwrap();
+}
+
 async fn select_replacement_native_intent(
     host: &WorkerPull,
     clock: &ManualClock,

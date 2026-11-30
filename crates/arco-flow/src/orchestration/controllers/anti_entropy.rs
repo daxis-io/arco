@@ -23,18 +23,21 @@
 //!
 //! The wall-clock watermark (`Watermarks::last_processed_at`) only advances
 //! when a new ledger event is compacted, so an idle-but-healthy workspace
-//! looks identical to a broken compactor. Callers that have checked the ledger
-//! for unprocessed events (see [`LedgerFreshness::Current`]) bypass the
-//! wall-clock guard for **non-destructive** repairs, which keeps dispatch
-//! re-drive reachable in an idle workspace (issue #338): the task-staleness
-//! threshold (300s heartbeat timeout + 30s grace = 330s) is larger than the
-//! 300s compaction-lag guard, and a dead worker stops the event flow that
-//! would keep the watermark fresh.
+//! looks identical to a broken compactor. Callers that have shown no append
+//! epoch is open (see [`LedgerFreshness::Current`]) bypass the wall-clock
+//! guard for **non-destructive** repairs, which keeps dispatch re-drive and
+//! retry bootstrap reachable in an idle workspace (issues #337 and #338): the
+//! task-staleness threshold (300s heartbeat timeout + 30s grace = 330s) is
+//! larger than the 300s compaction-lag guard, and a dead worker stops the
+//! event flow that would keep the watermark fresh.
 //!
-//! That check compares event ids against the fold watermark; it cannot prove
-//! the folded prefix is contiguous, so it is not a warrant for destroying
-//! evidence. `FailStaleRunningTask` therefore still requires the wall-clock
-//! guard — see [`AntiEntropySweeper::scan_with_ledger_freshness`]. Making the
+//! That check compares the orchestration compaction lock's fencing sequence
+//! with the epoch of the last visible publish. It cannot see an append made
+//! outside the lock protocol, or an earlier batch that never published once a
+//! later one did, so it cannot prove the folded prefix is contiguous and is
+//! not a warrant for destroying evidence. `FailStaleRunningTask` therefore
+//! still requires the wall-clock guard — see
+//! [`AntiEntropySweeper::scan_with_ledger_freshness`]. Making the
 //! zombie reaper reachable in a genuinely idle workspace needs the compactor
 //! to refresh `last_processed_at` on idle ticks so that "idle" stops looking
 //! like "lagging"; until then a stale-watermark workspace reports
@@ -127,24 +130,27 @@ impl Repair {
 /// reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerFreshness {
-    /// No ledger event id exceeds the fold watermark, as far as a bounded scan
-    /// of the ledger's date prefixes can tell.
+    /// No append epoch is open: the orchestration compaction lock is free and
+    /// its fencing sequence equals the epoch of the visible manifest, so no
+    /// acquisition has started since the last publish (see
+    /// [`crate::orchestration::flow_service::orchestration_ledger_freshness`]).
     ///
-    /// This is a maximum-id comparison, **not** a contiguous-frontier proof: an
-    /// event that is durable but unfolded and whose id sits at or below the
-    /// watermark is invisible to it. Non-destructive repairs may run on this
-    /// evidence; destructive ones may not.
+    /// This is an epoch comparison, **not** a contiguous-frontier proof: an
+    /// event that is durable but unfolded because it was appended outside the
+    /// lock protocol, or by an earlier acquisition whose compaction failed
+    /// before a later one published, is invisible to it. Non-destructive
+    /// repairs may run on this evidence; destructive ones may not.
     Current,
-    /// The check ran and did **not** find the ledger current: an appended
-    /// event is missing from the projections, or the scan could not complete.
+    /// The check ran and did **not** find the ledger current: an append epoch
+    /// is open or never published, or the witness could not be read.
     ///
-    /// This is positive evidence that the projection is behind, so it blocks
-    /// destructive repair outright — the stale RUNNING row the sweeper is
-    /// about to overwrite may be contradicted by the very event that has not
-    /// been folded.
+    /// This is treated as positive evidence that the projection may be behind,
+    /// so it blocks destructive repair outright — the stale RUNNING row the
+    /// sweeper is about to overwrite may be contradicted by the very event
+    /// that has not been folded.
     Stale,
     /// The caller did not check. Only the wall-clock compaction-lag guard
-    /// applies, which is the behaviour that predates the ledger scan.
+    /// applies, which is the behaviour that predates the freshness check.
     Unchecked,
 }
 
@@ -180,8 +186,9 @@ const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
 ///   window, so a workspace whose watermark has gone stale reports
 ///   [`Repair::SkippedDueToLag`] for its stale RUNNING tasks.
 ///   [`LedgerFreshness::Current`] does not lift that guard for the force-fail,
-///   because a maximum-id ledger scan cannot exclude a durable-but-unfolded
-///   straggler carrying the task's terminal result.
+///   because the epoch witness cannot exclude a durable-but-unfolded event
+///   (appended outside the lock protocol, or by an earlier acquisition that
+///   never published) carrying the task's terminal result.
 pub const RUNNING_TASK_STALENESS_GRACE: Duration = Duration::seconds(30);
 
 impl AntiEntropySweeper {
@@ -244,23 +251,23 @@ impl AntiEntropySweeper {
     /// Scans for stuck work with explicit knowledge of ledger freshness.
     ///
     /// When `ledger_freshness` is [`LedgerFreshness::Current`], the caller has
-    /// checked that no ledger event id exceeds the fold watermark, so the
-    /// wall-clock compaction-lag guard is bypassed for **non-destructive**
-    /// repairs. This keeps the dispatch re-drive reachable in an idle
-    /// workspace whose only worker died (issue #338): with no event flow the
-    /// watermark cannot stay fresh, and a redundant re-dispatch is bounded by
+    /// shown that no append epoch is open, so the wall-clock compaction-lag
+    /// guard is bypassed for **non-destructive** repairs. This keeps the
+    /// dispatch re-drive and the retry bootstrap reachable in an idle
+    /// workspace (issues #337 and #338): with no event flow the watermark
+    /// cannot stay fresh, and a redundant re-dispatch is bounded by
     /// deterministic dispatch ids.
     ///
     /// # Why freshness does not authorize destructive repair
     ///
-    /// [`LedgerFreshness::Current`] is a maximum-id comparison, not a proof
-    /// that the ledger prefix is contiguous. A straggler event `E1` that is
-    /// durable but unfolded, and whose id is at or below the watermark
-    /// (because a concurrent writer appended and folded a higher `E2` first),
-    /// is invisible to that check. If `E1` carries the terminal completion or
-    /// a protective heartbeat for a task the projection still shows as
-    /// RUNNING, force-failing that task overwrites durable evidence with a
-    /// fabricated failure.
+    /// [`LedgerFreshness::Current`] is an epoch comparison, not a proof that
+    /// the ledger prefix is contiguous. A straggler event `E1` that is durable
+    /// but unfolded, because it was appended outside the lock protocol or by
+    /// an earlier acquisition whose compaction failed before a later writer
+    /// published, is invisible to that check. If `E1` carries the terminal
+    /// completion or a protective heartbeat for a task the projection still
+    /// shows as RUNNING, force-failing that task overwrites durable evidence
+    /// with a fabricated failure.
     ///
     /// A re-dispatch made on the same incomplete evidence is recoverable; a
     /// force-fail is not. Destructive repairs therefore still require the
@@ -284,10 +291,10 @@ impl AntiEntropySweeper {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness first. A current ledger scan lets
+        // Check watermark freshness first. A current freshness witness lets
         // non-destructive repairs proceed despite wall-clock staleness;
-        // destructive ones still need the wall-clock guard, because the scan
-        // cannot prove a lower-id straggler was folded.
+        // destructive ones still need the wall-clock guard, because the
+        // witness cannot prove that every durable event was folded.
         let compaction_lag = now - watermarks.last_processed_at;
         let lag_exceeded = compaction_lag > self.max_compaction_lag;
         let skip_for_lag = ledger_freshness != LedgerFreshness::Current && lag_exceeded;
@@ -922,8 +929,8 @@ mod tests {
         assert_eq!(unproven.len(), 1);
         assert!(matches!(unproven[0], Repair::SkippedDueToLag { .. }));
 
-        // A current ledger scan is a maximum-id comparison, not a proof that
-        // the folded prefix is contiguous, so it must NOT authorise the
+        // Current freshness is an epoch comparison, not a proof that the
+        // folded prefix is contiguous, so it must NOT authorise the
         // destructive reap while the watermark is stale.
         let with_freshness = sweeper.scan_with_ledger_freshness(
             &watermarks,
@@ -936,7 +943,7 @@ mod tests {
         assert!(
             matches!(with_freshness[0], Repair::SkippedDueToLag { .. }),
             "ledger freshness must not authorise force-failing a RUNNING task \
-             on evidence that cannot exclude a lower-id straggler: {:?}",
+             on evidence that cannot exclude an unfolded straggler: {:?}",
             with_freshness[0]
         );
 
@@ -961,10 +968,11 @@ mod tests {
         }
     }
 
-    /// H4: a durable-but-unfolded straggler below the watermark makes the
-    /// projection's RUNNING row untrustworthy. Freshness must not turn that
-    /// row into a fabricated terminal failure, while the non-destructive
-    /// dispatch re-drive that issue #338 needs stays reachable.
+    /// H4: a durable-but-unfolded straggler the freshness witness cannot see
+    /// makes the projection's RUNNING row untrustworthy. Freshness must not
+    /// turn that row into a fabricated terminal failure, while the
+    /// non-destructive dispatch re-drive that issue #338 needs stays
+    /// reachable.
     #[test]
     fn ledger_freshness_bypass_covers_redrive_but_not_force_fail() {
         let now = Utc::now();
@@ -1112,5 +1120,50 @@ mod tests {
 
         // Running tasks are handled by heartbeat, not anti-entropy
         assert!(repairs.is_empty());
+    }
+
+    /// #337: in an idle workspace the watermark is stale only because nothing
+    /// happened. A due retry may bypass the compaction-lag guard on Current
+    /// freshness and on nothing weaker: Stale and Unchecked keep the guard.
+    #[test]
+    fn retry_wait_bootstrap_bypasses_lag_guard_only_on_current_freshness() {
+        let now = Utc::now();
+        let sweeper = AntiEntropySweeper::with_defaults();
+        let watermarks = stale_watermarks(now);
+
+        let mut task = make_task_row("extract", TaskState::RetryWait, None);
+        task.attempt = 1;
+        task.max_attempts = 3;
+        task.retry_not_before = Some(now - Duration::seconds(1));
+
+        let current = sweeper.scan_with_ledger_freshness(
+            &watermarks,
+            LedgerFreshness::Current,
+            std::slice::from_ref(&task),
+            &[],
+            now,
+        );
+        assert!(
+            matches!(
+                current.as_slice(),
+                [Repair::CreateDispatchOutbox { attempt: 2, reason, .. }]
+                    if reason == "retry_wait_bootstrap"
+            ),
+            "Current freshness must bootstrap the due retry: {current:?}"
+        );
+
+        for freshness in [LedgerFreshness::Stale, LedgerFreshness::Unchecked] {
+            let repairs = sweeper.scan_with_ledger_freshness(
+                &watermarks,
+                freshness,
+                std::slice::from_ref(&task),
+                &[],
+                now,
+            );
+            assert!(
+                matches!(repairs.as_slice(), [Repair::SkippedDueToLag { .. }]),
+                "{freshness:?} freshness must keep the compaction-lag guard: {repairs:?}"
+            );
+        }
     }
 }

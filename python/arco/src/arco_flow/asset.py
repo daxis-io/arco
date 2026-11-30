@@ -61,6 +61,7 @@ def asset(
     timeout_seconds: int = 3600,
     cpu_millicores: int = 1000,
     memory_mib: int = 1024,
+    publishes_output: bool = True,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
 
 
@@ -78,6 +79,7 @@ def asset(
     timeout_seconds: int = 3600,
     cpu_millicores: int = 1000,
     memory_mib: int = 1024,
+    publishes_output: bool = True,
 ) -> Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator to define a data asset.
 
@@ -97,6 +99,7 @@ def asset(
         timeout_seconds: Execution timeout.
         cpu_millicores: CPU allocation (1000 = 1 core).
         memory_mib: Memory allocation in MiB.
+        publishes_output: Whether completion requires an Arco-verified output.
 
     Returns:
         The decorated function.
@@ -155,6 +158,7 @@ def asset(
             ),
             io=IoConfig(),  # Default I/O config
             transform_fingerprint=fingerprint,
+            publishes_output=publishes_output,
         )
 
         # Wrap function

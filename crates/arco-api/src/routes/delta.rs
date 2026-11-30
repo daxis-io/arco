@@ -34,6 +34,7 @@ const MAX_DELTA_STAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[cfg(test)]
 mod probe_tests;
+pub(super) mod root_migration;
 
 /// Creates Delta routes.
 pub fn routes() -> Router<Arc<AppState>> {
@@ -446,6 +447,19 @@ async fn reject_event_stream_target(
     storage: &ScopedStorage,
     table_id: Uuid,
 ) -> Result<(), ApiError> {
+    owner_api(state, ctx, storage, table_id)
+        .await?
+        .map_or(Ok(()), |owner| Err(ApiError::forbidden(owner)))
+}
+
+/// Names the owner API of a table that a Usage or event-stream binding, or its
+/// durable ownership marker, assigns to that owner.
+async fn owner_api(
+    state: &AppState,
+    ctx: &RequestContext,
+    storage: &ScopedStorage,
+    table_id: Uuid,
+) -> Result<Option<&'static str>, ApiError> {
     if state
         .config
         .usage_bindings
@@ -453,16 +467,16 @@ async fn reject_event_stream_target(
         == Some(table_id)
         || arco_uc::is_usage_table(storage, table_id).await?
     {
-        return Err(ApiError::forbidden("usage_table_requires_owner_api"));
+        return Ok(Some("usage_table_requires_owner_api"));
     }
     let configured = state
         .config
         .event_tables_in_scope(&ctx.tenant, &ctx.workspace)
         .any(|bound| bound == table_id);
     if configured || is_event_stream_table(storage, table_id).await? {
-        return Err(ApiError::forbidden("event_stream_table_requires_owner_api"));
+        return Ok(Some("event_stream_table_requires_owner_api"));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn reject_stream_table_alias(

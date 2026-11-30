@@ -184,6 +184,7 @@ def manifest():
     return {"manifestVersion": "1.0", "codeVersionId": "pilot-v1", "assets": [
         {"key": {"namespace": "proof", "name": name},
          "id": f"00000000-0000-4000-8000-{index:012}",
+         "publishesOutput": False,
          "execution": {"maxAttempts": 2, "heartbeatTimeoutSec": 120, "payload": {"value": index}}}
         for index, name in enumerate(("alpha", "beta", "gamma"), 1)
     ]}

@@ -68,7 +68,7 @@ Shutdown sequence on `SIGTERM` or `SIGINT`:
    sections. Commit and publication paths use compare-and-swap and
    idempotent replay, so an interrupted request is safe to retry.
 6. A second signal exits immediately with status 1, including during the
-   wait for critical sections.
+   wait for critical sections and the response linger that follows it.
 
 A watchdog on its own OS thread enforces the deadline, so the deadline still
 applies if the async runtime stalls after the signal. The clean exit and the

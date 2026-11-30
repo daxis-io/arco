@@ -607,3 +607,42 @@ async fn a_second_signal_ends_the_grace_wait() {
     assert_eq!(verdict.critical_abandoned, 1);
     assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_signal_during_the_response_linger_ends_it() {
+    let lifecycle = lifecycle(Duration::from_millis(100), Duration::from_secs(30))
+        .with_linger(Duration::from_secs(20));
+    let critical = lifecycle.enter_critical().expect("admitted");
+    let watchdog = {
+        let lifecycle = lifecycle.clone();
+        std::thread::spawn(move || lifecycle.resolve_deadline())
+    };
+    lifecycle.shutdown().trigger();
+    let in_grace = Instant::now() + Duration::from_secs(5);
+    while !lifecycle.forced_exit_claimed() {
+        assert!(Instant::now() < in_grace, "the watchdog never claimed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The last critical section finishes: the watchdog now lingers (20 s)
+    // for its response, with no guard held.
+    drop(critical);
+    while !lifecycle.lingering() {
+        assert!(Instant::now() < in_grace, "the watchdog never lingered");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(lifecycle.critical_sections(), 0);
+
+    let signalled = Instant::now();
+    lifecycle.request_immediate_exit();
+    let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
+        .await
+        .unwrap();
+    let verdict = resolved.expect("the watchdog owns the exit");
+    assert!(
+        signalled.elapsed() < Duration::from_secs(2),
+        "the second signal ends the linger: {:?}",
+        signalled.elapsed()
+    );
+    assert_eq!(verdict.critical_abandoned, 0);
+    assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
+}

@@ -1,29 +1,27 @@
 //! Real-process exit status of an armed [`Lifecycle`].
 //!
-//! Each test re-runs this test binary as a child process with
-//! `ARCO_LIFECYCLE_EXIT_CHILD=<scenario>`. The child's `child_entry` arms the
-//! process exit and takes it; the parent sends the signals and checks the
-//! exit status and timing. The two synchronize through acknowledgments the
-//! child appends to a side file (`ARCO_LIFECYCLE_EXIT_ACKS`), never through
-//! sleeps: a marker in the file proves its condition held before the child
-//! exited. Run normally (variable unset), `child_entry` does nothing.
-
-#![cfg(unix)]
-// Test-target lint scope (#331): tests and their helpers signal failure by
-// panicking.
-#![allow(clippy::expect_used, clippy::panic)]
+//! Each test re-runs this crate's unit-test binary as a child process with
+//! `ARCO_LIFECYCLE_EXIT_CHILD=<scenario>`, filtered to [`child_entry`]. The
+//! child arms the process exit and takes it; the parent sends the signals and
+//! checks the exit status and timing. Living in the crate's own test harness
+//! lets the late-watchdog scenario use the `#[cfg(test)]` hook, which never
+//! exists outside test builds.
+//!
+//! Parent and child synchronize through acknowledgments the child appends to
+//! a side file (`ARCO_LIFECYCLE_EXIT_ACKS`), never through sleeps. A marker in
+//! the file proves its condition held before the child exited.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use arco_core::lifecycle::{DEADLINE_EXIT_CODE, Lifecycle, LifecycleConfig};
+use super::{DEADLINE_EXIT_CODE, Lifecycle, LifecycleConfig};
 
 const CHILD_ENV: &str = "ARCO_LIFECYCLE_EXIT_CHILD";
 const ACKS_ENV: &str = "ARCO_LIFECYCLE_EXIT_ACKS";
+const CHILD_TEST: &str = "lifecycle::process_tests::child_entry";
 
 // ----------------------------------------------------------------------------
 // Child side
@@ -49,29 +47,43 @@ fn ack(marker: &str) {
     file.sync_all().expect("sync ack");
 }
 
-/// Floods `stream`, a pipe the parent never reads, from a helper thread.
-/// Acks `marker` once the writer is provably blocked: it has written more
-/// than any pipe buffer holds without reading, and then made no progress.
-fn flood_until_blocked(stream: fn() -> Box<dyn std::io::Write + Send>, marker: &str) {
-    let written = Arc::new(AtomicUsize::new(0));
-    let progress = Arc::clone(&written);
-    std::thread::spawn(move || {
-        let mut out = stream();
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Takes `stream`'s lock on a helper thread and never releases it, writing
+/// into a pipe the parent never reads. Returns once the lock is held and
+/// `marker` is acknowledged: from then on every other writer of that stream
+/// in this process blocks, as behind a full pipe.
+fn hold_stream_lock(stream: Stream, marker: &'static str) {
+    fn flood(out: &mut dyn std::io::Write) -> ! {
         let chunk = [b'x'; 1024];
-        while out.write_all(&chunk).is_ok() {
-            progress.fetch_add(chunk.len(), Ordering::SeqCst);
+        loop {
+            if out.write_all(&chunk).is_err() {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+    }
+    let (held, wait) = mpsc::channel();
+    std::thread::spawn(move || match stream {
+        Stream::Stdout => {
+            let mut lock = std::io::stdout().lock();
+            ack(marker);
+            let _ = held.send(());
+            flood(&mut lock)
+        }
+        Stream::Stderr => {
+            let mut lock = std::io::stderr().lock();
+            ack(marker);
+            let _ = held.send(());
+            flood(&mut lock)
         }
     });
-    let mut last = usize::MAX;
-    loop {
-        std::thread::sleep(Duration::from_millis(100));
-        let now = written.load(Ordering::SeqCst);
-        if now == last && now > 0 {
-            break;
-        }
-        last = now;
-    }
-    ack(marker);
+    wait.recv().expect("the helper holds the lock");
 }
 
 async fn wait_for_shutdown_then_ack(lifecycle: &Lifecycle) {
@@ -79,6 +91,13 @@ async fn wait_for_shutdown_then_ack(lifecycle: &Lifecycle) {
     ack("first-signal");
 }
 
+async fn wait_for_forced_claim(lifecycle: &Lifecycle) {
+    while !lifecycle.forced_exit_claimed() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one arm per scenario")]
 async fn child(scenario: &str) {
     match scenario {
         // A critical section still active at the drain deadline is released
@@ -91,19 +110,11 @@ async fn child(scenario: &str) {
             let critical = lifecycle.enter_critical().expect("admitted");
             ack("ready");
             wait_for_shutdown_then_ack(&lifecycle).await;
-            let release = {
-                let lifecycle = lifecycle.clone();
-                tokio::spawn(async move {
-                    while !lifecycle.forced_exit_claimed() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    ack("deadline-passed");
-                    drop(critical);
-                    ack("released");
-                })
-            };
+            wait_for_forced_claim(&lifecycle).await;
+            ack("deadline-passed");
+            drop(critical);
+            ack("released");
             let drained = lifecycle.run("child", async { Ok::<(), String>(()) }).await;
-            release.await.expect("release task");
             exit.finish(drained)
         }
         // Everything drains before the deadline: status 0.
@@ -133,8 +144,8 @@ async fn child(scenario: &str) {
             let drained = lifecycle.run("child", async { Ok::<(), String>(()) }).await;
             exit.finish(drained)
         }
-        // After the deadline the watchdog owns the exit and waits (30 s grace)
-        // for a stuck critical section; a second signal ends that wait.
+        // After the deadline the watchdog owns the exit and waits (30 s
+        // grace) for a stuck critical section; a second signal ends the wait.
         "second-signal-during-grace" => {
             let lifecycle = lifecycle(Duration::from_millis(300), Duration::from_secs(30));
             lifecycle.install_signal_handlers().expect("signals");
@@ -142,23 +153,42 @@ async fn child(scenario: &str) {
             let _stuck = lifecycle.enter_critical().expect("admitted");
             ack("ready");
             wait_for_shutdown_then_ack(&lifecycle).await;
-            while !lifecycle.forced_exit_claimed() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_forced_claim(&lifecycle).await;
             ack("in-grace");
             std::future::pending::<()>().await;
             exit.finish(Ok::<(), String>(()))
         }
-        // `finish(Err)` reports on a stderr that never drains: the bounded
-        // report still lets the process exit 1.
+        // The last critical section finished and the watchdog lingers (20 s
+        // here) for its response, with no guard held; a second signal ends
+        // the linger.
+        "second-signal-during-linger" => {
+            let lifecycle = lifecycle(Duration::from_millis(300), Duration::from_secs(30))
+                .with_linger(Duration::from_secs(20));
+            lifecycle.install_signal_handlers().expect("signals");
+            let exit = lifecycle.arm_process_exit().expect("arm");
+            let critical = lifecycle.enter_critical().expect("admitted");
+            ack("ready");
+            wait_for_shutdown_then_ack(&lifecycle).await;
+            wait_for_forced_claim(&lifecycle).await;
+            drop(critical);
+            assert_eq!(lifecycle.critical_sections(), 0);
+            while !lifecycle.lingering() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ack("lingering");
+            std::future::pending::<()>().await;
+            exit.finish(Ok::<(), String>(()))
+        }
+        // `finish(Err)` reports on a stderr whose lock another thread holds
+        // for good: the bounded report still lets the process exit 1.
         "error-with-blocked-stderr" => {
             let lifecycle = lifecycle(Duration::from_secs(30), Duration::from_secs(30));
             let exit = lifecycle.arm_process_exit().expect("arm");
-            flood_until_blocked(|| Box::new(std::io::stderr()), "stderr-blocked");
+            hold_stream_lock(Stream::Stderr, "stderr-locked");
             exit.finish(Err::<(), _>("listener failed"))
         }
-        // The first signal's log line blocks on a stdout that never drains;
-        // the second signal still forces the exit at once.
+        // The first signal's log line blocks on a stdout whose lock another
+        // thread holds for good; the second signal still forces the exit.
         "second-signal-with-blocked-stdout" => {
             tracing_subscriber::fmt()
                 .with_writer(std::io::stdout)
@@ -168,7 +198,7 @@ async fn child(scenario: &str) {
             lifecycle.install_signal_handlers().expect("signals");
             let exit = lifecycle.arm_process_exit().expect("arm");
             let _critical = lifecycle.enter_critical().expect("admitted");
-            flood_until_blocked(|| Box::new(std::io::stdout()), "stdout-blocked");
+            hold_stream_lock(Stream::Stdout, "stdout-locked");
             wait_for_shutdown_then_ack(&lifecycle).await;
             std::future::pending::<()>().await;
             exit.finish(Ok::<(), String>(()))
@@ -201,8 +231,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    /// Starts `scenario`. Piped streams are never read, so writes to them
-    /// block once full.
+    /// Starts `scenario`. Piped streams are never read.
     fn start(scenario: &str, pipe_stdout: bool, pipe_stderr: bool) -> Self {
         let stream = |piped: bool| {
             if piped { Stdio::piped() } else { Stdio::null() }
@@ -216,7 +245,7 @@ impl Scenario {
             std::process::id()
         ));
         let child = Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", "child_entry", "--nocapture", "--test-threads=1"])
+            .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, scenario)
             .env(ACKS_ENV, &acks)
             .stdin(Stdio::null())
@@ -231,12 +260,20 @@ impl Scenario {
         acked(&self.acks, marker)
     }
 
-    /// Waits until the child acknowledged `marker`.
+    /// Waits until the child acknowledged `marker`. A child that exited is
+    /// re-checked once more, since it may have acked just before exiting.
     fn wait_for_ack(&mut self, marker: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !self.acked(marker) {
+        loop {
+            if self.acked(marker) {
+                return;
+            }
             if let Some(status) = self.child.try_wait().expect("poll child") {
-                panic!("child exited with {status} before acking {marker:?}");
+                assert!(
+                    self.acked(marker),
+                    "child exited with {status} without acking {marker:?}"
+                );
+                return;
             }
             assert!(Instant::now() < deadline, "child never acked {marker:?}");
             std::thread::sleep(Duration::from_millis(10));
@@ -273,6 +310,8 @@ impl Drop for Scenario {
     }
 }
 
+/// Whether the acknowledgment file holds `marker`. Called after the child's
+/// exit, the file is complete: the child wrote every marker before exiting.
 fn acked(path: &Path, marker: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|acks| acks.lines().any(|line| line == marker))
 }
@@ -282,12 +321,10 @@ fn a_dispatch_finishing_within_grace_still_exits_1() {
     let mut child = Scenario::start("dispatch-finishes-in-grace", false, false);
     child.wait_for_ack("ready");
     child.signal();
-    child.wait_for_ack("first-signal");
     let (code, _) = child.wait_exit();
     assert_eq!(code, Some(DEADLINE_EXIT_CODE));
-    // The markers are written before the process ends, so their presence
-    // proves the order: deadline crossed, then the guard released, then the
-    // exit, which came well before the 10 s grace cap (`wait_exit` bounds it).
+    // Read after the exit, the markers prove the order: deadline crossed,
+    // then the guard released, then the exit (well before the 10 s cap).
     assert!(child.acked("deadline-passed"));
     assert!(child.acked("released"), "the exit came after the release");
 }
@@ -297,8 +334,8 @@ fn a_drain_before_the_deadline_exits_0() {
     let mut child = Scenario::start("drains-before-deadline", false, false);
     child.wait_for_ack("ready");
     child.signal();
-    child.wait_for_ack("first-signal");
     let (code, _) = child.wait_exit();
+    assert!(child.acked("first-signal"));
     assert_eq!(code, Some(0));
 }
 
@@ -335,13 +372,31 @@ fn a_second_signal_during_the_grace_wait_exits_1_promptly() {
 }
 
 #[test]
+fn a_second_signal_during_the_linger_exits_1_promptly() {
+    let mut child = Scenario::start("second-signal-during-linger", false, false);
+    child.wait_for_ack("ready");
+    child.signal();
+    child.wait_for_ack("first-signal");
+    child.wait_for_ack("lingering");
+    let signalled = Instant::now();
+    child.signal();
+    let (code, exited) = child.wait_exit();
+    assert_eq!(code, Some(DEADLINE_EXIT_CODE));
+    let after = exited.duration_since(signalled);
+    assert!(
+        after < Duration::from_secs(3),
+        "the second signal ends the 20 s linger: {after:?}"
+    );
+}
+
+#[test]
 fn finish_with_an_error_exits_1_even_with_stderr_blocked() {
     let mut child = Scenario::start("error-with-blocked-stderr", false, true);
-    child.wait_for_ack("stderr-blocked");
-    let acked_at = Instant::now();
+    child.wait_for_ack("stderr-locked");
+    let locked = Instant::now();
     let (code, exited) = child.wait_exit();
     assert_eq!(code, Some(1));
-    let after = exited.duration_since(acked_at);
+    let after = exited.duration_since(locked);
     assert!(
         after < Duration::from_secs(3),
         "the error report is bounded: {after:?}"
@@ -351,7 +406,7 @@ fn finish_with_an_error_exits_1_even_with_stderr_blocked() {
 #[test]
 fn a_second_signal_exits_1_even_with_stdout_blocked() {
     let mut child = Scenario::start("second-signal-with-blocked-stdout", true, false);
-    child.wait_for_ack("stdout-blocked");
+    child.wait_for_ack("stdout-locked");
     child.signal();
     child.wait_for_ack("first-signal");
     let signalled = Instant::now();

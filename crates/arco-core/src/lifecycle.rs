@@ -423,9 +423,11 @@ const EXIT_FORCED: u8 = 2;
 struct ExitArbiter {
     state: AtomicU8,
     armed: AtomicBool,
-    /// Set by a second signal: the watchdog's critical-section wait ends at
-    /// once, so the exit owner exits now.
+    /// Set by a second signal: the watchdog's critical-section wait and its
+    /// response linger end at once, so the exit owner exits now.
     hurry: AtomicBool,
+    /// Set while the watchdog lingers for a finished handler's response.
+    lingering: AtomicBool,
 }
 
 /// Outcome of [`Lifecycle::claim_exit`].
@@ -521,6 +523,7 @@ pub struct Lifecycle {
     critical: Arc<watch::Sender<usize>>,
     in_flight: Arc<Mutex<Vec<InFlight>>>,
     exit: Arc<ExitArbiter>,
+    linger: Duration,
 }
 
 impl Lifecycle {
@@ -535,7 +538,15 @@ impl Lifecycle {
             critical: Arc::new(critical),
             in_flight: Arc::new(Mutex::new(Vec::new())),
             exit: Arc::new(ExitArbiter::default()),
+            linger: CRITICAL_RESPONSE_LINGER,
         }
+    }
+
+    /// Test hook: a longer response linger, so a test can act inside it.
+    #[cfg(test)]
+    pub(crate) const fn with_linger(mut self, linger: Duration) -> Self {
+        self.linger = linger;
+        self
     }
 
     /// Creates a lifecycle from validated environment settings.
@@ -642,9 +653,10 @@ impl Lifecycle {
     }
 
     /// Test hook: arms the process exit without starting the deadline
-    /// watchdog, so a test can play a watchdog that wakes late.
-    #[doc(hidden)]
-    pub fn arm_process_exit_without_watchdog(&self) -> ProcessExit {
+    /// watchdog, so a test can play a watchdog that wakes late. Compiled only
+    /// into this crate's own test harness.
+    #[cfg(test)]
+    pub(crate) fn arm_process_exit_without_watchdog(&self) -> ProcessExit {
         self.exit.armed.store(true, Ordering::Release);
         ProcessExit {
             lifecycle: self.clone(),
@@ -898,20 +910,42 @@ impl Lifecycle {
     fn wait_for_critical_sections(&self, cap: Instant) -> usize {
         loop {
             let active = self.critical_sections();
-            let hurry = self.exit.hurry.load(Ordering::Acquire);
             if active == 0 {
                 // Let the finished handler's response reach its caller,
-                // unless a second signal asked to exit now.
-                if !hurry {
-                    sleep_until((Instant::now() + CRITICAL_RESPONSE_LINGER).min(cap));
-                }
+                // unless a second signal asks to exit now (checked
+                // throughout the linger).
+                self.exit.lingering.store(true, Ordering::Release);
+                self.sleep_unless_hurried((Instant::now() + self.linger).min(cap));
                 return 0;
             }
-            if hurry || Instant::now() >= cap {
+            if self.exit.hurry.load(Ordering::Acquire) || Instant::now() >= cap {
                 return active;
             }
             std::thread::sleep(WATCHDOG_POLL.min(cap.saturating_duration_since(Instant::now())));
         }
+    }
+}
+
+impl Lifecycle {
+    /// Sleeps until `until` in [`WATCHDOG_POLL`] slices, returning early once
+    /// a second signal set the hurry flag.
+    fn sleep_unless_hurried(&self, until: Instant) {
+        loop {
+            if self.exit.hurry.load(Ordering::Acquire) {
+                return;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::sleep(WATCHDOG_POLL.min(remaining));
+        }
+    }
+
+    /// Whether the watchdog is (or was) lingering for a response.
+    #[cfg(test)]
+    pub(crate) fn lingering(&self) -> bool {
+        self.exit.lingering.load(Ordering::Acquire)
     }
 }
 
@@ -1022,3 +1056,7 @@ impl<T> Drop for AbortOnDrop<T> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[cfg(unix)]
+mod process_tests;

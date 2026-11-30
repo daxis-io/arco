@@ -1054,12 +1054,23 @@ enum Fault {
 }
 
 /// Memory storage with one armed fault for the next write of one exact key.
-/// It counts write attempts.
+/// It counts write attempts and the most reads in flight at once.
 #[derive(Debug, Default)]
 struct FaultyStorage {
     inner: MemoryBackend,
     armed: Mutex<Option<(String, Fault)>>,
     puts: AtomicUsize,
+    reads_in_flight: AtomicUsize,
+    max_reads_in_flight: AtomicUsize,
+}
+
+/// Counts one read in flight until it is dropped.
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn scoped(path: &str) -> String {
@@ -1075,11 +1086,22 @@ impl FaultyStorage {
     fn puts(&self) -> usize {
         self.puts.load(Ordering::SeqCst)
     }
+
+    /// The most reads in flight at once since the previous call.
+    fn take_max_reads_in_flight(&self) -> usize {
+        self.max_reads_in_flight.swap(0, Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
 impl StorageBackend for FaultyStorage {
     async fn get(&self, path: &str) -> CoreResult<Bytes> {
+        let in_flight = self.reads_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let _read = InFlight(&self.reads_in_flight);
+        self.max_reads_in_flight
+            .fetch_max(in_flight, Ordering::SeqCst);
+        // Lets the caller start its other reads before this one completes.
+        tokio::task::yield_now().await;
         self.inner.get(path).await
     }
 
@@ -1395,4 +1417,82 @@ async fn the_first_write_is_announced_before_it_starts() {
         RootMigrationOutcome::AlreadyBound
     );
     assert!(announcements.is_empty());
+}
+
+/// The log versions stored under `paths`, in ascending order.
+async fn stored_versions(storage: &ScopedStorage, paths: &DeltaPaths) -> Vec<i64> {
+    let prefix = paths.delta_log_prefix();
+    let mut versions: Vec<i64> = storage
+        .list_meta(&prefix)
+        .await
+        .expect("list log")
+        .into_iter()
+        .filter_map(|meta| {
+            meta.path
+                .as_str()
+                .strip_prefix(prefix.as_str())?
+                .strip_suffix(".json")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
+#[tokio::test]
+async fn a_cut_off_relocation_continues_on_a_rerun() {
+    let backend = Arc::new(FaultyStorage::default());
+    let (storage, registered, legacy) = seed_split_root(&backend, 31).await;
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+
+    // The apply stops at version 20, as a call cut off part-way does.
+    backend.arm(
+        &registered.delta_log_json(20).expect("log path"),
+        Fault::Fail,
+    );
+    backend.take_max_reads_in_flight();
+    let failure = migrate(&coordinator, relocate())
+        .await
+        .expect_err("the create of version 20 fails");
+    assert!(failure.wrote);
+    assert!(
+        backend.take_max_reads_in_flight() > 2,
+        "the logs to copy are read several at a time"
+    );
+    assert_eq!(
+        stored_versions(&storage, &registered).await,
+        (0..20).collect::<Vec<_>>(),
+        "creates run in version order, so nothing is missing below the failure"
+    );
+
+    // The next call compares both copies of the 20 copied versions several at
+    // a time, so the re-check costs far less than the copies did.
+    let planned = migrate(
+        &coordinator,
+        RootMigrationOptions {
+            relocate_legacy_logs: true,
+            ..dry_run()
+        },
+    )
+    .await
+    .expect("dry run");
+    assert_eq!(planned.relocated_versions, 12);
+    assert!(
+        backend.take_max_reads_in_flight() > 2,
+        "copied versions are compared several at a time"
+    );
+
+    let report = migrate(&coordinator, relocate()).await.expect("re-run");
+    assert_eq!(report.outcome, RootMigrationOutcome::Bound);
+    assert_eq!(
+        (report.verified_versions, report.relocated_versions),
+        (32, 12)
+    );
+    for version in 0..=31 {
+        assert_eq!(
+            get_log(&storage, &registered, version).await,
+            get_log(&storage, &legacy, version).await
+        );
+    }
 }

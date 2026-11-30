@@ -206,8 +206,10 @@ client disconnect, while it may have been writing; run a dry run to see where
 the table stands. A dry run, and an apply that writes nothing, emit no mutation
 record. A refused caller produces a deny record for `delta/root-migration`.
 
-An apply that stops part-way is safe to re-run. Relocated versions verify as
-present and are skipped. A table that was bound but whose reservation did not
+An apply that stops part-way is safe to re-run. The versions it already copied
+are present under both roots on the next call, which compares both copies of
+each before it copies the rest: they are not copied again, but checking them
+takes time (see below). A table that was bound but whose reservation did not
 finalize reports `already_bound` with the pending reservation, and an apply then
 finalizes it and reports `recovered`.
 
@@ -215,18 +217,29 @@ finalizes it and reports `recovered`.
 
 One call verifies at most 1,000,000 committed versions and lists at most
 4,000,000 objects under one `_delta_log/`. In practice the platform's request
-timeout sets the ceiling first. The migration lists `_delta_log/` 1,000 objects
-per list request, so a log of N objects (versions plus checkpoints and checksum
-files) takes about N / 1,000 list requests per root, and a table registered
-outside `tables/{table_id}` lists two roots. Each version present under both
-roots adds two reads, and each relocated version adds a read and a create. At
-100 ms per list request, 1,000,000 objects take about 100 seconds per root.
+timeout sets the ceiling first, and an apply must finish within one call.
 
-Time the dry run first. If it does not finish within the platform's request
-timeout, raise that timeout for the migration, or run the migration on an API
-instance whose request path allows the time. An apply repeats the whole
-verification before it writes, so it needs at least as long as the dry run. A
-call that the timeout cuts off is safe to re-run.
+- **Verification**, in a dry run and again in every apply: the migration lists
+  `_delta_log/` 1,000 objects per list request, so a log of N objects (versions
+  plus checkpoints and checksum files) takes about N / 1,000 list requests. A
+  table registered outside `tables/{table_id}` lists both roots at once. Each
+  version present under both roots adds a read of each copy, 8 versions at a
+  time. At 100 ms per list request, 1,000,000 objects take about 100 seconds.
+- **Relocation**, in an apply only: each of the `relocated_versions` that the
+  dry run reports is read from `tables/{table_id}`, 8 at a time, and created at
+  the registered root one at a time, in version order. A dry run does none of
+  this work, so its time does not include the copies.
+
+Size the timeout for an apply as the dry-run time, plus one create per relocated
+version, plus one read per 8 relocated versions. For example, 5,000 relocated
+versions at 60 ms per create and 60 ms per read need about 340 seconds on top of
+the dry run. Time the dry run first, then raise the platform's request timeout
+for the migration, or run the migration on an API instance whose request path
+allows the time, until an apply fits in one call. Prefer that to re-running a
+call that the timeout cut off: such a call keeps the versions it copied, in
+order, but the next call reads both copies of each of them, 8 versions at a
+time, before it copies more. Re-runs therefore still make progress, but each
+one starts slower than the one before.
 
 ## 7) Verify
 

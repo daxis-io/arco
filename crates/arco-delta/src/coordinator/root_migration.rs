@@ -15,6 +15,8 @@ use arco_core::DeltaPaths;
 use arco_core::storage::{WritePrecondition, WriteResult};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::future::{try_join, try_join_all};
+use futures::stream::{self, TryStreamExt as _};
 use serde::Serialize;
 
 use super::{
@@ -29,6 +31,9 @@ pub const MAX_ROOT_MIGRATION_VERSIONS: i64 = 1_000_000;
 
 /// Objects requested per listing page.
 const LOG_PAGE: usize = 1_000;
+/// Versions whose logs one call reads at once, to compare copies under both
+/// roots or to read ahead of relocation. It bounds the logs held in memory.
+const LOG_READ_CONCURRENCY: usize = 8;
 /// Bounds one `_delta_log/` listing, which also returns the checkpoints,
 /// checksums and staged commits stored next to the versions.
 const MAX_LISTED_LOG_OBJECTS: usize = 4_000_000;
@@ -361,11 +366,13 @@ impl DeltaCommitCoordinator {
         let head = inflight.map_or(latest, |inflight| inflight.version);
 
         let legacy = (!self.is_canonical_root()).then(|| DeltaPaths::legacy(self.paths.table_id()));
-        let registered = self.log_versions(&self.paths).await?;
-        let defaults = match &legacy {
-            Some(legacy) => self.log_versions(legacy).await?,
-            None => Vec::new(),
-        };
+        let (registered, defaults) = try_join(self.log_versions(&self.paths), async {
+            match &legacy {
+                Some(legacy) => self.log_versions(legacy).await,
+                None => Ok(Vec::new()),
+            }
+        })
+        .await?;
         if registered.last().is_some_and(|version| *version > head)
             || defaults.last().is_some_and(|version| *version > head)
         {
@@ -412,26 +419,44 @@ impl DeltaCommitCoordinator {
     ) -> Result<Vec<i64>> {
         let mut registered = registered.iter().copied().peekable();
         let mut defaults = defaults.iter().copied().peekable();
+        let mut duplicates = Vec::new();
         let mut relocations = Vec::new();
         for version in 0..=head {
             let at_registered = registered.next_if_eq(&version).is_some();
             let at_default = defaults.next_if_eq(&version).is_some();
-            match (at_registered, at_default.then_some(legacy).flatten()) {
-                (true, Some(legacy)) => {
-                    if self.read_log(&self.paths, version).await?
-                        != self.read_log(legacy, version).await?
-                    {
-                        return Err(DeltaError::conflict(LOG_CONFLICT));
-                    }
-                }
-                (false, Some(_)) => relocations.push(version),
-                (false, None) if version <= latest => {
+            match (at_registered, at_default) {
+                (true, true) => duplicates.push(version),
+                (false, true) => relocations.push(version),
+                (false, false) if version <= latest => {
                     return Err(DeltaError::conflict(HISTORY_INCOMPLETE));
                 }
                 _ => {}
             }
         }
+        // A call after a cut-off relocation finds every version it copied under
+        // both roots. Comparing several versions at a time keeps that re-check
+        // well below the cost of the copies, so each re-run makes progress.
+        if let Some(legacy) = legacy {
+            stream::iter(duplicates.into_iter().map(Ok))
+                .try_for_each_concurrent(LOG_READ_CONCURRENCY, |version| {
+                    self.require_identical_copies(legacy, version)
+                })
+                .await?;
+        }
         Ok(relocations)
+    }
+
+    /// Requires the copies of `version` under both roots to match byte for byte.
+    async fn require_identical_copies(&self, legacy: &DeltaPaths, version: i64) -> Result<()> {
+        let (registered, default) = try_join(
+            self.read_log(&self.paths, version),
+            self.read_log(legacy, version),
+        )
+        .await?;
+        if registered != default {
+            return Err(DeltaError::conflict(LOG_CONFLICT));
+        }
+        Ok(())
     }
 
     /// Checks every recorded digest of a committed version against its log.
@@ -520,9 +545,19 @@ impl DeltaCommitCoordinator {
     ) -> Result<RootMigrationReport> {
         if !plan.relocations.is_empty() {
             let legacy = DeltaPaths::legacy(self.paths.table_id());
-            for relocated in &plan.relocations {
-                self.relocate_log(&state, &legacy, *relocated, writes)
-                    .await?;
+            // Reads run ahead several versions at a time, while creates stay one
+            // at a time in version order, so a call cut off part-way has copied
+            // every relocated version below the one it stopped at.
+            for window in plan.relocations.chunks(LOG_READ_CONCURRENCY) {
+                let logs = try_join_all(
+                    window
+                        .iter()
+                        .map(|version| self.read_log(&legacy, *version)),
+                )
+                .await?;
+                for (relocated, bytes) in window.iter().copied().zip(logs) {
+                    self.relocate_log(&state, relocated, bytes, writes).await?;
+                }
             }
         }
         state.table_root = Some(self.paths.table_root().to_string());
@@ -553,16 +588,16 @@ impl DeltaCommitCoordinator {
         ))
     }
 
-    /// Copies one version from the default root with create-if-absent, and
-    /// accepts an existing copy only when its bytes are identical.
+    /// Creates one version read from the default root at the registered root
+    /// with create-if-absent, and accepts an existing copy only when its bytes
+    /// are identical.
     async fn relocate_log(
         &self,
         state: &StoredCoordinatorState,
-        legacy: &DeltaPaths,
         version: i64,
+        bytes: Bytes,
         writes: &mut Writes<'_>,
     ) -> Result<()> {
-        let bytes = self.read_log(legacy, version).await?;
         if recorded_digest(state, version).is_some_and(|digest| *digest != sha256_hex(&bytes)) {
             return Err(DeltaError::conflict(DIGEST_MISMATCH));
         }

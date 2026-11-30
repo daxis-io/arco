@@ -9,7 +9,9 @@
 //!
 //! This test covers what the emulator does serve faithfully through the
 //! adapter: the endpoint override, unauthenticated emulator access, reads,
-//! metadata, and unbounded listing of seeded objects. It also pins both known
+//! metadata, unbounded listing of seeded objects, and a compare-and-swap
+//! whose token holds no generation, which the adapter answers from metadata
+//! without sending a write. It also pins both known
 //! gaps by their exact failure: the emulator's `400 invalid uploadType` for
 //! uploads, and the adapter's non-exclusive-page validation error for
 //! listing. Any other outcome fails the test.
@@ -26,7 +28,7 @@
 
 #![allow(clippy::expect_used)]
 
-use arco_core::storage::{StorageBackend, WritePrecondition};
+use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use arco_storage_gcs::GcsStorageBackend;
 use bytes::Bytes;
 use ulid::Ulid;
@@ -85,6 +87,26 @@ async fn gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps() {
             .map(|object| object.path.as_str())
             .collect::<Vec<_>>(),
         [SEED_PATH]
+    );
+
+    // A token whose generation GCS could not have issued loses to the
+    // current version without a write. A write that reached the emulator
+    // would fail with the upload gap below instead.
+    let unmatchable = backend
+        .put(
+            SEED_PATH,
+            Bytes::from_static(b"unmatchable"),
+            WritePrecondition::MatchesVersion("not-a-backend-version-token".to_string()),
+        )
+        .await
+        .expect("a token without a generation is a typed loser");
+    assert!(
+        matches!(
+            &unmatchable,
+            WriteResult::PreconditionFailed { current_version }
+                if *current_version == meta.version
+        ),
+        "{unmatchable:?}"
     );
 
     // Known gap 1: fake-gcs-server routes XML API object uploads to its JSON

@@ -85,7 +85,7 @@ re-runs those tests on every relevant pull request.
 | Azurite 3.38.0 | 8 | Not applicable | The adapter disables bounded listing; the same test asserts `list_page` fails closed. |
 | fake-gcs-server 1.56.1 (`fsouza/fake-gcs-server`, pinned by digest) | 1 to 7 | **Fail, excluded** | fake-gcs-server routes an XML API object `PUT /<bucket>/<object>` to its JSON upload handler, which answers `400 invalid uploadType` (`fakestorage/upload.go`, `insertObject`). The object_store 0.11 GCS client writes only through that XML API, so no conditional write reaches a precondition check. Generation preconditions do work on the JSON API (`uploadType=media&ifGenerationMatch=`: 200, then 412), but the adapter does not use it. Pinned by `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps`. |
 | fake-gcs-server 1.56.1 | 8 | **Fail, excluded** | `xmlListObjects` ignores `start-after` and `continuation-token` and returns every object under the prefix (`fakestorage/object.go`). It also ignores `max-keys`, which the adapter never sends. The adapter's ordered-page validation rejects the non-exclusive page, and the same test asserts that exact error. |
-| fake-gcs-server 1.56.1 | Endpoint override, unauthenticated access, `head`, `get`, `get_range`, unbounded `list` | Pass | Lane `gcs` runs `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps` against an object seeded from `scripts/storage-emulators/fake-gcs-data`. |
+| fake-gcs-server 1.56.1 | Endpoint override, unauthenticated access, `head`, `get`, `get_range`, unbounded `list`, and a replace whose token holds no valid generation | Pass | Lane `gcs` runs `gcs_backend_reads_fake_gcs_objects_and_pins_known_gaps` against an object seeded from `scripts/storage-emulators/fake-gcs-data`. The adapter answers that replace from `head` and sends no write, so it does not meet the upload gap. |
 
 ### Candidates not used
 
@@ -107,14 +107,12 @@ re-runs those tests on every relevant pull request.
 - **Lost responses after an accepted conditional write.** Loopback unit tests
   in the provider crates cover this, for example
   `safe_get_retries_but_ambiguous_conditional_put_is_attempted_once`.
-- **409 responses to `If-Match` writes, and GCS generations that are not
-  numbers.** The emulator lanes do not reproduce S3's
-  `409 ConditionalRequestConflict` or Azure's 409 for a blob that refuses
-  writes, and the GCS lane cannot reach a conditional write. Loopback unit
-  tests in the provider crates cover how the adapters treat them:
-  `conflicting_if_match_put_is_a_typed_loser_with_the_head_version`,
-  `blob_state_conflicts_on_if_match_puts_stay_storage_errors` and
-  `generation_tokens_that_cannot_match_are_losers_without_a_write`.
+- **409 responses to `If-Match` writes.** The emulator lanes do not
+  reproduce S3's `409 ConditionalRequestConflict` or Azure's 409 for a blob
+  that refuses writes. Loopback unit tests in the provider crates cover how
+  the adapters treat them:
+  `conflicting_if_match_put_is_a_typed_loser_with_the_head_version` and
+  `blob_state_conflicts_on_if_match_puts_stay_storage_errors`.
 - **Production latency, throughput, throttling, and multi-region behavior.**
 
 ## Emulator configuration

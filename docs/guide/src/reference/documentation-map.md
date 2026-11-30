@@ -39,6 +39,8 @@ source of truth quickly.
 - Runbooks: `docs/runbooks/`
 - Active audits: `docs/audits/`
 - Parity tracking and matrices: `docs/parity/`
+- Storage emulator lanes and their fidelity:
+  `docs/guide/src/reference/storage-emulator-fidelity.md`
 
 ## Release and Governance
 

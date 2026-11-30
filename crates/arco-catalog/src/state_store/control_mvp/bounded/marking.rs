@@ -1998,7 +1998,11 @@ mod tests {
         )
         .unwrap();
         let entries = (0_u64..8448).map(|ordinal| super::super::super::SyntheticKvEntry {
-            key: [vec![b'k'; 65], ordinal.to_be_bytes().to_vec()].concat(),
+            key: [
+                vec![b'k'; directory::INLINE_KEY_BYTES + 1],
+                ordinal.to_be_bytes().to_vec(),
+            ]
+            .concat(),
             generation: 1,
             value: Some(vec![42; 80]),
         });

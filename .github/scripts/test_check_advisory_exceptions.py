@@ -83,9 +83,11 @@ class CheckAdvisoryExceptionsTest(unittest.TestCase):
         )
 
     def test_committed_deny_toml_satisfies_policy(self) -> None:
+        # Checked the day after the 2026-11-24 grants lapsed, so every committed
+        # exception must have been re-granted with fresh evidence or removed.
         problems = check_exceptions(
             DEFAULT_DENY_TOML.read_text(encoding="utf-8"),
-            today=TODAY,
+            today=dt.date(2026, 12, 25),
             check_expiry=True,
         )
         self.assertEqual(problems, [])

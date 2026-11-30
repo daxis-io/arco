@@ -98,6 +98,76 @@ async fn production_managed_root_admin_uses_config_and_never_reactivates_revoked
     );
 }
 
+#[tokio::test]
+async fn production_managed_root_revokes_through_native_api_without_uc() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE).unwrap();
+    seed_root_admin(&storage).await;
+    let compatible = router(
+        &backend,
+        "s3://catalog-bucket",
+        Some("s3://analytic-bucket/approved/managed"),
+    );
+    let root_id = Uuid::now_v7();
+    let uc_path = format!("{MANAGED_ROOTS}/{root_id}");
+    let suffix = format!("storage-governance/managed-roots/{root_id}");
+    let native_path = format!("/api/v1/workspaces/{WORKSPACE}/{suffix}");
+    let admin = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    assert_eq!(
+        root_request(&compatible, Method::PUT, &uc_path, &admin)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let ledger = MetastoreLedger::new(storage).unwrap();
+    let before = ledger.latest_watermark().await.unwrap().unwrap();
+
+    let mut config = production_rs256_config("s3://catalog-bucket");
+    config.unity_catalog.enabled = false;
+    config.unity_catalog.table_reads_enabled = false;
+    let native = ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router();
+    assert_eq!(
+        root_request(&native, Method::DELETE, &uc_path, &admin)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    for (path, token, expected) in [
+        (native_path.clone(), &intruder, StatusCode::FORBIDDEN),
+        (
+            format!("/api/v1/workspaces/another-workspace/{suffix}"),
+            &admin,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, body) = root_request(&native, Method::DELETE, &path, token).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(
+        ledger.latest_watermark().await.unwrap(),
+        Some(before.clone())
+    );
+
+    let (status, tombstone) = root_request(&native, Method::DELETE, &native_path, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{tombstone}");
+    assert_eq!(tombstone["root_id"], root_id.to_string());
+    assert_eq!(tombstone["lifecycle_state"], "deleted");
+    let after = ledger.latest_watermark().await.unwrap().unwrap();
+    assert_eq!(after.sequence, before.sequence + 1);
+    for (route, path) in [(&native, &native_path), (&compatible, &uc_path)] {
+        assert_eq!(
+            root_request(route, Method::DELETE, path, &admin).await,
+            (StatusCode::OK, tombstone.clone())
+        );
+    }
+    assert_eq!(ledger.latest_watermark().await.unwrap(), Some(after));
+}
+
 async fn seed_root_admin(catalog: &ScopedStorage) {
     publish(
         catalog,

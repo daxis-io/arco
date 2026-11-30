@@ -146,6 +146,47 @@ fn ci_runs_proto_contract_checks() {
 }
 
 #[test]
+fn local_ci_clippy_matches_workflow_clippy() {
+    let workflow_clippy = workflow_clippy_commands();
+    let harness = ToolHarness::new().expect("create fake tool harness");
+
+    let output = harness.run_xtask(["ci"]);
+
+    assert!(
+        output.status.success(),
+        "xtask ci should succeed with fake toolchain:\n{}",
+        command_output_text(&output)
+    );
+    let log = harness.read_log().expect("read fake tool log");
+    let local_clippy: Vec<String> = log
+        .lines()
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        local_clippy, workflow_clippy,
+        "xtask ci should run exactly the clippy commands the CI workflow runs, so lints in \
+         test targets fail locally before they fail in CI"
+    );
+}
+
+#[test]
+fn contributor_docs_show_workflow_clippy_command() {
+    let workflow_clippy = workflow_clippy_commands();
+
+    for doc in ["CONTRIBUTING.md", ".github/pull_request_template.md"] {
+        let text = fs::read_to_string(repo_root().join(doc))
+            .unwrap_or_else(|err| panic!("read {doc}: {err}"));
+        for command in &workflow_clippy {
+            assert!(
+                text.contains(command.as_str()),
+                "{doc} should show the CI clippy command `{command}`"
+            );
+        }
+    }
+}
+
+#[test]
 fn ci_allows_documented_hard_cut_baseline_refreshes() {
     let ci =
         fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("read CI workflow");
@@ -489,6 +530,34 @@ fn command_output_text(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// Every `cargo clippy` command line that a step of the CI workflow runs, in
+/// workflow order.
+fn workflow_clippy_commands() -> Vec<String> {
+    let ci =
+        fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("read CI workflow");
+    let ci: serde_yaml::Value = serde_yaml::from_str(&ci).expect("parse CI workflow");
+    let jobs = ci
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("CI workflow should define jobs");
+
+    let commands: Vec<String> = jobs
+        .values()
+        .filter_map(|job| job.get("steps").and_then(serde_yaml::Value::as_sequence))
+        .flatten()
+        .filter_map(|step| step.get("run").and_then(serde_yaml::Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !commands.is_empty(),
+        "CI workflow should run cargo clippy; no step runs it"
+    );
+    commands
 }
 
 fn yaml_str<'a>(value: &'a serde_yaml::Value, key: &str) -> &'a str {

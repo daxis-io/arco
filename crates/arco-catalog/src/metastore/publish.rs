@@ -41,6 +41,27 @@ use super::replay::replay_events;
 const METASTORE_PROJECTION_POINTER: &str = "manifests/metastore_projection.pointer.json";
 const METASTORE_PROJECTION_MANIFEST_PREFIX: &str = "manifests/metastore_projection/";
 
+/// Publishes governance changes or repairs a previously interrupted publication.
+///
+/// # Errors
+/// Returns a retryable error if the current ledger watermark cannot be published.
+pub async fn publish_storage_governance_projection(storage: &ScopedStorage) -> Result<()> {
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(internal_error = %error, "storage governance projection publication failed");
+            CatalogError::RequestFailed {
+                http_status: 503,
+                message: "storage_governance_projection_publication_failed: committed metastore \
+                          events remain durable; credential vending stays deny-closed until the \
+                          projection is republished by a retried governance request or an admin \
+                          POST /storage-governance/projection/republish"
+                    .into(),
+            }
+        })
+}
+
 /// Outcome of the pointer compare-and-swap step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPublishResult {

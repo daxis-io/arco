@@ -1,7 +1,7 @@
 //! Bounded path replacement. Leaf semantics are checked by the owning authority.
 use super::{
-    Bytes, Directory, FANOUT, HEADER_BYTES, Leaf, Node, PAGE_PROBE_LIMIT, ReadBudget, Result, Root,
-    capacity, invariant_violation, page_probe_bytes, validate_node,
+    Bytes, Directory, Leaf, Node, ReadBudget, Result, Root, capacity, invariant_violation,
+    validate_node,
 };
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,7 @@ impl Directory {
             }
         }
         let changes = changes.iter().collect::<Vec<_>>();
-        let mut nodes = self.rewrite(root.node, &changes, budget).await?;
+        let mut nodes = self.rewrite(&root.node, &changes, budget).await?;
         if nodes.is_empty() {
             nodes.push(self.write_page_budgeted(1, &[], budget).await?);
         }
@@ -50,7 +50,7 @@ impl Directory {
             .first()
             .ok_or_else(|| capacity("missing update root"))?;
         while node.depth > 1 {
-            let children = self.read_page(node, b"", None, None, budget).await?;
+            let children = self.read_page(&node, b"", None, None, budget).await?;
             let [only] = children.as_slice() else {
                 break;
             };
@@ -84,11 +84,11 @@ impl Directory {
         let changes = changes.iter().collect::<Vec<_>>();
         let mut pages = Vec::new();
         let mut nodes = self
-            .verify_rewrite(old.node, &changes, budget, &mut pages)
+            .verify_rewrite(&old.node, &changes, budget, &mut pages)
             .await?;
         if nodes.is_empty() {
             let (node, _) = self.page_node(1, &[])?;
-            Self::remember_page(&mut pages, node, Vec::new())?;
+            Self::remember_page(&mut pages, &node, Vec::new())?;
             nodes.push(node);
         }
         while nodes.len() > 1 {
@@ -105,7 +105,7 @@ impl Directory {
             .ok_or_else(|| capacity("missing verified update root"))?;
         while expected.depth > 1 {
             let children = self
-                .expected_page_children(expected, &pages, budget)
+                .expected_page_children(&expected, &pages, budget)
                 .await?;
             let [only] = children.as_slice() else {
                 break;
@@ -119,7 +119,7 @@ impl Directory {
             ));
         }
         for (node, children) in pages {
-            if self.read_page(node, b"", None, None, budget).await? != children {
+            if self.read_page(&node, b"", None, None, budget).await? != children {
                 return Err(invariant_violation("verified directory page changed"));
             }
         }
@@ -264,10 +264,7 @@ impl Directory {
         let mut output = Vec::new();
         let mut page = Vec::new();
         for node in nodes {
-            let added = page_probe_bytes(std::slice::from_ref(node))? - HEADER_BYTES - 1;
-            if !page.is_empty()
-                && (page.len() == FANOUT || page_probe_bytes(&page)? + added > PAGE_PROBE_LIMIT)
-            {
+            if self.page_needs_split(&page, node)? {
                 output.push(self.write_page_budgeted(depth, &page, budget).await?);
                 page.clear();
             }
@@ -281,12 +278,12 @@ impl Directory {
 
     async fn rewrite(
         &self,
-        node: Node,
+        node: &Node,
         changes: &[&Change],
         budget: &mut ReadBudget<'_>,
     ) -> Result<Vec<Node>> {
         if changes.is_empty() {
-            return Ok(vec![node]);
+            return Ok(vec![*node]);
         }
         let children = self.read_page(node, b"", None, None, budget).await?;
         let replacement = if node.depth == 1 {
@@ -295,7 +292,7 @@ impl Directory {
             let groups = self.route_changes(&children, changes, budget).await?;
             let mut replacement = Vec::new();
             for (child, group) in children.into_iter().zip(groups) {
-                replacement.extend(Box::pin(self.rewrite(child, &group, budget)).await?);
+                replacement.extend(Box::pin(self.rewrite(&child, &group, budget)).await?);
             }
             replacement
         };
@@ -304,13 +301,13 @@ impl Directory {
 
     async fn verify_rewrite(
         &self,
-        node: Node,
+        node: &Node,
         changes: &[&Change],
         budget: &mut ReadBudget<'_>,
         pages: &mut Vec<(Node, Vec<Node>)>,
     ) -> Result<Vec<Node>> {
         if changes.is_empty() {
-            return Ok(vec![node]);
+            return Ok(vec![*node]);
         }
         let children = self.read_page(node, b"", None, None, budget).await?;
         let replacement = if node.depth == 1 {
@@ -322,7 +319,7 @@ impl Directory {
             let mut replacement = Vec::new();
             for (child, group) in children.into_iter().zip(groups) {
                 replacement
-                    .extend(Box::pin(self.verify_rewrite(child, &group, budget, pages)).await?);
+                    .extend(Box::pin(self.verify_rewrite(&child, &group, budget, pages)).await?);
             }
             replacement
         };
@@ -437,12 +434,9 @@ impl Directory {
         let mut output = Vec::new();
         let mut page = Vec::new();
         for node in nodes {
-            let added = page_probe_bytes(std::slice::from_ref(node))? - HEADER_BYTES - 1;
-            if !page.is_empty()
-                && (page.len() == FANOUT || page_probe_bytes(&page)? + added > PAGE_PROBE_LIMIT)
-            {
+            if self.page_needs_split(&page, node)? {
                 let (node, _) = self.page_node(depth, &page)?;
-                Self::remember_page(pages, node, page.clone())?;
+                Self::remember_page(pages, &node, page.clone())?;
                 output.push(node);
                 page.clear();
             }
@@ -450,7 +444,7 @@ impl Directory {
         }
         if !page.is_empty() {
             let (node, _) = self.page_node(depth, &page)?;
-            Self::remember_page(pages, node, page)?;
+            Self::remember_page(pages, &node, page)?;
             output.push(node);
         }
         Ok(output)
@@ -458,10 +452,10 @@ impl Directory {
 
     fn remember_page(
         pages: &mut Vec<(Node, Vec<Node>)>,
-        node: Node,
+        node: &Node,
         children: Vec<Node>,
     ) -> Result<()> {
-        if let Some((_, recorded)) = pages.iter().find(|(recorded, _)| *recorded == node) {
+        if let Some((_, recorded)) = pages.iter().find(|(recorded, _)| recorded == node) {
             return if *recorded == children {
                 Ok(())
             } else {
@@ -470,17 +464,17 @@ impl Directory {
                 ))
             };
         }
-        pages.push((node, children));
+        pages.push((*node, children));
         Ok(())
     }
 
     async fn expected_page_children(
         &self,
-        node: Node,
+        node: &Node,
         pages: &[(Node, Vec<Node>)],
         budget: &mut ReadBudget<'_>,
     ) -> Result<Vec<Node>> {
-        if let Some((_, children)) = pages.iter().find(|(recorded, _)| *recorded == node) {
+        if let Some((_, children)) = pages.iter().find(|(recorded, _)| recorded == node) {
             return Ok(children.clone());
         }
         self.read_page(node, b"", None, None, budget).await

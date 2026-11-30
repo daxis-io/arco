@@ -748,6 +748,63 @@ tests:
                 Refused reads in the last 5 minutes: 1
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
 
+  # The warning sums replicas: settle_race refused by two replicas in turn,
+  # each every 8 minutes and together every 4, warns as one alert 15 minutes
+  # after it is first seen. Neither replica alone would warn.
+  - name: metastore_ledger_head_settlement_stalled_sums_refusals_across_replicas
+    interval: 1m
+    input_series:
+      - series: 'arco_metastore_ledger_rejections_total{instance="api-0",operation="latest_watermark",reason="settle_race"}'
+        values: "0x3 1x7 2x7 3x7 4x7"
+      - series: 'arco_metastore_ledger_rejections_total{instance="api-1",operation="latest_watermark",reason="settle_race"}'
+        values: "0x7 1x7 2x7 3x11"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts:
+          - exp_labels:
+              reason: settle_race
+              severity: warning
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head settlement stalled (reason=settle_race)"
+              description: |
+                Reads of a metastore ledger head have been refused with reason
+                settle_race for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
+                runbook row for settle_race.
+                Refused reads in the last 5 minutes: 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+      - eval_time: 30m
+        alertname: ArcoMetastoreLedgerHeadSettlementStalled
+        exp_alerts:
+          - exp_labels:
+              reason: settle_race
+              severity: warning
+              service: arco-api
+            exp_annotations:
+              summary: "Metastore ledger head settlement stalled (reason=settle_race)"
+              description: |
+                Reads of a metastore ledger head have been refused with reason
+                settle_race for 15 minutes, at most about 4 minutes apart,
+                summed across workspaces and replicas. Occasional refusals with this
+                reason clear on their own; a run this long means a head is not
+                settling or, for in_flight only, that appends keep overlapping
+                reads. Find the workspace in the warn-level log "metastore ledger
+                head could not be settled" or, for in_flight, in the denial log
+                "compiled permission view unavailable; denying closed". Follow the
+                runbook row for settle_race.
+                Refused reads in the last 5 minutes: 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
   # Bursts shorter than the hold time and the normal low rate of in_flight
   # (a read overlapping an append, here one every 6 minutes) do not warn.
   # Burst lengths stay clear of the boundary, so the result does not depend
@@ -810,4 +867,63 @@ tests:
                 blocked" or "metastore ledger head could not be settled" before
                 concluding that the view failed outside head settlement.
                 Denied requests in the last 5 minutes: 5
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
+
+  # The warning sums replicas: storage denials on two replicas in turn, each
+  # every 8 minutes and together every 4, warn as one alert. These series are
+  # created at a replica's first denial, which increase() cannot see, so the
+  # hold starts at the third denial, at 12 minutes. Neither replica alone
+  # would warn.
+  - name: authz_permission_view_unavailable_sums_denials_across_replicas
+    interval: 1m
+    input_series:
+      - series: 'arco_authz_permission_view_unavailable_total{instance="api-0",surface="uc",reason="storage"}'
+        values: "_x4 1x7 2x7 3x7 4x7"
+      - series: 'arco_authz_permission_view_unavailable_total{instance="api-1",surface="uc",reason="storage"}'
+        values: "_x8 1x7 2x7 3x11"
+    alert_rule_test:
+      - eval_time: 26m
+        alertname: ArcoAuthzPermissionViewUnavailable
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: ArcoAuthzPermissionViewUnavailable
+        exp_alerts:
+          - exp_labels:
+              surface: uc
+              reason: storage
+              severity: warning
+              service: arco-api
+            exp_annotations:
+              summary: "Compiled permission views unavailable (surface=uc, reason=storage)"
+              description: |
+                Requests on the uc surface have been denied closed
+                for 15 minutes, at most about 4 minutes apart, because their compiled
+                permission view could not be resolved (reason storage),
+                summed across workspaces and replicas. The API logs "compiled
+                permission view unavailable; denying closed" with the tenant and
+                workspace. Search that workspace's logs for "metastore ledger head is
+                blocked" or "metastore ledger head could not be settled" before
+                concluding that the view failed outside head settlement.
+                Denied requests in the last 5 minutes: 1
+              runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
+      - eval_time: 30m
+        alertname: ArcoAuthzPermissionViewUnavailable
+        exp_alerts:
+          - exp_labels:
+              surface: uc
+              reason: storage
+              severity: warning
+              service: arco-api
+            exp_annotations:
+              summary: "Compiled permission views unavailable (surface=uc, reason=storage)"
+              description: |
+                Requests on the uc surface have been denied closed
+                for 15 minutes, at most about 4 minutes apart, because their compiled
+                permission view could not be resolved (reason storage),
+                summed across workspaces and replicas. The API logs "compiled
+                permission view unavailable; denying closed" with the tenant and
+                workspace. Search that workspace's logs for "metastore ledger head is
+                blocked" or "metastore ledger head could not be settled" before
+                concluding that the view failed outside head settlement.
+                Denied requests in the last 5 minutes: 1
               runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"

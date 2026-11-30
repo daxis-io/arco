@@ -269,6 +269,66 @@ async fn fresh_coordinator_refuses_a_root_that_already_holds_a_log() {
     }
 }
 
+/// Seeds what an engine's log cleanup leaves after a checkpoint at version 10:
+/// the checkpoint, its pointer and later versions, but no version 0.
+async fn seed_cleaned_up_log(storage: &ScopedStorage, paths: &DeltaPaths) {
+    let prefix = paths.delta_log_prefix();
+    put(
+        storage,
+        &format!("{prefix}00000000000000000010.checkpoint.parquet"),
+        Bytes::from_static(b"PAR1"),
+    )
+    .await;
+    put(
+        storage,
+        &format!("{prefix}_last_checkpoint"),
+        Bytes::from_static(b"{\"version\":10,\"size\":3}"),
+    )
+    .await;
+    for version in 10..=11 {
+        put_log(storage, paths, version, log(version)).await;
+    }
+}
+
+#[tokio::test]
+async fn fresh_coordinator_refuses_a_log_without_version_zero() {
+    // At a registered location, any object under _delta_log/ is another
+    // incarnation's: a later version alone, a checkpoint pointer alone, or what
+    // log cleanup leaves after a checkpoint.
+    let (storage, _, _) = fixture();
+    let later_version = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/later").expect("root");
+    put_log(&storage, &later_version, 7, log(7)).await;
+    let pointer_only = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/pointer").expect("root");
+    put(
+        &storage,
+        &format!("{}_last_checkpoint", pointer_only.delta_log_prefix()),
+        Bytes::from_static(b"{\"version\":7,\"size\":3}"),
+    )
+    .await;
+    let cleaned = DeltaPaths::new(Uuid::now_v7(), "warehouse/sales/cleaned").expect("root");
+    seed_cleaned_up_log(&storage, &cleaned).await;
+
+    // At the default root, a log whose cleanup removed version 0 still keeps
+    // its checkpoint pointer.
+    let canonical = DeltaPaths::legacy(Uuid::now_v7());
+    seed_cleaned_up_log(&storage, &canonical).await;
+
+    for paths in [later_version, pointer_only, cleaned, canonical] {
+        let before = objects(&storage).await;
+        let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone());
+        assert_conflict(
+            &coordinator.stage_commit_payload(log(0)).await,
+            MIGRATION_REQUIRED,
+        );
+        assert_eq!(
+            objects(&storage).await,
+            before,
+            "{} binds nothing and stages nothing",
+            paths.table_root()
+        );
+    }
+}
+
 #[tokio::test]
 async fn unbound_history_is_not_bound_over_a_foreign_next_log() {
     let (storage, registered, _) = fixture();

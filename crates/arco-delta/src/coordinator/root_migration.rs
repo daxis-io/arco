@@ -220,7 +220,9 @@ impl DeltaCommitCoordinator {
     /// location must hold no object under `_delta_log/` at all: any object there
     /// belongs to an incarnation this coordinator has no record of. The default
     /// `tables/{table_id}` root is keyed by this table's own id, so it is checked
-    /// by exact key and needs no listing.
+    /// by exact keys and needs no listing: the next version and, without
+    /// committed history, the `_last_checkpoint` pointer, which a checkpointed
+    /// log keeps after its cleanup removed version 0.
     pub(super) async fn require_next_log_slot_free(&self, latest: i64) -> Result<()> {
         let occupied = if latest < 0 && !self.is_canonical_root() {
             let page = self
@@ -230,7 +232,9 @@ impl DeltaCommitCoordinator {
             !page.objects.is_empty() || page.next_start_after.is_some()
         } else {
             let next = self.paths.delta_log_json(latest.saturating_add(1))?;
+            let checkpoint = format!("{}_last_checkpoint", self.paths.delta_log_prefix());
             self.log_storage.head_raw(&next).await?.is_some()
+                || (latest < 0 && self.log_storage.head_raw(&checkpoint).await?.is_some())
         };
         if occupied {
             return Err(DeltaError::conflict(ROOT_MIGRATION_REQUIRED));

@@ -26,8 +26,9 @@ nothing until the whole history has verified.
 
 The same 409 appears when a coordinator without a root binding would bind over a
 log it never reserved: a log at the version it would reserve next or, for a
-table with no committed history at a registered location, any object under that
-location's `_delta_log/`. The migration reports these tables as
+table with no committed history, any object under the `_delta_log/` of a
+registered location other than `tables/{table_id}`, or a `_last_checkpoint` file
+under `tables/{table_id}/_delta_log/`. The migration reports these tables as
 `delta_root_migration_log_conflict` or `delta_root_migration_log_only_history`
 (see [Refusal codes](#refusal-codes)).
 

@@ -2169,6 +2169,12 @@ fn delta_families() -> Vec<Family> {
                     "self.log_storage.head_raw(&next).await?.is_some()",
                 ),
                 does(
+                    Read,
+                    DELTA_ROOT_MIGRATION,
+                    Item::Fn("require_next_log_slot_free"),
+                    "self.log_storage.head_raw(&checkpoint).await?.is_some()",
+                ),
+                does(
                     List,
                     DELTA_ROOT_MIGRATION,
                     Item::Fn("require_next_log_slot_free"),
@@ -2199,7 +2205,7 @@ fn delta_families() -> Vec<Family> {
                     ".list_page_meta(&target.paths.delta_log_prefix(), None, 1)",
                 ),
             ],
-            note: "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log",
+            note: "coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log",
         },
         Family {
             id: "table-data-files",

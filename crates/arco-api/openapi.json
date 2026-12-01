@@ -6315,16 +6315,27 @@
       "CommitResponse": {
         "type": "object",
         "required": [
-          "version",
-          "delta_log_path"
+          "version"
         ],
         "properties": {
           "delta_log_path": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The committed Delta log path. Absent in a status-only replay."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"committed\"` in a status-only replay (ADR-045 section 7.3): the key's\ncommit is durable, and its table or placement is gone, so no current\nread authorization can admit the protected fields."
           },
           "version": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The committed Delta version."
           }
         }
       },

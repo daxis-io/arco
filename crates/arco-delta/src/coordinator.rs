@@ -383,6 +383,21 @@ impl DeltaCommitCoordinator {
         })
     }
 
+    /// Validates `req` without any I/O: the idempotency key format and the
+    /// staged path prefix of this table.
+    ///
+    /// Callers that record durable state before committing (such as a replay
+    /// index reservation) validate first, so a malformed request never leaves
+    /// that state behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bad request error for an invalid key or staged path.
+    pub fn validate_commit_request(&self, req: &CommitDeltaRequest) -> Result<()> {
+        validate_uuidv7(&req.idempotency_key)?;
+        self.validate_staged_path(&req.staged_path)
+    }
+
     /// Returns a committed response for `req` when an idempotency marker already exists.
     ///
     /// # Errors

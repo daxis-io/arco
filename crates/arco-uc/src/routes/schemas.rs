@@ -296,7 +296,7 @@ pub(crate) async fn post_schemas(
             payload.comment.as_deref(),
             payload.properties,
             storage_root.as_deref(),
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -415,7 +415,7 @@ pub(crate) async fn update_schema(
                 properties: payload.properties,
                 storage_root,
             },
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -479,7 +479,7 @@ pub(crate) async fn delete_schema(
             &catalog_name,
             &schema_name,
             force,
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(map_delete_schema_error)?;

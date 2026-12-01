@@ -426,7 +426,7 @@ pub(crate) async fn post_tables(
                 properties: payload.properties.clone(),
                 columns: authoritative_columns,
             },
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -549,7 +549,7 @@ pub(crate) async fn delete_table(
             &catalog_name,
             &schema_name,
             &table_name,
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;

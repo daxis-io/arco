@@ -454,6 +454,45 @@ impl Fixture {
         assert_eq!(self.entry(key).await, before, "nothing is written");
     }
 
+    /// Commits `key` for alice and interrupts the request between the
+    /// coordinator commit and the index completion: the commit and its
+    /// receipt are durable, the index entry stays pending.
+    async fn commit_and_lose_the_completion(&self, key: &str) {
+        self.faults.hang_completion.store(true, Ordering::SeqCst);
+        let interrupted =
+            tokio::time::timeout(Duration::from_secs(2), self.commit(Some("alice"), key)).await;
+        assert!(interrupted.is_err(), "the request is interrupted");
+        self.faults.hang_completion.store(false, Ordering::SeqCst);
+        assert!(self.committed_any_log().await, "the commit is durable");
+        assert!(
+            self.storage
+                .head_raw(&self.receipt_path(key))
+                .await
+                .expect("head")
+                .is_some(),
+            "the commit receipt is durable"
+        );
+        assert_eq!(self.state(key).await, Some(DeltaReplayEntryState::Pending));
+    }
+
+    /// The coordinator's commit receipt for `key`, in catalog scope.
+    fn receipt_path(&self, key: &str) -> String {
+        use sha2::Digest as _;
+        let hash = hex::encode(sha2::Sha256::digest(key.as_bytes()));
+        format!(
+            "delta/idempotency/{}/{}/{hash}.json",
+            self.table_id,
+            &hash[..2]
+        )
+    }
+
+    fn staged_path(&self) -> String {
+        self.commit_body["staged_path"]
+            .as_str()
+            .expect("staged path")
+            .to_string()
+    }
+
     async fn entry(&self, key: &str) -> Option<DeltaReplayIndexEntryV1> {
         load_delta_replay_index(&self.storage, &self.table_id, key)
             .await
@@ -767,8 +806,16 @@ async fn a_refused_attempt_never_settles_a_key_another_attempt_commits() {
     // A commits, and is interrupted before the index completion.
     fixture.faults.hang_completion.store(true, Ordering::SeqCst);
     fixture.faults.log_release.notify_one();
-    let interrupted = tokio::time::timeout(Duration::from_secs(3), attempt_a).await;
-    assert!(interrupted.is_err(), "attempt A is interrupted");
+    let mut attempt_a = attempt_a;
+    let interrupted = tokio::time::timeout(Duration::from_secs(3), &mut attempt_a).await;
+    assert!(interrupted.is_err(), "attempt A hangs in its completion");
+    // Interrupt it for real: abort the task and wait until it is gone, so it
+    // can no longer write anything after this point.
+    attempt_a.abort();
+    assert!(
+        attempt_a.await.expect_err("aborted").is_cancelled(),
+        "attempt A is cancelled"
+    );
     fixture
         .faults
         .hang_completion
@@ -918,4 +965,122 @@ async fn an_ambiguous_failure_stays_pending_until_the_same_principal_retries() {
             committed_version: 0
         })
     );
+}
+
+/// Review round 5 (blocker): after the coordinator commits and the index
+/// completion is lost, the durable commit receipt settles the pending key for
+/// an identical retry by the same principal, even when the staged object was
+/// deleted or recreated at another version: the receipt records the
+/// request's fingerprint (key, read version, staged path and staged object
+/// version), which the pending entry's binding digest covers. Another
+/// principal is still refused, and once the table is gone the key replays
+/// status only.
+#[tokio::test]
+async fn a_receipt_settles_a_pending_key_without_the_staged_object() {
+    for case in ["deleted", "recreated"] {
+        let fixture = fixture(true).await;
+        let key = Uuid::now_v7().to_string();
+        fixture.commit_and_lose_the_completion(&key).await;
+        let staged = fixture.staged_path();
+        fixture
+            .storage
+            .delete(&staged)
+            .await
+            .expect("delete staged");
+        if case == "recreated" {
+            fixture
+                .storage
+                .put_raw(
+                    &staged,
+                    bytes::Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":99}}\n"),
+                    WritePrecondition::None,
+                )
+                .await
+                .expect("recreate staged");
+        }
+
+        let (status, body) = fixture.commit(Some("bob"), &key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        assert_eq!(body["version"], 0, "{case}: {body}");
+        assert_eq!(
+            fixture.state(&key).await,
+            Some(DeltaReplayEntryState::Completed {
+                committed_version: 0
+            }),
+            "{case}"
+        );
+
+        fixture.drop_table().await;
+        let (status, replayed) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {replayed}");
+        assert_eq!(
+            replayed,
+            json!({"version": 0, "status": "committed"}),
+            "{case}"
+        );
+        let (status, body) = fixture.commit(Some("bob"), &key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+    }
+}
+
+/// Review round 5 (blocker): a receipt is adopted only when its durable
+/// evidence proves it answers the bound request. A receipt whose recorded
+/// fingerprint does not match, or an older receipt without one, cannot be
+/// checked once the staged object is gone: the key stays pending, the
+/// identical retry is `DELTA_IDEMPOTENCY_KEY_UNSETTLED`, and after the table
+/// is gone the outcome is unavailable, never claimed.
+#[tokio::test]
+async fn a_receipt_without_matching_evidence_is_not_adopted() {
+    for case in ["mismatched", "older"] {
+        let fixture = fixture(true).await;
+        let key = Uuid::now_v7().to_string();
+        fixture.commit_and_lose_the_completion(&key).await;
+        let path = fixture.receipt_path(&key);
+        let mut receipt: Value =
+            serde_json::from_slice(&fixture.storage.get_raw(&path).await.expect("receipt"))
+                .expect("receipt json");
+        assert!(receipt["request_fingerprint"].is_string(), "{receipt}");
+        let receipt_object = receipt.as_object_mut().expect("object");
+        if case == "mismatched" {
+            receipt_object.insert("request_fingerprint".into(), json!("0".repeat(64)));
+            receipt_object.insert("request_hash".into(), json!("1".repeat(64)));
+        } else {
+            receipt_object.remove("request_fingerprint");
+        }
+        fixture
+            .storage
+            .put_raw(
+                &path,
+                serde_json::to_vec(&receipt).expect("encode").into(),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("rewrite receipt");
+        fixture
+            .storage
+            .delete(&fixture.staged_path())
+            .await
+            .expect("delete staged");
+
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(
+            body["code"], "DELTA_IDEMPOTENCY_KEY_UNSETTLED",
+            "{case}: {body}"
+        );
+        assert_eq!(
+            fixture.state(&key).await,
+            Some(DeltaReplayEntryState::Pending),
+            "{case}"
+        );
+        fixture.drop_table().await;
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+        assert_eq!(
+            body["code"], "DELTA_COMMIT_OUTCOME_UNAVAILABLE",
+            "{case}: {body}"
+        );
+    }
 }

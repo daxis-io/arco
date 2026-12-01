@@ -455,8 +455,15 @@ impl DeltaCommitCoordinator {
         req: &CommitDeltaRequest,
         record: &DeltaCommitIdempotencyRecord,
     ) -> Result<()> {
-        let legacy_hash = legacy_request_hash(req)?;
-        if record.request_hash != legacy_hash {
+        // Durable evidence first: the receipt's recorded request fingerprint
+        // (or an older receipt's request hash, which is the same hash) proves
+        // the receipt answers exactly this request without the staged
+        // payload, which may since have been deleted or recreated. Only a
+        // receipt without that evidence re-reads the staged payload.
+        let fingerprint = request_fingerprint(req)?;
+        if record.request_hash != fingerprint
+            && record.request_fingerprint.as_deref() != Some(fingerprint.as_str())
+        {
             let payload = self
                 .read_staged_payload(&req.staged_path, &req.staged_version)
                 .await?;
@@ -609,8 +616,14 @@ impl DeltaCommitCoordinator {
             delta_log_path: delta_log_path.clone(),
         };
 
-        self.write_idempotency_record(&req.idempotency_key, &request_hash, &response, now)
-            .await?;
+        self.write_idempotency_record(
+            &req.idempotency_key,
+            &request_hash,
+            Some(request_fingerprint(&req)?),
+            &response,
+            now,
+        )
+        .await?;
 
         self.finalize_inflight(&req.idempotency_key, reserved.version)
             .await?;
@@ -851,9 +864,16 @@ impl DeltaCommitCoordinator {
                     self.write_owner_receipts(batch, &payload, &response, now)
                         .await?;
                 } else {
+                    let fingerprint = request_fingerprint(&CommitDeltaRequest {
+                        read_version,
+                        staged_path: inflight.staged_path.clone(),
+                        staged_version: inflight.staged_version.clone(),
+                        idempotency_key: inflight.commit_id.clone(),
+                    })?;
                     self.write_idempotency_record(
                         &inflight.commit_id,
                         &recovered_request_hash,
+                        Some(fingerprint),
                         &response,
                         now,
                     )
@@ -1130,10 +1150,17 @@ impl DeltaCommitCoordinator {
         &self,
         key: &str,
         request_hash: &str,
+        request_fingerprint: Option<String>,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let record = DeltaCommitIdempotencyRecord::new(key, request_hash, response, now);
+        let record = DeltaCommitIdempotencyRecord::new(
+            key,
+            request_hash,
+            request_fingerprint,
+            response,
+            now,
+        );
         self.put_idempotency_record(&record).await?;
         Ok(())
     }
@@ -1191,12 +1218,22 @@ struct DeltaCommitIdempotencyRecord {
     committed_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_log_sha256: Option<String>,
+    /// Durable evidence of the request this receipt answers, verifiable
+    /// without the staged payload: the canonical hash of its idempotency
+    /// key, read version, staged path and staged object version
+    /// ([`request_fingerprint`]). A retry whose staged object was deleted or
+    /// recreated still proves it is the committed request. Receipts written
+    /// before this field have none, and their replay re-reads the staged
+    /// payload as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_fingerprint: Option<String>,
 }
 
 impl DeltaCommitIdempotencyRecord {
     fn new(
         key: &str,
         request_hash: &str,
+        request_fingerprint: Option<String>,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Self {
@@ -1208,6 +1245,7 @@ impl DeltaCommitIdempotencyRecord {
             delta_log_path: response.delta_log_path.clone(),
             committed_at_ms: now.timestamp_millis(),
             owner_log_sha256: None,
+            request_fingerprint,
         }
     }
 }
@@ -1229,6 +1267,14 @@ fn request_hash(
         DeltaError::serialization(format!("failed to serialize commit request: {e}"))
     })?;
     canonical_hash_value(&value)
+}
+
+/// The request fingerprint a receipt records: the canonical hash of the
+/// request's idempotency key, read version, staged path and staged object
+/// version. It is the same hash older receipts stored as their request hash,
+/// so both are verified without the staged payload.
+fn request_fingerprint(req: &CommitDeltaRequest) -> Result<String> {
+    legacy_request_hash(req)
 }
 
 fn legacy_request_hash(req: &CommitDeltaRequest) -> Result<String> {

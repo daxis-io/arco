@@ -907,3 +907,89 @@ async fn recover_retry_replays_after_transient_idempotency_write_failure() {
         Err(DeltaError::Conflict { message }) if message == "delta_read_commit_identity_unavailable"
     ));
 }
+
+/// ADR-045 P2b review (receipt evidence): a receipt records the request's
+/// fingerprint (idempotency key, read version, staged path and staged object
+/// version), so a retry of the committed request replays from durable
+/// evidence after its staged object is deleted or recreated. A different
+/// request under the key is not answered, and an older receipt without the
+/// fingerprint still needs the staged payload (it fails closed without it).
+#[tokio::test]
+async fn a_receipt_replays_its_request_without_the_staged_payload() {
+    let table_id = Uuid::now_v7();
+    let storage =
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).expect("scope");
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    let staged = coordinator
+        .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":1}}\n"))
+        .await
+        .expect("stage");
+    let request = CommitDeltaRequest {
+        read_version: -1,
+        staged_path: staged.staged_path.clone(),
+        staged_version: staged.staged_version.clone(),
+        idempotency_key: Uuid::now_v7().to_string(),
+    };
+    let committed = coordinator
+        .commit(request.clone(), Utc::now())
+        .await
+        .expect("commit");
+    let receipt_path = idempotency_record_relative_path(table_id, &request.idempotency_key);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(&receipt_path).await.expect("receipt"))
+            .expect("receipt json");
+    assert!(receipt["request_fingerprint"].is_string(), "{receipt}");
+
+    storage
+        .delete(&request.staged_path)
+        .await
+        .expect("delete the staged object");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("replay without the staged object"),
+        Some(committed.clone())
+    );
+    storage
+        .put_raw(
+            &request.staged_path,
+            Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":2}}\n"),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("recreate the staged object");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("replay with a recreated staged object"),
+        Some(committed)
+    );
+
+    let other = CommitDeltaRequest {
+        staged_version: "another-staged-version".into(),
+        ..request.clone()
+    };
+    assert!(
+        coordinator.replay_committed(&other).await.is_err(),
+        "another request under the key is never answered by the receipt"
+    );
+
+    let mut old = receipt;
+    old.as_object_mut()
+        .expect("object")
+        .remove("request_fingerprint");
+    storage
+        .put_raw(
+            &receipt_path,
+            Bytes::from(serde_json::to_vec(&old).expect("encode")),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("an older receipt");
+    assert!(
+        coordinator.replay_committed(&request).await.is_err(),
+        "an older receipt without the fingerprint needs the original staged payload"
+    );
+}

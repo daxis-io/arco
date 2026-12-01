@@ -1568,8 +1568,7 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
         self.authorize_stage_request(handle_id, review_token)
             .await?;
-        let batch = OrchestrationBatchMutation::from_spec(&batch)
-            .map_err(|_| ApiError::bad_request("orchestration handle mutation is invalid"))?;
+        let batch = OrchestrationBatchMutation::from_spec(&batch)?;
         let events = batch
             .events(&self.handle_metadata("stage", "stage"))
             .map_err(|_| ApiError::bad_request("orchestration handle mutation is invalid"))?;
@@ -1601,9 +1600,16 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         let metadata = self.handle_metadata("stage-root", "stage-root");
         let mut staged = Vec::with_capacity(mutations.len());
         for mutation in &mutations {
-            match RootMutation::from_proto(mutation)
-                .map_err(|_| ApiError::bad_request("root handle mutation is invalid"))?
-            {
+            match RootMutation::from_proto(mutation).map_err(|error| {
+                if matches!(
+                    mutation.kind.as_ref(),
+                    Some(domain_mutation::Kind::Orchestration(_))
+                ) {
+                    error
+                } else {
+                    ApiError::bad_request("root handle mutation is invalid")
+                }
+            })? {
                 RootMutation::Catalog(operation) => {
                     staged.push(StagedRootMutation::Catalog {
                         operation: StagedCatalogMutation::from_runtime(&operation),
@@ -1718,6 +1724,50 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
             return Err(ApiError::bad_request(format!(
                 "staged mutation ordinal must be the next canonical ordinal {next_ordinal}"
             )));
+        }
+
+        let existing_bytes = match self
+            .transaction_service
+            .storage
+            .get_raw(&mutation_path)
+            .await
+        {
+            Ok(bytes) => Some(bytes),
+            Err(arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }) => None,
+            Err(error) => return Err(ApiError::from(error)),
+        };
+        if let Some(bytes) = existing_bytes {
+            if bytes.as_ref() != staged_bytes.as_slice() {
+                return Err(ApiError::conflict(
+                    "staged mutation path contains conflicting immutable content",
+                ));
+            }
+        } else {
+            let validate = |events: &[OrchestrationEvent]| -> Result<(), ApiError> {
+                let envelopes = events
+                    .iter()
+                    .map(event_to_proto_envelope)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| ApiError::bad_request("orchestration handle event is invalid"))?;
+                OrchestrationBatchMutation { events: envelopes }.validate_event_ids(
+                    Utc::now(),
+                    self.transaction_service
+                        .state
+                        .config
+                        .orchestration_event_id_max_skew_secs,
+                )
+            };
+            match &staged.mutation {
+                StagedMutation::Orchestration { events } => validate(events)?,
+                StagedMutation::Root { mutations } => {
+                    for mutation in mutations {
+                        if let StagedRootMutation::Orchestration { events } = mutation {
+                            validate(events)?;
+                        }
+                    }
+                }
+                StagedMutation::Catalog { .. } => {}
+            }
         }
 
         if let Some(authority) = load_exact_identity_authority(

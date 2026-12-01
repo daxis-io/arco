@@ -55,6 +55,18 @@ const GET_ROOT_TRANSACTION_REQUEST_PROTO: &str = "arco.controlplane.v1.GetRootTr
 pub const TENANT: &str = "test-tenant";
 pub const WORKSPACE: &str = "test-workspace";
 
+fn fixture_event_id(seed: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("fixture event IDs")
+        .entry(seed.to_string())
+        .or_insert_with(|| ulid::Ulid::new().to_string())
+        .clone()
+}
+
 pub fn test_router() -> axum::Router {
     ServerBuilder::new().debug(true).build().test_router()
 }
@@ -396,7 +408,7 @@ pub fn orchestration_request_with_event_id(
     let _ = idempotency_key;
     CommitOrchestrationBatchRequest {
         events: vec![OrchestrationEventEnvelope {
-            event_id: event_id.to_string(),
+            event_id: fixture_event_id(&format!("{run_id}:{event_id}")),
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_776_000_000,
@@ -435,7 +447,7 @@ pub fn orchestration_run_requested_request(
     let _ = idempotency_key;
     CommitOrchestrationBatchRequest {
         events: vec![OrchestrationEventEnvelope {
-            event_id: "01JTXORCHRUNREQ0000000000001".to_string(),
+            event_id: fixture_event_id(&format!("request:{run_key}")),
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_776_000_000,

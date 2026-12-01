@@ -143,11 +143,20 @@ fn orchestration_request(
     request_id: &str,
     run_id: &str,
 ) -> CommitOrchestrationBatchRequest {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let _ = idempotency_key;
     let _ = request_id;
     CommitOrchestrationBatchRequest {
         events: vec![OrchestrationEventEnvelope {
-            event_id: "01JTXORCH000000000000000001".to_string(),
+            event_id: IDS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .expect("fixture event IDs")
+                .entry(run_id.to_string())
+                .or_insert_with(|| ulid::Ulid::new().to_string())
+                .clone(),
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_776_000_000,
@@ -576,7 +585,7 @@ async fn grpc_commit_orchestration_batch_and_lookup_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
-async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() -> Result<()> {
+async fn grpc_commit_orchestration_batch_rejects_task_finished_failure_events() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request = orchestration_failure_request(
@@ -585,7 +594,7 @@ async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() 
         "run-grpc-orch-failure-01",
     );
 
-    let response = client
+    let error = client
         .commit_orchestration_batch(attach_transport_metadata(
             request,
             TENANT,
@@ -593,28 +602,10 @@ async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() 
             "idem-grpc-orch-failure-01",
             "req-grpc-orch-failure-01",
         ))
-        .await?
-        .into_inner();
-    let receipt = response
-        .receipt
-        .context("grpc orchestration failure receipt missing")?;
-
-    let lookup = GetOrchestrationTransactionRequest {
-        tx_id: receipt.tx_id,
-    };
-    let lookup = client
-        .get_orchestration_transaction(attach_lookup_metadata(
-            lookup,
-            TENANT,
-            WORKSPACE,
-            "req-grpc-orch-failure-lookup-01",
-        ))
-        .await?
-        .into_inner();
-    let status = lookup
-        .status
-        .context("grpc orchestration failure status missing")?;
-    assert_eq!(status.status, TransactionStatus::Visible as i32);
+        .await
+        .expect_err("task facts require callbacks");
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("TaskFinished"));
 
     handle.abort();
     Ok(())

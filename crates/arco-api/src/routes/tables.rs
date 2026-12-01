@@ -22,7 +22,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use arco_catalog::CatalogAuthorityKind;
+use arco_catalog::CatalogAuthority;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -280,31 +280,36 @@ pub(crate) async fn list_tables(
 
     let reader = catalog_authority::resolve_read(&state, &ctx)?;
 
-    let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
-        page_by_key(
-            reader
-                .list_native_tables(&namespace)
+    let (tables, next_cursor) = match reader {
+        CatalogAuthority::Legacy { reader, .. } => {
+            let snapshot = reader
+                .read_catalog_snapshot()
                 .await
-                .map_err(ApiError::from)?,
-            &query,
-            |table| &table.name,
-        )?
-    } else {
-        let page = reader
-            .list_native_tables_page(&namespace, catalog_list_request(&query)?)
-            .await
-            .map_err(ApiError::from)?;
-        let next = page.next_page_token().map(str::to_string);
-        (page.into_items(), next)
+                .map_err(ApiError::from)?;
+            let (page, next) = page_by_key(snapshot.list_tables(&namespace)?, &query, |table| {
+                &table.name
+            })?;
+            let tables = page
+                .into_iter()
+                .map(|table| {
+                    let columns = snapshot.get_columns(&table.id);
+                    (table, columns)
+                })
+                .collect();
+            (tables, next)
+        }
+        CatalogAuthority::ControlV1(authority) => {
+            let page = authority
+                .list_tables_page_with_columns("default", &namespace, catalog_list_request(&query)?)
+                .await
+                .map_err(ApiError::from)?;
+            let next = page.next_page_token().map(str::to_string);
+            (page.into_items(), next)
+        }
     };
 
     let mut responses = Vec::new();
-    for table in tables {
-        let cols = reader
-            .get_columns(&table.id)
-            .await
-            .map_err(ApiError::from)?;
-
+    for (table, cols) in tables {
         responses.push(TableResponse {
             id: table.id,
             namespace: namespace.clone(),

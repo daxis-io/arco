@@ -172,6 +172,33 @@ pub trait TaskStateLookup: Send + Sync {
     ) -> impl Future<Output = Result<Option<PublicationDescriptor>, String>> + Send {
         async { Ok(None) }
     }
+
+    /// Reads the claim bound to the task's current attempt from current
+    /// authoritative state, after the caller's own binding fact is durable.
+    ///
+    /// Two callbacks for one attempt can each see no binding and each record
+    /// a different claim. The fold binds the first and ignores the rest, so a
+    /// handler confirms the binding here before it verifies or acknowledges
+    /// its claim. A lookup backed by a snapshot must reload. The default,
+    /// [`BoundPublication::Untracked`], is for stores that do not track
+    /// bindings at all.
+    fn current_task_publication(
+        &self,
+        _task_id: &str,
+    ) -> impl Future<Output = Result<BoundPublication, String>> + Send {
+        async { Ok(BoundPublication::Untracked) }
+    }
+}
+
+/// The publication binding that current authoritative state reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundPublication {
+    /// The store does not track publication bindings.
+    Untracked,
+    /// No claim is bound to the current attempt.
+    Unbound,
+    /// The immutable claim bound to the current attempt.
+    Bound(PublicationDescriptor),
 }
 
 /// Trait for validating task tokens.
@@ -319,6 +346,39 @@ fn verification_fact(
             Ok((OutputVisibilityState::Failed, None, Some(error)))
         }
         Err(super::PublicationVerificationError::Unavailable(error)) => Err(error),
+    }
+}
+
+fn bound_claim_conflict() -> CallbackResult<TaskCompletedResponse> {
+    finish_callback(
+        "task_completed",
+        CallbackResult::Conflict(CallbackError::invalid_argument(
+            "output.publication",
+            "does not match the publication already bound to this attempt",
+        )),
+    )
+}
+
+/// Confirms, after this handler's binding fact is durable, that `claim` is the
+/// claim bound to the attempt. Returns the response to send instead of
+/// verifying when it is not: a conflict when another claim won the binding,
+/// or a retryable error when no binding is visible yet.
+async fn confirm_bound_claim<L: TaskStateLookup>(
+    lookup: &L,
+    task_id: &str,
+    claim: &PublicationDescriptor,
+) -> Option<CallbackResult<TaskCompletedResponse>> {
+    match lookup.current_task_publication(task_id).await {
+        Ok(BoundPublication::Bound(bound)) if bound.same_immutable_claim(claim) => None,
+        Ok(BoundPublication::Untracked) => None,
+        Ok(BoundPublication::Bound(_)) => Some(bound_claim_conflict()),
+        Ok(BoundPublication::Unbound) => Some(finish_callback(
+            "task_completed",
+            CallbackResult::InternalError(
+                "the publication binding is not visible yet; replay this completion".to_string(),
+            ),
+        )),
+        Err(error) => Some(lookup_error("task_completed", task_id, error)),
     }
 }
 
@@ -826,13 +886,7 @@ where
         {
             let already_bound = match lookup.get_task_publication(task_id).await {
                 Ok(Some(existing)) if !existing.same_immutable_claim(publication) => {
-                    return finish_callback(
-                        "task_completed",
-                        CallbackResult::Conflict(CallbackError::invalid_argument(
-                            "output.publication",
-                            "does not match the publication already bound to this attempt",
-                        )),
-                    );
+                    return bound_claim_conflict();
                 }
                 Ok(existing) => existing.is_some(),
                 Err(error) => return lookup_error("task_completed", task_id, error),
@@ -862,6 +916,11 @@ where
                         "task_completed",
                         CallbackResult::InternalError(format!("Failed to write event: {error}")),
                     );
+                }
+                // A concurrent late publication may have bound another claim
+                // first; only the bound claim is verified or acknowledged.
+                if let Some(rejection) = confirm_bound_claim(lookup, task_id, publication).await {
+                    return rejection;
                 }
             }
             let (visibility_state, published_at, publish_error) =
@@ -1008,6 +1067,11 @@ where
     if outcome == TaskOutcome::Succeeded
         && let Some(mut publication) = publication
     {
+        // A concurrent completion of this attempt may have bound another
+        // claim first; only the bound claim is verified or acknowledged.
+        if let Some(rejection) = confirm_bound_claim(lookup, task_id, &publication).await {
+            return rejection;
+        }
         let (visibility_state, published_at, publish_error) =
             match verification_fact(verify_publication(ctx, &mut publication).await) {
                 Ok(fact) => fact,
@@ -1247,6 +1311,9 @@ mod tests {
     struct MockTaskLookup {
         tasks: HashMap<String, TaskState>,
         publications: HashMap<String, PublicationDescriptor>,
+        /// Binding current state reports after a handler's write; `None`
+        /// models a store that does not track bindings.
+        current: HashMap<String, BoundPublication>,
     }
 
     impl MockTaskLookup {
@@ -1254,7 +1321,12 @@ mod tests {
             Self {
                 tasks: HashMap::new(),
                 publications: HashMap::new(),
+                current: HashMap::new(),
             }
+        }
+
+        fn set_current(&mut self, task_id: &str, bound: BoundPublication) {
+            self.current.insert(task_id.to_string(), bound);
         }
 
         fn add_task(&mut self, task_id: &str, state: TaskState) {
@@ -1276,6 +1348,17 @@ mod tests {
             task_id: &str,
         ) -> Result<Option<PublicationDescriptor>, String> {
             Ok(self.publications.get(task_id).cloned())
+        }
+
+        async fn current_task_publication(
+            &self,
+            task_id: &str,
+        ) -> Result<BoundPublication, String> {
+            Ok(self
+                .current
+                .get(task_id)
+                .cloned()
+                .unwrap_or(BoundPublication::Untracked))
         }
     }
 
@@ -2989,6 +3072,172 @@ mod tests {
         assert!(matches!(replay, CallbackResult::InternalError(_)));
         assert_eq!(verifier.calls.load(Ordering::SeqCst), 2);
         assert_eq!(ledger.events.lock().expect("events").len(), 1);
+    }
+
+    fn succeeded_attempt(requires_visible_output: bool, state: &str) -> TaskState {
+        TaskState {
+            state: state.to_string(),
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            run_id: "run-1".to_string(),
+            task_key: "task-1".to_string(),
+            asset_key: None,
+            partition_key: None,
+            code_version: None,
+            cancel_requested: false,
+            requires_visible_output,
+        }
+    }
+
+    fn completion_with(publication: PublicationDescriptor) -> TaskCompletedRequest {
+        TaskCompletedRequest {
+            attempt: 1,
+            attempt_id: "att-1".to_string(),
+            worker_id: "worker-1".to_string(),
+            traceparent: None,
+            outcome: WorkerOutcome::Succeeded,
+            completed_at: None,
+            output: Some(super::super::types::TaskOutput {
+                materialization_id: None,
+                row_count: None,
+                byte_size: Some(4),
+                output_path: None,
+                delta_table: None,
+                delta_version: None,
+                delta_partition: None,
+                output_visibility_state: None,
+                published_at: None,
+                publish_error: None,
+                publication: Some(publication),
+            }),
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress: None,
+        }
+    }
+
+    fn other_claim() -> PublicationDescriptor {
+        let mut other = publication_descriptor();
+        other.object_path = "outputs/other.parquet".to_string();
+        other
+    }
+
+    fn verdicts(ledger: &MockLedger) -> usize {
+        ledger
+            .events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.data,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        visibility_state: OutputVisibilityState::Visible
+                            | OutputVisibilityState::Failed,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// A late publication that loses the binding race to another claim is
+    /// refused before verification and records no verdict.
+    #[tokio::test]
+    async fn late_publication_that_loses_the_binding_race_conflicts_before_verification() {
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(MockPublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", succeeded_attempt(true, "SUCCEEDED"));
+        lookup.set_current("task-1", BoundPublication::Bound(other_claim()));
+
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        let CallbackResult::Conflict(error) = result else {
+            panic!("expected a conflict, got {result:?}");
+        };
+        assert!(error.message.contains("already bound"), "{error:?}");
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(verdicts(&ledger), 0);
+        assert_eq!(
+            ledger.events.lock().expect("events").len(),
+            1,
+            "only the bind attempt"
+        );
+
+        // When this claim won, it is verified and acknowledged.
+        lookup.set_current("task-1", BoundPublication::Bound(publication_descriptor()));
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(matches!(result, CallbackResult::Ok(_)), "{result:?}");
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(verdicts(&ledger), 1);
+
+        // A binding that is not yet visible is never acknowledged.
+        lookup.set_current("task-1", BoundPublication::Unbound);
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(
+            matches!(result, CallbackResult::InternalError(_)),
+            "{result:?}"
+        );
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A first completion that loses the binding race to a concurrent
+    /// completion of the same attempt is refused before verification.
+    #[tokio::test]
+    async fn completion_that_loses_the_binding_race_conflicts_before_verification() {
+        let ledger = Arc::new(MockLedger::default());
+        let verifier = Arc::new(MockPublicationVerifier::default());
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(verifier.clone());
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", succeeded_attempt(true, "RUNNING"));
+        lookup.set_current("task-1", BoundPublication::Bound(other_claim()));
+
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(matches!(result, CallbackResult::Conflict(_)), "{result:?}");
+        assert_eq!(verifier.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(verdicts(&ledger), 0);
     }
 
     #[tokio::test]

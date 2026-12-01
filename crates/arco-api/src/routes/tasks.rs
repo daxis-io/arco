@@ -36,10 +36,10 @@ use crate::server::AppState;
 
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
-    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
-    ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
-    TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
-    handle_task_started, prepare_task_output, store_task_output,
+    AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackResult,
+    PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskState as CallbackTaskState,
+    TaskStateLookup, TaskTokenValidator, authorize_task_output_upload, handle_heartbeat,
+    handle_task_completed, handle_task_started, prepare_task_output, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -152,6 +152,9 @@ impl TaskTokenValidator for JwtTaskTokenValidator {
 struct ParquetTaskStateLookup {
     state: Arc<FoldState>,
     run_id_scope: Option<String>,
+    /// Workspace storage to reload the visible projection from; `None` only in
+    /// unit tests over a fixed snapshot.
+    storage: Option<arco_core::ScopedStorage>,
 }
 
 impl ParquetTaskStateLookup {
@@ -159,7 +162,7 @@ impl ParquetTaskStateLookup {
         storage: arco_core::ScopedStorage,
         run_id_scope: Option<String>,
     ) -> Result<Self, ApiError> {
-        let compactor = MicroCompactor::new(storage);
+        let compactor = MicroCompactor::new(storage.clone());
         let (_, state) = compactor
             .load_state()
             .await
@@ -167,6 +170,7 @@ impl ParquetTaskStateLookup {
         Ok(Self {
             state: Arc::new(state),
             run_id_scope,
+            storage: Some(storage),
         })
     }
 
@@ -258,6 +262,21 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         task_id: &str,
     ) -> Result<Option<PublicationDescriptor>, String> {
         Ok(self.get_task_row(task_id)?.and_then(|row| row.publication))
+    }
+
+    /// Reloads the visible projection: the request's snapshot predates the
+    /// binding fact this handler has just made durable.
+    async fn current_task_publication(&self, task_id: &str) -> Result<BoundPublication, String> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(BoundPublication::Untracked);
+        };
+        let current = Self::load(storage, self.run_id_scope.clone())
+            .await
+            .map_err(|error| format!("failed to reload orchestration state: {error:?}"))?;
+        Ok(current
+            .get_task_row(task_id)?
+            .and_then(|row| row.publication)
+            .map_or(BoundPublication::Unbound, BoundPublication::Bound))
     }
 }
 
@@ -1156,6 +1175,7 @@ mod tests {
         ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: None,
+            storage: None,
         }
     }
 
@@ -1465,6 +1485,7 @@ mod tests {
         let unscoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state.clone()),
             run_id_scope: None,
+            storage: None,
         };
         let ambiguous = unscoped_lookup
             .get_task_state("extract")
@@ -1475,6 +1496,7 @@ mod tests {
         let scoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: Some("run-b".to_string()),
+            storage: None,
         };
         let task = scoped_lookup
             .get_task_state("extract")

@@ -58,12 +58,28 @@ const REPORT: &str = "gate.report";
 const OTHER: &str = "gate.other";
 
 /// Memory storage whose reads of published outputs, or writes of
-/// orchestration manifest snapshots, fail while armed.
-#[derive(Default)]
+/// orchestration manifest snapshots, fail while armed. While armed, the first
+/// two writes of the orchestration compaction lock also wait for each other,
+/// so two concurrent callbacks both finish their lookups before either one
+/// writes a fact.
 struct FlakyOutputs {
     inner: MemoryBackend,
     failing_reads: AtomicUsize,
     failing_manifest_writes: AtomicUsize,
+    paused_lock_writes: AtomicUsize,
+    lock_rendezvous: tokio::sync::Barrier,
+}
+
+impl Default for FlakyOutputs {
+    fn default() -> Self {
+        Self {
+            inner: MemoryBackend::default(),
+            failing_reads: AtomicUsize::new(0),
+            failing_manifest_writes: AtomicUsize::new(0),
+            paused_lock_writes: AtomicUsize::new(0),
+            lock_rendezvous: tokio::sync::Barrier::new(2),
+        }
+    }
 }
 
 impl FlakyOutputs {
@@ -101,6 +117,16 @@ impl StorageBackend for FlakyOutputs {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.ends_with("orchestration.compaction.lock.json")
+            && self
+                .paused_lock_writes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            self.lock_rendezvous.wait().await;
+        }
         if path.contains("/state/orchestration/manifests/")
             && self
                 .failing_manifest_writes
@@ -1025,6 +1051,158 @@ async fn late_publication_claim_stays_bound_when_verification_is_unavailable() {
 
     // Replaying the same claim verifies it and releases the dependent.
     assert_eq!(h.complete(raw, Some(claim)).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+}
+
+/// Sets up `raw` as a SUCCEEDED attempt with no bound claim and returns two
+/// distinct valid claims for it: one uploaded through the task output route,
+/// one written by the worker elsewhere in the workspace.
+async fn unbound_attempt_with_two_claims(
+    h: &Harness,
+    run_key: &str,
+) -> (
+    String,
+    WorkerDispatchEnvelope,
+    PublicationDescriptor,
+    PublicationDescriptor,
+) {
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], run_key).await;
+    let raw = h.dispatch_pass().await.remove(0);
+    h.start(&raw).await;
+    assert_eq!(h.complete(&raw, None).await, StatusCode::OK);
+    let (status, uploaded) = h.upload(&raw, parquet_output("uploaded")).await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let uploaded: PublicationDescriptor =
+        serde_json::from_value(uploaded["publication"].clone()).unwrap();
+    let written = h.publish(&raw, false).await;
+    assert!(!uploaded.same_immutable_claim(&written));
+    (run_id, raw, uploaded, written)
+}
+
+/// Visibility verdicts (Visible or Failed) recorded for `claim`.
+async fn verdicts_for(h: &Harness, claim: &PublicationDescriptor) -> usize {
+    let mut verdicts = 0;
+    for path in h.storage.list("ledger/orchestration/").await.unwrap() {
+        let event: OrchestrationEvent =
+            serde_json::from_slice(&h.storage.get_raw(path.as_str()).await.unwrap()).unwrap();
+        if let arco_flow::orchestration::events::OrchestrationEventData::TaskOutputVisibilityChanged {
+            visibility_state,
+            publication: Some(publication),
+            ..
+        } = &event.data
+            && *visibility_state != arco_flow::orchestration::events::OutputVisibilityState::Pending
+            && publication.same_immutable_claim(claim)
+        {
+            verdicts += 1;
+        }
+    }
+    verdicts
+}
+
+fn bound_claim(fold: &FoldState, run_id: &str) -> Option<PublicationDescriptor> {
+    fold.tasks[&(run_id.to_string(), RAW.to_string())]
+        .publication
+        .clone()
+}
+
+/// Two late completions of one attempt finish their lookups (nothing bound)
+/// before either writes, then submit distinct valid claims. Exactly one claim
+/// is bound and acknowledged; the other gets 409 before verification, so no
+/// verdict is recorded for it and nothing is dispatched on its account.
+#[tokio::test]
+async fn concurrent_late_claims_bind_exactly_one_and_refuse_the_other() {
+    let h = Harness::new().await;
+    let (run_id, raw, uploaded, written) =
+        unbound_attempt_with_two_claims(&h, "gate-race-distinct").await;
+
+    h.backend.paused_lock_writes.store(2, Ordering::SeqCst);
+    let (first, second) = tokio::join!(
+        h.complete(&raw, Some(uploaded.clone())),
+        h.complete(&raw, Some(written.clone()))
+    );
+    assert_eq!(h.backend.paused_lock_writes.load(Ordering::SeqCst), 0);
+    let (winner, loser) = match (first, second) {
+        (StatusCode::OK, StatusCode::CONFLICT) => (&uploaded, &written),
+        (StatusCode::CONFLICT, StatusCode::OK) => (&written, &uploaded),
+        other => panic!("expected one 200 and one 409, got {other:?}"),
+    };
+    let bound = bound_claim(&h.fold().await, &run_id).expect("a claim is bound");
+    assert!(bound.same_immutable_claim(winner));
+    assert_eq!(
+        verdicts_for(&h, loser).await,
+        0,
+        "the loser is never verified"
+    );
+    assert_eq!(verdicts_for(&h, winner).await, 1);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+    assert!(h.dispatch_pass().await.is_empty());
+}
+
+/// The binding winner's owner verification is unavailable while the loser's
+/// claim would verify. The loser still gets 409, the output stays pending on
+/// the winner's claim and nothing dispatches, until the winner's same-claim
+/// replay verifies it and releases the dependent.
+#[tokio::test]
+async fn binding_race_loser_cannot_complete_while_the_winner_is_pending() {
+    let h = Harness::new().await;
+    let (run_id, raw, uploaded, written) =
+        unbound_attempt_with_two_claims(&h, "gate-race-unavailable").await;
+
+    h.backend.paused_lock_writes.store(2, Ordering::SeqCst);
+    // Only the binding winner reaches owner verification, so it alone sees the fault.
+    h.backend.failing_reads.store(1, Ordering::SeqCst);
+    let (first, second) = tokio::join!(
+        h.complete(&raw, Some(uploaded.clone())),
+        h.complete(&raw, Some(written.clone()))
+    );
+    assert_eq!(h.backend.paused_lock_writes.load(Ordering::SeqCst), 0);
+    let (winner, loser) = match (first, second) {
+        (status, StatusCode::CONFLICT) if status.is_server_error() => (&uploaded, &written),
+        (StatusCode::CONFLICT, status) if status.is_server_error() => (&written, &uploaded),
+        other => panic!("expected one 5xx and one 409, got {other:?}"),
+    };
+    assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 0);
+    let bound = bound_claim(&h.fold().await, &run_id).expect("a claim is bound");
+    assert!(bound.same_immutable_claim(winner));
+    assert_eq!(verdicts_for(&h, loser).await, 0);
+    assert_eq!(verdicts_for(&h, winner).await, 0);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "PENDING", "{run}");
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    assert!(h.dispatch_pass().await.is_empty());
+
+    // The loser's replay still conflicts; the winner's replay verifies.
+    assert_eq!(
+        h.complete(&raw, Some(loser.clone())).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.complete(&raw, Some(winner.clone())).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+}
+
+/// Concurrent late completions with the same claim both succeed.
+#[tokio::test]
+async fn concurrent_identical_late_claims_both_succeed() {
+    let h = Harness::new().await;
+    let (run_id, raw, uploaded, _) =
+        unbound_attempt_with_two_claims(&h, "gate-race-identical").await;
+
+    h.backend.paused_lock_writes.store(2, Ordering::SeqCst);
+    let (first, second) = tokio::join!(
+        h.complete(&raw, Some(uploaded.clone())),
+        h.complete(&raw, Some(uploaded.clone()))
+    );
+    assert_eq!(h.backend.paused_lock_writes.load(Ordering::SeqCst), 0);
+    assert_eq!((first, second), (StatusCode::OK, StatusCode::OK));
+    let bound = bound_claim(&h.fold().await, &run_id).expect("a claim is bound");
+    assert!(bound.same_immutable_claim(&uploaded));
     let run = h.run(&run_id).await;
     assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
     assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);

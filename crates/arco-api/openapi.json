@@ -2703,6 +2703,62 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/logs": {
+      "post": {
+        "tags": [
+          "Worker Callbacks"
+        ],
+        "summary": "Stores captured logs for the task token's active attempt.",
+        "operationId": "upload_task_logs",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Task ID from dispatch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskLogsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Logs stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunLogsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid task token"
+          },
+          "409": {
+            "description": "Attempt is no longer active"
+          },
+          "413": {
+            "description": "Logs exceed the limit"
+          }
+        },
+        "security": [
+          {
+            "taskAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/output": {
       "put": {
         "tags": [
@@ -9465,6 +9521,32 @@
               "null"
             ],
             "description": "Optional stack trace."
+          }
+        }
+      },
+      "TaskLogsRequest": {
+        "type": "object",
+        "description": "Captured output for an active task attempt.",
+        "required": [
+          "attempt",
+          "attemptId",
+          "stdout",
+          "stderr"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "attemptId": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
           }
         }
       },

@@ -1762,3 +1762,136 @@ async fn external_paths_outside_the_reserved_keys_are_accepted_as_before() -> Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn task_logs_require_current_task_token_and_enforce_size_limit() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let path = format!("/api/v1/tasks/{}/logs", harness.task_id);
+    let body = |attempt, attempt_id: &str, stdout: &str| {
+        Body::from(
+            json!({
+                "attempt": attempt, "attemptId": attempt_id, "stdout": stdout, "stderr": ""
+            })
+            .to_string(),
+        )
+    };
+    let token = harness.token();
+    assert_eq!(
+        send(
+            &harness.router,
+            Method::POST,
+            &path,
+            None,
+            body(harness.attempt, &harness.attempt_id, "hello"),
+            Some("application/json")
+        )
+        .await?
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let foreign = harness.scoped_token_for(
+        "foreign",
+        WORKSPACE,
+        &harness.task_id,
+        harness.attempt,
+        &harness.attempt_id,
+    );
+    let (status, _) = send(
+        &harness.router,
+        Method::POST,
+        &path,
+        Some(&foreign),
+        body(harness.attempt, &harness.attempt_id, "hello"),
+        Some("application/json"),
+    )
+    .await?;
+    assert!(matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+    ));
+    assert_eq!(
+        send(
+            &harness.router,
+            Method::POST,
+            &path,
+            Some(&token),
+            body(harness.attempt + 1, &harness.attempt_id, "hello"),
+            Some("application/json")
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(
+            &harness.router,
+            Method::POST,
+            &path,
+            Some(&token),
+            body(
+                harness.attempt,
+                &harness.attempt_id,
+                &"x".repeat(2 * 1024 * 1024 + 1)
+            ),
+            Some("application/json")
+        )
+        .await?
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let (status, uploaded) = send(
+        &harness.router,
+        Method::POST,
+        &path,
+        Some(&token),
+        body(harness.attempt, &harness.attempt_id, "hello"),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        uploaded["path"],
+        format!(
+            "logs/{}/{}/attempt-{}.log",
+            harness.run_id, harness.task_key, harness.attempt
+        )
+    );
+    let (status, content) = send(
+        &harness.router,
+        Method::GET,
+        &format!(
+            "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
+            harness.run_id
+        ),
+        Some(&user_jwt()),
+        Body::empty(),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(content.as_str().unwrap_or_default().contains("hello"));
+    let (status, _) = harness
+        .callback_with(
+            "completed",
+            &token,
+            json!({
+                "attempt": harness.attempt, "attemptId": harness.attempt_id,
+                "workerId": "worker-1", "outcome": "FAILED",
+                "error": {"category": "USER_CODE", "message": "boom", "retryable": false}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = send(
+        &harness.router,
+        Method::POST,
+        &path,
+        Some(&token),
+        body(harness.attempt, &harness.attempt_id, "late"),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "task_already_terminal");
+    Ok(())
+}

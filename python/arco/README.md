@@ -82,6 +82,13 @@ When a task requires no verified output, the worker uploads nothing, even if
 the asset returns a table. It logs that the table is not published because
 the asset declares no verified output.
 
+## Task logs
+
+The worker uploads captured stdout and stderr to `POST /api/v1/tasks/{taskId}/logs`
+with its task token before reporting completion. The active attempt is checked,
+and the combined log content is limited to 2 MiB. Upload failures are warnings
+and do not fail the task. Users can read logs through the run logs API.
+
 ## Development
 
 ```bash

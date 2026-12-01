@@ -1,0 +1,383 @@
+name: Container Image
+
+# Builds the service image on each architecture the release publishes, without
+# pushing it, and proves that it runs as non-root on a read-only root
+# filesystem, answers its health check, refuses to start without its required
+# settings, and yields SPDX and CycloneDX SBOMs that list the Rust crates.
+# The same job builds the development UAT image and runs the local pipeline UAT
+# in it as an unprivileged user.
+#
+# Publishing, signing and attestation happen only for signed release tags, in
+# release-sbom.yml. The release's registry steps (scripts/release_image.sh)
+# run here against a local registry. No secret is used here.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/container-image.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Dockerfile.local-uat'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'scripts/container_image_smoke.sh'
+      - 'scripts/release_image.sh'
+      - 'scripts/tests/release_image_publish.sh'
+      - '.github/workflows/release-sbom.yml'
+      - 'scripts/run_local_pipeline_uat*.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/container-image.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Dockerfile.local-uat'
+      - 'LICENSE'
+      - 'NOTICE'
+      - 'scripts/container_image_smoke.sh'
+      - 'scripts/release_image.sh'
+      - 'scripts/tests/release_image_publish.sh'
+      - '.github/workflows/release-sbom.yml'
+      - 'scripts/run_local_pipeline_uat*.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Image smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            syft_sha256: d46a9a61a6ae3d367f0a03748c5e9c59253e586c4388ab26ddcacebc2efa0d92
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            syft_sha256: fced89f2b5d414b189190e083d83cf7068d4befdca483c5a4e8ed225d8e9b58e
+    env:
+      IMAGE: arco:ci-${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Builder images match rust-toolchain.toml
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$channel"
+          for dockerfile in Dockerfile Dockerfile.local-uat; do
+            if ! grep -Eq "^ARG RUST_IMAGE=rust:${channel}-slim-bookworm@sha256:[0-9a-f]{64}$" "$dockerfile"; then
+              echo "$dockerfile must build with rust:${channel} pinned by digest" >&2
+              exit 1
+            fi
+          done
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=arco-image-${{ matrix.arch }}
+          cache-to: type=gha,scope=arco-image-${{ matrix.arch }},mode=max
+
+      - name: Image size
+        run: docker image ls "$IMAGE"
+
+      - name: Smoke-test the image
+        run: bash scripts/container_image_smoke.sh "$IMAGE"
+
+      # Same pinned, hash-checked Syft as the release job.
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.54.0
+
+      - name: Verify the Syft binary
+        env:
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+          SYFT_SHA256: ${{ matrix.syft_sha256 }}
+        run: |
+          echo "${SYFT_SHA256}  ${SYFT_CMD}" | sha256sum --check --strict
+          "${SYFT_CMD}" version | grep -E '^Version: +1\.54\.0$'
+
+      - name: Generate image SBOM (SPDX)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.54.0
+          image: ${{ env.IMAGE }}
+          format: spdx-json@2.3
+          output-file: arco-image-ci-linux-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Generate image SBOM (CycloneDX)
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.54.0
+          image: ${{ env.IMAGE }}
+          format: cyclonedx-json@1.6
+          output-file: arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # cargo-auditable embeds the crate graph in each binary; without it the
+      # image SBOM would list only the distroless OS packages.
+      - name: SBOMs list the Rust crates and the OS packages
+        run: |
+          spdx="arco-image-ci-linux-${ARCH}.spdx.json"
+          cyclonedx="arco-image-ci-linux-${ARCH}.cyclonedx.json"
+          echo "SPDX: $(jq -r .spdxVersion "$spdx"); CycloneDX: $(jq -r '.bomFormat + " " + .specVersion' "$cyclonedx")"
+          jq -e '.spdxVersion == "SPDX-2.3"' "$spdx" >/dev/null
+          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.6"' "$cyclonedx" >/dev/null
+          for crate in tokio axum object_store; do
+            jq -e --arg crate "$crate" \
+              '[.packages[].externalRefs[]?.referenceLocator | select(startswith("pkg:cargo/" + $crate + "@"))] | length > 0' \
+              "$spdx" >/dev/null || { echo "SPDX SBOM lacks crate $crate" >&2; exit 1; }
+            jq -e --arg crate "$crate" \
+              '[.components[]?.purl // "" | select(startswith("pkg:cargo/" + $crate + "@"))] | length > 0' \
+              "$cyclonedx" >/dev/null || { echo "CycloneDX SBOM lacks crate $crate" >&2; exit 1; }
+          done
+          jq -e '[.packages[].externalRefs[]?.referenceLocator | select(startswith("pkg:deb/"))] | length > 0' "$spdx" >/dev/null \
+            || { echo "SPDX SBOM lacks the OS packages" >&2; exit 1; }
+          jq -e '[.components[]?.purl // "" | select(startswith("pkg:deb/"))] | length > 0' "$cyclonedx" >/dev/null \
+            || { echo "CycloneDX SBOM lacks the OS packages" >&2; exit 1; }
+          echo "cargo components: $(jq '[.components[]?.purl // "" | select(startswith("pkg:cargo/"))] | length' "$cyclonedx")"
+          echo "deb components: $(jq '[.components[]?.purl // "" | select(startswith("pkg:deb/"))] | length' "$cyclonedx")"
+
+      - name: Retain image SBOMs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: image-sbom-ci-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            arco-image-ci-linux-${{ matrix.arch }}.spdx.json
+            arco-image-ci-linux-${{ matrix.arch }}.cyclonedx.json
+
+      # The release job signs with this cosign; fail here, not at tag time, if
+      # the pinned version drops a flag the release relies on.
+      - name: Install cosign (release signing preflight)
+        if: matrix.arch == 'amd64'
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Release signing flags are available
+        if: matrix.arch == 'amd64'
+        run: |
+          cosign version
+          sign_help="$(cosign sign --help)"
+          verify_help="$(cosign verify --help)"
+          for flag in --yes --recursive; do
+            grep -q -- "$flag" <<<"$sign_help" || { echo "cosign sign lacks $flag" >&2; exit 1; }
+          done
+          for flag in --certificate-identity-regexp --certificate-oidc-issuer; do
+            grep -q -- "$flag" <<<"$verify_help" || { echo "cosign verify lacks $flag" >&2; exit 1; }
+          done
+
+  # The release's registry steps against a local registry: a build pushed by
+  # digest with the release's BuildKit settings, platform resolution, the
+  # source revision check, and every publish-index scenario
+  # (scripts/tests/release_image_publish.sh). Signing, attestation and GHCR
+  # itself run only in release-sbom.yml.
+  release-registry:
+    name: Release registry steps (local registry)
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      registry:
+        image: registry:3.0.0@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+        ports:
+          - 5000:5000
+    env:
+      REPO: localhost:5000/arco
+      TAG: v0.0.0-ci
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."localhost:5000"]
+              http = true
+              insecure = true
+
+      - name: Build and push by digest, as the release does
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: false
+          build-args: |
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=arco-image-amd64
+
+      # A second build of the same commit with different metadata, so its
+      # digest differs: publishing it under the existing tag must fail.
+      - name: Build a different image of the same commit
+        id: other
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: false
+          build-args: |
+            ARCO_VERSION=ci-other
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=arco-image-amd64
+
+      # The same commit and build arguments again, as a full re-run of the
+      # release would build them. BuildKit records new provenance (it holds
+      # the build times), so the index differs even though the inputs match.
+      - name: Rebuild the same commit with the same settings
+        id: rebuild
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: mode=max
+          sbom: false
+          build-args: |
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=image,name=${{ env.REPO }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=arco-image-amd64
+
+      - name: Exercise scripts/release_image.sh
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          OTHER_DIGEST: ${{ steps.other.outputs.digest }}
+        run: |
+          commit="$(git rev-parse HEAD)"
+          echo "build ${BUILD_DIGEST}, other ${OTHER_DIGEST}, commit ${commit}"
+          test "${BUILD_DIGEST}" != "${OTHER_DIGEST}"
+
+          image_digest="$(bash scripts/release_image.sh platform-digest "${REPO}" "${BUILD_DIGEST}" amd64)"
+          echo "platform image ${image_digest}"
+          # With provenance the pushed digest names an index, not the image.
+          test "${image_digest}" != "${BUILD_DIGEST}"
+
+          bash scripts/release_image.sh verify-revision "${REPO}" "${BUILD_DIGEST}" amd64 "${commit}"
+          if bash scripts/release_image.sh verify-revision "${REPO}" "${BUILD_DIGEST}" amd64 0000000000000000000000000000000000000000; then
+            echo "verify-revision accepted the wrong commit" >&2
+            exit 1
+          fi
+
+          # publish-index builds the index bytes itself. Docker and buildx must
+          # read them as an ordinary multi-platform index with its provenance.
+          index="$(bash scripts/release_image.sh publish-index "${REPO}" "${TAG}" "${BUILD_DIGEST}")"
+          docker buildx imagetools inspect "${REPO}@${index}"
+          test "$(bash scripts/release_image.sh platform-digest "${REPO}" "${index}" amd64)" = "${image_digest}"
+          bash scripts/release_image.sh verify-revision "${REPO}" "${index}" amd64 "${commit}"
+          docker pull "${REPO}@${index}"
+          docker pull "${REPO}@${image_digest}"
+
+      # Create, idempotent re-run, refusal to move; another writer moving the
+      # tag right after the script reads it, and between its push and its
+      # check; an index with the same children but swapped platforms; and a
+      # rebuild of a published tag. The digest publish-index prints is what
+      # the release signs, so each scenario requires exactly the computed
+      # index or nothing at all.
+      - name: publish-index scenarios
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          OTHER_DIGEST: ${{ steps.other.outputs.digest }}
+          REBUILD_DIGEST: ${{ steps.rebuild.outputs.digest }}
+        run: bash scripts/tests/release_image_publish.sh "${REPO}" "${BUILD_DIGEST}" "${OTHER_DIGEST}" "${REBUILD_DIGEST}"
+
+      # Why a full rebuild of a published tag fails closed: the rebuilt image
+      # is identical, but BuildKit records new provenance, so the attestation
+      # manifest, and with it the index, differs. Recovery is a re-run of only
+      # the failed jobs of the original run (RELEASE.md).
+      - name: A rebuild differs only in its attestation
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          REBUILD_DIGEST: ${{ steps.rebuild.outputs.digest }}
+        run: |
+          attestation() {
+            docker buildx imagetools inspect --raw "${REPO}@$1" |
+              jq -r '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest'
+          }
+          build_image="$(bash scripts/release_image.sh platform-digest "${REPO}" "${BUILD_DIGEST}" amd64)"
+          rebuild_image="$(bash scripts/release_image.sh platform-digest "${REPO}" "${REBUILD_DIGEST}" amd64)"
+          echo "image: build ${build_image}, rebuild ${rebuild_image}"
+          echo "attestation: build $(attestation "${BUILD_DIGEST}"), rebuild $(attestation "${REBUILD_DIGEST}")"
+          test "${build_image}" = "${rebuild_image}"
+          test -n "$(attestation "${BUILD_DIGEST}")"
+          test "$(attestation "${BUILD_DIGEST}")" != "$(attestation "${REBUILD_DIGEST}")"
+          test "${BUILD_DIGEST}" != "${REBUILD_DIGEST}"
+
+  local-uat:
+    name: Local UAT image (non-root)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: arco-local-uat:ci
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
+
+      - name: Build the local UAT image
+        run: docker build --file Dockerfile.local-uat --tag "$IMAGE" .
+
+      - name: Image runs as an unprivileged user
+        run: |
+          user="$(docker image inspect --format '{{.Config.User}}' "$IMAGE")"
+          test "$user" = "10001:10001"
+          test "$(docker run --rm "$IMAGE" id -u)" = "10001"
+          test "$(docker run --rm "$IMAGE" id -g)" = "10001"
+
+      - name: Run the no-cloud local pipeline UAT in the image
+        run: bash scripts/run_local_pipeline_uat_container.sh --no-build --image-tag "$IMAGE"

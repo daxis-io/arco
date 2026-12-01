@@ -98,6 +98,7 @@ const CONTROL_STORE_WORKER: &str = "crates/arco-api/src/bin/arco_control_store_w
 const CORE_PUBLISH: &str = "crates/arco-core/src/publish.rs";
 const CORE_TRANSACTIONS: &str = "crates/arco-core/src/control_plane_transactions.rs";
 const DELTA_COORDINATOR: &str = "crates/arco-delta/src/coordinator.rs";
+const DELTA_OWNER_APPEND: &str = "crates/arco-delta/src/coordinator/owner_append.rs";
 const DELTA_ROOT_MIGRATION: &str = "crates/arco-delta/src/coordinator/root_migration.rs";
 const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directory.rs";
 const FLOW_AUTOMATION_RECONCILER: &str =
@@ -2152,6 +2153,40 @@ fn delta_families() -> Vec<Family> {
             note: "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
         },
         Family {
+            id: "delta-owner-batch-staging",
+            root: Root::Workspace,
+            prefix: "delta/staging/owner-batches/".into(),
+            key_template: "delta/staging/owner-batches/{table_id}/{batch_id}.json",
+            samples: vec![format!(
+                "delta/staging/owner-batches/{SAMPLE_TABLE_ID}/0190f5d4-6a2b-7c3d-8e4f-0123456789ac.json"
+            )],
+            access: vec![gated(Api, &[Read, Create], &[Gate::EventStreams])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    DELTA_OWNER_APPEND,
+                    Item::Fn("owner_batch_staged_path"),
+                    r#""delta/staging/owner-batches/{}/{key}.json","#,
+                ),
+                does(
+                    Create,
+                    DELTA_OWNER_APPEND,
+                    Item::Fn("commit_owner_appends"),
+                    "WritePrecondition::DoesNotExist,",
+                ),
+                does(
+                    Read,
+                    DELTA_COORDINATOR,
+                    Item::Fn("read_staged_payload"),
+                    "self.storage.get_raw(staged_path)",
+                ),
+            ],
+            note: "the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation",
+        },
+        Family {
             id: "delta-idempotency-markers",
             root: Root::Workspace,
             prefix: "delta/idempotency/".into(),
@@ -2171,7 +2206,7 @@ fn delta_families() -> Vec<Family> {
                 does(
                     Create,
                     DELTA_COORDINATOR,
-                    Item::Fn("write_idempotency_record"),
+                    Item::Fn("put_idempotency_record"),
                     ".put_raw(&path, Bytes::from(json), WritePrecondition::DoesNotExist)",
                 ),
                 does(

@@ -588,7 +588,7 @@ async fn barrier_then_bound_ledger_events(storage: &ScopedStorage) -> LedgerRebu
 #[tokio::test]
 async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_them() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
-    let rebuild = barrier_then_bound_ledger_events(&storage).await;
+    let ledger_paths = barrier_then_bound_ledger_events(&storage).await;
     let compactor = MicroCompactor::new(storage.clone());
 
     let barrier = compactor.visible_manifest().await.unwrap().unwrap();
@@ -616,11 +616,11 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
         .unwrap();
     assert_eq!(again.manifest_id, barrier.manifest_id);
 
-    let rebuilt = compactor
-        .rebuild_from_ledger_manifest(rebuild)
+    let replayed = compactor
+        .rebuild_from_ledger_manifest(ledger_paths)
         .await
         .unwrap();
-    assert_eq!(rebuilt.events_processed, 8);
+    assert_eq!(replayed.events_processed, 8);
     let state = compactor.load_state().await.unwrap().1;
     assert!(
         state.runs[RUN]
@@ -649,7 +649,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
 #[tokio::test]
 async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
-    let rebuild = barrier_then_bound_ledger_events(&storage).await;
+    let ledger_paths = barrier_then_bound_ledger_events(&storage).await;
     let pointer: Value = serde_json::from_slice(
         &storage
             .get_raw(arco_flow::orchestration_manifest_pointer_path())
@@ -675,7 +675,7 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
 
     let compactor = MicroCompactor::new(storage.clone());
     let error = compactor
-        .rebuild_from_ledger_manifest(rebuild)
+        .rebuild_from_ledger_manifest(ledger_paths)
         .await
         .unwrap_err();
     assert!(

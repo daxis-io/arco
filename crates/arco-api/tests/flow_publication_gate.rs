@@ -983,7 +983,9 @@ async fn late_publication_claim_stays_bound_when_verification_is_unavailable() {
     // The worker uploads its output late, through the task output route.
     let body = parquet_output("late");
     let (status, uploaded) = h.upload(raw, body.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    // The route answers a newly stored object with 201 and an identical,
+    // already stored one with 200.
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
     assert_eq!(uploaded["created"], true);
     let claim: PublicationDescriptor =
         serde_json::from_value(uploaded["publication"].clone()).unwrap();

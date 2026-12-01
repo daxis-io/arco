@@ -716,6 +716,7 @@ impl MicroCompactor {
             if pull.is_none()
                 && has_lease_expiry == task_acceptance_ordered
                 && event_paths.is_empty()
+                && fencing_token.is_none()
             {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
@@ -1031,8 +1032,11 @@ impl MicroCompactor {
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
             let feature_changed = !has_lease_expiry && task_acceptance_ordered;
-            let manifest_changed =
-                storage_changed || watermark_changed || pull.is_some() || feature_changed;
+            let manifest_changed = storage_changed
+                || watermark_changed
+                || pull.is_some()
+                || feature_changed
+                || (event_paths.is_empty() && fencing_token.is_some());
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
                 let mut authority = update.state.clone();
@@ -3191,6 +3195,48 @@ mod tests {
             super::super::manifest::LEASE_EXPIRY_V1
         ));
         assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_legacy_and_ordered_deltas_reconstruct_in_selected_order() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let legacy = compactor.with_lease_expiry_fold_support(false);
+        let mut run = make_run_triggered_event();
+        run.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAM".into();
+        let mut plan = make_plan_created_event();
+        plan.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAN".into();
+        let mut start = make_task_started_event("attempt1");
+        start.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        legacy
+            .compact_events(write_events(&storage, vec![run, plan, start]).await?)
+            .await?;
+        let ordered = legacy.with_lease_expiry_fold_support(true);
+        let mut heartbeat = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: "run_01".into(),
+                task_key: "extract".into(),
+                attempt: 1,
+                attempt_id: "attempt1".into(),
+                worker_id: "worker".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        heartbeat.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+        ordered
+            .compact_events(write_events(&storage, vec![heartbeat.clone()]).await?)
+            .await?;
+        let (manifest, state) = ordered.load_state().await?;
+        assert!(!manifest.l0_deltas.first().unwrap().task_acceptance_ordered);
+        assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        assert_eq!(
+            state.tasks[&("run_01".into(), "extract".into())].row_version,
+            heartbeat.event_id
+        );
         Ok(())
     }
 

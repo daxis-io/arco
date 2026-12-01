@@ -1201,6 +1201,9 @@ impl Default for L0Limits {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use chrono::Duration;
+
     #[test]
     fn capability_barrier_roundtrips_and_older_compactors_refuse_it() {
         let mut manifest = OrchestrationManifest::new("revision");
@@ -1257,9 +1260,6 @@ mod tests {
         ));
         assert!(manifest.validate_delete_channel().is_err());
     }
-    use super::*;
-    use chrono::Duration;
-
     #[test]
     fn test_manifest_serialization() {
         let manifest = OrchestrationManifest::new("01HQXYZ123REV");

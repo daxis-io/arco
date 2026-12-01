@@ -364,6 +364,22 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+async fn refresh_fold_capability_handler(
+    State(state): State<AppState>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let (manifest, _) = state.compactor.load_state().await?;
+    let enabled = std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    arco_flow::orchestration::flow_service::refresh_lease_expiry_support_if_enabled(
+        &state.storage,
+        None,
+        &manifest,
+        enabled,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn compact_handler(
     State(state): State<AppState>,
     Json(raw_request): Json<serde_json::Value>,
@@ -800,6 +816,10 @@ async fn internal_auth_middleware(
 fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Router {
     let mutation_routes = Router::new()
         .route("/compact", post(compact_handler))
+        .route(
+            "/internal/refresh-fold-capability",
+            post(refresh_fold_capability_handler),
+        )
         .route("/rebuild", post(rebuild_handler))
         .route("/internal/reconcile", post(reconcile_handler))
         .route_layer(middleware::from_fn_with_state(

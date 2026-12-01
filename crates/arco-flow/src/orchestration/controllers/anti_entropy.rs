@@ -922,13 +922,6 @@ mod tests {
         }
     }
 
-    /// Issue #338 regression: at default configuration
-    /// (`heartbeat_timeout_sec` = 300 from the planner default, 30s grace,
-    /// 5-minute compaction-lag guard) a zombie task in an idle workspace MUST
-    /// be reaped. The task's own last heartbeat is the last workspace event,
-    /// so the watermark is exactly as old as the silence — the wall-clock
-    /// guard alone would skip forever (330s staleness > 300s guard), which is
-    /// why a proven-current ledger bypasses it.
     #[test]
     fn idle_running_attempt_is_reaped_after_heartbeat_timeout() {
         let now = Utc::now();
@@ -1001,6 +994,13 @@ mod tests {
         assert_eq!(limited.len(), 2);
     }
 
+    /// Issue #338 regression: at default configuration
+    /// (`heartbeat_timeout_sec` = 300 from the planner default, 30s grace,
+    /// 5-minute compaction-lag guard) a zombie task in an idle workspace MUST
+    /// be reaped. The task's own last heartbeat is the last workspace event,
+    /// so the watermark is exactly as old as the silence — the wall-clock
+    /// guard alone would skip forever (330s staleness > 300s guard), which is
+    /// why a proven-current ledger bypasses it.
     #[test]
     fn test_anti_entropy_reaps_zombie_task_at_default_configuration() {
         let now = Utc::now();

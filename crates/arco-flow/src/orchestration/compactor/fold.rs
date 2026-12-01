@@ -13,7 +13,7 @@
 //! - State transitions are monotonic (can't go backward)
 //! - Duplicate events are no-ops
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use arco_core::Redacted;
 use chrono::{DateTime, Utc};
@@ -1221,6 +1221,9 @@ pub struct FoldState {
     /// Idempotency key index keyed by `idempotency_key`.
     pub idempotency_keys: HashMap<String, IdempotencyKeyRow>,
 
+    // Derived from persisted idempotency rows when a projection is loaded.
+    expired_attempt_versions: HashSet<String>,
+
     // ========================================================================
     // Configuration
     // ========================================================================
@@ -1240,6 +1243,15 @@ impl FoldState {
     ///
     /// Used after loading state from Parquet where graphs are not persisted.
     pub fn rebuild_dependency_graph(&mut self) {
+        self.expired_attempt_versions = self
+            .idempotency_keys
+            .values()
+            .filter(|row| {
+                row.event_type == "TaskLeaseExpired"
+                    && row.idempotency_key.starts_with("lease_expired:")
+            })
+            .map(|row| row.event_id.clone())
+            .collect();
         self.task_dependencies.clear();
         self.task_dependents.clear();
 
@@ -1278,7 +1290,12 @@ impl FoldState {
         rivers_retry: bool,
     ) {
         if matches!(event.data, OrchestrationEventData::Unknown) {
-            counter!(metrics_names::UNKNOWN_EVENT_FOLDS_TOTAL, "event_type" => event.event_type.clone()).increment(1);
+            let event_type = match event.event_type.as_str() {
+                "TaskLeaseExpired" => "TaskLeaseExpired",
+                _ => "other",
+            };
+            counter!(metrics_names::UNKNOWN_EVENT_FOLDS_TOTAL, "event_type" => event_type)
+                .increment(1);
         }
         if self
             .idempotency_keys
@@ -2143,11 +2160,7 @@ impl FoldState {
                 task.state == TaskState::RetryWait
                     && task.attempt == attempt
                     && task.attempt_id.as_deref() == Some(attempt_id)
-                    && self.idempotency_keys.values().any(|row| {
-                        row.event_type == "TaskLeaseExpired"
-                            && row.idempotency_key.starts_with("lease_expired:")
-                            && row.event_id == task.row_version
-                    })
+                    && self.expired_attempt_versions.contains(&task.row_version)
             })
     }
 
@@ -3664,6 +3677,11 @@ impl FoldState {
     }
 
     fn record_idempotency_key(&mut self, event: &OrchestrationEvent) {
+        if event.event_type == "TaskLeaseExpired"
+            && event.idempotency_key.starts_with("lease_expired:")
+        {
+            self.expired_attempt_versions.insert(event.event_id.clone());
+        }
         self.idempotency_keys
             .entry(event.idempotency_key.clone())
             .or_insert_with(|| IdempotencyKeyRow {
@@ -4551,7 +4569,7 @@ mod tests {
         assert!(
             handle
                 .render()
-                .contains("arco_flow_unknown_event_folds_total{event_type=\"FutureExpiry\"} 1")
+                .contains("arco_flow_unknown_event_folds_total{event_type=\"other\"} 1")
         );
         assert!(!state.idempotency_keys.contains_key(&event.idempotency_key));
     }
@@ -4589,6 +4607,25 @@ mod tests {
         assert_eq!(task.state, TaskState::Running);
         assert_eq!(task.attempt, 2);
         assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+    }
+
+    #[test]
+    fn base_fold_golden_history_replays_identically() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/lease_expiry_base_replay.json"
+        ))
+        .unwrap();
+        let events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["events"].clone()).unwrap();
+        let expected: TaskRow = serde_json::from_value(fixture["task"].clone()).unwrap();
+        let mut state = FoldState::new();
+        for event in events {
+            state.fold_event(&event);
+        }
+        assert_eq!(
+            state.tasks.get(&("run1".into(), "extract".into())),
+            Some(&expected)
+        );
     }
 
     #[test]

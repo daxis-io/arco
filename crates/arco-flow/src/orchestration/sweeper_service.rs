@@ -216,7 +216,7 @@ pub fn router(state: SweeperServiceState) -> Router {
         .with_state(state)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
@@ -231,7 +231,27 @@ async fn run_handler(
     )
     .await?
     {
-        (manifest, fold_state) = state.compactor.load_state().await?;
+        match state.compactor.load_state().await {
+            Ok((updated, state)) => {
+                manifest = updated;
+                fold_state = state;
+                if !crate::orchestration::compactor::manifest_supports(
+                    &manifest,
+                    crate::orchestration::compactor::LEASE_EXPIRY_V1,
+                ) {
+                    tracing::warn!(
+                        "lease expiry capability is absent; continuing with legacy semantics"
+                    );
+                    metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                        .increment(1);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "lease expiry refresh reload failed; continuing with legacy semantics");
+                metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                    .increment(1);
+            }
+        }
     }
     let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
 
@@ -542,6 +562,40 @@ mod tests {
     const TASK_KEY: &str = "extract";
     /// A second task of the same run, used where one task must stay RUNNING.
     const PEER_TASK_KEY: &str = "publish";
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn refresh_error_does_not_fail_activation() {
+        const CHILD: &str = "ARCO_TEST_REFRESH_ERROR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "orchestration::sweeper_service::tests::refresh_error_does_not_fail_activation",
+                ])
+                .env(CHILD, "1")
+                .env("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY", "true")
+                .output()
+                .expect("run isolated test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new()).await.unwrap();
+        });
+        let mut state = test_state(memory_storage(), SweeperClock::system());
+        state.orch_compactor_url = Some(format!("http://{address}").into());
+        let (status, summary) = post_run_summary(state).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        server.abort();
+    }
 
     /// Resolves callback task state from a folded projection, mirroring what
     /// the API's Parquet-backed lookup does for the real callback route.
@@ -1134,6 +1188,17 @@ mod tests {
         let row = task_row(&folded, TASK_KEY);
         assert_eq!(row.state, TaskState::RetryWait);
         assert_eq!(row.error_message.as_deref(), Some("lease_expired"));
+        let retry_at =
+            now.max(row.retry_not_before.expect("retry deadline") + chrono::Duration::seconds(1));
+        let (status, summary) = post_run_summary(at(&state, retry_at)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, retried) = state.compactor.load_state().await.expect("load retry");
+        assert!(
+            retried
+                .dispatch_outbox
+                .values()
+                .any(|row| row.run_id == RUN_ID && row.task_key == TASK_KEY && row.attempt == 2)
+        );
     }
 
     #[tokio::test]
@@ -1490,6 +1555,30 @@ mod tests {
 
         // Precondition: by wall clock alone the workspace looks lagging.
         let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+        {
+            // An older remote compactor has no capability-refresh endpoint.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new()).await.unwrap();
+            });
+            assert!(
+                crate::orchestration::flow_service::refresh_lease_expiry_support_if_enabled(
+                    &state.storage,
+                    Some(&format!("http://{address}")),
+                    &manifest,
+                    true,
+                )
+                .await
+                .is_err()
+            );
+            assert!(matches!(
+                orchestration_ledger_freshness(&state.storage, &manifest).await,
+                LedgerFreshness::Current
+            ));
+            server.abort();
+        }
         let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
         let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
         let unproven =

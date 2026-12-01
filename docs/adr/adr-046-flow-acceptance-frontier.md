@@ -19,7 +19,7 @@ manifest pointer's conditional update. A durable ledger object outside that
 chain is a proposal, not an acknowledged fact. Each publication folds against
 its predecessor; a conflict requires the facts to be folded against the new head.
 
-Adopt Option E: use the selected chain as the acceptance frontier and check
+Use the selected chain as the acceptance frontier and check
 state-dependent proposals at the fold. A lease expiry names the observed task
 row version and applies only while the task is running with the same attempt,
 attempt ID, and row version. A heartbeat or completion accepted first wins. An
@@ -37,7 +37,7 @@ keeps the maximum of the previous and new timestamps. The server-authored
 version is in the durable event envelope, so full replay selects the same rule.
 
 New deltas produced after the reader rollout preserve task, run, dependency,
-partition-status, and task-index changes in manifest order even if their event IDs sort before
+partition-status, and catalog run index changes in manifest order even if their event IDs sort before
 older row versions. Existing deltas retain their original merge rules. Without
 this distinction, a reconstructed projection could discard an accepted
 heartbeat, completion, or expiry while retaining its idempotency key.
@@ -55,7 +55,8 @@ how long the actual work runs.
 1. Add precondition-checked expiry and reader-first rollout, bounded reaping,
    and bounded dispatch. Keep the backfill freshness gate until its follow-up.
 2. Move the shared compaction lock to workspace scope and harden recovery and
-   publication diagnostics. The pointer remains the linearization point.
+   publication diagnostics, including suppression of expiry during a callback
+   outage. The pointer remains the linearization point.
 3. Generalize checked proposals and receipts for the execution engine, including
    capacity preconditions for backfill and run admission.
 4. Evaluate convergence on the Flow authority root in the catalog state kernel.
@@ -65,6 +66,7 @@ how long the actual work runs.
 Idle time is no longer evidence of an unsafe expiry once its precondition is
 checked at acceptance. Competing expiries and a changed row become observable
 no-ops. This does not stop an expired worker or fence external side effects.
+The per-activation reap limit is a rate limit; it does not detect a callback outage.
 Deploy readers before emitters and retain the guarded legacy path until the
 manifest declares support. Raw ledger order is not a substitute for the selected
 acceptance chain; retained publication history and orphan cleanup are separate
@@ -79,7 +81,9 @@ capability publication upgrades the manifest schema to the required-understandin
 version and retains the prior schema's worker-pull and deletion semantics in the
 capability envelope. Existing compactors reject that newer schema before folding.
 After enablement, rolling back to one of those compactors therefore halts folding
-until a capable reader is restored. Deploy capable readers first, then enable
-advertisement and confirm the selected manifest before enabling dependent writers.
+until a capable compactor is restored. Older non-compactor readers do not fail
+closed. Upgrade every state reader first, including API callbacks, dispatcher,
+sweeper, reconciler and compactors; then enable compactor advertisement and
+confirm the selected manifest before enabling dependent writers.
 Future fold changes add their own versioned capability name and reader support;
 unknown capabilities fail closed, and existing names are not repurposed.

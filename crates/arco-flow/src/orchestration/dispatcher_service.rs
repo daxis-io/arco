@@ -238,7 +238,8 @@ async fn run_handler(
 
     let mut outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
     outbox_rows.sort_by(|left, right| left.dispatch_id.cmp(&right.dispatch_id));
-    let dispatcher = DispatcherController::with_defaults().with_burst_cap(state.dispatch_burst_cap);
+    // Failed enqueue attempts must not consume the creation budget.
+    let dispatcher = DispatcherController::with_defaults().with_burst_cap(usize::MAX);
     let dispatch_actions = dispatcher.reconcile(&manifest, &outbox_rows);
 
     let mut dispatch_events = Vec::new();
@@ -248,6 +249,9 @@ async fn run_handler(
     let mut errors = Vec::new();
 
     for action in &dispatch_actions {
+        if dispatch_enqueued + dispatch_deduplicated >= state.dispatch_burst_cap {
+            break;
+        }
         let DispatchAction::CreateCloudTask {
             dispatch_id,
             cloud_task_id,

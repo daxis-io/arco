@@ -25,23 +25,48 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_capability(url: &str) -> Result<()> {
+    let client = shared_http_client()?;
+    let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
+    let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
+    let endpoint = format!(
+        "{}/internal/refresh-fold-capability",
+        compact_endpoint.trim_end_matches("/compact")
+    );
+    let mut request = client.post(endpoint).timeout(REQUEST_TIMEOUT);
+    if let Some(auth) = auth {
+        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::dispatch(format!(
+            "capability refresh returned {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn refresh_remote_capability(_url: &str) -> Result<()> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
+}
+
+#[cfg(all(
+    test,
+    any(feature = "gcp", feature = "test-utils", feature = "http-client")
+))]
 pub(crate) async fn compact_empty_fenced(
     url: &str,
     fencing_token: u64,
     lock_path: &str,
 ) -> Result<OrchestrationCompactionResponse> {
     compact_orchestration_events_fenced_impl(url, &[], fencing_token, lock_path, None).await
-}
-
-#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
-pub(crate) async fn compact_empty_fenced(
-    _url: &str,
-    _fencing_token: u64,
-    _lock_path: &str,
-) -> Result<arco_core::OrchestrationCompactionResponse> {
-    Err(Error::configuration(
-        "orchestration compaction requires an HTTP client feature",
-    ))
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]

@@ -15,12 +15,14 @@
 //! That is an epoch comparison, not proof that every durable event is folded.
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
-use crate::compaction_client::{compact_empty_fenced, compact_orchestration_events_fenced};
+use crate::compaction_client::{compact_orchestration_events_fenced, refresh_remote_capability};
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::MicroCompactor;
@@ -28,6 +30,8 @@ use crate::orchestration::compactor::manifest::OrchestrationManifest;
 use crate::orchestration::controllers::LedgerFreshness;
 use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration_compaction_lock_path;
+
+static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
 
 /// Builds the canonical orchestration compaction lock.
 ///
@@ -47,7 +51,7 @@ fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn
 ///
 /// # Errors
 ///
-/// Returns an error when the fenced compaction cannot be made visible.
+/// This function currently handles refresh errors and returns a legacy fallback.
 pub async fn refresh_lease_expiry_support(
     storage: &ScopedStorage,
     orch_compactor_url: Option<&str>,
@@ -55,10 +59,55 @@ pub async fn refresh_lease_expiry_support(
 ) -> Result<bool> {
     let enabled = std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-    refresh_lease_expiry_support_if_enabled(storage, orch_compactor_url, manifest, enabled).await
+    if !enabled
+        || crate::orchestration::compactor::manifest_supports(
+            manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1,
+        )
+    {
+        return Ok(false);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let previous = NEXT_REFRESH.load(AtomicOrdering::Relaxed);
+    if now < previous
+        || NEXT_REFRESH
+            .compare_exchange(
+                previous,
+                now.saturating_add(60),
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            )
+            .is_err()
+    {
+        return Ok(false);
+    }
+    match refresh_lease_expiry_support_if_enabled(storage, orch_compactor_url, manifest, enabled)
+        .await
+    {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            tracing::warn!("lease expiry capability is absent; continuing with legacy semantics");
+            metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                .increment(1);
+            Ok(false)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
+            metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                .increment(1);
+            Ok(true)
+        }
+    }
 }
 
-async fn refresh_lease_expiry_support_if_enabled(
+/// Publishes the capability with a local compactor when `enabled` is true.
+///
+/// # Errors
+/// Returns an error if the refresh cannot be published.
+pub async fn refresh_lease_expiry_support_if_enabled(
     storage: &ScopedStorage,
     orch_compactor_url: Option<&str>,
     manifest: &OrchestrationManifest,
@@ -71,22 +120,22 @@ async fn refresh_lease_expiry_support_if_enabled(
     {
         return Ok(false);
     }
+    // Only the compactor may acquire the fence for a remote refresh. An old
+    // compactor does not expose this endpoint and cannot open an epoch.
+    if let Some(url) = orch_compactor_url {
+        refresh_remote_capability(url).await?;
+        return Ok(true);
+    }
     let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
     let fence = guard.fencing_token().sequence();
-    let result = if let Some(url) = orch_compactor_url {
-        compact_empty_fenced(url, fence, lock_path)
-            .await
-            .map(|result| result.visibility_status.as_str() == "visible")
-    } else {
-        MicroCompactor::new(storage.clone())
-            .with_lease_expiry_fold_support(enabled)
-            .compact_events_fenced(vec![], fence, lock_path)
-            .await
-            .map(|result| result.visibility_status.as_str() == "visible")
-    };
+    let result = MicroCompactor::new(storage.clone())
+        .with_lease_expiry_fold_support(enabled)
+        .compact_events_fenced(vec![], fence, lock_path)
+        .await
+        .map(|result| result.visibility_status.as_str() == "visible");
     if let Err(error) = guard.release().await {
         tracing::warn!(%error, "failed to release compaction lock after feature refresh");
     }
@@ -817,6 +866,60 @@ mod tests {
             .release()
             .await
             .expect("refresh released lock");
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn remote_refresh_without_marker_does_not_open_an_epoch() {
+        let storage = memory_storage();
+        let before = publish(&storage, "remote-refresh").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new()).await.unwrap();
+        });
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &before).await,
+            LedgerFreshness::Current
+        ));
+        assert!(
+            refresh_lease_expiry_support_if_enabled(
+                &storage,
+                Some(&format!("http://{address}")),
+                &before,
+                true
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &before).await,
+            LedgerFreshness::Current
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_compactor_publishes_empty_fenced_epoch() {
+        let storage = memory_storage();
+        let before = publish(&storage, "disabled-refresh").await;
+        let guard = acquire(&storage).await;
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(false)
+            .compact_events_fenced(
+                vec![],
+                guard.fencing_token().sequence(),
+                orchestration_compaction_lock_path(),
+            )
+            .await
+            .expect("publish fence");
+        guard.release().await.expect("release");
+        let after = load_manifest(&storage).await;
+        assert!(after.epoch > before.epoch);
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &after).await,
+            LedgerFreshness::Current
+        ));
     }
 
     /// #337: the flow controller identity may read and create objects but not

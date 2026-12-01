@@ -119,6 +119,7 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<RunSummary>, ApiError> {
@@ -134,7 +135,27 @@ async fn run_handler(
         )
         .await?
     {
-        (manifest, fold_state) = state.compactor.load_state().await?;
+        match state.compactor.load_state().await {
+            Ok((updated, state)) => {
+                manifest = updated;
+                fold_state = state;
+                if !arco_flow::orchestration::compactor::manifest_supports(
+                    &manifest,
+                    arco_flow::orchestration::compactor::LEASE_EXPIRY_V1,
+                ) {
+                    tracing::warn!(
+                        "lease expiry capability is absent; continuing with legacy semantics"
+                    );
+                    metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                        .increment(1);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "lease expiry refresh reload failed; continuing with legacy semantics");
+                metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                    .increment(1);
+            }
+        }
     }
     let now = Utc::now();
 
@@ -227,6 +248,7 @@ fn process_fired_timers(
     let mut emitted = 0usize;
     let mut events = Vec::new();
     let mut reaps = 0;
+    let mut reaped_tasks = std::collections::HashSet::new();
 
     let mut timers: Vec<_> = fold_state
         .timers
@@ -271,6 +293,9 @@ fn process_fired_timers(
                         attempt_id,
                         reason,
                     } => {
+                        if !reaped_tasks.insert((run_id.clone(), task_key.clone())) {
+                            continue;
+                        }
                         if reaps >= max_reaps {
                             metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_LIMIT_TOTAL)
                                 .increment(1);
@@ -571,7 +596,7 @@ mod tests {
         )));
         let enabled =
             process_fired_timers(&state, &watermarks, true, 2, "tenant", "workspace", now);
-        assert_eq!(enabled.events.len(), 2);
+        assert_eq!(enabled.events.len(), 1);
         assert!(
             enabled
                 .events
@@ -581,7 +606,7 @@ mod tests {
         watermarks.last_processed_at = now;
         let legacy =
             process_fired_timers(&state, &watermarks, false, 2, "tenant", "workspace", now);
-        assert_eq!(legacy.events.len(), 2);
+        assert_eq!(legacy.events.len(), 1);
         assert!(
             legacy
                 .events

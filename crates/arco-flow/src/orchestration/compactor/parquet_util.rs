@@ -3722,6 +3722,10 @@ fn str_to_chunk_state(s: &str) -> Result<ChunkState> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::orchestration::events::OutputVisibilityState;
+    use chrono::{TimeZone, Utc};
+
     #[test]
     fn legacy_idempotency_shape_recovers_lease_expiry_event_type() {
         assert_eq!(
@@ -3729,9 +3733,6 @@ mod tests {
             "TaskLeaseExpired"
         );
     }
-    use super::*;
-    use crate::orchestration::events::OutputVisibilityState;
-    use chrono::{TimeZone, Utc};
     use std::io;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;

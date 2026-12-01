@@ -53,12 +53,15 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 ### Changed
 - Flow lease expiry is checked against the observed running attempt and row
   version when folded. A heartbeat or completion accepted first wins; a retry
-  can overlap an expired attempt, so execution is at least once. Use stable
+  can overlap an expired attempt, so execution is at least once.
+  Callbacks from an expired attempt are acknowledged but ignored by the fold
+  until Stage 1b; a late success after an accepted expiry no longer wins and
+  the task re-runs. Use stable
   run + task + operation idempotency keys for side effects, never `attempt_id`.
   The 30-second clock-skew budget is one-sided: it limits how far the reaper
-  clock may be ahead of the heartbeat receiver. Deploy all compactor readers
-  before enabling the manifest feature marker and before upgrading heartbeat
-  writers. Once the selected manifest advertises `lease_expiry.v1`, heartbeat
+  clock may be ahead of the heartbeat receiver. Upgrade all state readers,
+  including API callbacks, dispatchers, sweepers, reconcilers and compactors,
+  before enabling the manifest feature marker. Once the selected manifest advertises `lease_expiry.v1`, heartbeat
   events use server heartbeat version 2 and fold timestamps monotonically;
   events without the marker retain their original overwrite behavior on replay. Dispatch creations and expiry
   proposals now default to at most 100 per activation; operators can adjust
@@ -121,8 +124,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
-- `OrchestrationManifest` adds `lease_expiry_fold_supported`, `L0Delta` adds
-  `task_acceptance_ordered`, and
+- `OrchestrationManifest` adds `fold_capabilities` and
+  `fold_capability_base_schema_version`; `OrchestrationEvent` adds
+  `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;
+  `L0Delta` adds `task_acceptance_ordered`, and
   `Repair::FailStaleRunningTask` adds the observed row version, heartbeat, and
   timeout. Dispatch controller lag constructor arguments remain accepted but
   no longer suppress dispatch; configure the burst cap instead.

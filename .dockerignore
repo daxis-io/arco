@@ -3,7 +3,10 @@ target/
 .worktrees/
 .agents/
 .co?ex/
+.polly/
+.wrangler/
 .venv/
+**/.venv/
 __pycache__/
 *.pyc
 docs/guide/book/

@@ -702,6 +702,12 @@ impl MicroCompactor {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
+                    // No pointer selects a snapshot yet, so the first one has
+                    // no immutable predecessor. A manifest read from the
+                    // retired legacy root would otherwise keep that mutable
+                    // object's link, which a build before v0.1.5 set to the
+                    // legacy root itself (#500).
+                    manifest.previous_manifest_path = None;
                     match self
                         .publish_manifest(
                             &manifest,
@@ -2819,7 +2825,11 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
-    use super::super::manifest::MANIFEST_SCHEMA_VERSION_LEGACY;
+    use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
+    use super::super::reconciler::{
+        OrchestrationManifestPointerMissing, OrchestrationReconciler,
+        OrchestrationReconciliationPolicy,
+    };
     use super::*;
     use crate::orchestration::compactor::fold::{DispatchOutboxRow, TimerRow};
     use crate::orchestration::events::{
@@ -4487,6 +4497,323 @@ mod tests {
             current.watermarks.events_processed_through,
             legacy.watermarks.events_processed_through
         );
+
+        Ok(())
+    }
+
+    /// Walks the chain from the pointer and returns its length, checking that
+    /// every predecessor link names the canonical snapshot of a strictly
+    /// smaller manifest id, so the chain cannot loop.
+    async fn assert_chain_strictly_descends(storage: &ScopedStorage) -> Result<usize> {
+        let mut manifest = load_current_manifest(storage).await?;
+        let mut length = 1;
+        while let Some(previous_path) = manifest.previous_manifest_path.clone() {
+            let previous: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&previous_path).await?)
+                    .expect("parse predecessor manifest");
+            assert_eq!(
+                previous_path,
+                orchestration_manifest_snapshot_path(&previous.manifest_id),
+                "a predecessor link must name an immutable snapshot"
+            );
+            assert!(
+                parse_manifest_id(&previous.manifest_id).expect("predecessor id")
+                    < parse_manifest_id(&manifest.manifest_id).expect("manifest id"),
+                "{} links to {}",
+                manifest.manifest_id,
+                previous.manifest_id
+            );
+            manifest = previous;
+            length += 1;
+        }
+        Ok(length)
+    }
+
+    /// Issue #500: a legacy root copied from the first pointer-layout publish
+    /// of a build before v0.1.5 names itself as its predecessor. Neither
+    /// bootstrap may carry that link into an immutable snapshot.
+    #[tokio::test]
+    async fn bootstrap_from_the_legacy_root_never_links_a_snapshot_to_it() -> Result<()> {
+        for with_events in [false, true] {
+            let (compactor, storage) = create_test_compactor().await?;
+            let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+            let mut legacy = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+            legacy.manifest_id = "00000000000000000001".to_string();
+            legacy.previous_manifest_path = Some(legacy_root.to_string());
+            storage
+                .put_raw(
+                    legacy_root,
+                    Bytes::from(serde_json::to_vec(&legacy).expect("serialize legacy manifest")),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+
+            let paths = if with_events {
+                write_events(&storage, make_history_run_events(0)).await?
+            } else {
+                Vec::new()
+            };
+            compactor.compact_events(paths).await?;
+            let first = load_current_manifest(&storage).await?;
+            assert_eq!(
+                first.previous_manifest_path, None,
+                "with_events={with_events}: the first snapshot has no immutable predecessor"
+            );
+
+            for index in 1..3 {
+                let paths = write_events(&storage, make_history_run_events(index)).await?;
+                compactor.compact_events(paths).await?;
+            }
+            assert_eq!(assert_chain_strictly_descends(&storage).await?, 3);
+            OrchestrationReconciler::new(storage).check().await?;
+        }
+
+        Ok(())
+    }
+
+    /// Issue #500: the current writer extends a chain that a build before
+    /// v0.1.5 started, and the reconciler check keeps passing on it.
+    #[tokio::test]
+    async fn compaction_over_a_pre_v0_1_5_chain_keeps_reconciliation_passing() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let legacy_root = arco_core::FlowPaths::orchestration_manifest_path();
+
+        // What the first pointer-layout publish of such a build left behind:
+        // a snapshot that names the legacy root as its predecessor, a pointer
+        // that selects it, and a copy of it at the legacy root.
+        let mut first = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
+        first.manifest_id = "00000000000000000001".to_string();
+        first.previous_manifest_path = Some(legacy_root.to_string());
+        let first_path = orchestration_manifest_snapshot_path(&first.manifest_id);
+        let first_json = Bytes::from(serde_json::to_vec(&first).expect("serialize manifest"));
+        storage
+            .put_raw(
+                &first_path,
+                first_json.clone(),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .put_raw(legacy_root, first_json, WritePrecondition::DoesNotExist)
+            .await?;
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: first.manifest_id.clone(),
+            manifest_path: first_path.clone(),
+            epoch: 0,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+
+        for index in 0..2 {
+            let paths = write_events(&storage, make_history_run_events(index)).await?;
+            compactor.compact_events(paths).await?;
+        }
+        let head = load_current_manifest(&storage).await?;
+        let head_path = orchestration_manifest_snapshot_path("00000000000000000003");
+        let second_path = orchestration_manifest_snapshot_path("00000000000000000002");
+        assert_eq!(head.manifest_id, "00000000000000000003");
+        assert_eq!(head.previous_manifest_path, Some(second_path.clone()));
+        let second: OrchestrationManifest =
+            serde_json::from_slice(&storage.get_raw(&second_path).await?)
+                .expect("parse second manifest");
+        assert_eq!(second.previous_manifest_path, Some(first_path));
+
+        let report = OrchestrationReconciler::new(storage.clone())
+            .check()
+            .await
+            .unwrap_or_else(|error| panic!("check over a pre-v0.1.5 chain failed: {error}"));
+        assert_eq!(report.current_manifest_path, Some(head_path));
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
+
+        Ok(())
+    }
+
+    /// Without a pointer the compactor bootstraps from the legacy root, as in
+    /// the layout v0.1.0-alpha.1 wrote. An aged repair must keep what that
+    /// object references, or the next compaction cannot load its state.
+    #[tokio::test]
+    async fn aged_repair_keeps_the_state_a_pointerless_legacy_root_bootstraps_from() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let paths = write_events(&storage, make_history_run_events(0)).await?;
+        compactor.compact_events(paths).await?;
+
+        // Leave only the legacy root: copy the head there, then remove the
+        // pointer and the snapshot.
+        let head = load_current_manifest(&storage).await?;
+        assert!(!head.l0_deltas.is_empty(), "the head references L0 state");
+        storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&head).expect("serialize head manifest")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+        storage
+            .delete(&orchestration_manifest_snapshot_path(&head.manifest_id))
+            .await?;
+
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert!(report.orphan_base_dirs.is_empty(), "{report:?}");
+        assert!(report.orphan_l0_dirs.is_empty(), "{report:?}");
+        report.checked_at -= chrono::Duration::hours(2);
+        let result = reconciler.repair(&report).await?;
+        assert_eq!(result.deleted_objects, 0, "{result:?}");
+
+        let paths = write_events(&storage, make_history_run_events(1)).await?;
+        compactor
+            .compact_events(paths)
+            .await
+            .unwrap_or_else(|error| panic!("compaction after an aged repair failed: {error}"));
+        let next = load_current_manifest(&storage).await?;
+        assert_eq!(next.previous_manifest_path, None);
+        assert_eq!(
+            parse_manifest_id(&next.manifest_id).expect("manifest id"),
+            parse_manifest_id(&head.manifest_id).expect("manifest id") + 1
+        );
+
+        Ok(())
+    }
+
+    /// Issue #500: builds since v0.1.5 no longer update the legacy root, so
+    /// in a workspace that an earlier build started it predates every later
+    /// snapshot. When the pointer is lost, the reconciler must keep those
+    /// snapshots: deleting them would let the next compaction rebuild from
+    /// the stale legacy root and drop every later run. Restoring the pointer
+    /// recovers them all.
+    #[tokio::test]
+    async fn lost_pointer_keeps_the_snapshots_newer_than_a_stale_legacy_root() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let paths = write_events(&storage, make_history_run_events(0)).await?;
+        compactor.compact_events(paths).await?;
+        // What a build before v0.1.5 left at the legacy root: a copy of the
+        // last head it published.
+        let first = load_current_manifest(&storage).await?;
+        storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&first).expect("serialize first manifest")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        for index in 1..3 {
+            let paths = write_events(&storage, make_history_run_events(index)).await?;
+            compactor.compact_events(paths).await?;
+        }
+        let head = load_current_manifest(&storage).await?;
+        let snapshot_paths: Vec<String> = [
+            "00000000000000000003",
+            "00000000000000000002",
+            "00000000000000000001",
+        ]
+        .into_iter()
+        .map(orchestration_manifest_snapshot_path)
+        .collect();
+        assert_eq!(
+            orchestration_manifest_snapshot_path(&head.manifest_id),
+            snapshot_paths[0]
+        );
+        storage
+            .delete(orchestration_manifest_pointer_path())
+            .await?;
+
+        // Inside the delete quarantine the snapshots could be a first publish
+        // whose pointer is about to land, so the check reports them; an aged
+        // repair then refuses to delete them.
+        let reconciler = OrchestrationReconciler::new(storage.clone());
+        let mut report = reconciler.check().await?;
+        assert_eq!(report.orphan_manifest_snapshots.len(), 3, "{report:?}");
+        report.checked_at -= chrono::Duration::hours(2);
+        let repair = reconciler.repair(&report).await;
+        assert!(
+            repair.is_err(),
+            "an aged repair without a pointer must not delete the snapshots: {repair:?}"
+        );
+        let repair_error = repair.expect_err("checked above");
+        assert_eq!(
+            OrchestrationManifestPointerMissing::from_error(&repair_error)
+                .map(|missing| missing.snapshot_paths.clone()),
+            Some(snapshot_paths.clone()),
+            "{repair_error}"
+        );
+        for path in &snapshot_paths {
+            assert!(
+                storage.head_raw(path).await?.is_some(),
+                "{path} was deleted"
+            );
+        }
+
+        // The compactor cannot publish over them either.
+        let paths = write_events(&storage, make_history_run_events(3)).await?;
+        let wedged = compactor
+            .compact_events(paths.clone())
+            .await
+            .expect_err("compaction without a pointer must not publish over later snapshots");
+        assert!(
+            wedged
+                .to_string()
+                .contains("immutable manifest snapshot already exists"),
+            "{wedged}"
+        );
+
+        // Once the snapshots settle past the quarantine, the check fails
+        // closed too.
+        let settled = OrchestrationReconciler::with_policy(
+            storage.clone(),
+            OrchestrationReconciliationPolicy {
+                minimum_report_age_before_delete: chrono::Duration::zero(),
+            },
+        );
+        let error = settled
+            .check()
+            .await
+            .expect_err("settled snapshots without a pointer must fail the check");
+        let missing = OrchestrationManifestPointerMissing::from_error(&error)
+            .expect("the check error carries the structured missing pointer");
+        assert_eq!(
+            missing
+                .legacy_root
+                .as_ref()
+                .map(|hop| hop.manifest_id.as_str()),
+            Some(first.manifest_id.as_str())
+        );
+        assert_eq!(missing.snapshot_paths, snapshot_paths);
+
+        // Restoring the pointer to the newest snapshot recovers every run.
+        let pointer = OrchestrationManifestPointer {
+            manifest_id: head.manifest_id.clone(),
+            manifest_path: snapshot_paths[0].clone(),
+            epoch: head.epoch,
+            parent_pointer_hash: None,
+            updated_at: Utc::now(),
+        };
+        storage
+            .put_raw(
+                orchestration_manifest_pointer_path(),
+                Bytes::from(serde_json::to_vec(&pointer).expect("serialize pointer")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        compactor.compact_events(paths).await?;
+        let (_, state) = compactor.load_state().await?;
+        for index in 0..4 {
+            let run_id = format!("run_{index:03}");
+            assert!(state.runs.contains_key(&run_id), "{run_id} is missing");
+        }
+        let report = reconciler.check().await?;
+        assert!(report.orphan_manifest_snapshots.is_empty(), "{report:?}");
 
         Ok(())
     }

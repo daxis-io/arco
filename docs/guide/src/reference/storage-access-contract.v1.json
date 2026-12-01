@@ -2836,7 +2836,8 @@
           "file": "crates/arco-flow/src/orchestration/compactor/reconciler.rs",
           "item": "fn repair_with_scope",
           "shows": [
-            "delete"
+            "delete",
+            "caller"
           ]
         },
         {

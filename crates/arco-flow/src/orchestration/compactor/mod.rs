@@ -19,6 +19,8 @@ pub use fold::*;
 pub use manifest::*;
 pub use parquet_util::*;
 pub use reconciler::{
+    OrchestrationManifestChainCycle, OrchestrationManifestChainHop,
+    OrchestrationManifestChainLegacyRootLink, OrchestrationManifestPointerMissing,
     OrchestrationReconciler, OrchestrationReconciliationPolicy, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };

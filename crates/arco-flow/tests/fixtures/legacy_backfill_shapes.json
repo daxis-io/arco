@@ -1,0 +1,282 @@
+[
+  {
+    "name": "range",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "range",
+        "client_request_id": "range",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "range",
+          "start": "2025-01-01",
+          "end": "2025-01-02"
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      }
+    ],
+    "expected": "unpinned_range"
+  },
+  {
+    "name": "filter",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "filter",
+        "client_request_id": "filter",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "filter",
+          "filters": {
+            "start": "2025-01-01",
+            "end": "2025-01-02"
+          }
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      }
+    ],
+    "expected": "unpinned_filter"
+  },
+  {
+    "name": "invalid",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "invalid",
+        "client_request_id": "invalid",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=raw"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      }
+    ],
+    "expected": "noncanonical_explicit_keys"
+  },
+  {
+    "name": "canonical",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "canonical",
+        "client_request_id": "canonical",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=s:YQ"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      }
+    ],
+    "expected": null
+  },
+  {
+    "name": "single",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "single",
+        "client_request_id": "single",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=s:YQ"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      },
+      {
+        "type": "backfill_chunk_planned",
+        "backfill_id": "single",
+        "chunk_id": "single:0",
+        "chunk_index": 0,
+        "partition_keys": [
+          "region=s:YQ"
+        ],
+        "run_key": "backfill:single:chunk:0",
+        "request_fingerprint": "fp"
+      },
+      {
+        "type": "run_requested",
+        "run_key": "backfill:single:chunk:0",
+        "request_fingerprint": "fp",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selection": [
+          "region=s:YQ"
+        ],
+        "trigger_source_ref": {
+          "type": "backfill",
+          "backfill_id": "single",
+          "chunk_id": "single:0"
+        }
+      }
+    ],
+    "expected": "legacy_chunk_unstarted_single"
+  },
+  {
+    "name": "multi",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "multi",
+        "client_request_id": "multi",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=s:YQ",
+            "region=s:Yg"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      },
+      {
+        "type": "backfill_chunk_planned",
+        "backfill_id": "multi",
+        "chunk_id": "multi:0",
+        "chunk_index": 0,
+        "partition_keys": [
+          "region=s:YQ",
+          "region=s:Yg"
+        ],
+        "run_key": "backfill:multi:chunk:0",
+        "request_fingerprint": "fp"
+      },
+      {
+        "type": "run_requested",
+        "run_key": "backfill:multi:chunk:0",
+        "request_fingerprint": "fp",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selection": [
+          "region=s:YQ",
+          "region=s:Yg"
+        ],
+        "trigger_source_ref": {
+          "type": "backfill",
+          "backfill_id": "multi",
+          "chunk_id": "multi:0"
+        }
+      }
+    ],
+    "expected": "legacy_chunk_unstarted_multi"
+  },
+  {
+    "name": "unfolded",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "unfolded",
+        "client_request_id": "unfolded",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=s:YQ"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      },
+      {
+        "type": "backfill_chunk_planned",
+        "backfill_id": "unfolded",
+        "chunk_id": "unfolded:0",
+        "chunk_index": 0,
+        "partition_keys": [
+          "region=s:YQ"
+        ],
+        "run_key": "backfill:unfolded:chunk:0",
+        "request_fingerprint": "fp"
+      }
+    ],
+    "expected": "legacy_chunk_unstarted_single"
+  },
+  {
+    "name": "started",
+    "events": [
+      {
+        "type": "backfill_created",
+        "backfill_id": "started",
+        "client_request_id": "started",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selector": {
+          "type": "explicit",
+          "partition_keys": [
+            "region=s:YQ"
+          ]
+        },
+        "total_partitions": 2,
+        "chunk_size": 10,
+        "max_concurrent_runs": 1
+      },
+      {
+        "type": "backfill_chunk_planned",
+        "backfill_id": "started",
+        "chunk_id": "started:0",
+        "chunk_index": 0,
+        "partition_keys": [
+          "region=s:YQ"
+        ],
+        "run_key": "backfill:started:chunk:0",
+        "request_fingerprint": "fp"
+      },
+      {
+        "type": "run_requested",
+        "run_key": "backfill:started:chunk:0",
+        "request_fingerprint": "fp",
+        "asset_selection": [
+          "a.x"
+        ],
+        "partition_selection": [
+          "region=s:YQ"
+        ],
+        "trigger_source_ref": {
+          "type": "backfill",
+          "backfill_id": "started",
+          "chunk_id": "started:0"
+        }
+      }
+    ],
+    "expected": "legacy_chunk_started",
+    "started": true
+  }
+]

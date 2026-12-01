@@ -1,6 +1,6 @@
 //! Backfill event types for bulk partition materialization.
 //!
-//! Backfills divide partition ranges into chunks, each producing a separate run.
+//! Backfills divide partition ranges into chunks and run each partition separately.
 //! This module defines the supporting types for backfill events.
 
 use serde::{Deserialize, Serialize};

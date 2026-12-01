@@ -473,6 +473,148 @@ Unix timestamp of last compaction run.
 
 ---
 
+## Metastore Ledger Metrics
+
+The API records these while it reads, settles and appends to a workspace's
+metastore ledger head, and while the Unity Catalog routes resolve the compiled
+permission view built from it. Unlike the common labels above, none of them
+carries a tenant or workspace label; the API logs beside them name the tenant
+and workspace. Runbook: [metastore-ledger-head.md](./metastore-ledger-head.md).
+Alert rules: group `arco.metastore` in `monitoring/alerts.yaml`, drilled by
+`monitoring/tests/metastore_ledger_alerts.test.yaml`.
+
+### Ledger Head
+
+#### `arco_metastore_ledger_rejections_total`
+**Type:** Counter
+**Labels:** `operation`, `reason`
+
+Refusals by a workspace's metastore ledger head.
+
+`operation="latest_watermark"` counts a read of the head that found it
+unsettled and could not settle it. Every Unity Catalog and native Delta
+authorization, storage-governance publication and credential vending decision
+makes this read and denies closed when it is refused. A read that fails before
+settlement starts is not counted: a watermark marker that cannot be read or
+parsed, or a latest watermark that names a missing event. Only the Unity
+Catalog routes count those, in `arco_authz_permission_view_unavailable_total`;
+the native Delta and managed-root routes count them nowhere.
+
+`arco_catalog::metrics::register_metrics`, which the API calls when it
+starts, creates all seven `operation="latest_watermark"` series at 0. The
+compactor calls it too, so its series stay at 0. Append series appear at
+their first refusal.
+
+| `reason` | Meaning | Alert |
+|----------|---------|-------|
+| `in_flight` | An append's event is absent and its slot has been idle for less than its abandonment bound: 60 s for the slot the pending watermark names, 300 s for a lower reserved slot. Normal at a low rate, whenever a read overlaps an append. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
+| `settle_race` | A concurrent writer or settler changed a slot or a watermark marker during the read. The next read settles again. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
+| `storage_error` | Storage failed during settlement. The next read retries. | `ArcoMetastoreLedgerHeadSettlementStalled` (warning) |
+| `slot_mismatch` | A reserved slot's event key holds an event for another slot, or bytes that do not parse. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
+| `age_unknown` | Storage reports no modification time for an absent slot, so the slot is never settled automatically. On a backend without modification times every absent slot reads this way, even an append still in flight. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
+| `settle_span_exceeded` | More than 1024 slots lie above the latest watermark, and a read settles at most 1024. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
+| `integrity_error` | A ledger marker does not parse, or the latest watermark conflicts with the settled ledger. | `ArcoMetastoreLedgerHeadBlocked` (critical) |
+
+`ArcoMetastoreLedgerHeadBlocked` pages on one refusal with its reasons seen in
+the last 90 minutes, because they do not clear until the ledger or storage
+changes. Head reads are request-driven, so a wedged workspace that is read
+rarely refuses rarely: the page stays firing while refusals recur less than
+about 90 minutes apart and resolves about 90 minutes after the last one.
+`ArcoMetastoreLedgerHeadSettlementStalled` warns when its reasons, which clear
+on their own when occasional, continue for 15 minutes at most the 5-minute
+window less one scrape interval apart (about 4 minutes at a 1-minute scrape);
+sparser refusals never warn. Both sum by `reason` across workspaces and API
+replicas. The page's expression:
+
+```promql
+sum by (reason) (
+  increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[90m])
+) > 0
+```
+
+`increase()` cannot see the increment that creates a series, so the zero
+series created at startup are what let a replica's first refusal page. A
+refusal that no scrape records, before Prometheus first scrapes a replica or
+after it last scrapes one (shutdown, crash or scale-in), is missed; the page
+then fires on the next refusal that a scrape records. Scrape each API replica
+as its own target, with a unique `instance` label: if one series alternates
+between replicas, `increase()` reads its drops as counter resets and its rises
+as increases, so once any replica has refused, the page fires with no new
+refusal and does not resolve. The drill samples every minute, and its gap
+figures follow Prometheus 3 range selectors, which exclude their left edge.
+The runbook's "Confirming recovery" section gives the query that shows
+a repaired head while the page still fires.
+
+`operation="append"` counts a governance write that the head refused; the
+request fails. No alert uses these reasons.
+
+| `reason` | Meaning |
+|----------|---------|
+| `sequence_reserved` | Another append reserved the sequence first (409 `metastore replay sequence N is already reserved`), as concurrent governance writes do. A writer that collides with a reservation above the pending watermark that has been idle for 300 s aborts it, and its retry succeeds. |
+| `event_conflict` | The append's event key holds different content, such as an event that reused the event ID. |
+| `append_aborted` | The append's slot holds the no-op `append_aborted` event: the writer aborted it after its own storage error, or settlement aborted it first. The sequence is consumed and a retry takes the next one. |
+| `watermark_pending` | The append's event landed, but an unsettled lower slot kept the latest watermark from covering it. The request fails, yet a later read rolls the event forward once that slot settles. |
+| `storage_error` | A storage call failed before the append could decide its own slot. |
+
+#### `arco_metastore_ledger_repairs_total`
+**Type:** Counter
+**Labels:** `action`, `trigger`
+
+Settlement steps on a workspace's metastore ledger head.
+
+| Label | Value | Meaning |
+|-------|-------|---------|
+| `action` | `rolled_forward` | A slot whose event had landed was taken into the latest watermark. Normal at a low rate: a read that overlaps an append's last write does it. A writer's own slot is not counted. |
+| `action` | `aborted` | An abandoned slot was fenced with the no-op `append_aborted` event. |
+| `action` | `reservation_restored` | The pending watermark's sequence reservation, deleted by an older binary, was restored. |
+| `trigger` | `reader` | A read of the head (`latest_watermark`). |
+| `trigger` | `writer` | An append settling up to its own slot, or the slot that took its sequence. |
+| `trigger` | `operator` | `MetastoreLedger::repair_head`. No route calls it yet. |
+
+No alert uses this counter. After a slot is rolled forward or aborted by
+settlement, the latest watermark can be past the published storage-governance
+projection, and vending, managed Delta allocation and governed table-location
+checks deny as stale until the projection is republished (runbook section
+"Republish after settlement").
+
+### Authorization
+
+#### `arco_authz_permission_view_unavailable_total`
+**Type:** Counter
+**Labels:** `surface`, `reason`
+
+Requests denied closed because their compiled permission view could not be
+resolved. Most are answered with 403 and reason `permissions_unavailable`,
+which the API 5xx error rate does not count. The API logs `compiled permission
+view unavailable; denying closed` with `reason`, `tenant`, `workspace` and
+`request_id`.
+
+| Label | Value | Meaning |
+|-------|-------|---------|
+| `surface` | `uc` | A Unity Catalog route. The native routes deny closed without counting here: Delta stage, commit and managed table creation log `Delta write permissions unavailable`, and the managed-root routes log `storage governance permissions unavailable`. Both logs carry `request_id` but not the tenant or workspace. |
+| `reason` | `invariant_violation` | The ledger head is unsettled (in flight or blocked), or its latest watermark names a missing event or conflicts with the settled ledger. |
+| `reason` | `storage` | A storage call failed while the view's ledger was read or settled. |
+| `reason` | `serialization` | A watermark marker or a ledger event does not parse. |
+| `reason` | `denied` | The permission source refused the request with HTTP 403. |
+| `reason` | `other` | Any other failure, such as a settlement race or a compile refusal. |
+
+**Alert:** `ArcoAuthzPermissionViewUnavailable` (warning) when denials
+continue for 15 minutes at most the 5-minute window less one scrape interval
+apart, summed by `surface` and `reason` across workspaces and API replicas.
+These series appear at a replica's first denial, which `increase()` cannot
+see, so that denial does not start the hold. Every blocked or in-flight head
+also shows here as `invariant_violation`, so the alert alone does not say
+whether settlement failed: search the API logs for `metastore ledger head is
+blocked` or `metastore ledger head could not be settled` in the workspace that
+the denial log names. It is the only alert for a head read that fails before
+settlement starts, and it covers those reads only on Unity Catalog routes,
+only at warning severity and only while the denials continue at that rate. A
+rarely read workspace with such a failure raises no alert, even when the
+failure never clears, such as a watermark marker that does not parse
+(`serialization`).
+
+---
+
 ## Dashboard Queries
 
 ### Gate 5 Compliance Dashboard
@@ -522,6 +664,7 @@ The local [prometheus-alerts.yaml](./prometheus-alerts.yaml) file is only a hist
 | `ArcoStaleFencingToken` | Stale token publish attempts | Potential split-brain |
 | `ArcoManifestSuccessionFailure` | Rollback/regression detected | Data integrity risk |
 | `ArcoHardBackpressure` | Hard threshold exceeded | Service degradation |
+| `ArcoMetastoreLedgerHeadBlocked` | A ledger head read refused with `slot_mismatch`, `age_unknown`, `settle_span_exceeded` or `integrity_error` in the last 90 minutes | Workspace authorization denies closed until escalated |
 
 ### Warning Alerts (Investigate During Business Hours)
 
@@ -531,3 +674,5 @@ The local [prometheus-alerts.yaml](./prometheus-alerts.yaml) file is only a hist
 | `ArcoHighCASContention` | CAS failure rate > 10% | Performance degradation |
 | `ArcoLongHeldLock` | Lock held > 60s | Potential deadlock |
 | `ArcoCompactionBacklog` | Pending lag > soft threshold | Compactor falling behind |
+| `ArcoMetastoreLedgerHeadSettlementStalled` | Ledger head reads refused with `in_flight`, `settle_race` or `storage_error` for 15 minutes, at most about 4 minutes apart | Ledger head not settling |
+| `ArcoAuthzPermissionViewUnavailable` | Unity Catalog permission views unavailable for 15 minutes, at most about 4 minutes apart | Unity Catalog requests denying closed |

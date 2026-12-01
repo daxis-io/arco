@@ -99,6 +99,7 @@ pub fn catalog_error_string_capacity(error: &CatalogError) -> Option<usize> {
         | CatalogError::RequestFailed { message, .. }
         | CatalogError::InvariantViolation { message }
         | CatalogError::UnsupportedOperation { message } => Some(message.capacity()),
+        CatalogError::FormatMarkerUnreadable { path } => Some(path.capacity()),
         CatalogError::AlreadyExists { entity, name } | CatalogError::NotFound { entity, name } => {
             entity.capacity().checked_add(name.capacity())
         }

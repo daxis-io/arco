@@ -251,12 +251,13 @@ pub(crate) async fn stage_commit_payload(
     Json(req): Json<StageCommitRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
+    catalog_authority::require_format_writes(&state, &ctx).await?;
     let table_id =
         Uuid::parse_str(&table_id).map_err(|_| ApiError::bad_request("table_id must be a UUID"))?;
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     reject_event_stream_target(&state, &ctx, &storage, table_id).await?;
-    let authority = catalog_authority::resolve_read(&state, &ctx)?;
+    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
     let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
@@ -327,6 +328,7 @@ pub(crate) async fn commit_staged(
     Json(req): Json<CommitRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
+    catalog_authority::require_format_writes(&state, &ctx).await?;
     let table_id =
         Uuid::parse_str(&table_id).map_err(|_| ApiError::bad_request("table_id must be a UUID"))?;
     let Some(idempotency_key) = ctx.idempotency_key.clone() else {
@@ -343,7 +345,7 @@ pub(crate) async fn commit_staged(
         idempotency_key,
     };
 
-    let authority = catalog_authority::resolve_read(&state, &ctx)?;
+    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
     let committed = if let Some(table) = resolve_delta_table(&authority, table_id).await? {
         require_delta_modify(&state, &ctx, table_id).await?;
         let coordinator = bind_delta_table(&state, &ctx, storage, &table, table_id)
@@ -539,7 +541,7 @@ pub(crate) async fn resolve_native_delta_table(
     catalog_authority::reject_table_commit_for_control_v1(state, ctx)?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
     reject_event_stream_target(state, ctx, &storage, table_id).await?;
-    let authority = catalog_authority::resolve_read(state, ctx)?;
+    let authority = catalog_authority::resolve_read(state, ctx).await?;
     let table = resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;

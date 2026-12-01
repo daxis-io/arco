@@ -144,6 +144,18 @@ pub struct Tier1Writer {
 }
 
 impl Tier1Writer {
+    /// The production activation check for one ledger append (ADR-045
+    /// section 14.3). A scope whose marker is invalid, bound to another
+    /// scope, or above this binary's levels refuses the append. Without an
+    /// active marker an event that carries an owner is refused, so update and
+    /// rename events never carry new-format state before the marker.
+    async fn admit_ledger_payload<T: serde::Serialize + Sync>(&self, payload: &T) -> Result<()> {
+        let value = serde_json::to_value(payload).map_err(|error| CatalogError::Serialization {
+            message: format!("failed to serialize ledger payload: {error}"),
+        })?;
+        crate::authz::formats::admit_write_payload(&self.storage, &value).await
+    }
+
     /// Creates a new Tier 1 writer for the given scope.
     ///
     /// The lock path is derived from [`ScopedStorage::lock`].
@@ -763,6 +775,7 @@ impl Tier1Writer {
                     .to_string(),
             });
         }
+        self.admit_ledger_payload(payload).await?;
         let intent_path = Self::catalog_transaction_intent_path(identity)?;
         let candidate = self
             .build_catalog_transaction_event_intent(payload, source, identity)
@@ -1551,6 +1564,7 @@ impl Tier1Writer {
         source: &str,
         previous_event_id: Option<EventId>,
     ) -> Result<EventId> {
+        self.admit_ledger_payload(payload).await?;
         let idempotency_key =
             CatalogEvent::<()>::generate_idempotency_key(T::EVENT_TYPE, T::EVENT_VERSION, payload)
                 .map_err(|e| CatalogError::Serialization {
@@ -2517,6 +2531,7 @@ mod tests {
                     updated_at: now,
                     properties_json: None,
                     storage_root: None,
+                    owner_principal_id: None,
                 },
             })
             .expect("catalog event payload");
@@ -2765,6 +2780,7 @@ mod tests {
                 updated_at: now,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let later_event = CatalogEvent {
@@ -3494,6 +3510,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3551,6 +3568,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let second = crate::tier1_events::CatalogDdlEvent::NamespaceCreated {
@@ -3563,6 +3581,7 @@ mod tests {
                 updated_at: 2,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3606,6 +3625,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 

@@ -42,6 +42,8 @@ use uuid::Uuid;
 
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
+use arco_catalog::authz::formats::{NewFormatPermit, PermittedBinding};
+
 use crate::error::{IcebergError, IcebergResult};
 use crate::paths::iceberg_transaction_record_path;
 use crate::types::ObjectVersion;
@@ -139,6 +141,33 @@ pub struct TransactionRecord {
     /// Abort reason (only set for Aborted status).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+
+    /// Caller binding (ADR-045 section 7.1).
+    ///
+    /// Written only after the scope's format-capability marker. A record
+    /// without a binding was written before the marker and replays as before.
+    /// A bound record answers a replay only for the same scope, principal,
+    /// operation family and request hash.
+    ///
+    /// Private: a binding is set only through [`Self::bind`], from a
+    /// [`PermittedBinding`], and the store writes a bound record only with a
+    /// new-format permit for the binding's scope (ADR-045 section 14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<arco_core::ReplayBinding>,
+
+    /// The new-format permit this process holds for writing `binding`; never
+    /// persisted. A record decoded from storage has none until
+    /// [`Self::authorize_binding`].
+    #[serde(skip)]
+    binding_permit: Option<Box<NewFormatPermit>>,
+}
+
+fn unpermitted_binding() -> IcebergError {
+    IcebergError::from(arco_catalog::CatalogError::UnsupportedAuthorityFormat {
+        message:
+            "a bound transaction record is written only with a new-format permit for its scope"
+                .into(),
+    })
 }
 
 impl TransactionRecord {
@@ -154,7 +183,71 @@ impl TransactionRecord {
             committed_at: None,
             aborted_at: None,
             abort_reason: None,
+            binding: None,
+            binding_permit: None,
         }
+    }
+
+    /// The caller binding, if the record is bound.
+    #[must_use]
+    pub const fn binding(&self) -> Option<&arco_core::ReplayBinding> {
+        self.binding.as_ref()
+    }
+
+    /// Binds the record to a caller. Only a [`PermittedBinding`] can do this:
+    /// the binding is new-format state (ADR-045 section 14.3).
+    #[must_use]
+    pub fn bind(mut self, binding: PermittedBinding) -> Self {
+        let (binding, permit) = binding.into_parts();
+        self.binding_permit = Some(Box::new(permit));
+        self.binding = Some(binding);
+        self
+    }
+
+    /// Admits a bound record decoded from storage for a rewrite by this
+    /// process, with a permit for the binding's scope. An unbound record
+    /// needs no permit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an unsupported-format error for a permit of another scope.
+    pub fn authorize_binding(&mut self, permit: &NewFormatPermit) -> IcebergResult<()> {
+        if let Some(binding) = &self.binding {
+            if !permit.covers_bound(&binding.scope) {
+                return Err(unpermitted_binding());
+            }
+            self.binding_permit = Some(Box::new(permit.clone()));
+        }
+        Ok(())
+    }
+
+    /// Refuses to persist a bound record without a new-format permit for
+    /// its binding's scope.
+    fn require_write_permit(&self) -> IcebergResult<()> {
+        match (&self.binding, &self.binding_permit) {
+            (None, _) => Ok(()),
+            (Some(binding), Some(permit)) if permit.covers_bound(&binding.scope) => Ok(()),
+            (Some(_), _) => Err(unpermitted_binding()),
+        }
+    }
+
+    /// Replay admission for this record (ADR-045 section 7.1).
+    ///
+    /// An unbound record admits every replay, as before the marker. A bound
+    /// record admits only `request`, the binding the replaying request would
+    /// write; `None` (no principal) never matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the binding mismatch. Callers report it exactly like a reused
+    /// key with a different request.
+    pub fn admit_replay(
+        &self,
+        request: Option<&arco_core::ReplayBinding>,
+    ) -> Result<(), arco_core::ReplayBindingMismatch> {
+        self.binding
+            .as_ref()
+            .map_or(Ok(()), |binding| binding.admits(request))
     }
 
     /// Adds a table entry to the transaction.
@@ -298,6 +391,7 @@ impl<S: StorageBackend> TransactionStoreImpl<S> {
 #[async_trait]
 impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
     async fn create(&self, record: &TransactionRecord) -> IcebergResult<CreateTransactionResult> {
+        record.require_write_permit()?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -366,6 +460,7 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
         record: &TransactionRecord,
         expected_version: &ObjectVersion,
     ) -> IcebergResult<TransactionCasResult> {
+        record.require_write_permit()?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -407,6 +502,75 @@ mod tests {
     fn make_tx_id() -> String {
         // Generate a valid UUIDv7-like string for testing
         "01941234-5678-7def-8abc-123456789abc".to_string()
+    }
+
+    /// A transaction record exactly as written before ADR-045 P2.
+    const PRE_P2_RECORD: &str = r#"{"tx_id":"01941234-5678-7def-8abc-123456789abc","request_hash":"hash123","status":"COMMITTED","tables":[],"started_at":"2026-11-01T00:00:00Z","committed_at":"2026-11-01T00:00:01Z"}"#;
+
+    fn alice_binding() -> arco_core::ReplayBinding {
+        arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            "alice",
+            "iceberg_multi_table_commit",
+            "hash123",
+        )
+        .expect("binding")
+    }
+
+    #[test]
+    fn pre_p2_transaction_records_decode_unbound_and_replay_as_before() {
+        let record: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
+        assert_eq!(record.binding(), None);
+        assert_eq!(record.admit_replay(None), Ok(()));
+        let json = serde_json::to_value(&record).expect("encode");
+        assert!(
+            json.get("binding").is_none(),
+            "unbound records keep the old shape"
+        );
+    }
+
+    #[test]
+    fn bound_transaction_records_replay_only_for_their_binding() {
+        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
+        value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
+        let record: TransactionRecord = serde_json::from_value(value).expect("decode");
+        assert_eq!(record.admit_replay(Some(&alice_binding())), Ok(()));
+        assert_eq!(
+            record.admit_replay(None),
+            Err(arco_core::ReplayBindingMismatch::Principal)
+        );
+        let mut bob = alice_binding();
+        bob.principal_id = "bob".into();
+        assert_eq!(
+            record.admit_replay(Some(&bob)),
+            Err(arco_core::ReplayBindingMismatch::Principal)
+        );
+    }
+
+    /// ADR-045 P2a review round 3 (blocker 2): the store writes a bound
+    /// record only with a new-format permit for the binding's scope. This
+    /// reader binary never holds one, so a bound record decoded from storage
+    /// is refused on create and on compare-and-swap, and nothing is written.
+    #[tokio::test]
+    async fn bound_records_are_never_written_without_a_permit() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = TransactionStoreImpl::new(Arc::clone(&storage));
+        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
+        value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
+        let record: TransactionRecord = serde_json::from_value(value).expect("decode");
+        assert!(store.create(&record).await.is_err());
+        assert!(
+            store
+                .compare_and_swap(&record, &ObjectVersion::new("1"))
+                .await
+                .is_err()
+        );
+        assert!(storage.list("").await.expect("list").is_empty());
+        let unbound: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
+        assert!(matches!(
+            store.create(&unbound).await.expect("create"),
+            CreateTransactionResult::Success { .. }
+        ));
     }
 
     #[test]

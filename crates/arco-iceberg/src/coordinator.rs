@@ -229,7 +229,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Step 2: Check idempotency
         if let Some((existing, existing_version)) = self.tx_store.load(&tx_id).await? {
-            if existing.request_hash != request_hash {
+            if existing.request_hash != request_hash || existing.admit_replay(None).is_err() {
                 return Err(IcebergError::Conflict {
                     message: "Idempotency key reused with different request".to_string(),
                     error_type: "CommitFailedException",

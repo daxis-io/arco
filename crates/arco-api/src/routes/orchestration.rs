@@ -1500,7 +1500,12 @@ async fn load_latest_manifest(storage: &ScopedStorage) -> Result<Option<StoredMa
 
     for entry in entries {
         let path = entry.path.as_str();
-        if path.starts_with(MANIFEST_IDEMPOTENCY_PREFIX) || path.ends_with("_index.json") {
+        // The ADR-045 format-capability marker shares the prefix but is no
+        // deploy manifest.
+        if path.starts_with(MANIFEST_IDEMPOTENCY_PREFIX)
+            || path.ends_with("_index.json")
+            || path == arco_catalog::authz::formats::FORMAT_MARKER_PATH
+        {
             continue;
         }
         if !std::path::Path::new(path)

@@ -996,9 +996,10 @@ async fn late_publication_claim_stays_bound_when_verification_is_unavailable() {
     assert!(status.is_server_error(), "{status}");
     assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 0);
     let fold = h.fold().await;
-    let row = &fold.tasks[&(run_id.clone(), RAW.to_string())];
+    let upstream_row = &fold.tasks[&(run_id.clone(), RAW.to_string())];
     assert!(
-        row.publication
+        upstream_row
+            .publication
             .as_ref()
             .is_some_and(|bound| bound.same_immutable_claim(&claim)),
         "the claim is bound before owner I/O"

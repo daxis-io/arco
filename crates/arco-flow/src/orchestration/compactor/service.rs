@@ -48,6 +48,7 @@ use metrics::{counter, gauge, histogram};
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+use crate::orchestration::fold_capabilities;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::worker_pull::{PULL_RECHECK, PullUpdate};
 use crate::paths::{
@@ -481,8 +482,52 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None)
+        self.compact_events_internal(event_paths, None, None, None, None, &BTreeSet::new())
             .await
+    }
+
+    /// Publishes a manifest that records `capabilities` as required, before any
+    /// work that depends on them is written.
+    ///
+    /// This is the fold-capability rollout barrier: the published manifest has
+    /// schema version [`super::manifest::MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`],
+    /// which compactors released before the barrier refuse on every compaction
+    /// and rebuild path. It is a no-op when the visible manifest already
+    /// requires every capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this build does not implement a capability, the
+    /// visible manifest cannot be validated, or publication fails.
+    pub async fn require_fold_capabilities(
+        &self,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(Vec::new(), None, None, None, None, capabilities)
+            .await
+    }
+
+    /// Fenced form of [`Self::require_fold_capabilities`] for callers that hold
+    /// the orchestration compaction lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::require_fold_capabilities`], or if the fencing token is stale.
+    pub async fn require_fold_capabilities_fenced(
+        &self,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            Some(fencing_token),
+            Some(lock_path),
+            None,
+            None,
+            capabilities,
+        )
+        .await
     }
 
     /// Rebuilds orchestration projection state from an explicit ledger manifest.
@@ -572,6 +617,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
+            &BTreeSet::new(),
         )
         .await
     }
@@ -591,12 +637,35 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.compact_events_fenced_requiring(
+            event_paths,
+            &BTreeSet::new(),
+            fencing_token,
+            lock_path,
+        )
+        .await
+    }
+
+    /// Fenced compaction that also records `capabilities` as required.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compact_events_fenced`], or if this build does not implement
+    /// a requested capability.
+    pub async fn compact_events_fenced_requiring(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
         self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
+            capabilities,
         )
         .await
     }
@@ -620,12 +689,16 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
+                &BTreeSet::new(),
             )
             .await?;
         Ok((result, projection))
     }
 
-    #[tracing::instrument(skip(self, event_paths, pull, projection), fields(event_count = event_paths.len()))]
+    #[tracing::instrument(
+        skip(self, event_paths, pull, projection, requested_capabilities),
+        fields(event_count = event_paths.len())
+    )]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -634,7 +707,16 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         pull: Option<&PullUpdate<'_>>,
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
+        requested_capabilities: &BTreeSet<String>,
     ) -> Result<CompactionResult> {
+        if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "compaction requires fold capability '{capability}', which this compactor \
+                     does not implement"
+                ),
+            }));
+        }
         let ack_started = Instant::now();
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
@@ -698,10 +780,16 @@ impl MicroCompactor {
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
 
-            if event_paths.is_empty() && pull.is_none() {
+            // A capability-only request still publishes, so the barrier
+            // exists before any work that depends on it is written.
+            if event_paths.is_empty()
+                && pull.is_none()
+                && requested_capabilities.is_subset(&manifest.required_fold_capabilities)
+            {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
+                    manifest.fold_capabilities = fold_capabilities::supported_fold_capabilities();
                     match self
                         .publish_manifest(
                             &manifest,
@@ -808,6 +896,20 @@ impl MicroCompactor {
             // Ledger event IDs are the replay order. Producer clocks can skew, so
             // timestamps are only event metadata and must not affect fold order.
             events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+            // Fold-capability barrier: never fold work whose semantics this
+            // build does not implement, and record what accepted work depends on.
+            let mut required_capabilities =
+                fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+            required_capabilities.extend(requested_capabilities.iter().cloned());
+            if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "orchestration events require fold capability '{capability}', which \
+                         this compactor does not implement; refusing to fold them"
+                    ),
+                }));
+            }
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1005,16 +1107,24 @@ impl MicroCompactor {
             // legacy version until those deltas merge away, so the declaration
             // is never a lie a later reader has to fail closed on.
             if self.tombstone_mode.emits() && manifest.delete_channel_markers_complete() {
-                manifest.schema_version = manifest
-                    .schema_version
-                    .max(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
+                manifest.raise_feature_schema_version(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
             }
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
-            let manifest_changed = storage_changed || watermark_changed || pull.is_some();
+            let requirements_changed = manifest.require_fold_capabilities(&required_capabilities);
+            let advertised = fold_capabilities::supported_fold_capabilities();
+            let advertisement_changed = manifest.fold_capabilities != advertised;
+            manifest.fold_capabilities = advertised;
+            let manifest_changed = storage_changed
+                || watermark_changed
+                || pull.is_some()
+                || requirements_changed
+                || advertisement_changed;
             if let Some(update) = pull {
-                manifest.schema_version = super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+                manifest.set_feature_schema_version(
+                    super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL,
+                );
                 let mut authority = update.state.clone();
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
@@ -1341,6 +1451,17 @@ impl MicroCompactor {
         let mut state = self.load_current_state(manifest).await?;
         state.tenant_secret.clone_from(&self.tenant_secret);
         Ok(state)
+    }
+
+    /// Returns the pointer-selected orchestration manifest, or `None` when the
+    /// workspace has not published one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or the manifest it selects cannot be read.
+    pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
+        Ok(pointer.is_some().then_some(manifest))
     }
 
     async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
@@ -5972,6 +6093,7 @@ mod tests {
             completed_at: Option<DateTime<Utc>>,
         ) -> RunRow {
             RunRow {
+                fold_capabilities: BTreeSet::default(),
                 run_id: run_id.to_string(),
                 plan_id: format!("{run_id}_plan"),
                 state,
@@ -6187,9 +6309,9 @@ mod tests {
     #[test]
     fn deletions_from_states_records_all_removed_keys_sorted() {
         use crate::orchestration::compactor::fold::{DispatchStatus, RunRow, RunState};
-
         let now = Utc::now();
         let run_row = RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_01".to_string(),
             plan_id: "plan_01".to_string(),
             state: RunState::Succeeded,

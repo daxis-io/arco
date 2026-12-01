@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::events::{OrchestrationEvent, OrchestrationEventData};
+use super::fold_capabilities::{self, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1};
 pub use super::retry_policy::{RETRY_POLICY_LABEL, RIVERS_RETRY_PROFILE};
 use crate::error::{Error, Result};
 
@@ -89,6 +90,34 @@ fn plan_path(plan_id: &str) -> Result<String> {
 }
 
 impl AcceptedRunPlan {
+    /// Binds the verified-output dependency-release rule before the plan is frozen.
+    ///
+    /// The rule is recorded as the server-authored fold capability
+    /// [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] on the frozen run event, which
+    /// is part of the plan's canonical bytes. Plans persisted without it keep
+    /// releasing dependencies on computation success. Callers bind it only when
+    /// the visible orchestration manifest advertises the capability.
+    ///
+    /// # Errors
+    /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
+    pub fn with_verified_output_release(mut self) -> Result<Self> {
+        let Some(OrchestrationEvent {
+            data: OrchestrationEventData::RunTriggered { labels, .. },
+            fold_capabilities,
+            ..
+        }) = self.events.first_mut()
+        else {
+            return Err(Error::configuration("accepted plan lacks run event"));
+        };
+        if !fold_capabilities.is_empty() || labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL) {
+            return Err(Error::configuration(
+                "incompatible dependency release binding",
+            ));
+        }
+        fold_capabilities.insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        Ok(self)
+    }
+
     /// Binds the pinned Rivers compatibility policy and final event order before acceptance.
     ///
     /// # Errors
@@ -211,6 +240,15 @@ impl AcceptedRunPlan {
                 || run_event.event_id >= plan_event.event_id)
         {
             return Err(Error::configuration("unsupported accepted retry policy"));
+        }
+        if let Some(capability) = fold_capabilities::first_unsupported(
+            self.events
+                .iter()
+                .flat_map(|event| event.fold_capabilities.iter()),
+        ) {
+            return Err(Error::configuration(format!(
+                "accepted plan requires unsupported fold capability '{capability}'"
+            )));
         }
         if run != run_id
             || plan != plan_id

@@ -38,7 +38,7 @@ pub use backfill_events::{BackfillState, ChunkState, PartitionSelector};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use ulid::{Generator, Ulid};
 
@@ -84,6 +84,16 @@ pub struct OrchestrationEvent {
     /// Causation identifier (the event that caused this one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<String>,
+
+    /// Server-authored fold capabilities this event's semantics depend on.
+    ///
+    /// Only server code sets this field; events built from client-supplied
+    /// protobuf envelopes never carry it, and no event written before the
+    /// field existed can contain it. A compactor that lacks any listed
+    /// capability refuses to fold the event (see
+    /// [`crate::orchestration::fold_capabilities`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fold_capabilities: BTreeSet<String>,
 
     /// Event payload.
     pub data: OrchestrationEventData,
@@ -147,6 +157,7 @@ impl OrchestrationEvent {
             idempotency_key,
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }
@@ -177,6 +188,7 @@ impl OrchestrationEvent {
             idempotency_key: idempotency_key.into(),
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }
@@ -211,6 +223,7 @@ impl OrchestrationEvent {
             idempotency_key,
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }

@@ -3013,6 +3013,71 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
     }
 }
 
+/// Binds the verified-output dependency-release rule to a new run's plan.
+///
+/// The visible orchestration manifest must show that the compactor implements
+/// the fold capability. Before the first bound plan in a workspace, the
+/// rollout barrier must also be in place: a published manifest that records
+/// the capability as required, which compactors released before it refuse on
+/// every compaction and rebuild path. This writes the barrier through the
+/// fenced compaction path and checks that it is visible, so no bound event can
+/// be written against a manifest an older compactor would still fold. In the
+/// worker-pull pilot, accepting the plan records the requirement in the same
+/// publication as its events, so `atomic_barrier` skips the separate step.
+///
+/// Fails closed: with no visible manifest, an unreadable one, one published by
+/// a compactor without the capability, or a barrier that cannot be
+/// established, the run keeps the legacy rule.
+async fn bind_verified_output_release(
+    config: &crate::config::Config,
+    ctx: &RequestContext,
+    accepted: arco_flow::orchestration::accepted_plan::AcceptedRunPlan,
+    storage: &ScopedStorage,
+    atomic_barrier: bool,
+) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
+    use arco_flow::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_requires, manifest_supports,
+        visible_manifest,
+    };
+    let Some(manifest) = visible_manifest(storage).await else {
+        return Ok(accepted);
+    };
+    if !manifest_supports(&manifest, CAPABILITY) {
+        return Ok(accepted);
+    }
+    if !atomic_barrier && !manifest_requires(&manifest, CAPABILITY) {
+        let capabilities = BTreeSet::from([CAPABILITY.to_string()]);
+        if let Err(error) = crate::orchestration_compaction::establish_fold_capability_barrier(
+            config,
+            storage.clone(),
+            &capabilities,
+            Some(ctx.request_id.as_str()),
+        )
+        .await
+        {
+            tracing::warn!(
+                error = ?error,
+                capability = CAPABILITY,
+                "fold-capability barrier was not established; the run keeps the legacy rule"
+            );
+            return Ok(accepted);
+        }
+        let established = visible_manifest(storage)
+            .await
+            .is_some_and(|manifest| manifest_requires(&manifest, CAPABILITY));
+        if !established {
+            tracing::warn!(
+                capability = CAPABILITY,
+                "fold-capability barrier is not visible; the run keeps the legacy rule"
+            );
+            return Ok(accepted);
+        }
+    }
+    accepted
+        .with_verified_output_release()
+        .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))
+}
+
 fn reject_reserved_lineage_labels(labels: &HashMap<String, String>) -> Result<(), ApiError> {
     let forbidden = [
         LABEL_PARENT_RUN_ID,
@@ -4682,6 +4747,8 @@ pub(crate) async fn trigger_run(
             }),
         ),
     };
+    let accepted =
+        bind_verified_output_release(&state.config, &ctx, accepted, &storage, pilot).await?;
     let accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()
@@ -4990,6 +5057,8 @@ pub(crate) async fn rerun_run(
             }),
         ),
     };
+    let accepted =
+        bind_verified_output_release(&state.config, &ctx, accepted, &storage, false).await?;
     let sha256 = accepted
         .persist(&storage, &run_id, &plan_id)
         .await
@@ -7763,6 +7832,7 @@ mod tests {
 
     fn visibility_run_row(state: FoldRunState) -> RunRow {
         RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_123".to_string(),
             plan_id: "plan_123".to_string(),
             state,

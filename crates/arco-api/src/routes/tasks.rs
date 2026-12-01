@@ -26,7 +26,7 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::context::{REQUEST_ID_HEADER, RequestContext};
@@ -37,9 +37,9 @@ use crate::server::AppState;
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
     AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
-    ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
-    TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
-    handle_task_started, prepare_task_output, store_task_output,
+    PublicationAuthority, ScopedStoragePublicationVerifier, TaskState as CallbackTaskState,
+    TaskStateLookup, TaskTokenValidator, authorize_task_output_upload, handle_heartbeat,
+    handle_task_completed, handle_task_started, prepare_task_output, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -824,6 +824,121 @@ impl UploadScope<'_> {
     }
 }
 
+/// Captured output for an active task attempt.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLogsRequest {
+    attempt: u32,
+    attempt_id: String,
+    stdout: String,
+    stderr: String,
+}
+
+/// Stores captured logs for the task token's active attempt.
+#[utoipa::path(
+    post,
+    path = "/api/v1/tasks/{task_id}/logs",
+    params(("task_id" = String, Path, description = "Task ID from dispatch")),
+    request_body = TaskLogsRequest,
+    responses(
+        (status = 200, description = "Logs stored", body = crate::routes::orchestration::RunLogsResponse),
+        (status = 401, description = "Invalid task token"),
+        (status = 409, description = "Attempt is no longer active"),
+        (status = 413, description = "Logs exceed the limit"),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn upload_task_logs(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    body: Body,
+) -> Result<axum::response::Response, ApiError> {
+    const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+    // JSON can expand each input byte to a six-byte escape.
+    const MAX_BODY_BYTES: u64 = (MAX_LOG_BYTES as u64) * 6 + 4096;
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(scope) => scope,
+        Err(error) => return callback_result_response(CallbackResult::<()>::Unauthorized(*error)),
+    };
+    let Ok(_permit) = state.task_output_upload_permits().try_acquire_owned() else {
+        return Ok(upload_capacity_exhausted_response(
+            state.config.task_output_max_concurrent_uploads(),
+        ));
+    };
+    let bytes = match read_output_body(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(OutputBodyError::TooLarge) => {
+            return Ok(output_too_large_response(MAX_LOG_BYTES as u64));
+        }
+        Err(OutputBodyError::Unreadable(error)) => return Err(ApiError::bad_request(error)),
+    };
+    let request: TaskLogsRequest = serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::bad_request(format!("invalid log request: {error}")))?;
+    if request.stdout.len().saturating_add(request.stderr.len()) > MAX_LOG_BYTES {
+        return Ok(output_too_large_response(MAX_LOG_BYTES as u64));
+    }
+    let query = TaskOutputUploadQuery {
+        attempt: request.attempt,
+        attempt_id: request.attempt_id,
+    };
+    let scope = UploadScope {
+        ctx: &ctx,
+        state: &state,
+        run_id_scope,
+        task_id: &task_id,
+        token: &token,
+        query: &query,
+    };
+    let authorized = match scope.authorize(None).await? {
+        CallbackResult::Ok(authorized)
+            if authorized.authority == PublicationAuthority::ActiveAttempt =>
+        {
+            authorized
+        }
+        CallbackResult::Ok(_) => {
+            return callback_result_response(CallbackResult::<()>::Gone(
+                CallbackError::task_expired(),
+            ));
+        }
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+    let path = format!(
+        "logs/{}/{}/attempt-{}.log",
+        authorized.run_id, authorized.task_key, authorized.attempt
+    );
+    let payload = format!(
+        "=== stdout ===\n{}\n=== stderr ===\n{}\n",
+        request.stdout, request.stderr
+    );
+    let size_bytes = payload.len();
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let result = storage
+        .put_raw(
+            &path,
+            Bytes::from(payload),
+            arco_core::WritePrecondition::DoesNotExist,
+        )
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to store logs: {error}")))?;
+    match result {
+        arco_core::WriteResult::Success { .. } => callback_result_response(CallbackResult::Ok(
+            serde_json::json!({"path": path, "sizeBytes": size_bytes}),
+        )),
+        arco_core::WriteResult::PreconditionFailed { .. } => Err(ApiError::conflict(
+            "logs already exist for task attempt".to_string(),
+        )),
+    }
+}
+
 /// Raw bytes of the one Parquet file a task attempt uploads.
 #[derive(Debug, ToSchema)]
 #[schema(value_type = String, format = Binary)]
@@ -1084,6 +1199,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/tasks/:task_id/completed", post(task_completed))
         .route("/tasks/:task_id/publication", get(inspect_publication))
         .route("/tasks/:task_id/output", put(upload_task_output))
+        .route("/tasks/:task_id/logs", post(upload_task_logs))
 }
 
 #[cfg(test)]

@@ -124,7 +124,7 @@ class _HeartbeatRecordingClient:
         with self.lock:
             self.completed_calls.append(kwargs)
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:
@@ -154,6 +154,12 @@ def test_handle_dispatch_heartbeats_during_long_asset_execution(
             seen_enough.set()
 
     client.task_heartbeat = counting_heartbeat  # type: ignore[method-assign]
+
+    def slow_logs(**_kwargs: Any) -> None:
+        seen_enough.clear()
+        assert seen_enough.wait(timeout=10), "no heartbeat during log upload"
+
+    client.upload_task_logs = slow_logs  # type: ignore[method-assign]
 
     def slow_asset(_ctx: AssetContext) -> AssetOut:
         assert seen_enough.wait(timeout=10), "no heartbeats observed during execution"

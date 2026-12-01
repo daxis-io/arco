@@ -198,6 +198,7 @@ def write_project(project):
         @asset(namespace="analytics")
         def daily(ctx: AssetContext) -> pa.Table:
             """Return a table; the worker publishes it as Parquet."""
+            print("sdk-proof-task-log-marker")
             return pa.table({"user_id": [1, 2, 3], "events": [10, 0, 7]})
 
 
@@ -303,6 +304,12 @@ try:
     assert stored[:4] == b'PAR1' and stored[-4:] == b'PAR1'
     assert hashlib.sha256(stored).hexdigest() == publication['checksumSha256']
     assert len(stored) == publication['byteSize']
+    log_url = f"{API}/api/v1/workspaces/{WORKSPACE}/runs/{envelope['runId']}/logs"
+    log_request = Request(log_url, headers={'Authorization': 'Bearer ' + user_token()})
+    with urlopen(log_request, timeout=30) as response:
+        assert response.status == 200
+        assert 'sdk-proof-task-log-marker' in response.read().decode()
+    receipt['cases']['taskLogReadable'] = 'passed'
     receipt['cases']['tableOutputSucceeds'] = 'passed'
 
     # Failure: a required output that the asset did not produce.

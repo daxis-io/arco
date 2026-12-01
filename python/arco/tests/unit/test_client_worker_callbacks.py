@@ -127,3 +127,18 @@ def test_upload_logs_uses_dispatch_token_and_callback_base_url(
 
     assert captured["headers"]["Authorization"] == f"Bearer {dispatch_token}"
     assert captured["base_url"] == "https://callbacks.example"
+
+
+def test_upload_task_logs_uses_attempt_scoped_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, captured = _client_with_capture(monkeypatch)
+    task_token = "-".join(("task", "token"))
+    client.upload_task_logs(
+        task_id="ct1_task", attempt=1, attempt_id="attempt-1", stdout="hello", stderr="",
+        task_token=task_token, callback_base_url="https://callbacks.example",
+    )
+    assert captured["path"] == "/tasks/ct1_task/logs"
+    assert captured["json_body"] == {
+        "attempt": 1, "attemptId": "attempt-1", "stdout": "hello", "stderr": ""
+    }
+    assert captured["headers"]["Authorization"] == "Bearer task-token"
+    assert captured["base_url"] == "https://callbacks.example"

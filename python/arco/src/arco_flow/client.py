@@ -327,6 +327,29 @@ class ArcoFlowApiClient:
         )
         return ApiResponse(payload=response)
 
+    def upload_task_logs(
+        self,
+        *,
+        task_id: str,
+        attempt: int,
+        attempt_id: str,
+        stdout: str,
+        stderr: str,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> ApiResponse:
+        """Upload captured output using the dispatched attempt's token."""
+        response = self._request_json(
+            "POST",
+            f"/tasks/{task_id}/logs",
+            json_body={
+                "attempt": attempt, "attemptId": attempt_id, "stdout": stdout, "stderr": stderr,
+            },
+            headers=self._build_headers(task_token=task_token),
+            base_url=callback_base_url,
+        )
+        return ApiResponse(payload=response)
+
     def get_logs(
         self,
         *,

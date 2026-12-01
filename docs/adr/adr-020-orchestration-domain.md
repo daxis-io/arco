@@ -258,6 +258,13 @@ fold capability `dependency_release.verified_output.v1`:
   visibility fact carrying the descriptor. After a transient failure the claim
   therefore stays bound. A replay naming a different claim conflicts, and the
   task output upload route sees the attempt's bound claim.
+- Concurrent callbacks can each see no claim bound and each record a different
+  claim. The fold binds the first claim and ignores the rest. A handler
+  therefore reads current state once its own binding fact is durable, and only
+  then verifies or acknowledges its claim. If another claim is bound, it
+  returns 409 before any owner I/O and records no verdict. If no binding is
+  visible yet, it returns a retryable error. Identical concurrent claims are
+  idempotent.
 - Runs without the binding fold exactly as before. That covers every run
   accepted before the rule existed, including one whose client-supplied labels
   happen to read `arco.dependency_release: verified-output-v1`, as well as runs

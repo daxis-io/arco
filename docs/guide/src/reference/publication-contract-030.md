@@ -69,6 +69,13 @@ After a transient failure the claim stays bound and pending:
 - the task output upload route answers an identical re-upload with the bound
   claim and refuses different bytes with a 409.
 
+Two callbacks for the same attempt can race to bind different claims. Each
+handler confirms against current state, after its own binding is durable, that
+its claim is the one bound before it verifies or acknowledges anything. The
+losing claim gets a 409 with no verdict, so its worker never sees success for
+an output that is not bound. Concurrent callbacks with the same claim both
+succeed.
+
 Scheduled, sensor, and backfill runs still require verified output, even for
 assets that opt out, until automation runs are planned from the manifest.
 

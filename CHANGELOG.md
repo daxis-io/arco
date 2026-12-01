@@ -100,7 +100,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   completion replay for an attempt that succeeded without a claim, now binds
   the claim as `Pending` before verifying it. A transient failure therefore
   leaves it bound: a replay naming a different claim returns 409, and the task
-  output upload route returns the bound claim for identical bytes. The
+  output upload route returns the bound claim for identical bytes. When two
+  callbacks race to bind different claims for one attempt, only the claim the
+  fold bound is verified and acknowledged; the other gets 409 before
+  verification. The
   `PublicationVerifier` trait now returns
   `PublicationVerificationError::{Rejected, Unavailable}` instead of a `String`.
 - The flow compactor no longer starts periodic repair automation by default. Deployments that need the previous diagnostic loop must set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run`; set `enforce` explicitly for the existing repair attempts. If the mode is unset while its interval or scope is set, startup warns that the loop is disabled. Without the loop, `arco_flow_orch_repair_backlog_count`, `arco_flow_orch_repair_backlog_age_seconds`, `arco_flow_orch_repair_automation_runs_total`, `arco_flow_orch_repair_automation_findings_total`, `arco_flow_orch_repair_completion_latency_seconds`, and `arco_flow_orch_repair_repeat_findings_total` receive no loop updates. The flow branches of `ArcoControlPlaneRepairAutomationFailures`, `ArcoControlPlaneRepairBacklogAgeHigh`, and `ArcoControlPlaneRepairBacklogCountHigh` consequently lose their input series. Orphans accumulate by default, and enforcement does not provide effective orphan GC because each fresh report is quarantined. Use the authenticated `/internal/reconcile` report to inspect findings.

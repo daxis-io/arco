@@ -687,6 +687,14 @@ pub enum OrchestrationEventData {
         reason: String,
     },
 
+    /// A backfill cannot be planned because its accepted inputs are invalid.
+    BackfillPlanningFailed {
+        /// Backfill identifier.
+        backfill_id: String,
+        /// Stable planning failure reason.
+        reason: String,
+    },
+
     /// A backfill chunk has been planned.
     BackfillChunkPlanned {
         /// Backfill identifier.
@@ -751,6 +759,7 @@ impl OrchestrationEventData {
             Self::RunRequestRejected { .. } => "RunRequestRejected",
             Self::BackfillCreated { .. } => "BackfillCreated",
             Self::BackfillLegacyRejected { .. } => "BackfillLegacyRejected",
+            Self::BackfillPlanningFailed { .. } => "BackfillPlanningFailed",
             Self::BackfillChunkPlanned { .. } => "BackfillChunkPlanned",
             Self::BackfillStateChanged { .. } => "BackfillStateChanged",
             Self::Unknown => "Unknown",
@@ -867,6 +876,10 @@ impl OrchestrationEventData {
 
             Self::BackfillLegacyRejected { backfill_id, .. } => {
                 format!("backfill_legacy_rejected:{backfill_id}")
+            }
+
+            Self::BackfillPlanningFailed { backfill_id, .. } => {
+                format!("backfill_planning_failed:{backfill_id}")
             }
 
             Self::BackfillChunkPlanned {
@@ -990,6 +1003,7 @@ impl OrchestrationEventData {
             | Self::RunRequestRejected { .. }
             | Self::BackfillCreated { .. }
             | Self::BackfillLegacyRejected { .. }
+            | Self::BackfillPlanningFailed { .. }
             | Self::BackfillChunkPlanned { .. }
             | Self::BackfillStateChanged { .. }
             | Self::Unknown => None,

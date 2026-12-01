@@ -1138,6 +1138,9 @@ pub struct BackfillChunkResponse {
     /// Per-partition run keys and their resolved IDs for run-per-partition chunks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_runs: Vec<BackfillPartitionRunResponse>,
+    /// First partition planning failure, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     /// Chunk state.
     pub state: ChunkStateResponse,
 }
@@ -1153,6 +1156,9 @@ pub struct BackfillPartitionRunResponse {
     /// Run ID once the request has been folded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Planning rejection reason, when the request was rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Chunk state values.
@@ -3828,12 +3834,39 @@ fn map_backfill_with_counts(row: &BackfillRow, counts: ChunkCounts) -> BackfillR
     }
 }
 
+fn partition_rejection_reason(state: &FoldState, run_key: &str) -> Option<String> {
+    state
+        .idempotency_keys
+        .get(&format!("run_request_rejected:{run_key}"))
+        .and_then(|row| row.event_type.strip_prefix("RunRequestRejected:"))
+        .map(str::to_string)
+}
+
 fn backfill_failure_reason(state: &FoldState, backfill_id: &str) -> Option<String> {
     state
         .idempotency_keys
         .get(&format!("backfill_legacy_rejected:{backfill_id}"))
         .and_then(|row| row.event_type.strip_prefix("BackfillLegacyRejected:"))
         .map(str::to_string)
+        .or_else(|| {
+            state
+                .idempotency_keys
+                .get(&format!("backfill_planning_failed:{backfill_id}"))
+                .and_then(|row| row.event_type.strip_prefix("BackfillPlanningFailed:"))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let mut chunks: Vec<_> = state
+                .backfill_chunks
+                .values()
+                .filter(|chunk| chunk.backfill_id == backfill_id)
+                .collect();
+            chunks.sort_by_key(|chunk| chunk.chunk_index);
+            chunks
+                .into_iter()
+                .flat_map(BackfillChunkRow::run_keys)
+                .find_map(|key| partition_rejection_reason(state, &key))
+        })
 }
 
 fn map_backfill(row: &BackfillRow, chunks: &[&BackfillChunkRow]) -> BackfillResponse {
@@ -3869,6 +3902,7 @@ fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChun
                         .map(|index| index.run_id.clone());
                     BackfillPartitionRunResponse {
                         partition_key: partition_key.clone(),
+                        failure_reason: partition_rejection_reason(state, &run_key),
                         run_key,
                         run_id,
                     }
@@ -3877,6 +3911,10 @@ fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChun
         } else {
             Vec::new()
         },
+        failure_reason: row
+            .run_keys()
+            .iter()
+            .find_map(|key| partition_rejection_reason(state, key)),
         state: map_chunk_state(row.state),
     }
 }
@@ -6185,8 +6223,11 @@ pub(crate) async fn create_backfill(
         let snapshot =
             arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(&storage)
                 .await
-                .map_err(|error| {
-                    ApiError::internal(format!("failed to read deployed manifest: {error}"))
+                .map_err(|_| {
+                    ApiError::from_status_and_message(
+                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                        "deployed manifest temporarily unavailable",
+                    )
                 })?;
         let asset = input
             .asset_selection
@@ -6424,26 +6465,10 @@ pub(crate) async fn resume_backfill(
         }
         PartitionSelector::Explicit { .. } => None,
     };
-    let snapshot = match &backfill.partition_selector {
-        PartitionSelector::Explicit { .. } => Some(
-            arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(&storage)
-                .await
-                .map_err(|error| {
-                    ApiError::from_status_and_message(
-                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                        error.to_string(),
-                    )
-                })?,
-        ),
-        _ => None,
-    };
     if let Some(reason) = arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
         backfill,
         &fold_state,
         pin.is_some(),
-        snapshot.as_ref(),
-        state.config.partition_time_string_cutoff,
-        Utc::now(),
     ) {
         return Err(ApiError::conflict(format!(
             "legacy_shape_unsupported/{reason}"
@@ -6825,7 +6850,26 @@ mod tests {
                 row_version: "event".into(),
             },
         );
+        state.fold_event(&OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunRequestRejected {
+                run_key: chunk.run_keys()[1].clone(),
+                reason: "AssetNotInManifest".into(),
+                message: "asset removed".into(),
+                manifest_sha256: None,
+                planner_version: 1,
+            },
+        ));
         let response = map_backfill_chunk(&chunk, &state);
+        assert_eq!(
+            response.failure_reason.as_deref(),
+            Some("AssetNotInManifest")
+        );
+        assert_eq!(
+            response.partition_runs[1].failure_reason.as_deref(),
+            Some("AssetNotInManifest")
+        );
         assert_eq!(response.partition_runs.len(), 2);
         assert_eq!(response.partition_runs[0].run_id.as_deref(), Some("run-a"));
         assert_eq!(response.partition_runs[1].partition_key, "b");

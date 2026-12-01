@@ -103,10 +103,11 @@ unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
 
-Backfill pause, resume, and cancel commands are evaluated against the current
-state in event fold order. Terminal states remain terminal; an invalid state
-change is recorded as rejected. Projection merges select the greatest state
-version and then row version.
+Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
+in-flight runs, then fail once with a reason and must be recreated. The API
+provides create, list, get, resume and chunks routes; it has no pause or cancel
+routes. Terminal states remain terminal. Projection merges select the greatest
+state version and then row version.
 
 ## Run Code Version
 

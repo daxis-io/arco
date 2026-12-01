@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume` resumes supported paused backfills and rejects unsupported legacy shapes.
+
 - Asset definitions can declare `publishes_output=False` for computation-only
   completion in manual, scheduled, sensor, and backfill runs and reruns.
   Worker-pull pilot assets without a native output must explicitly opt out; the
@@ -56,18 +58,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
-- **BREAKING for Flow backfills and automation:** Before upgrading, list running
-  and paused backfills, let them finish or cancel them, and use a drained cutover:
-  no previous-release API or reconciler may serve after this release accepts
-  backfills. Pausing is not a drain; cancel and recreate paused legacy backfills.
+- **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
+  legacy chunks or unpinned range/filter selectors finish any in-flight runs,
+  then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the
+  workspace backfill list, get and chunks routes and recreate affected backfills.
+  The API has no pause or cancel routes and legacy backfills cannot be drained.
   New backfills require a deployed manifest and canonical explicit partition keys.
   `maxConcurrentRuns` limits active partition runs rather than chunks. A chunk
   `runKey` is a versioned prefix, `runId` is absent, and `partitionRuns` lists
   the per-partition run keys and IDs. Automation uses the manual trigger default
   and does not include unselected upstream assets. `RunRequestProcessor::reconcile`
   was removed; Rust callers must await `reconcile_accepted` with scoped storage.
-  If cutover is skipped, unsupported legacy shapes fail with
-  `legacy_shape_unsupported/<reason>`; in-flight runs finish before that failure.
   Inspect backfill states and reasons through the workspace backfill API, deploy
   a manifest, and recreate affected backfills with canonical keys. Rollback to the
   previous release is unsupported while new-shape backfills remain active.

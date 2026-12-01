@@ -699,6 +699,11 @@ message BackfillLegacyRejected {
   string reason = 2;
 }
 
+message BackfillPlanningFailed {
+  string backfill_id = 1;
+  string reason = 2;
+}
+
 message BackfillCreated {
   string backfill_id = 1;
   string client_request_id = 2;
@@ -766,5 +771,6 @@ message OrchestrationEventEnvelope {
     TaskCompletionRecorded task_completion_recorded = 39;
     RunRequestRejected run_request_rejected = 40;
     BackfillLegacyRejected backfill_legacy_rejected = 41;
+    BackfillPlanningFailed backfill_planning_failed = 42;
   }
 }

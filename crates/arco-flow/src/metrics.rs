@@ -99,6 +99,8 @@ pub mod names {
     pub const RUN_REQUESTS_REJECTED_TOTAL: &str = "arco_flow_run_requests_rejected_total";
     /// Counter: legacy backfills rejected by shape.
     pub const BACKFILL_LEGACY_REJECTIONS_TOTAL: &str = "arco_flow_backfill_legacy_rejections_total";
+    /// Counter: non-legacy backfill planning failures.
+    pub const BACKFILL_PLANNING_FAILURES_TOTAL: &str = "arco_flow_backfill_planning_failures_total";
     /// Counter: Sensor evaluations by type and status.
     pub const SENSOR_EVALS_TOTAL: &str = "arco_flow_sensor_evals_total";
     /// Counter: Orchestration compaction acknowledgements.
@@ -273,6 +275,10 @@ pub fn register_metrics() {
     describe_counter!(
         names::BACKFILL_LEGACY_REJECTIONS_TOTAL,
         "Legacy backfill rejections by shape"
+    );
+    describe_counter!(
+        names::BACKFILL_PLANNING_FAILURES_TOTAL,
+        "Backfill planning failures by class"
     );
     describe_counter!(
         names::SENSOR_EVALS_TOTAL,

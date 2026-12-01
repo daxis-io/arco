@@ -668,6 +668,15 @@ fn event_data_to_proto(
                 reason: reason.clone(),
             },
         ),
+        OrchestrationEventData::BackfillPlanningFailed {
+            backfill_id,
+            reason,
+        } => orchestration_event_envelope::Event::BackfillPlanningFailed(
+            proto::BackfillPlanningFailed {
+                backfill_id: backfill_id.clone(),
+                reason: reason.clone(),
+            },
+        ),
         OrchestrationEventData::BackfillCreated {
             backfill_id,
             client_request_id,
@@ -1002,6 +1011,12 @@ fn proto_event_to_runtime(
         }
         orchestration_event_envelope::Event::BackfillLegacyRejected(event) => {
             OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id: event.backfill_id.clone(),
+                reason: event.reason.clone(),
+            }
+        }
+        orchestration_event_envelope::Event::BackfillPlanningFailed(event) => {
+            OrchestrationEventData::BackfillPlanningFailed {
                 backfill_id: event.backfill_id.clone(),
                 reason: event.reason.clone(),
             }

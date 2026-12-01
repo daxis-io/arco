@@ -1174,6 +1174,14 @@ impl OrchestrationEventEnvelope {
                 )?;
                 validate_event_string("backfill_legacy_rejected", "reason", &event.reason)?;
             }
+            orchestration_event_envelope::Event::BackfillPlanningFailed(event) => {
+                validate_event_string(
+                    "backfill_planning_failed",
+                    "backfill_id",
+                    &event.backfill_id,
+                )?;
+                validate_event_string("backfill_planning_failed", "reason", &event.reason)?;
+            }
             orchestration_event_envelope::Event::BackfillCreated(event) => {
                 validate_backfill_created_event(event)?;
             }

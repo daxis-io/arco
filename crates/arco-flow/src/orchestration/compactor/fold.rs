@@ -1827,6 +1827,7 @@ impl FoldState {
                         "legacy_shape_unsupported/legacy_chunk_unstarted_single" => {
                             "legacy_chunk_unstarted_single"
                         }
+                        "legacy_shape_unsupported/legacy_chunk_started" => "legacy_chunk_started",
                         "legacy_shape_unsupported/legacy_chunk_unstarted_multi" => {
                             "legacy_chunk_unstarted_multi"
                         }
@@ -1845,6 +1846,45 @@ impl FoldState {
                             idempotency_key: event.idempotency_key.clone(),
                             event_id: event.event_id.clone(),
                             event_type: format!("BackfillLegacyRejected:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let class = if reason.starts_with("integrity/") {
+                        "integrity"
+                    } else {
+                        "invalid_selector"
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_PLANNING_FAILURES_TOTAL, "class" => class).increment(1);
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillPlanningFailed:{reason}"),
                             recorded_at: event.timestamp,
                             row_version: event.event_id.clone(),
                         },
@@ -1931,7 +1971,15 @@ impl FoldState {
 
         if applied {
             self.record_idempotency_key(event);
+            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data {
+                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                    row.event_type = format!("RunRequestRejected:{reason}");
+                }
+            }
             let chunk_id = match &event.data {
+                OrchestrationEventData::RunRequestRejected { run_key, .. } => {
+                    Self::partitioned_chunk_id(run_key)
+                }
                 OrchestrationEventData::RunRequested {
                     trigger_source_ref: SourceRef::Backfill { chunk_id, .. },
                     ..
@@ -1998,6 +2046,14 @@ impl FoldState {
         let mut all_terminal = !chunk.partition_keys.is_empty();
         let mut all_succeeded = true;
         for key in chunk.run_keys() {
+            if let Some(rejection) = self
+                .idempotency_keys
+                .get(&format!("run_request_rejected:{key}"))
+            {
+                latest = latest.max(rejection.row_version.as_str());
+                all_succeeded = false;
+                continue;
+            }
             let Some(index) = self.run_key_index.get(&key) else {
                 all_terminal = false;
                 continue;
@@ -2027,12 +2083,12 @@ impl FoldState {
         } else {
             ChunkState::Planned
         };
-        if next == chunk.state || latest <= chunk.row_version.as_str() {
+        if next == chunk.state {
             return;
         }
         let previous = chunk.state;
         let backfill_id = chunk.backfill_id.clone();
-        let version = latest.to_string();
+        let version = latest.max(chunk.row_version.as_str()).to_string();
         if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
             chunk.state = next;
             chunk.row_version.clone_from(&version);
@@ -6919,6 +6975,82 @@ mod tests {
         state.fold_event(&planned);
         state.fold_event(&request);
         assert_eq!(state.backfill_chunks["bf_legacy:0"], before);
+    }
+
+    #[test]
+    fn rejected_partition_requests_fail_the_chunk() {
+        #[derive(Debug)]
+        struct Resolver;
+        impl crate::orchestration::controllers::PartitionResolver for Resolver {
+            fn count_range(&self, _: &str, _: &str, _: &str) -> u32 {
+                2
+            }
+            fn list_range_chunk(&self, _: &str, _: &str, _: &str, _: u32, _: u32) -> Vec<String> {
+                vec![]
+            }
+        }
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_rejected"));
+        let mut chunk = backfill_chunk_planned_event("bf_rejected", 0);
+        let OrchestrationEventData::BackfillChunkPlanned { run_key, .. } = &mut chunk.data else {
+            unreachable!()
+        };
+        *run_key = "backfill:bf_rejected:chunk:0:v2".into();
+        state.fold_event(&chunk);
+        let keys = state.backfill_chunks["bf_rejected:0"].run_keys();
+        for (i, key) in keys.iter().enumerate() {
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunRequestRejected {
+                    run_key: key.clone(),
+                    reason: "AssetNotInManifest".into(),
+                    message: "asset removed".into(),
+                    manifest_sha256: None,
+                    planner_version: 1,
+                },
+                format!("evt_rejected_{i}"),
+            ));
+        }
+        assert_eq!(
+            state.backfill_chunks["bf_rejected:0"].state,
+            ChunkState::Failed
+        );
+        assert_eq!(state.backfills["bf_rejected"].failed_chunks, 1);
+        state
+            .backfills
+            .get_mut("bf_rejected")
+            .unwrap()
+            .total_partitions = 2;
+        let controller = crate::orchestration::controllers::BackfillController::new(
+            std::sync::Arc::new(Resolver),
+        );
+        let watermarks = Watermarks {
+            last_processed_at: Utc::now(),
+            ..Default::default()
+        };
+        let completion = controller.reconcile(
+            &watermarks,
+            &state.backfills,
+            &state.backfill_chunks,
+            &state.runs,
+        );
+        assert_eq!(completion.len(), 1);
+        state.fold_event(&completion[0]);
+        assert_eq!(state.backfills["bf_rejected"].state, BackfillState::Failed);
+        let child = controller
+            .retry_failed(
+                "retry",
+                &state.backfills["bf_rejected"],
+                &[state.backfill_chunks["bf_rejected:0"].clone()],
+                "request",
+                "tenant-abc",
+                "workspace-prod",
+            )
+            .unwrap();
+        assert!(
+            matches!(child.data, OrchestrationEventData::BackfillCreated { parent_backfill_id: Some(parent), .. } if parent == "bf_rejected")
+        );
     }
 
     #[test]

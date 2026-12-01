@@ -5811,6 +5811,13 @@
             "description": "Zero-indexed chunk number.",
             "minimum": 0
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First partition planning failure, when present."
+          },
           "partitionKeys": {
             "type": "array",
             "items": {
@@ -5850,6 +5857,13 @@
           "runKey"
         ],
         "properties": {
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Planning rejection reason, when the request was rejected."
+          },
           "partitionKey": {
             "type": "string",
             "description": "Partition key included in this run."

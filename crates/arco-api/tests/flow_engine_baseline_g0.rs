@@ -13,6 +13,7 @@
 //!
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
+//! The harness composes controllers itself and does not run the reconciler binary.
 //! A deterministic in-process worker receives dispatch envelopes from the
 //! queue seam, records the definition identity and code entry point named by
 //! each envelope's payload into its Parquet output, and answers through the

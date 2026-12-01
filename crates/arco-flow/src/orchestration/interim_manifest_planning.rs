@@ -1033,8 +1033,13 @@ pub async fn freeze_rejection(
                     "ValueNotAllowed" => "ValueNotAllowed",
                     _ => "Other",
                 };
+                let kind = if reason.starts_with("FrozenPlan") {
+                    "integrity"
+                } else {
+                    "rejected"
+                };
                 metrics::counter!(crate::metrics::names::RUN_REQUESTS_REJECTED_TOTAL,
-                    "reason" => reason_code, "controller" => controller)
+                    "reason" => reason_code, "controller" => controller, "kind" => kind)
                 .increment(1);
             }
             Ok(event.clone())
@@ -1050,6 +1055,7 @@ pub async fn freeze_rejection(
                     winner.data,
                     OrchestrationEventData::RunRequestRejected { .. }
                         | OrchestrationEventData::BackfillLegacyRejected { .. }
+                        | OrchestrationEventData::BackfillPlanningFailed { .. }
                 )
             {
                 return Err(Error::configuration(
@@ -1067,48 +1073,41 @@ pub fn legacy_backfill_shape(
     backfill: &BackfillRow,
     state: &FoldState,
     pin_present: bool,
-    snapshot: Option<&ManifestSnapshot>,
-    cutoff: Option<DateTime<Utc>>,
-    evaluation_time: DateTime<Utc>,
 ) -> Option<&'static str> {
     match &backfill.partition_selector {
         PartitionSelector::Range { .. } if !pin_present => return Some("unpinned_range"),
         PartitionSelector::Filter { .. } if !pin_present => return Some("unpinned_filter"),
         PartitionSelector::Explicit { partition_keys } => {
-            let roots: Vec<String> = backfill
-                .asset_selection
-                .iter()
-                .filter_map(|key| canonicalize_asset_key(key).ok())
-                .collect();
             for raw in partition_keys {
                 let canonical = PartitionKey::parse(raw)
                     .ok()
                     .is_some_and(|key| !key.is_empty() && key.canonical_string() == *raw);
-                if !canonical
-                    || snapshot.is_some_and(|snapshot| {
-                        snapshot
-                            .validate_partition_key(&roots, raw, cutoff, evaluation_time)
-                            .map_or(true, |normalized| normalized != *raw)
-                    })
-                {
+                if !canonical {
                     return Some("noncanonical_explicit_keys");
                 }
             }
         }
         _ => {}
     }
-    for chunk in state.backfill_chunks.values().filter(|chunk| {
+    if let Some(chunk) = state.backfill_chunks.values().find(|chunk| {
         chunk.backfill_id == backfill.backfill_id && !chunk.is_partitioned_run_format()
     }) {
-        if let Some(index) = state.run_key_index.get(&chunk.run_key) {
-            if !state.runs.contains_key(&index.run_id) {
-                return Some(if chunk.partition_keys.len() == 1 {
-                    "legacy_chunk_unstarted_single"
-                } else {
-                    "legacy_chunk_unstarted_multi"
-                });
-            }
+        if state
+            .run_key_index
+            .get(&chunk.run_key)
+            .is_some_and(|index| state.runs.contains_key(&index.run_id))
+            || state.runs.values().any(|run| {
+                chunk.run_id.as_deref() == Some(run.run_id.as_str())
+                    || run.run_key.as_deref() == Some(chunk.run_key.as_str())
+            })
+        {
+            return Some("legacy_chunk_started");
         }
+        return Some(if chunk.partition_keys.len() == 1 {
+            "legacy_chunk_unstarted_single"
+        } else {
+            "legacy_chunk_unstarted_multi"
+        });
     }
     None
 }
@@ -1443,9 +1442,28 @@ mod tests {
                     serde_json::from_value(data.clone()).unwrap();
                 state.fold_event(&OrchestrationEvent::new("tenant", "workspace", event_data));
             }
+            if case["started"].as_bool() == Some(true) {
+                let key = format!("backfill:{name}:chunk:0");
+                let run_id = state.run_key_index[&key].run_id.clone();
+                state.fold_event(&OrchestrationEvent::new(
+                    "tenant",
+                    "workspace",
+                    OrchestrationEventData::RunTriggered {
+                        run_id,
+                        plan_id: "legacy-plan".into(),
+                        trigger: TriggerInfo::Manual {
+                            user_id: "legacy".into(),
+                        },
+                        root_assets: vec!["a.x".into()],
+                        run_key: Some(key),
+                        labels: HashMap::new(),
+                        code_version: None,
+                    },
+                ));
+            }
             let row = &state.backfills[name];
             assert_eq!(
-                legacy_backfill_shape(row, &state, false, None, None, Utc::now()),
+                legacy_backfill_shape(row, &state, false),
                 case["expected"].as_str(),
                 "{name}"
             );
@@ -1453,10 +1471,7 @@ mod tests {
                 row.partition_selector,
                 PartitionSelector::Range { .. } | PartitionSelector::Filter { .. }
             ) {
-                assert_eq!(
-                    legacy_backfill_shape(row, &state, true, None, None, Utc::now()),
-                    None
-                );
+                assert_eq!(legacy_backfill_shape(row, &state, true), None);
             }
         }
     }

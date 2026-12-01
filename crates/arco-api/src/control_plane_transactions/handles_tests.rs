@@ -435,9 +435,27 @@ fn catalog_domain_mutation(name: &str) -> DomainMutation {
 }
 
 fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let current = ulid::Ulid::from_string(event_id).ok().is_some_and(|id| {
+        id.to_string() == event_id
+            && (i128::from(id.timestamp_ms()) - i128::from(Utc::now().timestamp_millis())).abs()
+                < 300_000
+    });
+    let event_id = if current {
+        event_id.to_string()
+    } else {
+        IDS.get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("fixture event IDs")
+            .entry(event_id.to_string())
+            .or_insert_with(|| ulid::Ulid::new().to_string())
+            .clone()
+    };
     OrchestrationBatchSpec {
         events: vec![OrchestrationEventEnvelope {
-            event_id: event_id.to_string(),
+            event_id,
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_784_000_000,
@@ -1137,28 +1155,19 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
         assert!(error.message().contains("credential"));
     }
 
-    for batch in [
-        task_finished_batch(
-            "https://user:secret@events.example/source?token=plaintext",
-            None,
-        ),
-        task_finished_batch(
-            &format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            Some("s3://access:secret@bucket/output?token=plaintext"),
-        ),
-    ] {
-        let error = handles
-            .stage_orchestration(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                batch,
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect_err("secret-bearing orchestration locations must fail before staging");
-        assert!(error.message().contains("credential"));
-    }
+    let mut batch = orchestration_batch("secret-source", &ulid::Ulid::new().to_string());
+    batch.events[0].source = "https://user:secret@events.example/source?token=plaintext".into();
+    let error = handles
+        .stage_orchestration(
+            &created.handle.handle_id,
+            created.review_token.expose(),
+            1,
+            batch,
+            now + chrono::Duration::seconds(1),
+        )
+        .await
+        .expect_err("secret-bearing orchestration sources must fail before staging");
+    assert!(error.message().contains("credential"));
 
     let invalid_contract = handles
         .stage_catalog(
@@ -4564,6 +4573,98 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
 }
 
 #[tokio::test]
+async fn staged_orchestration_replays_and_commits_after_event_id_skew_window() {
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let (state, ctx) = service(backend.clone());
+        let handles =
+            ControlPlaneTransactionHandleService::new(&state, ctx.clone()).expect("handle service");
+        let now = Utc::now();
+        let created = handles
+            .create_handle(Duration::from_secs(3600), now)
+            .await
+            .expect("create handle");
+        let timestamp = u64::try_from(now.timestamp_millis() - 10_000).expect("positive time");
+        let batch = orchestration_batch(
+            "run-window",
+            &ulid::Ulid::from_parts(timestamp, 42).to_string(),
+        );
+        let strict = AppState::new(
+            Config {
+                orchestration_event_id_max_skew_secs: 1,
+                ..Config::default()
+            },
+            backend,
+        );
+        let later =
+            ControlPlaneTransactionHandleService::new(&strict, ctx).expect("strict handle service");
+        if root {
+            let mutations = vec![DomainMutation {
+                kind: Some(domain_mutation::Kind::Orchestration(batch.clone())),
+            }];
+            handles
+                .stage_root(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    mutations.clone(),
+                    now,
+                )
+                .await
+                .expect("stage root");
+            later
+                .stage_root(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    mutations,
+                    now + chrono::Duration::minutes(10),
+                )
+                .await
+                .expect("replay staged root");
+        } else {
+            handles
+                .stage_orchestration(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    batch.clone(),
+                    now,
+                )
+                .await
+                .expect("stage batch");
+            later
+                .stage_orchestration(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    batch,
+                    now + chrono::Duration::minutes(10),
+                )
+                .await
+                .expect("replay staged batch");
+        }
+        later
+            .prepare_handle(
+                &created.handle.handle_id,
+                created.review_token.expose(),
+                now + chrono::Duration::minutes(11),
+            )
+            .await
+            .expect("prepare staged transaction");
+        let visible = later
+            .commit_handle(
+                &created.handle.handle_id,
+                created.review_token.expose(),
+                now + chrono::Duration::minutes(12),
+            )
+            .await
+            .expect("commit staged transaction");
+        assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+    }
+}
+
+#[tokio::test]
 async fn orchestration_staging_persists_runtime_events_and_uses_existing_executor() {
     let backend = Arc::new(NoListFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
@@ -5567,12 +5668,21 @@ async fn invalid_persisted_orchestration_partition_key_never_reflects_review_tok
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None),
+            orchestration_batch("run-redaction", &ulid::Ulid::new().to_string()),
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect("stage valid orchestration event");
+    let fixture = task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None);
+    let historical = arco_flow::orchestration::proto::event_from_proto_envelope(
+        TENANT,
+        WORKSPACE,
+        &fixture.events[0],
+    )
+    .expect("historical task event");
     rewrite_staged_and_rebind(erased, &created.handle.handle_id, 1, |wire| {
+        wire["mutation"]["events"][0]["data"] =
+            serde_json::to_value(&historical.data).expect("historical data");
         wire["mutation"]["events"][0]["data"]["partition_key"] =
             serde_json::json!(created.review_token.expose());
     })
@@ -5627,7 +5737,7 @@ async fn incoming_malformed_orchestration_partition_never_reflects_or_writes_rev
         .await
         .expect_err("malformed incoming partition must fail before staging");
 
-    assert_eq!(error.message(), "orchestration handle mutation is invalid");
+    assert!(error.message().contains("TaskFinished"));
     assert!(!error.message().contains(created.review_token.expose()));
     let storage = ctx.scoped_storage(erased).expect("scoped storage");
     let mutation_path =
@@ -8533,12 +8643,15 @@ async fn staged_locations_reject_blank_and_absolute_filesystem_paths() {
             )
             .await
             .expect_err("catalog absolute filesystem location must fail");
+        let mut invalid_source =
+            orchestration_batch("invalid-source", &ulid::Ulid::new().to_string());
+        invalid_source.events[0].source = location.to_string();
         handles
             .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                task_finished_batch(location, None),
+                invalid_source,
                 now + chrono::Duration::seconds(1),
             )
             .await

@@ -284,6 +284,11 @@ pub struct Config {
     #[serde(default = "default_idempotency_stale_timeout_secs")]
     pub idempotency_stale_timeout_secs: u64,
 
+    /// Maximum clock skew, in seconds, for newly admitted orchestration event IDs.
+    /// The supported range is 1 to 300 seconds; the default is 300.
+    #[serde(default = "default_orchestration_event_id_max_skew_secs")]
+    pub orchestration_event_id_max_skew_secs: u64,
+
     /// Largest task output, in bytes, that `PUT /api/v1/tasks/{taskId}/output`
     /// accepts. Larger bodies are refused with `413` before they are buffered.
     ///
@@ -342,6 +347,10 @@ const MAX_IDEMPOTENCY_STALE_TIMEOUT_SECS: u64 = 3600; // 1 hour max
 
 fn default_idempotency_stale_timeout_secs() -> u64 {
     300 // 5 minutes, matching arco_catalog::idempotency::DEFAULT_STALE_TIMEOUT
+}
+
+const fn default_orchestration_event_id_max_skew_secs() -> u64 {
+    300
 }
 
 const fn default_task_output_max_bytes() -> u64 {
@@ -475,6 +484,7 @@ impl Default for Config {
             catalog_control_v1_cursor_key: None,
             audit: AuditConfig::default(),
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
+            orchestration_event_id_max_skew_secs: default_orchestration_event_id_max_skew_secs(),
             task_output_max_bytes: default_task_output_max_bytes(),
             task_output_max_concurrent_uploads: default_task_output_max_concurrent_uploads(),
             control_store_operator_endpoints: false,
@@ -706,6 +716,7 @@ impl Config {
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
     /// - `ARCO_AUDIT_ACTOR_HMAC_KEY`
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
+    /// - `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1-300, default: 300)
     /// - `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (1-268435456, default: 4194304)
     /// - `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` (1-1024, default: 8)
     ///
@@ -718,6 +729,15 @@ impl Config {
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     pub fn from_env() -> Result<Self> {
         let mut config = Self::default();
+
+        if let Some(seconds) = env_u64("ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS")? {
+            if !(1..=300).contains(&seconds) {
+                return Err(Error::InvalidInput(
+                    "ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS must be between 1 and 300".into(),
+                ));
+            }
+            config.orchestration_event_id_max_skew_secs = seconds;
+        }
 
         if let Some(port) = env_u16("ARCO_HTTP_PORT")? {
             config.http_port = port;

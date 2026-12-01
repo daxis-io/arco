@@ -76,6 +76,83 @@ mod handles;
 #[cfg(test)]
 mod handles_tests;
 
+#[cfg(test)]
+mod admission_tests {
+    use super::OrchestrationBatchMutation;
+    use arco_proto::arco::orchestration::v1::{
+        self as proto, OrchestrationEventEnvelope, orchestration_event_envelope::Event,
+    };
+
+    #[test]
+    fn transaction_batches_accept_only_run_intents() {
+        let forbidden = vec![
+            Event::PlanCreated(proto::PlanCreated::default()),
+            Event::TaskStarted(proto::TaskStarted::default()),
+            Event::TaskHeartbeat(proto::TaskHeartbeat::default()),
+            Event::TaskFinished(proto::TaskFinished::default()),
+            Event::TaskCompletionRecorded(proto::TaskCompletionRecorded::default()),
+            Event::TaskOutputVisibilityChanged(proto::TaskOutputVisibilityChanged::default()),
+            Event::DispatchRequested(proto::DispatchRequested::default()),
+            Event::DispatchEnqueued(proto::DispatchEnqueued::default()),
+            Event::TimerRequested(proto::TimerRequested::default()),
+            Event::TimerEnqueued(proto::TimerEnqueued::default()),
+            Event::TimerFired(proto::TimerFired::default()),
+            Event::ScheduleDefinitionUpserted(proto::ScheduleDefinitionUpserted::default()),
+            Event::ScheduleTicked(proto::ScheduleTicked::default()),
+            Event::SensorEvaluated(proto::SensorEvaluated::default()),
+            Event::BackfillCreated(proto::BackfillCreated::default()),
+            Event::BackfillChunkPlanned(proto::BackfillChunkPlanned::default()),
+            Event::BackfillStateChanged(proto::BackfillStateChanged::default()),
+        ];
+        for event in forbidden {
+            let name = format!("{event:?}").split('(').next().unwrap().to_string();
+            let envelope = OrchestrationEventEnvelope {
+                event: Some(event),
+                ..Default::default()
+            };
+            let error = OrchestrationBatchMutation::from_parts(&[envelope]).expect_err(&name);
+            assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.message().contains(&name), "{name}: {error:?}");
+        }
+        for event in [
+            Event::RunRequested(proto::RunRequested::default()),
+            Event::RunTriggered(proto::RunTriggered::default()),
+            Event::RunCancelRequested(proto::RunCancelRequested::default()),
+        ] {
+            let envelope = OrchestrationEventEnvelope {
+                event: Some(event),
+                ..Default::default()
+            };
+            assert!(OrchestrationBatchMutation::from_parts(&[envelope]).is_ok());
+        }
+    }
+
+    #[test]
+    fn event_id_skew_checks_both_inclusive_boundaries() {
+        let now = chrono::DateTime::from_timestamp(1_784_000_000, 0).expect("time");
+        let now_ms = u64::try_from(now.timestamp_millis()).expect("positive time");
+        for (offset, accepted) in [
+            (-301_000, false),
+            (-300_000, true),
+            (300_000, true),
+            (301_000, false),
+        ] {
+            let timestamp = u64::try_from(i128::from(now_ms) + offset).expect("positive time");
+            let batch = OrchestrationBatchMutation {
+                events: vec![OrchestrationEventEnvelope {
+                    event_id: ulid::Ulid::from_parts(timestamp, 1).to_string(),
+                    ..Default::default()
+                }],
+            };
+            assert_eq!(
+                batch.validate_event_ids(now, 300).is_ok(),
+                accepted,
+                "offset {offset}"
+            );
+        }
+    }
+}
+
 /// Prefix of the idempotency keys root transactions derive for their
 /// participants (`root:{key}:{domain}`).
 ///
@@ -152,13 +229,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
         request: CommitOrchestrationBatchRequest,
     ) -> Result<CommitOrchestrationBatchResponse, ApiError> {
         crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
+        let batch = OrchestrationBatchMutation::from_request(&request)?;
         request
             .validate_contract()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
         let meta = self.resolve_commit_metadata()?;
-        let batch = OrchestrationBatchMutation::from_request(&request)?;
-        let outcome = self.execute_orchestration_batch(&meta, batch).await?;
+        let outcome = self
+            .execute_orchestration_batch(&meta, batch, false)
+            .await?;
         Ok(CommitOrchestrationBatchResponse {
             receipt: Some(orchestration_receipt_to_proto(&outcome.receipt)),
             repair_pending: outcome.repair_pending,
@@ -223,6 +302,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         claim_policy: IdempotencyClaimPolicy<'_>,
     ) -> Result<CommitRootTransactionResponse, ApiError> {
         crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
+        for mutation in &request.mutations {
+            if let Some(domain_mutation::Kind::Orchestration(batch)) = &mutation.kind {
+                OrchestrationBatchMutation::from_spec(batch)?;
+            }
+        }
         request
             .validate_contract()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -248,6 +332,14 @@ impl<'a> ControlPlaneTransactionService<'a> {
         }
 
         let request_hash = root_request_hash(&mutations, &meta)?;
+        let admission = if claim_policy.is_frozen() {
+            None
+        } else {
+            mutations.iter().find_map(|mutation| match mutation {
+                RootMutation::Orchestration(batch) => Some(batch),
+                _ => None,
+            })
+        };
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Root,
             meta.idempotency_key.as_str(),
@@ -259,6 +351,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 &meta,
                 &request_hash,
                 claim_policy,
+                admission,
             )
             .await?;
 
@@ -627,7 +720,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             )
                             .await?
                         } else {
-                            self.execute_orchestration_batch(&participant_meta, batch.clone())
+                            self.execute_orchestration_batch(&participant_meta, batch.clone(), true)
                                 .await?
                         };
                         repair_pending |= outcome.repair_pending;
@@ -958,6 +1051,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 meta,
                 &request_hash,
                 claim_policy,
+                None,
             )
             .await?;
 
@@ -1107,11 +1201,13 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         meta: &ResolvedRequestMetadata,
         batch: OrchestrationBatchMutation,
+        admitted_by_root: bool,
     ) -> Result<TxExecutionOutcome<OrchestrationTxReceipt>, ApiError> {
         self.execute_orchestration_batch_with_policy(
             meta,
             batch,
             IdempotencyClaimPolicy::LegacyReplaceRetryable,
+            admitted_by_root,
         )
         .await
     }
@@ -1126,6 +1222,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             meta,
             batch,
             IdempotencyClaimPolicy::FrozenHandle { expected_tx_id },
+            true,
         )
         .await
     }
@@ -1136,9 +1233,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         meta: &ResolvedRequestMetadata,
         batch: OrchestrationBatchMutation,
         claim_policy: IdempotencyClaimPolicy<'_>,
+        already_admitted: bool,
     ) -> Result<TxExecutionOutcome<OrchestrationTxReceipt>, ApiError> {
         let events = batch.events(meta)?;
         let request_hash = batch.request_hash_for_events(&events)?;
+        let admission = (!already_admitted).then_some(&batch);
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Orchestration,
             meta.idempotency_key.as_str(),
@@ -1150,6 +1249,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 meta,
                 &request_hash,
                 claim_policy,
+                admission,
             )
             .await?;
 
@@ -2182,6 +2282,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         meta: &ResolvedRequestMetadata,
         request_hash: &str,
         policy: IdempotencyClaimPolicy<'_>,
+        admission: Option<&OrchestrationBatchMutation>,
     ) -> Result<IdempotencyClaim, ApiError> {
         let _handle_identity_guard =
             if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
@@ -2210,6 +2311,21 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
             let claim_write = if policy.expected_tx_id().is_some() {
                 WriteOutcome::PreconditionFailed
+            } else if let Some(batch) = admission {
+                if self
+                    .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+                    .await?
+                    .is_some()
+                {
+                    WriteOutcome::PreconditionFailed
+                } else {
+                    batch.validate_event_ids(
+                        Utc::now(),
+                        self.state.config.orchestration_event_id_max_skew_secs,
+                    )?;
+                    self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
+                        .await?
+                }
             } else {
                 self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
                     .await?
@@ -3375,9 +3491,7 @@ impl OrchestrationBatchMutation {
     }
 
     fn from_parts(events: &[OrchestrationEventEnvelope]) -> Result<Self, ApiError> {
-        use arco_proto::arco::orchestration::v1::{
-            OutputVisibilityState, orchestration_event_envelope::Event,
-        };
+        use arco_proto::arco::orchestration::v1::orchestration_event_envelope::Event;
         if events.is_empty() {
             return Err(ApiError::bad_request(
                 "orchestration batch must include at least one event",
@@ -3385,37 +3499,47 @@ impl OrchestrationBatchMutation {
         }
 
         for envelope in events {
-            let publication_claim = match envelope.event.as_ref() {
-                Some(Event::TaskFinished(event)) => event
-                    .callback_output
-                    .as_ref()
-                    .is_some_and(|output| output.publication.is_some()),
-                Some(Event::TaskCompletionRecorded(event)) => {
-                    event
-                        .callback_output
-                        .as_ref()
-                        .is_some_and(|output| output.publication.is_some())
-                        || event.output_visibility.as_ref().is_some_and(|update| {
-                            update.publication.is_some()
-                                || update.visibility_state == OutputVisibilityState::Visible as i32
-                        })
+            match envelope.event.as_ref() {
+                Some(
+                    Event::RunRequested(_) | Event::RunTriggered(_) | Event::RunCancelRequested(_),
+                )
+                | None => {}
+                Some(event) => {
+                    let description = format!("{event:?}");
+                    let name = description.split('(').next().unwrap_or("unknown");
+                    return Err(ApiError::bad_request(format!(
+                        "orchestration event type {name} is not allowed in transaction batches; task facts must use task-token callbacks"
+                    )));
                 }
-                Some(Event::TaskOutputVisibilityChanged(event)) => {
-                    event.publication.is_some()
-                        || event.visibility_state == OutputVisibilityState::Visible as i32
-                }
-                _ => false,
-            };
-            if publication_claim {
-                return Err(ApiError::bad_request(
-                    "publication claims must use task-scoped callbacks and owner verification",
-                ));
             }
         }
 
         Ok(Self {
             events: events.to_vec(),
         })
+    }
+
+    fn validate_event_ids(&self, now: DateTime<Utc>, max_skew_secs: u64) -> Result<(), ApiError> {
+        let now_ms = u64::try_from(now.timestamp_millis())
+            .map_err(|_| ApiError::internal("server clock predates ULID epoch"))?;
+        let max_skew_ms = max_skew_secs.clamp(1, 300) * 1000;
+        for envelope in &self.events {
+            let id = Ulid::from_string(&envelope.event_id).map_err(|_| {
+                ApiError::bad_request("orchestration event_id must be a canonical ULID")
+            })?;
+            if id.to_string() != envelope.event_id {
+                return Err(ApiError::bad_request(
+                    "orchestration event_id must be a canonical ULID",
+                ));
+            }
+            if id.timestamp_ms().abs_diff(now_ms) > max_skew_ms {
+                return Err(ApiError::bad_request(format!(
+                    "orchestration event_id must be within {} seconds of server time",
+                    max_skew_ms / 1000
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn request_hash_value(

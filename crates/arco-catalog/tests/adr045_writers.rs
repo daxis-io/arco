@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arco_catalog::authz::enforce::CatalogCaller;
 use arco_catalog::authz::formats::{
-    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
 };
 use arco_catalog::authz::ownership::OWNERLESS_CREATE_REASON;
 use arco_catalog::idempotency::{CatalogIdempotencyMarker, CatalogOperation};
@@ -55,7 +55,14 @@ async fn publish_marker(storage: &ScopedStorage) {
         },
     )
     .expect("marker");
-    publish_format_marker(storage, &marker)
+    // The marker as the offline cutover tooling stores it; the marker writer
+    // itself is compiled only with the `format-marker-admin` feature.
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            serde_json::to_vec(&marker).expect("encode").into(),
+            arco_core::storage::WritePrecondition::DoesNotExist,
+        )
         .await
         .expect("publish marker");
 }

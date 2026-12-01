@@ -16,6 +16,7 @@ use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::event_streams::EventStreamBindings;
 use crate::permissions::CompiledPermissionSource;
+use crate::routes::event_streams::EventStreamBatcher;
 use arco_core::audit::AuditEmitter;
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, Error, Result};
@@ -150,6 +151,7 @@ pub struct UnityCatalogState {
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     /// Arco-owned analytical storage for allocated Delta tables.
     pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    pub(crate) event_stream_batcher: Arc<EventStreamBatcher>,
     /// Optional publication guard for managed-root revocation.
     pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
 }
@@ -168,6 +170,7 @@ impl UnityCatalogState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            event_stream_batcher: Arc::new(EventStreamBatcher::default()),
             managed_root_revocation: None,
         }
     }
@@ -185,6 +188,7 @@ impl UnityCatalogState {
             decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            event_stream_batcher: Arc::new(EventStreamBatcher::default()),
             managed_root_revocation: None,
         }
     }

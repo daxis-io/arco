@@ -100,6 +100,7 @@ const CONTROL_STORE_WORKER: &str = "crates/arco-api/src/bin/arco_control_store_w
 const CORE_PUBLISH: &str = "crates/arco-core/src/publish.rs";
 const CORE_TRANSACTIONS: &str = "crates/arco-core/src/control_plane_transactions.rs";
 const DELTA_COORDINATOR: &str = "crates/arco-delta/src/coordinator.rs";
+const DELTA_OWNER_APPEND: &str = "crates/arco-delta/src/coordinator/owner_append.rs";
 const DELTA_ROOT_MIGRATION: &str = "crates/arco-delta/src/coordinator/root_migration.rs";
 const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directory.rs";
 const FLOW_AUTOMATION_RECONCILER: &str =
@@ -689,6 +690,9 @@ struct Access {
     component: Component,
     ops: &'static [Op],
     when: &'static [Gate],
+    /// Protected keys ([`write_exclusions`]) under the grant's prefix that the
+    /// grant never writes, creates or deletes.
+    except: &'static [&'static str],
 }
 
 const fn always(component: Component, ops: &'static [Op]) -> Access {
@@ -696,6 +700,7 @@ const fn always(component: Component, ops: &'static [Op]) -> Access {
         component,
         ops,
         when: &[],
+        except: &[],
     }
 }
 
@@ -704,7 +709,45 @@ const fn gated(component: Component, ops: &'static [Op], when: &'static [Gate]) 
         component,
         ops,
         when,
+        except: &[],
     }
+}
+
+impl Access {
+    /// The same grant without write access to the protected `keys`.
+    const fn except(mut self, keys: &'static [&'static str]) -> Self {
+        self.except = keys;
+        self
+    }
+
+    fn writes(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, Op::Create | Op::Overwrite | Op::Delete))
+    }
+}
+
+/// A key no deployed component may create, overwrite or delete, even where a
+/// prefix grant covers it. Only `writer` writes it.
+struct WriteExclusion {
+    /// The family the key belongs to.
+    family: &'static str,
+    root: Root,
+    key: &'static str,
+    writer: &'static str,
+    reason: &'static str,
+}
+
+const EXCLUDED_OPS: [Op; 3] = [Op::Create, Op::Overwrite, Op::Delete];
+
+fn write_exclusions() -> Vec<WriteExclusion> {
+    vec![WriteExclusion {
+        family: "format-capability-marker",
+        root: Root::Workspace,
+        key: FORMAT_MARKER_PATH,
+        writer: "the offline bootstrap and cutover tooling",
+        reason: "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation",
+    }]
 }
 
 /// A writer that no deployed component reaches. Each `(needle, files)` pair
@@ -1831,8 +1874,8 @@ fn manifest_families() -> Vec<Family> {
                 .map(CatalogPaths::domain_manifest_pointer)
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create, Overwrite]),
-                always(Compactor, &[Read, Create, Overwrite]),
+                always(Api, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
+                always(Compactor, &[Read, Create, Overwrite]).except(&[FORMAT_MARKER_PATH]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -1948,8 +1991,8 @@ fn manifest_families() -> Vec<Family> {
                 })
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create]),
-                always(Compactor, &[Read, Create]),
+                always(Api, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
+                always(Compactor, &[Read, Create]).except(&[FORMAT_MARKER_PATH]),
                 always(AntiEntropy, &[Read]),
             ],
             create: CREATE_ONLY,
@@ -1990,7 +2033,7 @@ fn manifest_families() -> Vec<Family> {
             key_template: "manifests/{manifest_id}.json",
             samples: vec![ApiPaths::manifest_path(SAMPLE_ULID)],
             access: vec![
-                always(Api, &[Read, Create, List]),
+                always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
             ],
@@ -2193,6 +2236,40 @@ fn delta_families() -> Vec<Family> {
             note: "native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit",
         },
         Family {
+            id: "delta-owner-batch-staging",
+            root: Root::Workspace,
+            prefix: "delta/staging/owner-batches/".into(),
+            key_template: "delta/staging/owner-batches/{table_id}/{batch_id}.json",
+            samples: vec![format!(
+                "delta/staging/owner-batches/{SAMPLE_TABLE_ID}/0190f5d4-6a2b-7c3d-8e4f-0123456789ac.json"
+            )],
+            access: vec![gated(Api, &[Read, Create], &[Gate::EventStreams])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    DELTA_OWNER_APPEND,
+                    Item::Fn("owner_batch_staged_path"),
+                    r#""delta/staging/owner-batches/{}/{key}.json","#,
+                ),
+                does(
+                    Create,
+                    DELTA_OWNER_APPEND,
+                    Item::Fn("commit_owner_appends"),
+                    "WritePrecondition::DoesNotExist,",
+                ),
+                does(
+                    Read,
+                    DELTA_COORDINATOR,
+                    Item::Fn("read_staged_payload"),
+                    "self.storage.get_raw(staged_path)",
+                ),
+            ],
+            note: "the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation",
+        },
+        Family {
             id: "delta-idempotency-markers",
             root: Root::Workspace,
             prefix: "delta/idempotency/".into(),
@@ -2212,7 +2289,7 @@ fn delta_families() -> Vec<Family> {
                 does(
                     Create,
                     DELTA_COORDINATOR,
-                    Item::Fn("write_idempotency_record"),
+                    Item::Fn("put_idempotency_record"),
                     ".put_raw(&path, Bytes::from(json), WritePrecondition::DoesNotExist)",
                 ),
                 does(
@@ -3905,6 +3982,7 @@ struct Contract {
     gates: Vec<GateDoc>,
     families: Vec<FamilyDoc>,
     shared_prefix_groups: Vec<GroupDoc>,
+    write_exclusions: Vec<ExclusionDoc>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -3965,6 +4043,20 @@ struct AccessDoc {
     component: String,
     operations: Vec<String>,
     when: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    except: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExclusionDoc {
+    family: String,
+    root: String,
+    key: String,
+    denied_operations: Vec<String>,
+    excluded_from: Vec<String>,
+    only_writer: String,
+    reason: String,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -4096,6 +4188,7 @@ fn contract() -> Contract {
                         component: access.component.id().to_string(),
                         operations: canonical_ops(access.ops),
                         when: ids(access.when.iter().copied(), Gate::id),
+                        except: access.except.iter().map(ToString::to_string).collect(),
                     })
                     .collect(),
                 unreached_writer: family
@@ -4118,6 +4211,27 @@ fn contract() -> Contract {
                     .map(|family| family.id.to_string())
                     .collect(),
                 reason: group.reason.to_string(),
+            })
+            .collect(),
+        write_exclusions: write_exclusions()
+            .into_iter()
+            .map(|exclusion| ExclusionDoc {
+                family: exclusion.family.to_string(),
+                root: exclusion.root.id().to_string(),
+                key: exclusion.key.to_string(),
+                denied_operations: canonical_ops(&EXCLUDED_OPS),
+                excluded_from: families
+                    .iter()
+                    .flat_map(|family| {
+                        family
+                            .access
+                            .iter()
+                            .filter(|access| access.except.contains(&exclusion.key))
+                            .map(move |access| format!("{}:{}", access.component.id(), family.id))
+                    })
+                    .collect(),
+                only_writer: exclusion.writer.to_string(),
+                reason: exclusion.reason.to_string(),
             })
             .collect(),
     }
@@ -4277,11 +4391,25 @@ fn render_access(contract: &Contract) -> String {
                     .iter()
                     .filter(|access| access.component == component.id)
                     .map(|access| {
+                        let operations = if access.except.is_empty() {
+                            access.operations.join(", ")
+                        } else {
+                            format!(
+                                "{}; no write to {}",
+                                access.operations.join(", "),
+                                access
+                                    .except
+                                    .iter()
+                                    .map(|key| code(key))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
                         vec![
                             code(&family.id),
                             code(&family.root),
                             code(&family.prefix),
-                            access.operations.join(", "),
+                            operations,
                             when_text(&access.when),
                         ]
                     })
@@ -4349,6 +4477,46 @@ fn render_shared_prefixes(contract: &Contract) -> String {
     table(&["Group", "Root", "Prefix", "Families", "Why"], &rows)
 }
 
+fn render_write_exclusions(contract: &Contract) -> String {
+    let rows: Vec<Vec<String>> = contract
+        .write_exclusions
+        .iter()
+        .map(|exclusion| {
+            vec![
+                code(&exclusion.key),
+                code(&exclusion.root),
+                exclusion.denied_operations.join(", "),
+                joined(
+                    &exclusion
+                        .excluded_from
+                        .iter()
+                        .map(|grant| {
+                            let (component, family) =
+                                grant.split_once(':').unwrap_or((grant.as_str(), ""));
+                            format!("{} ({})", code(component), code(family))
+                        })
+                        .collect::<Vec<_>>(),
+                    ", ",
+                    "-",
+                ),
+                cell(&exclusion.only_writer),
+                cell(&exclusion.reason),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "Key",
+            "Root",
+            "Denied operations",
+            "Excluded from these grants",
+            "Only writer",
+            "Why",
+        ],
+        &rows,
+    )
+}
+
 fn render_unreached(contract: &Contract) -> String {
     let rows: Vec<Vec<String>> = contract
         .families
@@ -4391,6 +4559,7 @@ fn page_blocks(contract: &Contract) -> Vec<(&'static str, String)> {
         ("listing", render_listing(contract)),
         ("shared-prefixes", render_shared_prefixes(contract)),
         ("unreached", render_unreached(contract)),
+        ("write-exclusions", render_write_exclusions(contract)),
     ]
 }
 
@@ -5201,6 +5370,134 @@ fn guide_page_is_linked_and_provider_neutral() {
             "{PAGE} must stay provider-neutral and policy-free, found {marker:?}"
         );
     }
+}
+
+/// Every grant that can create, overwrite or delete keys under a prefix that
+/// covers a protected key ([`write_exclusions`]) must exclude that key, and
+/// the protected key's own family must have no deployed writer. An `except`
+/// entry must name a protected key under its grant's prefix.
+#[test]
+fn write_grants_exclude_protected_keys() {
+    let families = registry();
+    let exclusions = write_exclusions();
+    let mut problems = Vec::new();
+    for exclusion in &exclusions {
+        match families.iter().find(|family| family.id == exclusion.family) {
+            None => problems.push(format!("{}: no such family", exclusion.family)),
+            Some(owner) => {
+                if owner.root != exclusion.root || owner.prefix != exclusion.key {
+                    problems.push(format!(
+                        "{}: the protected key must be the family's exact prefix",
+                        owner.id
+                    ));
+                }
+                if owner.access.iter().any(Access::writes) || owner.unreached.is_none() {
+                    problems.push(format!(
+                        "{}: a protected family has no deployed writer",
+                        owner.id
+                    ));
+                }
+            }
+        }
+        for family in &families {
+            if family.id == exclusion.family
+                || family.root != exclusion.root
+                || !exclusion.key.starts_with(family.prefix.as_str())
+            {
+                continue;
+            }
+            for access in family.access.iter().filter(|access| access.writes()) {
+                if !access.except.contains(&exclusion.key) {
+                    problems.push(format!(
+                        "{} on {} (prefix {:?}) can write the protected key {:?}; add .except(&[..])",
+                        access.component.id(),
+                        family.id,
+                        family.prefix,
+                        exclusion.key
+                    ));
+                }
+            }
+        }
+    }
+    for family in &families {
+        for access in &family.access {
+            for key in access.except {
+                let known = exclusions.iter().any(|exclusion| {
+                    exclusion.key == *key
+                        && exclusion.root == family.root
+                        && key.starts_with(family.prefix.as_str())
+                });
+                if !known {
+                    problems.push(format!(
+                        "{} on {} excludes {key:?}, which is not a protected key under its prefix",
+                        access.component.id(),
+                        family.id
+                    ));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Defense in depth for the protected format-capability marker: the marker
+/// writer is compiled only with `arco-catalog`'s `format-marker-admin` feature
+/// (or in that crate's own tests), and only dev-dependencies enable the
+/// feature, so no runtime binary contains a code path that writes the marker.
+/// The unreached-writer confinement below also keeps production code from
+/// calling it outside `authz/formats.rs`.
+#[test]
+fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
+    const FEATURE: &str = "format-marker-admin";
+    let formats = read_repo_file(AUTHZ_FORMATS);
+    let writer = formats
+        .find("pub async fn publish_format_marker(")
+        .expect("the marker writer");
+    let before = formats[..writer].trim_end();
+    assert!(
+        before.ends_with(&format!("#[cfg(any(test, feature = \"{FEATURE}\"))]")),
+        "{AUTHZ_FORMATS}: publish_format_marker must be gated on the {FEATURE} feature"
+    );
+
+    let mut problems = Vec::new();
+    for dir in ["crates", "tools"] {
+        let entries = fs::read_dir(repo_root().join(dir)).expect("read the crate directory");
+        for entry in entries {
+            let manifest = entry.expect("entry").path().join("Cargo.toml");
+            let Ok(text) = fs::read_to_string(&manifest) else {
+                continue;
+            };
+            let name = manifest
+                .strip_prefix(repo_root())
+                .unwrap_or(&manifest)
+                .display()
+                .to_string();
+            let mut section = String::new();
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    section = trimmed.to_string();
+                    continue;
+                }
+                if !trimmed.contains(FEATURE) || trimmed.starts_with('#') {
+                    continue;
+                }
+                let dev = section == "[dev-dependencies]"
+                    || (section.starts_with("[target.") && section.ends_with(".dev-dependencies]"));
+                let definition = name == "crates/arco-catalog/Cargo.toml"
+                    && section == "[features]"
+                    && trimmed.starts_with(&format!("{FEATURE} ="));
+                if !dev && !definition {
+                    problems.push(format!("{name} {section}: {trimmed}"));
+                }
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "only dev-dependencies may enable {FEATURE}:\n{}",
+        problems.join("\n")
+    );
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its

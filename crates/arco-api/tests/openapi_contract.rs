@@ -29,12 +29,19 @@ fn event_stream_contract_uses_native_camel_case() -> Result<()> {
     let path = "/paths/~1api~1v1~1event-streams~1{streamId}~1events";
     anyhow::ensure!(spec.pointer(&format!("{path}/post")).is_some());
     anyhow::ensure!(spec.pointer(&format!("{path}/get")).is_some());
+    anyhow::ensure!(spec.pointer(&format!("{path}~1batch/post")).is_some());
+    anyhow::ensure!(
+        spec.pointer("/components/schemas/BatchEventResult/oneOf/1/properties/sourceEventId")
+            .is_some()
+    );
     for (schema, property) in [
         ("StreamEvent", "sourceEventId"),
         ("StreamReceipt", "commitVersion"),
         ("StreamPage", "publishedVersion"),
         ("StreamRow", "workspaceId"),
         ("StreamErrorBody", "code"),
+        ("BatchAppendRequest", "events"),
+        ("BatchAppendResponse", "results"),
     ] {
         anyhow::ensure!(
             spec.pointer(&format!(

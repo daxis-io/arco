@@ -2779,6 +2779,28 @@ async fn test_transactions_commit_multi_table_returns_406_when_disabled() {
 
 mod multi_table_transactions {
     use super::*;
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, NewFormatPermit, PermittedBinding,
+        publish_format_marker, require_new_format_writes,
+    };
+
+    /// Publishes the scope's format-capability marker and returns this
+    /// binary's new-format permit there, from the real activation check.
+    async fn new_format_permit(storage: &ScopedStorage) -> NewFormatPermit {
+        let marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        publish_format_marker(storage, &marker)
+            .await
+            .expect("publish");
+        require_new_format_writes(storage).await.expect("permit")
+    }
     use arco_iceberg::coordinator::{
         CoordinatorConfig, MultiTableCommitError, MultiTableTransactionCoordinator,
         TableCommitInput,
@@ -3158,9 +3180,13 @@ mod multi_table_transactions {
             )
             .expect("binding")
         };
+        let permit = new_format_permit(&storage).await;
         let bindings = |principal: Option<&str>, record: bool| arco_catalog::ReplayBindings {
             request: principal.map(binding),
-            record: record.then(|| binding(principal.expect("principal"))),
+            record: record.then(|| {
+                PermittedBinding::new(binding(principal.expect("principal")), &permit)
+                    .expect("permitted")
+            }),
         };
         let source = || UpdateSource::IcebergRest {
             client_info: None,
@@ -3338,14 +3364,17 @@ mod multi_table_transactions {
                 new_snapshot_id: Some(1),
                 new_last_sequence_number: 1,
             });
-            let mut winner = if preparing {
+            let winner = if preparing {
                 preparing_winner
             } else {
                 preparing_winner.commit()
             };
-            winner.binding = Some(binding("alice"));
+            // Alice's request wrote its record with her binding.
+            let mut winner = serde_json::to_value(&winner).expect("encode");
+            winner["binding"] = serde_json::to_value(binding("alice")).expect("binding");
             *race.winner.lock().expect("winner") =
                 Some(Bytes::from(serde_json::to_vec(&winner).expect("encode")));
+            let permit = new_format_permit(&storage).await;
 
             let result = coordinator
                 .commit_with_bindings(
@@ -3360,7 +3389,9 @@ mod multi_table_transactions {
                     &workspace,
                     arco_catalog::ReplayBindings {
                         request: Some(binding(requester)),
-                        record: Some(binding(requester)),
+                        record: Some(
+                            PermittedBinding::new(binding(requester), &permit).expect("permitted"),
+                        ),
                     },
                 )
                 .await;

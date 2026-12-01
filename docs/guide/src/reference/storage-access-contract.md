@@ -197,6 +197,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | unconditional | unconditional | deploy_manifest overwrites the latest-manifest index without a precondition |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/{table_id}.json` | if-absent | if-match | staging binds the coordinator state create-only; reserve, finalize and the operator root migration advance it by version match |
 | `delta-staging` | `workspace` | `delta/staging/{table_id}/{stage_id}.json` | if-absent | - | native Delta and Unity Catalog preview commits stage payloads create-only; the preview deletes its staged payload after the commit |
+| `delta-owner-batch-staging` | `workspace` | `delta/staging/owner-batches/{table_id}/{batch_id}.json` | if-absent | - | the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation |
 | `delta-idempotency-markers` | `workspace` | `delta/idempotency/{table_id}/{hash_prefix}/{key_hash}.json` | if-absent | - | native Delta commits record their Idempotency-Key create-only |
 | `delta-table-logs` | `table` | `_delta_log/{version:020}.json` | if-absent | - | coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log |
 | `table-data-files` | `table` | `{data_file}` | if-absent | - | event-stream and usage ingest write Parquet data files directly under the bound table's location, create-only |
@@ -272,15 +273,16 @@ empty prefix covers the whole root.
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | create | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
-| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
+| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json` | always |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/` | read, create | always |
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | read, create, overwrite | always |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/` | read, create, overwrite | always |
 | `delta-staging` | `workspace` | `delta/staging/` | read, create | always |
 | `delta-staging` | `workspace` | `delta/staging/` | delete | `unity-catalog` |
+| `delta-owner-batch-staging` | `workspace` | `delta/staging/owner-batches/` | read, create | `event-streams` |
 | `delta-idempotency-markers` | `workspace` | `delta/idempotency/` | read, create | always |
 | `delta-table-logs` | `table` | `_delta_log/` | read, create, list | always |
 | `table-data-files` | `table` | (empty) | read, create | `event-streams` or `usage` |
@@ -335,9 +337,9 @@ empty prefix covers the whole root.
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | read, create, overwrite | `catalog-repair` |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, overwrite | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | `catalog-repair` |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, list | `catalog-repair` |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | `catalog-repair` |
@@ -511,6 +513,36 @@ builders outside the files that own the unreached writer.
 
 <!-- generated:storage-access-contract:unreached:end -->
 
+## Protected keys
+
+A protected key sits under a prefix that some runtime component may write, yet
+no runtime component may create, overwrite or delete it: only the named
+offline tooling writes it. Every grant whose prefix covers a protected key says
+so in its Operations cell ("no write to ..."), and the contract test fails when
+a grant that can write under such a prefix does not exclude the key.
+
+<!-- generated:storage-access-contract:write-exclusions:begin -->
+
+| Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
+|---|---|---|---|---|---|
+| `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+
+<!-- generated:storage-access-contract:write-exclusions:end -->
+
+Express each exclusion as a write deny on the exact key in your object store's
+access policy: deny the create, overwrite and delete permissions of the
+runtime components' identities on that one object key, or give their write
+grants a condition on the object name that leaves the key out. Read access
+stays as granted, because runtime components read the key on every catalog
+request.
+
+If your provider cannot deny a single key under a granted prefix, the runtime
+components keep write access to it, and that is a residual risk. Arco limits
+it in code: no runtime binary contains a code path that writes a protected key
+(the format-capability marker writer is compiled only for the offline tooling
+and tests, and a test fails if a runtime crate enables it), so only a
+compromised component could use that access.
+
 ## Deriving least-privilege access
 
 1. Give each component its own identity.
@@ -519,7 +551,8 @@ builders outside the files that own the unreached writer.
    gates your deployment enables.
 3. Turn each row into a grant on keys that start with the root template
    followed by the prefix. For the workspace and table roots, the grant covers
-   the tenants and workspaces the component serves.
+   the tenants and workspaces the component serves. Leave out the write
+   operations on every key in [Protected keys](#protected-keys).
 4. Allow listing only for the rows in [Listing](#listing), restricted to the
    prefix where your provider supports that.
 5. Add read access to every root and prefix the component uses, because read

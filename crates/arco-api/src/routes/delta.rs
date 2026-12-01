@@ -565,20 +565,25 @@ impl DeltaReplayBinding {
     /// record binding (before the marker, or without a principal), only
     /// checks an existing binding.
     async fn reserve(&self) -> Result<Option<ReservedKey>, ApiError> {
-        let Some(binding) = self.bindings.record.clone() else {
+        let Some(record) = self.bindings.record.as_ref() else {
             self.lookup().await?;
             return Ok(None);
         };
         let pending = DeltaReplayIndexEntryV1::reserve(
-            binding,
+            record.binding().clone(),
             self.table_id.clone(),
             &self.idempotency_key,
             Utc::now().timestamp_millis(),
         )
         .map_err(|error| self.index_unavailable("reservation", &error))?;
-        match reserve_delta_replay_index(&self.storage, &pending, &self.idempotency_key)
-            .await
-            .map_err(|error| self.index_unavailable("reservation", &error))?
+        match reserve_delta_replay_index(
+            &self.storage,
+            &pending,
+            &self.idempotency_key,
+            record.permit(),
+        )
+        .await
+        .map_err(|error| self.index_unavailable("reservation", &error))?
         {
             DeltaReplayReservation::Reserved(held) => Ok(Some(ReservedKey {
                 held: *held,
@@ -638,7 +643,7 @@ impl DeltaReplayBinding {
         reserved: Option<&ReservedKey>,
         committed_version: i64,
     ) -> Result<(), ApiError> {
-        let Some(reserved) = reserved else {
+        let (Some(reserved), Some(record)) = (reserved, self.bindings.record.as_ref()) else {
             return Ok(());
         };
         complete_delta_replay_index(
@@ -647,6 +652,7 @@ impl DeltaReplayBinding {
             &self.idempotency_key,
             committed_version,
             Utc::now().timestamp_millis(),
+            record.permit(),
         )
         .await
         .map_err(|error| self.index_unavailable("completion", &error))

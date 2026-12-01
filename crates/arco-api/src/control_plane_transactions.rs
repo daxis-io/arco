@@ -2225,10 +2225,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
         ))
         .await
         .map_err(ApiError::from)?;
+        // Only a binding admitted with a new-format permit for its scope
+        // reaches a claim (ADR-045 section 14.3).
         let record_binding = if policy.is_frozen() {
             None
         } else {
-            replay_bindings.record.clone()
+            replay_bindings
+                .record
+                .as_ref()
+                .map(|record| record.binding().clone())
         };
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {

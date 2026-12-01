@@ -57,6 +57,7 @@ use sha2::{Digest, Sha256};
 use arco_core::storage::{WritePrecondition, WriteResult};
 use arco_core::{AuthorityScope, ReplayBinding, ReplayBindingMismatch, ScopedStorage};
 
+use crate::authz::formats::NewFormatPermit;
 use crate::error::{CatalogError, Result};
 
 /// Scope-relative prefix of the Delta replay index.
@@ -451,14 +452,18 @@ async fn reload(
 ///
 /// # Errors
 ///
-/// Returns a validation error when `pending` is not pending, belongs to
-/// another scope or is invalid, and a storage error when a write fails: the
-/// caller must then fail the request before committing.
+/// Returns an unsupported-format error for a permit of another scope, a
+/// validation error when `pending` is not pending, belongs to another scope
+/// or is invalid, and a storage error when a write fails: the caller must
+/// then fail the request before committing.
 pub async fn reserve_delta_replay_index(
     storage: &ScopedStorage,
     pending: &DeltaReplayIndexEntryV1,
     idempotency_key: &str,
+    permit: &NewFormatPermit,
 ) -> Result<DeltaReplayReservation> {
+    // Index entries are new-format state (ADR-045 section 14.3).
+    permit.require_covers(storage.scope())?;
     if pending.state() != DeltaReplayEntryState::Pending {
         return Err(CatalogError::InvariantViolation {
             message: "a Delta replay index reservation must be pending".into(),
@@ -535,7 +540,10 @@ pub async fn complete_delta_replay_index(
     idempotency_key: &str,
     committed_version: i64,
     committed_at_ms: i64,
+    permit: &NewFormatPermit,
 ) -> Result<()> {
+    // Index entries are new-format state (ADR-045 section 14.3).
+    permit.require_covers(storage.scope())?;
     let mut current = reserved.clone();
     for _ in 0..SETTLE_ATTEMPTS {
         if current.entry.binding != reserved.entry.binding {
@@ -586,6 +594,10 @@ mod tests {
 
     fn pending(principal: &str) -> DeltaReplayIndexEntryV1 {
         DeltaReplayIndexEntryV1::reserve(binding(principal), TABLE, KEY, 1).expect("entry")
+    }
+
+    fn permit() -> NewFormatPermit {
+        crate::authz::formats::test_permit(&scope())
     }
 
     fn storage() -> ScopedStorage {
@@ -687,20 +699,20 @@ mod tests {
     async fn reservations_bind_the_key_before_the_commit() {
         let storage = storage();
         let DeltaReplayReservation::Reserved(reserved) =
-            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY, &permit())
                 .await
                 .expect("reserve")
         else {
             panic!("first reservation must win");
         };
         assert_eq!(
-            reserve_delta_replay_index(&storage, &pending("bob"), KEY)
+            reserve_delta_replay_index(&storage, &pending("bob"), KEY, &permit())
                 .await
                 .expect("reserve"),
             DeltaReplayReservation::Mismatch(ReplayBindingMismatch::Principal)
         );
         let DeltaReplayReservation::Joined(again) =
-            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY, &permit())
                 .await
                 .expect("reserve")
         else {
@@ -708,28 +720,28 @@ mod tests {
         };
         assert_eq!(again.entry, reserved.entry);
 
-        complete_delta_replay_index(&storage, &again, KEY, 3, 10)
+        complete_delta_replay_index(&storage, &again, KEY, 3, 10, &permit())
             .await
             .expect("complete");
         assert!(
-            complete_delta_replay_index(&storage, &again, KEY, 4, 12)
+            complete_delta_replay_index(&storage, &again, KEY, 4, 12, &permit())
                 .await
                 .is_err(),
             "a completed version never changes"
         );
         let DeltaReplayReservation::Joined(completed) =
-            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY, &permit())
                 .await
                 .expect("reserve")
         else {
             panic!("the same binding joins a completed entry");
         };
         assert_eq!(completed.entry.committed_version, Some(3));
-        complete_delta_replay_index(&storage, &completed, KEY, 3, 11)
+        complete_delta_replay_index(&storage, &completed, KEY, 3, 11, &permit())
             .await
             .expect("completion is idempotent");
         assert_eq!(
-            reserve_delta_replay_index(&storage, &pending("bob"), KEY)
+            reserve_delta_replay_index(&storage, &pending("bob"), KEY, &permit())
                 .await
                 .expect("reserve"),
             DeltaReplayReservation::Mismatch(ReplayBindingMismatch::Principal)
@@ -737,7 +749,7 @@ mod tests {
     }
 
     async fn reserved(storage: &ScopedStorage, principal: &str) -> VersionedDeltaReplayEntry {
-        match reserve_delta_replay_index(storage, &pending(principal), KEY)
+        match reserve_delta_replay_index(storage, &pending(principal), KEY, &permit())
             .await
             .expect("reserve")
         {
@@ -796,14 +808,14 @@ mod tests {
         .expect("pending");
         for request in [pending("bob"), other_payload] {
             assert!(matches!(
-                reserve_delta_replay_index(&storage, &request, KEY)
+                reserve_delta_replay_index(&storage, &request, KEY, &permit())
                     .await
                     .expect("reserve"),
                 DeltaReplayReservation::Mismatch(_)
             ));
         }
         let DeltaReplayReservation::Joined(again) =
-            reserve_delta_replay_index(&storage, &pending("alice"), KEY)
+            reserve_delta_replay_index(&storage, &pending("alice"), KEY, &permit())
                 .await
                 .expect("reserve")
         else {
@@ -822,7 +834,7 @@ mod tests {
         let first = reserved(&storage, "alice").await;
         let joined = reserved(&storage, "alice").await;
         write_fenced_abort(&storage, &joined).await;
-        complete_delta_replay_index(&storage, &first, KEY, 5, 3)
+        complete_delta_replay_index(&storage, &first, KEY, 5, 3, &permit())
             .await
             .expect("completion wins");
         assert_eq!(
@@ -832,7 +844,7 @@ mod tests {
             }
         );
         assert!(
-            complete_delta_replay_index(&storage, &joined, KEY, 6, 4)
+            complete_delta_replay_index(&storage, &joined, KEY, 6, 4, &permit())
                 .await
                 .is_err(),
             "a completed version never changes"
@@ -844,9 +856,10 @@ mod tests {
         let storage = storage();
         let alice = pending("alice");
         let bob = pending("bob");
+        let permit = permit();
         let (first, second) = tokio::join!(
-            reserve_delta_replay_index(&storage, &alice, KEY),
-            reserve_delta_replay_index(&storage, &bob, KEY),
+            reserve_delta_replay_index(&storage, &alice, KEY, &permit),
+            reserve_delta_replay_index(&storage, &bob, KEY, &permit),
         );
         let outcomes = [first.expect("alice"), second.expect("bob")];
         assert_eq!(
@@ -863,13 +876,13 @@ mod tests {
         let foreign =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "other").expect("storage");
         assert!(
-            reserve_delta_replay_index(&foreign, &pending("alice"), KEY)
+            reserve_delta_replay_index(&foreign, &pending("alice"), KEY, &permit())
                 .await
                 .is_err()
         );
         let completed = pending("alice").completed(1, 1).expect("complete");
         assert!(
-            reserve_delta_replay_index(&storage(), &completed, KEY)
+            reserve_delta_replay_index(&storage(), &completed, KEY, &permit())
                 .await
                 .is_err()
         );

@@ -30,7 +30,10 @@ use crate::error::{CatalogError, Result};
 use crate::write_options::DecisionSink;
 
 use super::enforce::CatalogCaller;
-use super::formats::{FormatAccess, FormatGate, load_format_gate, new_format_permit};
+use super::formats::{
+    FormatAccess, FormatGate, NewFormatPermit, PermittedBinding, load_format_gate,
+    new_format_permit,
+};
 
 /// The internal reason of the `would_deny` a create without a principal
 /// records (ADR-045 section 4.1).
@@ -96,11 +99,16 @@ impl WriteIdentity {
         self.principal.as_deref()
     }
 
+    /// The new-format permit for this write's scope: an active marker for
+    /// the scope and a binary that writes format level 1.
+    pub(crate) fn permit(&self) -> Option<NewFormatPermit> {
+        new_format_permit(&self.gate, &self.scope)
+    }
+
     /// Whether this write records new formats: a principal and a new-format
-    /// permit (an active marker for the scope and a binary that writes
-    /// format level 1).
-    pub(crate) const fn writes_new_formats(&self) -> bool {
-        self.principal.is_some() && new_format_permit(&self.gate).is_some()
+    /// permit for the write's scope.
+    pub(crate) fn writes_new_formats(&self) -> bool {
+        self.principal.is_some() && self.permit().is_some()
     }
 
     /// The owner a create records: the principal, after the marker only.
@@ -132,8 +140,9 @@ impl WriteIdentity {
             .map_err(CatalogError::from)
     }
 
-    /// The binding a new record carries: the request binding after the
-    /// marker, and none before it.
+    /// The binding a new record carries: the request binding, paired with
+    /// the new-format permit for the write's scope, after the marker; none
+    /// before it. Only a [`PermittedBinding`] reaches a store.
     ///
     /// # Errors
     ///
@@ -142,12 +151,13 @@ impl WriteIdentity {
         &self,
         operation_family: &str,
         request_digest: &str,
-    ) -> Result<Option<ReplayBinding>> {
-        if self.writes_new_formats() {
-            self.request_binding(operation_family, request_digest)
-        } else {
-            Ok(None)
-        }
+    ) -> Result<Option<PermittedBinding>> {
+        let (Some(_), Some(permit)) = (&self.principal, self.permit()) else {
+            return Ok(None);
+        };
+        self.request_binding(operation_family, request_digest)?
+            .map(|binding| PermittedBinding::new(binding, &permit))
+            .transpose()
     }
 
     /// The audit actor: the principal replaces the service actor
@@ -352,7 +362,10 @@ mod tests {
         let post_marker = request_replay_bindings(&storage, Some(&caller("analytics")), "f", "d")
             .await
             .expect("bindings");
-        assert_eq!(post_marker.record, post_marker.request);
+        assert_eq!(
+            post_marker.record.as_ref().map(PermittedBinding::binding),
+            post_marker.request.as_ref()
+        );
         assert!(post_marker.record.is_some());
 
         assert!(matches!(

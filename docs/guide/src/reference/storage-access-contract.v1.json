@@ -1663,7 +1663,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1672,7 +1675,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1828,7 +1834,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1836,7 +1845,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1899,7 +1911,10 @@
             "create",
             "list"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "flow-dispatcher",
@@ -2173,6 +2188,56 @@
       ]
     },
     {
+      "id": "delta-owner-batch-staging",
+      "root": "workspace",
+      "prefix": "delta/staging/owner-batches/",
+      "key_template": "delta/staging/owner-batches/{table_id}/{batch_id}.json",
+      "description": "the API stages Event Stream batches create-only and reads the exact staged log while recovering a reservation",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "event-streams"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-delta/src/coordinator/owner_append.rs",
+          "item": "fn owner_batch_staged_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator/owner_append.rs",
+          "item": "fn commit_owner_appends",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-delta/src/coordinator.rs",
+          "item": "fn read_staged_payload",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
       "id": "delta-idempotency-markers",
       "root": "workspace",
       "prefix": "delta/idempotency/",
@@ -2206,7 +2271,7 @@
         },
         {
           "file": "crates/arco-delta/src/coordinator.rs",
-          "item": "fn write_idempotency_record",
+          "item": "fn put_idempotency_record",
           "shows": [
             "create"
           ]
@@ -4541,6 +4606,27 @@
         "orchestration-deploy-manifests"
       ],
       "reason": "catalog domain pointers, immutable domain manifest snapshots and orchestration deploy manifests sit directly under manifests/ and differ only in their file names, so a grant scoped to the prefix gives every writer of one of them the same operations on the others"
+    }
+  ],
+  "write_exclusions": [
+    {
+      "family": "format-capability-marker",
+      "root": "workspace",
+      "key": "manifests/format-capability-marker.json",
+      "denied_operations": [
+        "create",
+        "overwrite",
+        "delete"
+      ],
+      "excluded_from": [
+        "api:catalog-domain-pointers",
+        "compactor:catalog-domain-pointers",
+        "api:catalog-manifest-snapshots",
+        "compactor:catalog-manifest-snapshots",
+        "api:orchestration-deploy-manifests"
+      ],
+      "only_writer": "the offline bootstrap and cutover tooling",
+      "reason": "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation"
     }
   ]
 }

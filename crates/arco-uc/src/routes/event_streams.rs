@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use arco_catalog::CatalogReader;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::credential_vending::{CredentialOperation, DEFAULT_CREDENTIAL_TTL};
 use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
 use arco_core::{DeltaPaths, ScopedStorage};
-use arco_delta::{DeltaCommitCoordinator, DeltaError};
+use arco_delta::{DeltaCommitCoordinator, DeltaError, MAX_OWNER_APPEND_EVENTS};
 use arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -21,6 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, TryStreamExt, stream};
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
@@ -37,12 +39,18 @@ use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::event_streams::{
     EventFieldType, EventSchema, LOGFOOD_STREAM, StreamBinding, event_stream_table_path,
 };
-use crate::routes::common::{reject_table_commit_for_control_v1, scoped_storage};
-use crate::routes::credentials::{
-    AuthorizedCredentialPath, authorize_path_access, authorize_table_access,
+use crate::routes::common::{
+    map_catalog_error, reject_table_commit_for_control_v1, scoped_storage,
 };
-use crate::routes::table_reads::{delta::DeltaRoot, json_response, load_table};
+use crate::routes::credentials::{
+    AuthorizedCredentialPath, TableAccessSnapshot, authorize_path_access, authorize_table_access,
+};
+use crate::routes::table_reads::{delta::DeltaRoot, json_response};
 use crate::state::UnityCatalogState;
+
+mod batch;
+pub use batch::EventStreamBatcher;
+use batch::{AppendStream, PendingAppend};
 
 mod pins;
 pub(super) use pins::load_pin;
@@ -50,6 +58,7 @@ pub(super) use pins::load_pin;
 const MAX_BODY_BYTES: usize = 8 * 1024;
 const MAX_OBJECT_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_SIZE: i64 = 50;
+const MAX_CONCURRENT_VERSION_READS: usize = 4;
 const BOOTSTRAP_KEY: &str = "00000000-0000-7000-8000-000000000000";
 const EVENT_TAG: &str = "arco.activity.event.v1";
 const EVENT_DIGEST: &str = "arco.activity.event.sha256";
@@ -64,7 +73,7 @@ const EVENT_COLUMNS: [(&str, &str, DataType, bool); 4] = [
 /// Native Arco event-stream API.
 #[derive(OpenApi)]
 #[openapi(
-    paths(stream_append, stream_read, pins::create),
+    paths(stream_append, stream_append_batch, stream_read, pins::create),
     tags((name = "event-streams", description = "Workspace-bound typed event streams"))
 )]
 pub struct EventStreamApiDoc;
@@ -72,9 +81,22 @@ pub struct EventStreamApiDoc;
 /// Creates the native event stream routes.
 pub fn routes() -> Router<UnityCatalogState> {
     Router::new()
-        .route("/:stream_id/events", get(stream_read).post(stream_append))
-        .route("/:stream_id/pins", post(pins::create))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route(
+            "/:stream_id/events",
+            get(stream_read)
+                .post(stream_append)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            "/:stream_id/events/batch",
+            post(stream_append_batch).layer(DefaultBodyLimit::max(
+                MAX_BODY_BYTES * MAX_OWNER_APPEND_EVENTS + 64,
+            )),
+        )
+        .route(
+            "/:stream_id/pins",
+            post(pins::create).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
 }
 
 /// Preserves the Logfood adapter's original endpoints.
@@ -138,6 +160,32 @@ struct StreamReceipt {
     commit_version: i64,
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct BatchAppendRequest {
+    /// One to eight events for the same stream.
+    events: Vec<StreamEvent>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct BatchAppendResponse {
+    /// Finalized receipts or errors in input order.
+    results: Vec<BatchEventResult>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+enum BatchEventResult {
+    Committed(StreamReceipt),
+    Rejected {
+        #[serde(rename = "sourceEventId")]
+        #[schema(value_type = String, format = "uuid")]
+        source_event_id: Uuid,
+        status: u16,
+        error: StreamErrorBody,
+    },
+}
+
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct StreamRow {
@@ -169,6 +217,19 @@ struct StreamErrorBody {
     message: String,
 }
 
+impl StreamErrorBody {
+    fn for_error(error: &UnityCatalogError) -> (StatusCode, Self) {
+        let (status, payload) = error.to_status_and_payload();
+        (
+            status,
+            Self {
+                code: payload.error.error_code,
+                message: payload.error.message,
+            },
+        )
+    }
+}
+
 struct StreamError(UnityCatalogError);
 
 impl From<UnityCatalogError> for StreamError {
@@ -179,11 +240,7 @@ impl From<UnityCatalogError> for StreamError {
 
 impl IntoResponse for StreamError {
     fn into_response(self) -> Response {
-        let (status, payload) = self.0.to_status_and_payload();
-        let error = StreamErrorBody {
-            code: payload.error.error_code,
-            message: payload.error.message,
-        };
+        let (status, error) = StreamErrorBody::for_error(&self.0);
         self.0
             .with_retry_after((status, Json(error)).into_response())
     }
@@ -337,7 +394,15 @@ pub(super) async fn load_stream_root(
     ctx: &UnityCatalogRequestContext,
     binding: &StreamBinding,
 ) -> UnityCatalogResult<DeltaRoot> {
-    let (table, registered_columns) = load_table(state, ctx, &binding.table_id.to_string()).await?;
+    // The stream requires an existing registration in the legacy catalog.
+    let table_id = binding.table_id.to_string();
+    let (table, registered_columns) = CatalogReader::new(scoped_storage(state, ctx)?)
+        .get_table_with_columns_by_id(&table_id)
+        .await
+        .map_err(map_catalog_error)?
+        .ok_or_else(|| UnityCatalogError::NotFound {
+            message: format!("table not found: {table_id}"),
+        })?;
     if (binding.schema.is_logfood() && table.name != "activity_events")
         || registered_columns.len() != EVENT_COLUMNS.len() + binding.schema.fields().len()
         || !registered_columns.iter().zip(columns(&binding.schema)).all(
@@ -390,6 +455,55 @@ async fn stream_append(
     json_response(&receipt).map_err(Into::into)
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/event-streams/{streamId}/events/batch", tag = "event-streams",
+    params(("streamId" = String, Path, description = "Approved Workspace stream ID")),
+    request_body = BatchAppendRequest,
+    responses(
+        (status = 200, description = "Finalized receipts or individual errors in input order", body = BatchAppendResponse),
+        (status = 400, description = "Invalid batch envelope or event count", body = StreamErrorBody),
+        (status = 401, description = "JWT authentication required", body = StreamErrorBody),
+        (status = 403, description = "Missing Workspace stream binding", body = StreamErrorBody),
+        (status = 413, description = "Batch body exceeds the size limit", body = StreamErrorBody),
+        (status = 429, description = "Tenant rate limit exceeded", body = StreamErrorBody),
+        (status = 503, description = "Batch admission is unavailable", body = StreamErrorBody),
+    ),
+    security(("bearerAuth" = []))
+)]
+async fn stream_append_batch(
+    Path(stream_id): Path<String>,
+    State(state): State<UnityCatalogState>,
+    Extension(ctx): Extension<UnityCatalogRequestContext>,
+    payload: Result<Json<BatchAppendRequest>, JsonRejection>,
+) -> Result<Response, StreamError> {
+    let request = parse_event(payload)?;
+    if !(1..=MAX_OWNER_APPEND_EVENTS).contains(&request.events.len()) {
+        return Err(bad_request("event_batch_count_invalid").into());
+    }
+    let pending = enqueue(
+        &state,
+        &ctx,
+        &stream_id,
+        request.events.into_iter().map(Event::from),
+    )?;
+    let mut results = Vec::with_capacity(pending.len());
+    for append in pending {
+        let source_event_id = append.event_id;
+        results.push(match append.finish().await {
+            Ok(receipt) => BatchEventResult::Committed(receipt),
+            Err(err) => {
+                let (status, error) = StreamErrorBody::for_error(&err);
+                BatchEventResult::Rejected {
+                    source_event_id,
+                    status: status.as_u16(),
+                    error,
+                }
+            }
+        });
+    }
+    json_response(&BatchAppendResponse { results }).map_err(Into::into)
+}
+
 async fn activity_append(
     State(state): State<UnityCatalogState>,
     Extension(ctx): Extension<UnityCatalogRequestContext>,
@@ -418,22 +532,39 @@ async fn append(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     stream_id: &str,
-    mut event: Event,
+    event: Event,
 ) -> UnityCatalogResult<StreamReceipt> {
+    let mut pending = enqueue(state, ctx, stream_id, std::iter::once(event))?;
+    pending.pop().ok_or_else(unavailable)?.finish().await
+}
+
+fn enqueue(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    stream_id: &str,
+    events: impl ExactSizeIterator<Item = Event>,
+) -> UnityCatalogResult<Vec<PendingAppend>> {
     let binding = binding_for(state, ctx, stream_id)?;
-    let (root, authorization) = authorize(
+    state.event_stream_batcher.enqueue(
         state,
+        AppendStream {
+            storage: scoped_storage(state, ctx)?,
+            binding: binding.clone(),
+        },
         ctx,
-        binding,
-        Privilege::Modify,
-        CredentialOperation::Write,
+        events,
     )
-    .await?;
-    if !event.admit(&binding.schema) {
-        return Err(bad_request("event_invalid"));
-    }
-    let storage = scoped_storage(state, ctx)?;
-    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), root.paths.clone());
+}
+
+async fn initialize_append(
+    state: &UnityCatalogState,
+    stream: &AppendStream,
+    paths: &DeltaPaths,
+    coordinator: &DeltaCommitCoordinator,
+    ctx: &UnityCatalogRequestContext,
+    snapshot: &TableAccessSnapshot,
+) -> UnityCatalogResult<()> {
+    let AppendStream { storage, binding } = stream;
     let head = coordinator
         .finalized_version()
         .await
@@ -441,12 +572,12 @@ async fn append(
     let fingerprint = binding_fingerprint(binding)?;
     let initial = bootstrap_log(binding, &fingerprint);
     if head >= 0 {
-        verify_bootstrap(&storage, &root.paths, &initial).await?;
+        verify_bootstrap(storage, paths, &initial).await?;
     }
-    authorization.revalidate(state, ctx).await?;
-    validate_binding(&storage, &stream_binding_path(binding), &fingerprint, true).await?;
+    snapshot.revalidate(state, ctx).await?;
+    validate_binding(storage, &stream_binding_path(binding), &fingerprint, true).await?;
     validate_binding(
-        &storage,
+        storage,
         &event_stream_table_path(binding.table_id),
         &fingerprint,
         true,
@@ -461,30 +592,14 @@ async fn append(
             return Err(unavailable());
         }
     }
-    authorization.revalidate(state, ctx).await?;
-
-    let row = BoundEvent {
-        workspace_id: ctx.workspace.clone(),
-        event,
-    };
-    let key = row.event.source_event_id.to_string();
-    let payload = prepare_event(&storage, &root.paths, &binding.schema, &row).await?;
-    // shortcut: one event per commit, batch when measured write load requires it
-    let commit = coordinator
-        .commit_owner_append(&key, payload, Utc::now())
-        .await
-        .map_err(|_| unavailable())?;
-    Ok(StreamReceipt {
-        source_event_id: row.event.source_event_id,
-        commit_version: commit.version,
-    })
+    Ok(())
 }
 
 #[utoipa::path(
     get, path = "/api/v1/event-streams/{streamId}/events", tag = "event-streams",
     params(
         ("streamId" = String, Path, description = "Approved Workspace stream ID"),
-        ("limit" = Option<i64>, Query, description = "Page size from 1 to 50, default 25"),
+        ("limit" = Option<i64>, Query, description = "Delta versions per page from 1 to 50, default 25"),
         ("beforeVersion" = Option<i64>, Query, description = "Exclusive continuation version"),
         ("publishedVersion" = Option<i64>, Query, description = "Published version from the first page"),
         ("pinId" = Option<String>, Query, description = "Arco-issued pin. Use in place of publishedVersion"),
@@ -582,20 +697,19 @@ async fn read_page(
     }
     let last = through.min(before - 1);
     let first = (last - limit + 1).max(1);
-    let mut events = Vec::new();
-    for version in (first..=last).rev() {
-        events.push(
-            read_event(
-                &storage,
-                &root.paths,
-                &coordinator,
-                &binding.schema,
-                &ctx.workspace,
-                version,
-            )
-            .await?,
-        );
-    }
+    let events = stream::iter((first..=last).rev().map(|version| {
+        read_events(
+            &storage,
+            &root.paths,
+            &coordinator,
+            &binding.schema,
+            &ctx.workspace,
+            version,
+        )
+    }))
+    .buffered(MAX_CONCURRENT_VERSION_READS)
+    .try_concat()
+    .await?;
     load_stream_root(state, ctx, binding).await?;
     authorization.revalidate(state, ctx).await?;
     Ok(ActivityPage {
@@ -793,50 +907,72 @@ fn parquet_bytes(
         .map_err(|_| unavailable())
 }
 
-async fn read_event(
+async fn read_events(
     storage: &ScopedStorage,
     paths: &DeltaPaths,
     coordinator: &DeltaCommitCoordinator,
     schema: &EventSchema,
     workspace: &str,
     version: i64,
-) -> UnityCatalogResult<PageEvent> {
+) -> UnityCatalogResult<Vec<PageEvent>> {
     let path = paths.delta_log_json(version).map_err(|_| unavailable())?;
     let log = read_bounded(storage, &path).await?;
-    let action: Value = serde_json::from_slice(&log).map_err(|_| unavailable())?;
-    let add = action.get("add").ok_or_else(identity_mismatch)?;
-    let tags = add.get("tags").ok_or_else(identity_mismatch)?;
-    let tag = tags
-        .get(EVENT_TAG)
-        .and_then(Value::as_str)
-        .ok_or_else(identity_mismatch)?;
-    let mut row: BoundEvent = serde_json::from_str(tag).map_err(|_| identity_mismatch())?;
-    let filename = row.event.file_name();
-    if row.workspace_id != workspace
-        || !row.event.admit(schema)
-        || add.get("path").and_then(Value::as_str) != Some(filename.as_str())
-    {
-        return Err(identity_mismatch());
+    let mut rows = Vec::new();
+    for line in log.split_inclusive(|byte| *byte == b'\n') {
+        if rows.len() == MAX_OWNER_APPEND_EVENTS {
+            return Err(identity_mismatch());
+        }
+        let action: Value = serde_json::from_slice(line).map_err(|_| unavailable())?;
+        let add = action.get("add").ok_or_else(identity_mismatch)?;
+        let tags = add.get("tags").ok_or_else(identity_mismatch)?;
+        let tag = tags
+            .get(EVENT_TAG)
+            .and_then(Value::as_str)
+            .ok_or_else(identity_mismatch)?;
+        let mut row: BoundEvent = serde_json::from_str(tag).map_err(|_| identity_mismatch())?;
+        let filename = row.event.file_name();
+        if row.workspace_id != workspace
+            || !row.event.admit(schema)
+            || add.get("path").and_then(Value::as_str) != Some(filename.as_str())
+        {
+            return Err(identity_mismatch());
+        }
+        let size = add
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(identity_mismatch)?;
+        let digest = tags
+            .get("arco.content.sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(identity_mismatch)?;
+        rows.push((row, filename, size, digest.to_string()));
     }
+    let event_ids = rows
+        .iter()
+        .map(|(row, _, _, _)| row.event.source_event_id)
+        .collect::<Vec<_>>();
     coordinator
-        .verify_owner_commit(&row.event.source_event_id.to_string(), version, &log)
+        .verify_owner_appends(&event_ids, version, &log)
         .await
         .map_err(|error| match error {
             DeltaError::Conflict { .. } => identity_mismatch(),
             _ => unavailable(),
         })?;
-    let data = read_bounded(storage, &format!("{}/{filename}", paths.table_root())).await?;
-    let digest = hex::encode(Sha256::digest(&data));
-    if add.get("size").and_then(Value::as_u64) != u64::try_from(data.len()).ok()
-        || tags.get("arco.content.sha256").and_then(Value::as_str) != Some(digest.as_str())
-    {
-        return Err(identity_mismatch());
+    let mut events = Vec::with_capacity(rows.len());
+    for (row, filename, size, digest) in rows {
+        let data = read_bounded(storage, &format!("{}/{filename}", paths.table_root())).await?;
+        if u64::try_from(data.len()).ok() != Some(size)
+            || hex::encode(Sha256::digest(&data)) != digest
+        {
+            return Err(identity_mismatch());
+        }
+        events.push(PageEvent {
+            commit_version: version,
+            workspace_id: row.workspace_id,
+            event: row.event,
+        });
     }
-    Ok(PageEvent {
-        commit_version: version,
-        workspace_id: row.workspace_id,
-        event: row.event,
-    })
+    Ok(events)
 }
 
 async fn read_bounded(storage: &ScopedStorage, path: &str) -> UnityCatalogResult<Bytes> {

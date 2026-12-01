@@ -2018,7 +2018,7 @@ impl CatalogProjectionMaterializer {
                 token.logical_sequence(),
                 &directory,
                 &state,
-                permit,
+                permit.as_ref(),
             )
             .await?;
             // The immutable audit artifact lands after the snapshot files and
@@ -5645,7 +5645,8 @@ impl ControlCatalogAuthority {
         // before anything is read or written. Without an active marker the
         // mutation writes, and rewrites, only old formats.
         let gate = self.write_format_gate().await?;
-        let owners_allowed = crate::authz::formats::new_format_permit(&gate).is_some();
+        let owners_allowed =
+            crate::authz::formats::new_format_permit(&gate, &self.authority_scope).is_some();
         // What the mutation records about its caller (ADR-045 sections 4.1,
         // 7.1 and 14.3). It changes no allow or deny decision.
         let identity =
@@ -5706,7 +5707,9 @@ impl ControlCatalogAuthority {
                 &frozen,
                 &response,
                 &predicted,
-                record_binding.as_ref(),
+                record_binding
+                    .as_ref()
+                    .map(crate::authz::formats::PermittedBinding::binding),
                 self.receipt_lifetime,
             )
             .await?;

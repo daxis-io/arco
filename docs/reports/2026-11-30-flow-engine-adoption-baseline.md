@@ -35,8 +35,10 @@ asset and verifies one run per canonical partition key. The harness uses the
 shared manifest-backed range resolver and request-recovery path. The focused
 `cargo test -j 1 -p arco-api --all-features --test flow_engine_baseline_g0 g0_f_ -- --nocapture`
 run passed four collected cases, including all three listed above; two separate
-entry-point limitation cases remained ignored. This was an intermediate result
-in PR #535 and does not replace that PR's final gate run.
+entry-point limitation cases remained ignored. On PR #535's merged validation
+head `0fb6dd6cdf27c397605c2235bc4b940e4184ed29`, the complete default G0
+harness collected 18 cases: 12 passed and 6 remained ignored. The three known
+gaps listed above flipped to passing in this PR.
 
 ## 1. Pins and toolchains
 

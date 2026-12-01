@@ -5472,6 +5472,7 @@ impl ControlCatalogAuthority {
         response_deleted(&response)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))

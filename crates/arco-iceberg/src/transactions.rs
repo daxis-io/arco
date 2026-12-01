@@ -159,7 +159,7 @@ pub struct TransactionRecord {
     /// persisted. A record decoded from storage has none until
     /// [`Self::authorize_binding`].
     #[serde(skip)]
-    binding_permit: Option<NewFormatPermit>,
+    binding_permit: Option<Box<NewFormatPermit>>,
 }
 
 fn unpermitted_binding() -> IcebergError {
@@ -198,8 +198,9 @@ impl TransactionRecord {
     /// the binding is new-format state (ADR-045 section 14.3).
     #[must_use]
     pub fn bind(mut self, binding: PermittedBinding) -> Self {
-        self.binding_permit = Some(binding.permit().clone());
-        self.binding = Some(binding.binding().clone());
+        let (binding, permit) = binding.into_parts();
+        self.binding_permit = Some(Box::new(permit));
+        self.binding = Some(binding);
         self
     }
 
@@ -215,7 +216,7 @@ impl TransactionRecord {
             if !permit.covers_bound(&binding.scope) {
                 return Err(unpermitted_binding());
             }
-            self.binding_permit = Some(permit.clone());
+            self.binding_permit = Some(Box::new(permit.clone()));
         }
         Ok(())
     }

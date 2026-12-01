@@ -190,7 +190,7 @@ pub struct CatalogIdempotencyMarker {
     /// persisted. A marker decoded from storage has none until
     /// [`Self::authorize_binding`].
     #[serde(skip)]
-    binding_permit: Option<NewFormatPermit>,
+    binding_permit: Option<Box<NewFormatPermit>>,
 }
 
 impl CatalogIdempotencyMarker {
@@ -253,8 +253,9 @@ impl CatalogIdempotencyMarker {
     /// this: the binding is new-format state (ADR-045 section 14.3).
     #[must_use]
     pub fn bind(mut self, binding: PermittedBinding) -> Self {
-        self.binding_permit = Some(binding.permit().clone());
-        self.binding = Some(Box::new(binding.binding().clone()));
+        let (binding, permit) = binding.into_parts();
+        self.binding_permit = Some(Box::new(permit));
+        self.binding = Some(Box::new(binding));
         self
     }
 
@@ -272,7 +273,7 @@ impl CatalogIdempotencyMarker {
                     message: "a new-format permit covers only the scope it was issued for".into(),
                 });
             }
-            self.binding_permit = Some(permit.clone());
+            self.binding_permit = Some(Box::new(permit.clone()));
         }
         Ok(())
     }

@@ -119,6 +119,28 @@ struct PreparedTable {
     new_last_sequence_number: i64,
 }
 
+/// Admits a bound record loaded from storage for a rewrite with the
+/// request's new-format permit (ADR-045 section 14.3). Without a permit the
+/// store refuses to write a bound record, so the rewrite fails closed.
+fn admit_loaded(
+    record: &mut TransactionRecord,
+    permit: Option<&arco_catalog::authz::formats::NewFormatPermit>,
+) -> IcebergResult<()> {
+    permit.map_or(Ok(()), |permit| record.authorize_binding(permit))
+}
+
+/// Binds a new record to the request's caller when the request carries a
+/// permitted binding.
+fn bind_record(
+    record: TransactionRecord,
+    binding: Option<arco_catalog::authz::formats::PermittedBinding>,
+) -> TransactionRecord {
+    match binding {
+        Some(binding) => record.bind(binding),
+        None => record,
+    }
+}
+
 /// Coordinator for multi-table atomic transactions.
 pub struct MultiTableTransactionCoordinator<S, P> {
     storage: Arc<S>,
@@ -301,9 +323,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                 TransactionStatus::Preparing => {
                     if existing.is_stale(self.config.transaction_timeout) {
                         let mut aborted = existing.abort("Stale transaction aborted by retry");
-                        if let Some(permit) = &permit {
-                            aborted.authorize_binding(permit)?;
-                        }
+                        admit_loaded(&mut aborted, permit.as_ref())?;
                         if let TransactionCasResult::Success { .. } = self
                             .tx_store
                             .compare_and_swap(&aborted, &existing_version)
@@ -322,10 +342,10 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         }
 
         // Step 3: Create TransactionRecord in Preparing status
-        let mut tx_record = TransactionRecord::new_preparing(tx_id.clone(), request_hash);
-        if let Some(record) = bindings.record {
-            tx_record = tx_record.bind(record);
-        }
+        let mut tx_record = bind_record(
+            TransactionRecord::new_preparing(tx_id.clone(), request_hash),
+            bindings.record,
+        );
         let create_result = self.tx_store.create(&tx_record).await?;
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
@@ -518,9 +538,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                             );
                             let mut aborted =
                                 other_tx.abort("Stale transaction aborted during prepare");
-                            if let Some(permit) = permit {
-                                aborted.authorize_binding(permit)?;
-                            }
+                            admit_loaded(&mut aborted, permit)?;
                             if let TransactionCasResult::Success { .. } = self
                                 .tx_store
                                 .compare_and_swap(&aborted, &other_tx_version)

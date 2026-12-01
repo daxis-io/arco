@@ -198,7 +198,7 @@ pub enum BoundPublication {
     /// No claim is bound to the current attempt.
     Unbound,
     /// The immutable claim bound to the current attempt.
-    Bound(PublicationDescriptor),
+    Bound(Box<PublicationDescriptor>),
 }
 
 /// Trait for validating task tokens.
@@ -3157,7 +3157,7 @@ mod tests {
         .with_publication_verifier(verifier.clone());
         let mut lookup = MockTaskLookup::new();
         lookup.add_task("task-1", succeeded_attempt(true, "SUCCEEDED"));
-        lookup.set_current("task-1", BoundPublication::Bound(other_claim()));
+        lookup.set_current("task-1", BoundPublication::Bound(Box::new(other_claim())));
 
         let result = handle_task_completed(
             &ctx,
@@ -3180,7 +3180,10 @@ mod tests {
         );
 
         // When this claim won, it is verified and acknowledged.
-        lookup.set_current("task-1", BoundPublication::Bound(publication_descriptor()));
+        lookup.set_current(
+            "task-1",
+            BoundPublication::Bound(Box::new(publication_descriptor())),
+        );
         let result = handle_task_completed(
             &ctx,
             "task-1",
@@ -3225,7 +3228,7 @@ mod tests {
         .with_publication_verifier(verifier.clone());
         let mut lookup = MockTaskLookup::new();
         lookup.add_task("task-1", succeeded_attempt(true, "RUNNING"));
-        lookup.set_current("task-1", BoundPublication::Bound(other_claim()));
+        lookup.set_current("task-1", BoundPublication::Bound(Box::new(other_claim())));
 
         let result = handle_task_completed(
             &ctx,

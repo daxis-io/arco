@@ -276,7 +276,9 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         Ok(current
             .get_task_row(task_id)?
             .and_then(|row| row.publication)
-            .map_or(BoundPublication::Unbound, BoundPublication::Bound))
+            .map_or(BoundPublication::Unbound, |bound| {
+                BoundPublication::Bound(Box::new(bound))
+            }))
     }
 }
 

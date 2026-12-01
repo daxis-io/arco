@@ -21,7 +21,7 @@ use crate::orchestration::compactor::fold::DispatchOutboxRow;
 use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
 use crate::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness,
+    append_events_and_compact, orchestration_ledger_freshness, refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
@@ -62,6 +62,7 @@ pub struct SweeperServiceState {
     dispatch_target_audience: String,
     callback_base_url: String,
     task_token_config: TaskTokenConfig,
+    max_reaps: usize,
     clock: SweeperClock,
 }
 
@@ -83,6 +84,21 @@ impl SweeperServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
+        let max_reaps = match std::env::var("ARCO_FLOW_MAX_REAPS_PER_ACTIVATION") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| {
+                    Error::configuration("invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION")
+                })?,
+            Err(std::env::VarError::NotPresent) => 100,
+            Err(_) => {
+                return Err(Error::configuration(
+                    "invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION",
+                ));
+            }
+        };
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -96,6 +112,7 @@ impl SweeperServiceState {
             dispatch_target_audience: config.dispatch_target_audience,
             callback_base_url: config.callback_base_url,
             task_token_config: config.task_token_config,
+            max_reaps,
             clock: SweeperClock::system(),
         })
     }
@@ -199,17 +216,49 @@ pub fn router(state: SweeperServiceState) -> Router {
         .with_state(state)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
+    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
     if manifest.uses_worker_pull() {
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }
-    let sweeper = AntiEntropySweeper::with_defaults();
+    if refresh_lease_expiry_support(
+        &state.storage,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        &manifest,
+    )
+    .await?
+    {
+        match state.compactor.load_state().await {
+            Ok((updated, state)) => {
+                manifest = updated;
+                fold_state = state;
+                if !crate::orchestration::compactor::manifest_supports(
+                    &manifest,
+                    crate::orchestration::compactor::LEASE_EXPIRY_V1,
+                ) {
+                    tracing::warn!(
+                        "lease expiry capability is absent; continuing with legacy semantics"
+                    );
+                    metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                        .increment(1);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "lease expiry refresh reload failed; continuing with legacy semantics");
+                metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
+                    .increment(1);
+            }
+        }
+    }
+    let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
 
-    let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    let mut tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    tasks.sort_by(|left, right| {
+        (&left.run_id, &left.task_key).cmp(&(&right.run_id, &right.task_key))
+    });
     let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
     let outbox_by_id: HashMap<String, DispatchOutboxRow> = outbox
         .iter()
@@ -224,12 +273,17 @@ async fn run_handler(
     // compaction lock after `load_state`, so an acquisition that starts
     // between the two reads shows as a newer sequence and reports Stale.
     let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
-    let repairs = sweeper.scan_with_ledger_freshness(
+    let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
+        &manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    );
+    let repairs = sweeper.scan_with_lease_expiry(
         &manifest.watermarks,
         ledger_freshness,
         &tasks,
         &outbox,
         now,
+        lease_expiry_supported,
     );
 
     let mut events = Vec::new();
@@ -396,28 +450,43 @@ async fn run_handler(
                 task_key,
                 attempt,
                 attempt_id,
+                observed_row_version,
+                observed_last_heartbeat_at,
+                heartbeat_timeout_sec,
                 reason,
             } => {
                 events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
-                    OrchestrationEventData::TaskFinished {
-                        run_id,
-                        task_key,
-                        attempt,
-                        attempt_id,
-                        worker_id: "anti-entropy".to_string(),
-                        outcome: TaskOutcome::Failed,
-                        materialization_id: None,
-                        error_message: Some(reason),
-                        output: None,
-                        error: None,
-                        metrics: None,
-                        cancelled_during_phase: None,
-                        partial_progress_json: None,
-                        asset_key: None,
-                        partition_key: None,
-                        code_version: None,
+                    if lease_expiry_supported {
+                        OrchestrationEventData::TaskLeaseExpired {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            observed_row_version,
+                            observed_last_heartbeat_at,
+                            heartbeat_timeout_sec,
+                        }
+                    } else {
+                        OrchestrationEventData::TaskFinished {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            worker_id: "anti-entropy".to_string(),
+                            outcome: TaskOutcome::Failed,
+                            materialization_id: None,
+                            error_message: Some(reason),
+                            output: None,
+                            error: None,
+                            metrics: None,
+                            cancelled_during_phase: None,
+                            partial_progress_json: None,
+                            asset_key: None,
+                            partition_key: None,
+                            code_version: None,
+                        }
                     },
                 ));
 
@@ -493,6 +562,40 @@ mod tests {
     const TASK_KEY: &str = "extract";
     /// A second task of the same run, used where one task must stay RUNNING.
     const PEER_TASK_KEY: &str = "publish";
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn refresh_error_does_not_fail_activation() {
+        const CHILD: &str = "ARCO_TEST_REFRESH_ERROR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "orchestration::sweeper_service::tests::refresh_error_does_not_fail_activation",
+                ])
+                .env(CHILD, "1")
+                .env("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY", "true")
+                .output()
+                .expect("run isolated test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new()).await.unwrap();
+        });
+        let mut state = test_state(memory_storage(), SweeperClock::system());
+        state.orch_compactor_url = Some(format!("http://{address}").into());
+        let (status, summary) = post_run_summary(state).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        server.abort();
+    }
 
     /// Resolves callback task state from a folded projection, mirroring what
     /// the API's Parquet-backed lookup does for the real callback route.
@@ -597,6 +700,7 @@ mod tests {
                 audience: Some("audience".to_string()),
                 ttl_seconds: 3_600,
             },
+            max_reaps: 100,
             clock,
         }
     }
@@ -1004,7 +1108,7 @@ mod tests {
         let (attempt, attempt_id) = dispatch_first_attempt(state).await;
         append_and_compact(
             state,
-            vec![OrchestrationEvent::new(
+            vec![OrchestrationEvent::new_with_timestamp(
                 TENANT,
                 WORKSPACE,
                 OrchestrationEventData::TaskStarted {
@@ -1014,6 +1118,7 @@ mod tests {
                     attempt_id: attempt_id.clone(),
                     worker_id: "worker-1".to_string(),
                 },
+                Utc::now() - chrono::Duration::seconds(400),
             )],
         )
         .await;
@@ -1038,6 +1143,130 @@ mod tests {
         );
         append_and_compact(state, vec![heartbeat]).await;
         heartbeat_at
+    }
+
+    #[tokio::test]
+    async fn sweeper_reaps_crashed_worker_after_one_hour_idle() {
+        let storage = memory_storage();
+        let state = test_state(storage, SweeperClock::system());
+        append_and_compact(&state, vec![run_triggered()]).await;
+        append_and_compact(&state, vec![plan_created(300)]).await;
+        let (attempt, attempt_id) = dispatch_first_attempt(&state).await;
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskStarted {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt,
+                    attempt_id,
+                    worker_id: "worker-1".to_string(),
+                },
+            )],
+        )
+        .await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, running) = state.compactor.load_state().await.expect("load state");
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
+        assert!(task_row(&running, TASK_KEY).last_heartbeat_at.is_none());
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (status, summary) = post_run_summary(at(&state, now)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        let row = task_row(&folded, TASK_KEY);
+        assert_eq!(row.state, TaskState::RetryWait);
+        assert_eq!(row.error_message.as_deref(), Some("lease_expired"));
+        let retry_at =
+            now.max(row.retry_not_before.expect("retry deadline") + chrono::Duration::seconds(1));
+        let (status, summary) = post_run_summary(at(&state, retry_at)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, retried) = state.compactor.load_state().await.expect("load retry");
+        assert!(
+            retried
+                .dispatch_outbox
+                .values()
+                .any(|row| row.run_id == RUN_ID && row.task_key == TASK_KEY && row.attempt == 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_accepted_after_sweeper_load_wins_over_expiry() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        seed_stale_running_task(&state).await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, folded) = state.compactor.load_state().await.expect("load state");
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
+        let task = task_row(&folded, TASK_KEY);
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (reached, release) = backend.pause_next_lock_read();
+        let running = tokio::spawn(post_run_summary(at(&state, now)));
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+            .await
+            .expect("sweeper reached the lock read");
+        let observed_id = Ulid::from_string(&task.row_version).expect("observed ULID");
+        let mut heartbeat = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt: task.attempt,
+                attempt_id: task.attempt_id.expect("attempt id"),
+                worker_id: "worker-1".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        heartbeat.event_id =
+            Ulid(observed_id.0.checked_sub(1_000_000).expect("older ULID")).to_string();
+        let heartbeat_id = heartbeat.event_id.clone();
+        append_events_and_compact(
+            &LedgerWriter::new(inspection.clone()),
+            None,
+            vec![heartbeat],
+        )
+        .await
+        .expect("accept heartbeat");
+        let (_, renewed) = state
+            .compactor
+            .load_state()
+            .await
+            .expect("load renewed task");
+        assert_eq!(task_row(&renewed, TASK_KEY).row_version, heartbeat_id);
+        release.notify_one();
+        let (status, _) = running.await.expect("sweeper task");
+        assert_eq!(status, StatusCode::OK);
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&folded, TASK_KEY).state, TaskState::Running);
+        assert!(
+            read_ledger_events(&inspection)
+                .await
+                .iter()
+                .any(|event| matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }))
+        );
     }
 
     /// Compacts every ledger event, mirroring a compactor catching up.
@@ -1326,6 +1555,30 @@ mod tests {
 
         // Precondition: by wall clock alone the workspace looks lagging.
         let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+        {
+            // An older remote compactor has no capability-refresh endpoint.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new()).await.unwrap();
+            });
+            assert!(
+                crate::orchestration::flow_service::refresh_lease_expiry_support_if_enabled(
+                    &state.storage,
+                    Some(&format!("http://{address}")),
+                    &manifest,
+                    true,
+                )
+                .await
+                .is_err()
+            );
+            assert!(matches!(
+                orchestration_ledger_freshness(&state.storage, &manifest).await,
+                LedgerFreshness::Current
+            ));
+            server.abort();
+        }
         let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
         let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
         let unproven =

@@ -56,6 +56,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+- Flow lease expiry is checked against the observed running attempt and row
+  version when folded. A heartbeat or completion accepted first wins; a retry
+  can overlap an expired attempt, so execution is at least once.
+  Callbacks from an expired attempt are acknowledged but ignored by the fold
+  until Stage 1b; a late success after an accepted expiry no longer wins and
+  the task re-runs. Use stable
+  run + task + operation idempotency keys for side effects, never `attempt_id`.
+  The 30-second clock-skew budget is one-sided: it limits how far the reaper
+  clock may be ahead of the heartbeat receiver. Upgrade all state readers,
+  including API callbacks, dispatchers, sweepers, reconcilers and compactors,
+  before enabling the manifest feature marker. Once the selected manifest advertises `lease_expiry.v1`, heartbeat
+  events use server heartbeat version 2 and fold timestamps monotonically;
+  events without the marker retain their original overwrite behavior on replay. Dispatch creations and expiry
+  proposals now default to at most 100 per activation; operators can adjust
+  `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
+  Once enabled, new task-related deltas merge in selected-chain order; older
+  deltas keep their original row-version ordering. The marker is sticky, so
+  an older compactor fails closed until a capable version is restored.
+- Retry timers wait until the task's persisted retry deadline before emitting
+  a dispatch request. Late timer requests cannot shorten an expiry retry.
 - **Python SDK worker behavior:** when the dispatch envelope says a task requires a verified output, an asset that returns `None`, a non-pyarrow value (pandas and polars frames included) or a table with no columns now fails its attempt. The failure is a non-retryable `USER_CODE` error whose message names the asset and the fix. Before this change, such a run was reported `RUNNING` forever and `arco-flow run --wait` never returned. An upload rejected for size (413) is also non-retryable, and its error gives the limit and the Parquet file's size. Other upload failures are retryable `INFRASTRUCTURE` errors. Migration: return a pyarrow Table or RecordBatch from these assets and install `arco-flow[parquet]` where the worker runs. When the envelope marks the output as not required, the worker never uploads or sends a descriptor, even for a returned table, and logs that the table is not published. An envelope that omits the field (an older control plane) publishes a returned table when it can and otherwise completes without one. Busy uploads (503 or 429 with `Retry-After`) are retried up to five times. A 409 saying this attempt can no longer publish (`publication_already_bound`, `task_already_terminal`, `attempt_already_completed`, `attempt_not_active`, or an attempt mismatch) is reported as non-retryable. Other 409s, such as `output_conflict`, stay retryable. `arco-flow run --wait` now prints a non-successful final state as an error.
 - **Completion callback:** only publications whose `objectPath` resolves into the reserved task output keys are newly constrained. Resolution follows the object-store adapter's `object_store::path::Path::from` (locked object_store 0.11.2): empty segments are dropped, `.` and `..` are encoded, and control, non-ASCII and reserved characters are percent-encoded. The reserved keys are `outputs/{run}/{task}/attempt-*/part-*.parquet`, with the fixed literals matched in any ASCII case. Such a path must be written canonically (otherwise 400) and must be exactly the completing attempt's own key (otherwise 409); both checks run before verification. This means an upload orphaned by one attempt can never be bound by another, even through an alias spelling. Every other publication path, including non-ASCII or `~` paths and replays of already-accepted completions, is handled exactly as before, and the verifier is unchanged. Migration: workers must not publish their own outputs under keys that resolve into `outputs/{run}/{task}/attempt-*/part-*.parquet`. General path binding for every publication is deferred (A-2c).
 - **Rust API:** `arco_worker_contract::WorkerDispatchEnvelope` gains `requires_visible_output: Option<bool>`, `arco_worker_contract::CallbackErrorResponse` and `arco_flow::orchestration::callbacks::CallbackError` gain `limit_bytes: Option<u64>` (proto `WorkerCallbackError` field 8), and `arco_api::config::Config` gains the serde-defaulted `task_output_max_bytes` and `task_output_max_concurrent_uploads`. Update struct literals, for example with `requires_visible_output: None` and `limit_bytes: None`.
@@ -111,6 +131,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- `OrchestrationManifest` adds `fold_capabilities` and
+  `fold_capability_base_schema_version`; `OrchestrationEvent` adds
+  `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;
+  `L0Delta` adds `task_acceptance_ordered`, and
+  `Repair::FailStaleRunningTask` adds the observed row version, heartbeat, and
+  timeout. Dispatch controller lag constructor arguments remain accepted but
+  no longer suppress dispatch; configure the burst cap instead.
 - `Config` wraps `metrics_secret`, `compactor_url`, and `orchestration_compactor_url`. `JwtConfig` wraps `hs256_secret` and `rs256_public_key_pem`. `CompactorAuthConfig` wraps `static_bearer_token` and `metadata_url`. `AuditConfig` wraps `actor_hmac_key`. `ControlV1CursorKeyConfig` no longer implements `Serialize`.
 - `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
 - `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.

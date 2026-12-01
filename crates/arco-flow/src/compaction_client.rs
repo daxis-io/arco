@@ -25,6 +25,51 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_capability(url: &str) -> Result<()> {
+    let client = shared_http_client()?;
+    let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
+    let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
+    let endpoint = format!(
+        "{}/internal/refresh-fold-capability",
+        compact_endpoint.trim_end_matches("/compact")
+    );
+    let mut request = client.post(endpoint).timeout(REQUEST_TIMEOUT);
+    if let Some(auth) = auth {
+        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::dispatch(format!(
+            "capability refresh returned {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn refresh_remote_capability(_url: &str) -> Result<()> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
+}
+
+#[cfg(all(
+    test,
+    any(feature = "gcp", feature = "test-utils", feature = "http-client")
+))]
+pub(crate) async fn compact_empty_fenced(
+    url: &str,
+    fencing_token: u64,
+    lock_path: &str,
+) -> Result<OrchestrationCompactionResponse> {
+    compact_orchestration_events_fenced_impl(url, &[], fencing_token, lock_path, None).await
+}
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 /// Request orchestration compaction using caller-held fencing data.
 ///
 /// This is the ADR-034 PI-1 internal write contract used by API and flow
@@ -187,6 +232,44 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
 ))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_feature_refresh_reaches_remote_compactor_with_fence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/compact",
+            axum::routing::post(
+                |axum::Json(request): axum::Json<OrchestrationCompactRequest>| async move {
+                    assert!(request.event_paths.is_empty());
+                    assert_eq!(request.fencing_token, 17);
+                    assert_eq!(
+                        request.lock_path,
+                        "locks/orchestration.compaction.lock.json"
+                    );
+                    axum::Json(OrchestrationCompactionResponse {
+                        events_processed: 0,
+                        delta_id: None,
+                        manifest_id: "1".into(),
+                        manifest_revision: "revision".into(),
+                        pointer_version: "version".into(),
+                        visibility_status: arco_core::VisibilityStatus::Visible,
+                        repair_pending: false,
+                    })
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = compact_empty_fenced(
+            &format!("http://bearer:token@{address}"),
+            17,
+            "locks/orchestration.compaction.lock.json",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.manifest_revision, "revision");
+        server.abort();
+    }
 
     #[test]
     fn request_timeout_allows_cloud_run_compactions_over_three_seconds_but_fails_fast() {

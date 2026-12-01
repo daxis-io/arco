@@ -62,6 +62,10 @@ pub struct OrchestrationEvent {
     /// Schema version for forward compatibility.
     pub event_version: u32,
 
+    /// Server-authored heartbeat fold version; absent on historical events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_heartbeat_version: Option<u32>,
+
     /// When the event was created.
     pub timestamp: DateTime<Utc>,
 
@@ -140,6 +144,7 @@ impl OrchestrationEvent {
             event_id,
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -170,6 +175,7 @@ impl OrchestrationEvent {
             event_id,
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -204,6 +210,7 @@ impl OrchestrationEvent {
             event_id: event_id.into(),
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp: Utc::now(),
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -327,6 +334,24 @@ pub enum OrchestrationEventData {
         /// Optional status message.
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+
+    /// Proposal to expire an unchanged running attempt's lease.
+    TaskLeaseExpired {
+        /// Run identifier.
+        run_id: String,
+        /// Task name within the run.
+        task_key: String,
+        /// Observed attempt number.
+        attempt: u32,
+        /// Observed attempt identifier.
+        attempt_id: String,
+        /// Version of the observed task row.
+        observed_row_version: String,
+        /// Last observed heartbeat, for diagnostics.
+        observed_last_heartbeat_at: Option<DateTime<Utc>>,
+        /// Observed heartbeat timeout, in seconds.
+        heartbeat_timeout_sec: u32,
     },
 
     /// Task has finished executing.
@@ -713,6 +738,7 @@ impl OrchestrationEventData {
             Self::RunCancelRequested { .. } => "RunCancelRequested",
             Self::TaskStarted { .. } => "TaskStarted",
             Self::TaskHeartbeat { .. } => "TaskHeartbeat",
+            Self::TaskLeaseExpired { .. } => "TaskLeaseExpired",
             Self::TaskFinished { .. } => "TaskFinished",
             Self::TaskCompletionRecorded { .. } => "TaskCompletionRecorded",
             Self::TaskOutputVisibilityChanged { .. } => "TaskOutputVisibilityChanged",
@@ -764,6 +790,16 @@ impl OrchestrationEventData {
                 *attempt,
                 attempt_id,
                 heartbeat_at.as_ref(),
+            ),
+            Self::TaskLeaseExpired {
+                run_id,
+                task_key,
+                attempt,
+                attempt_id,
+                observed_row_version,
+                ..
+            } => format!(
+                "lease_expired:{run_id}:{task_key}:{attempt}:{attempt_id}:{observed_row_version}"
             ),
             Self::TaskFinished {
                 run_id,
@@ -941,6 +977,7 @@ impl OrchestrationEventData {
             | Self::RunCancelRequested { run_id, .. }
             | Self::TaskStarted { run_id, .. }
             | Self::TaskHeartbeat { run_id, .. }
+            | Self::TaskLeaseExpired { run_id, .. }
             | Self::TaskFinished { run_id, .. }
             | Self::TaskCompletionRecorded { run_id, .. }
             | Self::TaskOutputVisibilityChanged { run_id, .. }

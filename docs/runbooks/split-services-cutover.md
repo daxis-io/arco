@@ -62,6 +62,39 @@ payloads and envelopes that predate these members.
 - Confirm orchestration state progresses (`DISPATCHED -> RUNNING -> terminal`).
 - Confirm `/api/v1/workspaces/{workspace}/runs` and task views reflect updated state.
 
+## Lease expiry rollout
+
+For lease-expiry rollout, first upgrade every component that loads state: API
+callbacks, dispatcher, sweeper, reconciler and compactors.
+Heartbeat events without a server fold marker retain their original timestamp overwrite behavior
+on replay; version 2 events fold the maximum timestamp. Writers emit version 2
+only when the visible manifest advertises `lease_expiry.v1`. Then set
+`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every compactor
+including any in-process compactor in the API or a controller. Confirm the selected
+workspace manifest advertises the capability before setting that flag on the
+sweeper and automation reconciler. For an idle workspace, an operator can call
+the compactor's authenticated `POST /internal/refresh-fold-capability` endpoint
+to publish the marker without waiting for an event. A missing capability keeps legacy writes
+and the guarded legacy reap. The capability schema causes older compactors to
+halt on rollback; other older state readers do not fail closed. Restore a capable
+compactor before resuming folding. Monitor unknown-event
+folds, failed expiry preconditions, and the per-activation reap limit. A
+precondition failure can mean a heartbeat or completion won the race; a later
+activation checks the current row again. An old watermark by itself does not
+mean that an idle workspace is behind.
+
+Keep the reaper and callback clocks synchronized: the 30-second grace bounds
+how far the reaper may be ahead of the heartbeat receiver. A retry can overlap
+an expired worker, so external operations need stable run, task, and operation
+idempotency keys rather than attempt IDs.
+
+`ARCO_FLOW_MAX_REAPS_PER_ACTIVATION` and `ARCO_FLOW_DISPATCH_BURST_CAP` each
+default to 100 and accept positive integers. Lower these limits to reduce the
+blast radius of a callback outage; subsequent activations reconsider the
+remaining work. The dispatch cap counts successful or deduplicated creations;
+at most cadence times cap creations per unit of time are issued. The reap cap
+is a rate limit, not an outage detector; outage suppression is Stage 2.
+
 ## Rollback
 
 Rollback must treat dispatcher/sweeper and worker images as a compatibility unit.

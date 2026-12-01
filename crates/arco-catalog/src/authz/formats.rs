@@ -558,6 +558,12 @@ impl PermittedBinding {
     pub const fn permit(&self) -> &NewFormatPermit {
         &self.permit
     }
+
+    /// The binding and its permit, for a store that records both.
+    #[must_use]
+    pub fn into_parts(self) -> (ReplayBinding, NewFormatPermit) {
+        (self.binding, self.permit)
+    }
 }
 
 /// Requires a [`NewFormatPermit`] for a write that emits new-format state.

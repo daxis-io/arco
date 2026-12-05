@@ -73,7 +73,7 @@ def init_secrets() -> None:
     for name in (JWT_KEY, TASK_TOKEN_KEY):
         path = SECRETS_DIR / name
         if path.exists():
-            print(f"keeping existing {path}")
+            print("keeping existing quickstart key")
             continue
         # 48 random bytes, URL-safe base64: 64 characters, above the 32-byte
         # minimum arco-api enforces for task token keys. Owned by the arco-api
@@ -84,7 +84,7 @@ def init_secrets() -> None:
             0o400,
             owner=(ARCO_API_UID, ARCO_API_GID),
         )
-        print(f"generated {path}")
+        print("generated quickstart key")
 
 
 def b64url(data: bytes) -> str:

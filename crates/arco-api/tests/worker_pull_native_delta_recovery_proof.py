@@ -1,4 +1,4 @@
-"""Prove automatic native Delta recovery across an abandoned Flow lease on versioned MinIO."""
+"""Prove automatic native Delta recovery with a versioned object store."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +8,7 @@ from http.client import HTTPConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -158,19 +159,50 @@ def fixture_uuid7():
     return f"{timestamp[:8]}-{timestamp[8:]}-7{random[:3]}-8{random[3:6]}-{random[6:]}"
 
 
-def provision_with_native_api(root, binary, seeder, env, bucket):
+@contextmanager
+def packaged_pull(root, worker, origin, host, request_id, label):
+    env = {
+        "PATH": os.defpath,
+        "ARCO_FLOW_API_URL": origin,
+        "ARCO_FLOW_TENANT_ID": pilot.TENANT,
+        "ARCO_FLOW_WORKSPACE_ID": pilot.WORKSPACE,
+        "ARCO_FLOW_WORKER_ID": "worker",
+        "ARCO_FLOW_WORKER_PULL_SESSION_TOKEN": host["sessions"]["worker"],
+    }
+    stdout = root / f"{label}-worker.json"
+    stderr = root / f"{label}-worker.log"
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        with subprocess.Popen([str(worker), "pull-once", request_id], env=env,
+                              stdout=out, stderr=err) as process:
+            try:
+                yield process, stdout, stderr
+            finally:
+                pilot.stop(process)
+
+
+def expect_packaged_pull(root, worker, origin, host, request_id, label, status):
+    with packaged_pull(root, worker, origin, host, request_id, label) as (process, stdout, stderr):
+        assert process.wait(timeout=35) == 0, stderr.read_text()
+        reply = pilot.read(stdout)
+        assert reply["status"] == status, reply
+        return reply
+
+
+def provision_with_native_api(root, binary, seeder, env, bucket, prefix):
     def seed_authorization(mode, *arguments):
         seed = subprocess.run(
             [str(seeder), str(root), mode, *arguments], env=env,
             capture_output=True, text=True, check=False, timeout=30,
         )
-        (root / f"{mode[2:]}.stderr.log").write_text(seed.stderr)
+        log = pilot.redact(seed.stderr, env) if prefix else seed.stderr
+        (root / f"{mode[2:]}.stderr.log").write_text(log)
         seed.check_returncode()
 
     seed_authorization("--prepare-native-authorization")
     with TemporaryDirectory(prefix="arco-native-provision-") as config:
-        origin, admin, _, settings = api_environment(Path(config), env, bucket, None, "")
-        del settings["ARCO_FLOW_WORKER_PULL_PILOT_PATH"]
+        origin, admin, _, settings = api_environment(Path(config), env, bucket, None, prefix)
+        if not prefix:
+            del settings["ARCO_FLOW_WORKER_PULL_PILOT_PATH"]
         with (root / "provision-api.log").open("xb") as output:
             process = subprocess.Popen([str(binary)], env=settings, stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -188,7 +220,8 @@ def provision_with_native_api(root, binary, seeder, env, bucket):
             request(path, expected=404, method="DELETE")
             created = request(path, expected=201, method="PUT")
             assert created["root_id"] == root_id and created["lifecycle_state"] == "active"
-            assert created["owner"] == "worker-pull-proof" and created["url"] == f"{MANAGED_ROOT}/{SCOPE}"
+            assert created["owner"] == "worker-pull-proof"
+            assert created["url"] == f"{env['ARCO_MANAGED_DELTA_ROOT']}/{SCOPE}"
             assert request(path, method="PUT") == created
             request("/api/v1/catalogs", {"name": "turntable"}, 201)
             request("/api/v1/catalogs/turntable/schemas", {"name": "verification"}, 201)
@@ -224,17 +257,17 @@ def provision_with_native_api(root, binary, seeder, env, bucket):
             "location": allocation["location"], "managedRootId": root_id}
 
 
-def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", native_provision=False):
+def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", native_provision=False, worker=None):
     hosted = bool(prefix)
     if hosted:
         env = {**env, "ARCO_MANAGED_DELTA_ROOT": f"s3://{bucket}/{prefix}/analytical",
                "ARCO_NATIVE_DELTA_QUALIFICATION_PREFIX": prefix}
     elif placed:
-        env = {**env, "ARCO_MANAGED_DELTA_ROOT": MANAGED_ROOT,
-               "ARCO_UNITY_CATALOG_ENABLED": "false" if native_provision else "true"}
+        env = {**env, "ARCO_MANAGED_DELTA_ROOT": MANAGED_ROOT, "ARCO_UNITY_CATALOG_ENABLED": "true"}
     if native_provision:
-        assert placed and not hosted
-        fixture = provision_with_native_api(root, binary, seeder, env, bucket)
+        assert placed
+        env = {**env, "ARCO_UNITY_CATALOG_ENABLED": "false"}
+        fixture = provision_with_native_api(root, binary, seeder, env, bucket, prefix)
     else:
         seed = subprocess.run([str(seeder), str(root)], env=env, capture_output=True,
                               text=True, check=False, timeout=75 if hosted else 30)
@@ -299,37 +332,50 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
             pilot.ready(origin, api)
             manifest = pilot.manifest()
             manifest["assets"] = manifest["assets"][:1]
+            manifest["assets"][0].pop("publishesOutput")
             manifest["assets"][0]["io"] = {"format": "delta", "tableId": fixture["tableId"]}
             request(pilot.BASE + "/manifests", user, manifest, 201)
             run = request(pilot.BASE + "/runs", user,
                           {"selection": ["proof/alpha"], "runKey": "native-delta-recurring-wake"}, 201)
             assert request(pilot.WAKE, host["controlToken"], {})["advanced"] == 1
-            grant = request(pilot.CLAIM, host["sessions"]["worker"], {"requestId": "append"})["grant"]
-            task = grant["envelope"]
-            task_path = pilot.PULL + "/api/v1/tasks/" + quote(task["taskId"], safe="")
-            claim = {"workerId": "worker", "attempt": task["attempt"], "attemptId": task["attemptId"]}
-            request(task_path + "/started", task["taskToken"], claim)
-            output_file = root / "attempt-b.parquet"
-            staged = request(task_path + "/delta/stage", task["taskToken"],
-                             {**claim, "dataBase64": base64.b64encode(output_file.read_bytes()).decode()})
-            assert staged["sha256"] == pilot.sha256(output_file)
-            with ThreadPoolExecutor(max_workers=1) as workers:
+
+            def interrupt_publication(is_waiting):
                 arm()
-                writer = workers.submit(request, task_path + "/delta/commit", task["taskToken"],
-                                        {**claim, "stagedSha256": staged["sha256"]})
                 try:
-                    assert cut.wait(16) and "error" not in witness, witness.get("error", "crash point was not observed")
-                    assert not writer.done(), "publication acknowledged before SIGKILL"
+                    limit = 32 if worker else 16
+                    assert cut.wait(limit) and "error" not in witness, witness.get("error", "crash point was not observed")
+                    assert is_waiting(), "publication acknowledged before SIGKILL"
                     api.kill()
                     assert api.wait(timeout=5) == -9
                 finally:
                     release.set()
-                try:
-                    writer.result(timeout=5)
-                except (RemoteDisconnected, ConnectionResetError, URLError):
-                    pass
-                else:
-                    raise AssertionError("worker received a commit response across SIGKILL")
+
+            staged = None
+            if worker:
+                with packaged_pull(root, worker, origin, host, "append", "interrupted") as (process, stdout, stderr):
+                    interrupt_publication(lambda: process.poll() is None)
+                    assert process.wait(timeout=15) != 0
+                    assert not stdout.read_bytes() and "Delta commit request failed" in stderr.read_text()
+            else:
+                grant = request(pilot.CLAIM, host["sessions"]["worker"], {"requestId": "append"})["grant"]
+                task = grant["envelope"]
+                task_path = pilot.PULL + "/api/v1/tasks/" + quote(task["taskId"], safe="")
+                claim = {"workerId": "worker", "attempt": task["attempt"], "attemptId": task["attemptId"]}
+                request(task_path + "/started", task["taskToken"], claim)
+                output_file = root / "attempt-b.parquet"
+                staged = request(task_path + "/delta/stage", task["taskToken"],
+                                 {**claim, "dataBase64": base64.b64encode(output_file.read_bytes()).decode()})
+                assert staged["sha256"] == pilot.sha256(output_file)
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    writer = workers.submit(request, task_path + "/delta/commit", task["taskToken"],
+                                            {**claim, "stagedSha256": staged["sha256"]})
+                    interrupt_publication(lambda: not writer.done())
+                    try:
+                        writer.result(timeout=5)
+                    except (RemoteDisconnected, ConnectionResetError, URLError):
+                        pass
+                    else:
+                        raise AssertionError("worker received a commit response across SIGKILL")
         finally:
             pilot.stop(api)
 
@@ -344,8 +390,11 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
     state = before["worker_pull"]
     pending = state["receipts"]["append"]
     intent = pending["native_delta_intent"]
-    assert intent["stage"] == staged and not pending.get("native_delta_receipt")
-    assert state["permits"] == [grant["generation"]]
+    if staged is not None:
+        assert intent["stage"] == staged and grant["generation"] == intent["generation"]
+    staged = intent["stage"]
+    assert not pending.get("native_delta_receipt")
+    assert state["permits"] == [intent["generation"]]
     committed_fence = int(before["manifest_id"])
     held_after_crash = committed_fence < lock["sequenceNumber"] and expiry > datetime.now(timezone.utc)
     if not hosted:
@@ -381,9 +430,13 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
         if deferred:
             assert recovered["pid"] == deferred["pid"] and deferred["schedulerPid"] == scheduler.pid
         assert request(pilot.BASE + "/runs/" + run["runId"], user)["state"] == "SUCCEEDED"
+        if worker:
+            replay = expect_packaged_pull(root, worker, origin, host, "append", "replayed", "completed")
+            assert replay["generation"] == intent["generation"] and replay["finalState"] == "SUCCEEDED"
+            expect_packaged_pull(root, worker, origin, host, "empty", "empty", "empty")
         if placed:
             assert intent["target"]["analyticalLocation"] == fixture["location"]
-            if not hosted:
+            if not hosted or native_provision:
                 denial = check_revocation(
                     root, origin, user, host, fixture, request, selected, log_versions, native_provision,
                 )
@@ -411,7 +464,10 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
     data_version = json.loads(staged["objectVersion"])["version"]
     data_key = table_root + "/" + pilot.read(path)["add"]["path"]
     path, meta = get(data_key, "published.parquet", data_version, analytical_bucket)
-    assert meta["VersionId"] == data_version and path.read_bytes() == output_file.read_bytes()
+    assert meta["VersionId"] == data_version
+    assert path.stat().st_size == staged["byteSize"] and pilot.sha256(path) == staged["sha256"]
+    if not worker:
+        assert path.read_bytes() == output_file.read_bytes()
     assert log_versions("after-recovery") == original
     if placed:
         control_data_prefix = catalog_prefix + SCOPE + fixture["tableRoot"] + "/"
@@ -431,7 +487,8 @@ def exercise(root, binary, seeder, aws, env, bucket, placed=False, prefix="", na
             "placed": placed, "physicalTablePrefix": table_root, "runPrefix": catalog_prefix,
             "deferredWake": deferred, "recoveryWake": recovered, "idleWake": idle,
             "deltaLogVersions": original, "receipt": receipt, "rootRevocation": denial,
-            "nativeProvisioned": native_provision, "finalPermits": after["permits"]}
+            "nativeProvisioned": native_provision, "finalPermits": after["permits"],
+            "packagedWorker": worker is not None}
 
 
 def check_revocation(root, origin, user, host, fixture, request, selected, log_versions, native_provision):
@@ -466,6 +523,7 @@ def check_revocation(root, origin, user, host, fixture, request, selected, log_v
     assert closed == after and after["worker_pull"]["permits"] == [grant["generation"]]
     assert not after["worker_pull"]["receipts"]["revoked"].get("native_delta_intent")
     assert log_versions("after-revoked-commit") == versions
+    stale_status = None
     if native_provision:
         assert revoked["lifecycle_state"] == "deleted" and revoked["root_id"] == fixture["managedRootId"]
         assert pilot.request(origin, revoke, user, log=root / "client.jsonl", method="DELETE")[0] == revoked
@@ -474,8 +532,13 @@ def check_revocation(root, origin, user, host, fixture, request, selected, log_v
         completed = request(path + "/completed", token, {**claim, "outcome": "CANCELLED"})
         assert completed["acknowledged"] and completed["finalState"] == "CANCELLED"
         assert selected("after-revocation-cancel")["worker_pull"]["permits"] == [None]
+        late, _ = pilot.request(origin, path + "/heartbeat", token, claim, expected=409,
+                                log=root / "client.jsonl")
+        assert late["error"] == "claim no longer owns its execution permit"
+        stale_status = 409
     return {"httpStatus": 409, "generation": grant["generation"], "flowRevisionUnchanged": True,
-            "closureRevision": closed["revision_ulid"], "deltaVersionsUnchanged": True}
+            "closureRevision": closed["revision_ulid"], "deltaVersionsUnchanged": True,
+            "staleClaimStatus": stale_status}
 
 
 def main():
@@ -488,13 +551,20 @@ def main():
     parser.add_argument("--seeder-sha256", required=True)
     parser.add_argument("--placed", action="store_true")
     parser.add_argument("--native-provision", action="store_true",
-                        help="create the managed root and table by API with UC disabled on loopback MinIO")
+                        help="create the managed root and table by Arco API with UC disabled")
+    parser.add_argument("--worker", type=Path, help="exercise the packaged pull-once worker")
+    parser.add_argument("--worker-sha256")
     parser.add_argument("--hosted-run")
     args = parser.parse_args()
+    if args.hosted_run and args.native_provision and not args.worker:
+        parser.error("hosted native provisioning requires the packaged worker")
     if args.native_provision:
-        if args.hosted_run:
-            parser.error("--native-provision requires a loopback MinIO fixture")
         args.placed = True
+    if bool(args.worker) != bool(args.worker_sha256) or (args.worker and not args.native_provision):
+        parser.error("--worker and --worker-sha256 require --native-provision and must be supplied together")
+    if args.worker:
+        args.worker = args.worker.resolve(strict=True)
+        assert pilot.sha256(args.worker) == args.worker_sha256
     api, seeder = args.api.resolve(strict=True), args.seeder.resolve(strict=True)
     assert pilot.sha256(api) == args.api_sha256 and pilot.sha256(seeder) == args.seeder_sha256
     root = args.output.resolve()
@@ -507,8 +577,19 @@ def main():
         assert len(credentials) <= 65_536
         env = pilot.session_environment(json.loads(credentials), datetime.now(timezone.utc))
         prefix = f"conformance/s3/flow-worker-pull-{args.hosted_run}"
-        receipt = exercise(root, api, seeder, aws, env, pilot.BUCKET, True, prefix)
-        save_receipt(root, receipt, args)
+        empty = pilot.s3_call(aws, env, pilot.BUCKET, True, "list-objects-v2",
+                              "--prefix", prefix + "/", "--max-keys", "1", "--no-paginate")
+        assert empty["KeyCount"] == 0 and not empty.get("IsTruncated")
+        try:
+            receipt = exercise(root, api, seeder, aws, env, pilot.BUCKET, True, prefix,
+                               native_provision=args.native_provision, worker=args.worker)
+            save_receipt(root, receipt, args)
+        finally:
+            for path in root.glob("*.log"):
+                contents = path.read_text(errors="replace")
+                sanitized = pilot.redact(contents, env)
+                if sanitized != contents:
+                    path.write_text(sanitized)
         return
     minio = shutil.which("minio")
     assert minio
@@ -521,13 +602,14 @@ def main():
                            "--versioning-configuration", "Status=Enabled")
             assert pilot.aws_call(aws, env, "get-bucket-versioning", "--bucket", ANALYTICAL_BUCKET)["Status"] == "Enabled"
         receipt = exercise(root, api, seeder, aws, env, bucket, placed=args.placed,
-                           native_provision=args.native_provision)
+                           native_provision=args.native_provision, worker=args.worker)
     save_receipt(root, {**receipt, "versioning": versioning}, args)
 
 
 def save_receipt(root, receipt, args):
     pilot.save(root / "receipt.json", {**receipt,
                "apiSha256": args.api_sha256, "seederSha256": args.seeder_sha256,
+               "workerSha256": args.worker_sha256,
                "schedulerSha256": pilot.sha256(Path(pilot.__file__)),
                "harnessSha256": pilot.sha256(Path(__file__))})
 

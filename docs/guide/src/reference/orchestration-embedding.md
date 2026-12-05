@@ -64,6 +64,17 @@ Retry, timeout, and repair decisions must validate the current projection and
 active attempt identity before appending new lifecycle events. Stale callbacks
 from older attempts must not reopen or overwrite terminal task state.
 
+## Worker Outputs
+
+When the dispatch envelope carries `requiresVisibleOutput: true`, public run
+state holds a successful attempt as `RUNNING` until Arco has verified the
+attempt's publication. A worker that cannot write the workspace storage itself
+uploads its single Parquet output with `PUT /api/v1/tasks/{taskId}/output`.
+Arco stores the object under a key bound to the attempt and returns the
+descriptor to send in the completion callback. A worker with no output to
+publish should report the attempt as failed. The
+[Publication Contract](./publication-contract-030.md) describes the route.
+
 ## Boundaries
 
 Embedders should keep these rules:

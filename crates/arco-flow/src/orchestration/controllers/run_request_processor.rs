@@ -342,10 +342,10 @@ mod tests {
             events[0].data,
             OrchestrationEventData::RunTriggered { .. }
         ));
-        assert!(matches!(
-            events[1].data,
-            OrchestrationEventData::PlanCreated { .. }
-        ));
+        let OrchestrationEventData::PlanCreated { tasks, .. } = &events[1].data else {
+            panic!("expected PlanCreated event");
+        };
+        assert!(tasks[0].requires_visible_output);
     }
 
     #[test]

@@ -142,6 +142,38 @@ families, operations and conditional-write requirements for each component.
 - Keep the compactors and the internal routes on a private network, and keep
   `/metrics` internal (see `docs/runbooks/metrics-access.md`).
 
+## Request size limits
+
+Workers upload task outputs through the API
+(`PUT /api/v1/tasks/{taskId}/output`), so the largest output a task can
+publish is bounded twice: by `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (default 4 MiB,
+at most 256 MiB), and by every proxy, gateway or serverless ingress in front
+of the API. Common front doors document these request-body limits at the time
+of writing:
+
+| Front door | Request body limit |
+|---|---|
+| Synchronous serverless function invocation | About 6 MB. A binary body is often base64-encoded into the invocation event, which grows it by a third. |
+| Managed REST API gateway | 10 MB, even when its backend allows more. |
+| Serverless container ingress over HTTP/1 | 32 MiB. End-to-end HTTP/2 may lift this; other components can still impose limits. |
+| Serverless function host | 220,200,960 bytes by default, and it can be configured lower. |
+
+The 4 MiB default fits behind all of them: base64-encoded, it is about
+5.6 MB. Raise the cap only as far as your narrowest front door accepts. A body
+that a proxy rejects never reaches Arco, and the proxy's 413 usually lacks
+Arco's `limitBytes`; the Python worker still reports it as an oversized
+output. Outputs larger than your front doors allow need a direct upload that
+bypasses the API. That is planned, not available.
+
+Uploads are buffered in the API process. Each process serves at most
+`ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` uploads at once (default 8) and
+answers further ones with 503 and `Retry-After`, which the Python worker
+retries. Each upload holds about its body plus one 8 MiB comparison range, so
+plan for roughly `(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES + 8 MiB) x
+ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` of memory per API process:
+(4 MiB + 8 MiB) x 8 = 96 MiB at the defaults. This is an approximate bound;
+request buffers and storage-adapter allocations add to it.
+
 ## Flow compactor reconciliation
 
 The flow compactor starts with periodic repair automation disabled. To inspect

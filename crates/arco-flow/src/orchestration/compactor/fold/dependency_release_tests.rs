@@ -80,21 +80,29 @@ fn attempt_id(task_key: &str, attempt: u32) -> String {
 }
 
 fn start(state: &mut FoldState, task_key: &str, attempt: u32) {
-    state.fold_event(&event(OrchestrationEventData::DispatchRequested {
-        run_id: RUN.into(),
-        task_key: task_key.into(),
-        attempt,
-        attempt_id: attempt_id(task_key, attempt),
-        worker_queue: "default-queue".into(),
-        dispatch_id: format!("dispatch:{task_key}:{attempt}"),
-    }));
-    state.fold_event(&event(OrchestrationEventData::TaskStarted {
-        run_id: RUN.into(),
-        task_key: task_key.into(),
-        attempt,
-        attempt_id: attempt_id(task_key, attempt),
-        worker_id: "worker".into(),
-    }));
+    for event in start_events(task_key, attempt) {
+        state.fold_event(&event);
+    }
+}
+
+fn start_events(task_key: &str, attempt: u32) -> [OrchestrationEvent; 2] {
+    [
+        event(OrchestrationEventData::DispatchRequested {
+            run_id: RUN.into(),
+            task_key: task_key.into(),
+            attempt,
+            attempt_id: attempt_id(task_key, attempt),
+            worker_queue: "default-queue".into(),
+            dispatch_id: format!("dispatch:{task_key}:{attempt}"),
+        }),
+        event(OrchestrationEventData::TaskStarted {
+            run_id: RUN.into(),
+            task_key: task_key.into(),
+            attempt,
+            attempt_id: attempt_id(task_key, attempt),
+            worker_id: "worker".into(),
+        }),
+    ]
 }
 
 /// Records a completion. A successful completion carries `visibility` as its
@@ -107,8 +115,17 @@ fn complete(
     outcome: TaskOutcome,
     visibility: Option<OutputVisibilityState>,
 ) {
+    state.fold_event(&completion_event(task_key, attempt, outcome, visibility));
+}
+
+fn completion_event(
+    task_key: &str,
+    attempt: u32,
+    outcome: TaskOutcome,
+    visibility: Option<OutputVisibilityState>,
+) -> OrchestrationEvent {
     let succeeded = outcome == TaskOutcome::Succeeded;
-    state.fold_event(&event(OrchestrationEventData::TaskCompletionRecorded {
+    event(OrchestrationEventData::TaskCompletionRecorded {
         run_id: RUN.into(),
         task_key: task_key.into(),
         attempt,
@@ -148,25 +165,31 @@ fn complete(
             publish_error: None,
             publication: None,
         }),
-    }));
+    })
 }
 
 /// Records an owner verification result after the completion, as a late
 /// publication or a slow verification does.
 fn verify(state: &mut FoldState, task_key: &str, attempt: u32, result: OutputVisibilityState) {
+    state.fold_event(&verification_event(task_key, attempt, result));
+}
+
+fn verification_event(
+    task_key: &str,
+    attempt: u32,
+    result: OutputVisibilityState,
+) -> OrchestrationEvent {
     let failed = result == OutputVisibilityState::Failed;
-    state.fold_event(&event(
-        OrchestrationEventData::TaskOutputVisibilityChanged {
-            run_id: RUN.into(),
-            task_key: task_key.into(),
-            attempt,
-            attempt_id: attempt_id(task_key, attempt),
-            visibility_state: result,
-            published_at: None,
-            publish_error: failed.then(|| "publication checksum mismatch".to_string()),
-            publication: None,
-        },
-    ));
+    event(OrchestrationEventData::TaskOutputVisibilityChanged {
+        run_id: RUN.into(),
+        task_key: task_key.into(),
+        attempt,
+        attempt_id: attempt_id(task_key, attempt),
+        visibility_state: result,
+        published_at: None,
+        publish_error: failed.then(|| "publication checksum mismatch".to_string()),
+        publication: None,
+    })
 }
 
 fn task<'a>(state: &'a FoldState, task_key: &str) -> &'a TaskRow {
@@ -906,4 +929,78 @@ fn late_trigger_without_a_binding_releases_on_computation_success_as_before() {
     assert!(edge(&state, "up", "down").satisfied);
     assert_eq!(materialized_by(&state, "up").as_deref(), Some(RUN));
     assert_eq!(state.runs[RUN].state, RunState::Running);
+}
+
+/// The same bound history, folded with its `RunTriggered` first and folded with
+/// it last (after the output's verification), records the same
+/// materialization, including the code version that partition freshness
+/// compares, and finishes the run at the same time.
+#[test]
+fn fold_order_does_not_change_the_materialization_or_the_run_completion() {
+    use crate::orchestration::controllers::partition_status::{
+        FreshnessPolicy, StalenessReason, compute_staleness,
+    };
+
+    let trigger = run_triggered(true, HashMap::new());
+    let mut plan = plan_created(&[("leaf", &[], true)]);
+    plan.fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    let [dispatched, started] = start_events("leaf", 1);
+    let completed = completion_event(
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    let mut verified = verification_event("leaf", 1, OutputVisibilityState::Visible);
+    // A callback verification records when the output was verified.
+    let verified_at = verified.timestamp;
+    if let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+        &mut verified.data
+    {
+        *published_at = Some(verified_at);
+    }
+    let history = [plan, dispatched, started, completed, verified];
+    let fold = |trigger_first: bool| {
+        let mut state = FoldState::new();
+        if trigger_first {
+            state.fold_event(&trigger);
+        }
+        for event in &history {
+            state.fold_event(event);
+        }
+        if !trigger_first {
+            state.fold_event(&trigger);
+        }
+        state
+    };
+    let first = fold(true);
+    let last = fold(false);
+
+    let key = ("leaf".to_string(), PARTITION.to_string());
+    assert_eq!(
+        first.partition_status[&key]
+            .last_materialization_code_version
+            .as_deref(),
+        Some("code-v1")
+    );
+    assert_eq!(last.partition_status, first.partition_status);
+    for state in [&first, &last] {
+        assert_eq!(state.runs[RUN].state, RunState::Succeeded);
+    }
+    assert_eq!(last.runs[RUN].completed_at, first.runs[RUN].completed_at);
+    assert_eq!(first.runs[RUN].completed_at, Some(verified_at));
+
+    let policy = FreshnessPolicy {
+        maximum_lag_minutes: u32::MAX,
+    };
+    let now = verified_at;
+    for state in [&first, &last] {
+        let partition = &state.partition_status[&key];
+        assert_eq!(
+            compute_staleness(partition, &policy, Some("code-v2"), now).reason,
+            Some(StalenessReason::CodeChanged)
+        );
+        assert!(!compute_staleness(partition, &policy, Some("code-v1"), now).is_stale);
+    }
 }

@@ -370,6 +370,7 @@ fn test_anti_entropy_recovers_orphaned_tasks() -> Result<()> {
 
     let task = TaskRow {
         fold_capabilities: std::collections::BTreeSet::default(),
+        materialization_code_version: None,
         run_id: "run-orphan".to_string(),
         task_key: "extract".to_string(),
         state: TaskState::Ready,

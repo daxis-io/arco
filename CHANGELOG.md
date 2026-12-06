@@ -208,11 +208,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `last_materialization_*` in partition
   status. The rule is bound per run by the server-authored fold capability
   `dependency_release.verified_output.v1` on the frozen run and plan events,
-  never by a run label. The task projection gains a nullable
-  `fold_capabilities` column that carries the plan's binding, so a replay that
-  folds task events before their run event still holds dependents and
-  materializations until verification; projections written without the column
-  read as unbound. Runs accepted before this release keep their previous behavior, as
+  never by a run label. Both events carry the identical binding: a plan bound
+  on only one of them is refused when frozen and fails closed when recovered.
+  The task projection gains two nullable columns. `fold_capabilities` carries
+  the plan's binding, so a replay that folds task events before their run
+  event still holds dependents and materializations until verification.
+  `materialization_code_version` keeps the code version a successful
+  completion reported until its output is verified, so the deferred
+  materialization records it in any fold order and partition freshness still
+  detects a code change. A bound run's completion time is the latest of its
+  tasks' completion times and its verified outputs' publication times, in any
+  fold order. Projections written without the columns read as unbound. Runs accepted before this release keep their previous behavior, as
   do runs whose writer could not establish the barrier below.
   Migration: before any workspace gets a capability marker, upgrade every
   compactor first, then the dispatcher, sweeper and other controllers, and last

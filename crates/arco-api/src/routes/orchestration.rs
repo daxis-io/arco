@@ -8043,6 +8043,7 @@ mod tests {
     ) -> TaskRow {
         TaskRow {
             fold_capabilities: BTreeSet::default(),
+            materialization_code_version: None,
             run_id: "run_123".to_string(),
             task_key: "analytics.daily".to_string(),
             state: FoldTaskState::Succeeded,

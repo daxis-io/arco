@@ -166,8 +166,14 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   replay sorted by event ID can still fold a plan's task events before its run
   event; those task events follow the plan's binding, so no dependent is
   released and no materialization is recorded before verification in any fold
-  order. A plan event never binds a rule its run event lacks, and plans whose
-  plan event carries no binding fold exactly as before.
+  order. The two events carry the identical binding, both bound or both
+  unbound: a plan bound on only one of them is refused when it is frozen and
+  fails closed when it is recovered. Unbound plans fold exactly as before. A
+  deferred materialization records the code version the task's successful
+  completion reported, kept on the task row until verification, and a bound
+  run's completion time is the latest of its tasks' completion and verified
+  publication times, so partition rows and run rows do not depend on fold
+  order.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it
   cannot, the plan keeps the legacy rule. Once the capability is enabled, every

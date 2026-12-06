@@ -424,6 +424,15 @@ pub struct TaskRow {
     /// follows that rule. Plans without the binding carry none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub fold_capabilities: BTreeSet<String>,
+    /// Code version the materialization of this task's output records once
+    /// the output is verified: the one its successful completion reported.
+    ///
+    /// Set only while a required output awaits verification under the
+    /// verified-output rule, so the deferred materialization records the same
+    /// fact whether or not its run's `RunTriggered` has folded yet. A
+    /// materialization recorded at completion reads the completion directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_code_version: Option<String>,
     /// Materialization identifier from worker output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialization_id: Option<String>,
@@ -2134,6 +2143,29 @@ impl FoldState {
         }
     }
 
+    /// When a run bound to the verified-output rule finished: the latest of
+    /// its tasks' completion times and its verified required outputs'
+    /// publication times.
+    ///
+    /// Settling the run and rebuilding it from task rows both use this, so the
+    /// run's completion time does not depend on whether its `RunTriggered`
+    /// folded before or after the verification.
+    fn verified_output_run_completed_at(&self, run_id: &str) -> Option<DateTime<Utc>> {
+        self.tasks
+            .values()
+            .filter(|task| task.run_id == run_id)
+            .flat_map(|task| {
+                let published = (task.requires_visible_output
+                    && task.state == TaskState::Succeeded
+                    && task.output_visibility_state == Some(OutputVisibilityState::Visible))
+                .then_some(task.published_at)
+                .flatten();
+                [task.completed_at, published]
+            })
+            .flatten()
+            .max()
+    }
+
     fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
         let Some(chunk) = self
             .backfill_chunks
@@ -2341,7 +2373,13 @@ impl FoldState {
             row_version: event_id.to_string(),
         };
         run.state = self.settled_run_state(&run);
-        run.completed_at = run.state.is_terminal().then_some(completed_at).flatten();
+        if run.state.is_terminal() {
+            run.completed_at = if dependency_release::releases_on_verified_output(&run) {
+                self.verified_output_run_completed_at(run_id)
+            } else {
+                completed_at
+            };
+        }
         self.runs.insert(run_id.to_string(), run);
         true
     }
@@ -2416,6 +2454,7 @@ impl FoldState {
                 partition_key: task_def.partition_key.clone(),
                 requires_visible_output: task_def.requires_visible_output,
                 fold_capabilities: fold_capabilities.clone(),
+                materialization_code_version: None,
                 materialization_id: None,
                 output_visibility_state: None,
                 published_at: None,
@@ -2849,6 +2888,12 @@ impl FoldState {
             let awaits_verified_output = verified_output_release
                 && task.requires_visible_output
                 && task.output_visibility_state != Some(OutputVisibilityState::Visible);
+            // The deferred materialization records the completion's code
+            // version, as a materialization recorded at completion does.
+            task.materialization_code_version = (outcome == TaskOutcome::Succeeded
+                && awaits_verified_output)
+                .then(|| code_version.map(ToString::to_string))
+                .flatten();
 
             // Satisfy downstream dependencies (for success)
             if outcome == TaskOutcome::Succeeded {
@@ -3075,6 +3120,10 @@ impl FoldState {
             return;
         }
         let state = self.settled_run_state(run);
+        let completed_at = state.is_terminal().then(|| {
+            self.verified_output_run_completed_at(run_id)
+                .unwrap_or(timestamp)
+        });
         let Some(run) = self.runs.get_mut(run_id) else {
             return;
         };
@@ -3082,11 +3131,7 @@ impl FoldState {
             return;
         }
         run.state = state;
-        run.completed_at = if state.is_terminal() {
-            Some(run.completed_at.unwrap_or(timestamp))
-        } else {
-            None
-        };
+        run.completed_at = completed_at;
         run.row_version = event_id.to_string();
     }
 
@@ -3167,17 +3212,13 @@ impl FoldState {
         else {
             return;
         };
-        let code_version = self
-            .runs
-            .get(run_id)
-            .and_then(|run| run.code_version.clone());
         self.update_partition_materialization(
             tenant_id,
             workspace_id,
             asset_key,
             partition_key,
             run_id,
-            code_version.as_deref(),
+            task.materialization_code_version.as_deref(),
             task.delta_table.as_deref(),
             task.delta_version,
             task.delta_partition.as_deref(),
@@ -6483,6 +6524,7 @@ mod tests {
     fn make_task_row(task_key: &str, state: TaskState, row_version: &str) -> TaskRow {
         TaskRow {
             fold_capabilities: BTreeSet::default(),
+            materialization_code_version: None,
             run_id: "run1".into(),
             task_key: task_key.into(),
             state,

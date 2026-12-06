@@ -323,6 +323,7 @@ mod tests {
     ) -> TaskRow {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: "run1".to_string(),
             task_key: "extract".to_string(),
             state,

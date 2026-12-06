@@ -2323,6 +2323,133 @@ mod tests {
         }
     }
 
+    /// The same bound history compacted with its `RunTriggered` first and with
+    /// it last (after the output's verification), each batch reloaded from the
+    /// persisted projection, records identical partition rows, so freshness
+    /// detects a code change the same way, and finishes the run at the same
+    /// time.
+    #[tokio::test]
+    async fn fold_order_does_not_change_materialization_after_reload() {
+        use crate::orchestration::compactor::RunState as FoldRunState;
+        use crate::orchestration::controllers::partition_status::{
+            FreshnessPolicy, StalenessReason, compute_staleness,
+        };
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let template = test_storage();
+        let run_id = "run-fold-order";
+        let partition = "2026-12-06";
+        let attempt_id = attempt_id(run_id, "leaf", 1);
+        let bind = |event: &mut OrchestrationEvent| {
+            event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        };
+        let mut trigger = run_triggered_event(&template, run_id, 12);
+        bind(&mut trigger);
+        if let OrchestrationEventData::RunTriggered { code_version, .. } = &mut trigger.data {
+            *code_version = Some("code-v1".to_string());
+        }
+        let mut plan = plan_created_event(
+            &template,
+            run_id,
+            vec![TaskDef {
+                partition_key: Some(partition.to_string()),
+                ..required_output_task_def("leaf", vec![])
+            }],
+            2,
+        );
+        bind(&mut plan);
+        let started = task_started_event(&template, run_id, "leaf", 1, &attempt_id, 3);
+        let mut finished = task_finished_event(&template, run_id, "leaf", 1, &attempt_id, 4);
+        if let OrchestrationEventData::TaskFinished {
+            partition_key,
+            code_version,
+            ..
+        } = &mut finished.data
+        {
+            // The server stamps a completion with its run's code version.
+            *partition_key = Some(partition.to_string());
+            *code_version = Some("code-v1".to_string());
+        }
+        let mut verified = event(
+            &template,
+            OrchestrationEventData::TaskOutputVisibilityChanged {
+                run_id: run_id.to_string(),
+                task_key: "leaf".to_string(),
+                attempt: 1,
+                attempt_id: attempt_id.clone(),
+                visibility_state: OutputVisibilityState::Visible,
+                published_at: None,
+                publish_error: None,
+                publication: None,
+            },
+            11,
+        );
+        let verified_at = verified.timestamp;
+        if let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+            &mut verified.data
+        {
+            *published_at = Some(verified_at);
+        }
+        let task_batch = vec![plan, started, finished];
+
+        let mut folded = Vec::new();
+        for batches in [
+            vec![
+                vec![trigger.clone()],
+                task_batch.clone(),
+                vec![verified.clone()],
+            ],
+            vec![
+                task_batch.clone(),
+                vec![verified.clone()],
+                vec![trigger.clone()],
+            ],
+        ] {
+            let storage = test_storage();
+            for batch in batches {
+                seed_events(&storage, batch).await;
+            }
+            let (_, state) = OrchestrationStateService::new(storage)
+                .load_state()
+                .await
+                .expect("load state");
+            folded.push(state);
+        }
+        let [first, last] = folded.as_slice() else {
+            panic!("two fold orders");
+        };
+
+        let key = ("asset.leaf".to_string(), partition.to_string());
+        assert_eq!(
+            first.partition_status[&key]
+                .last_materialization_code_version
+                .as_deref(),
+            Some("code-v1")
+        );
+        assert_eq!(last.partition_status, first.partition_status);
+        for state in [first, last] {
+            assert_eq!(state.runs[run_id].state, FoldRunState::Succeeded);
+        }
+        assert_eq!(
+            last.runs[run_id].completed_at,
+            first.runs[run_id].completed_at
+        );
+
+        let policy = FreshnessPolicy {
+            maximum_lag_minutes: u32::MAX,
+        };
+        for state in [first, last] {
+            let row = &state.partition_status[&key];
+            assert_eq!(
+                compute_staleness(row, &policy, Some("code-v2"), verified_at).reason,
+                Some(StalenessReason::CodeChanged)
+            );
+            assert!(!compute_staleness(row, &policy, Some("code-v1"), verified_at).is_stale);
+        }
+    }
+
     #[tokio::test]
     async fn state_service_cancel_run_is_idempotent_when_cancel_already_requested() {
         let storage = test_storage();
@@ -2630,6 +2757,7 @@ mod tests {
         let terminal = state.is_terminal();
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,
@@ -2668,6 +2796,7 @@ mod tests {
     ) -> TaskRow {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             requires_visible_output: true,
             output_visibility_state: Some(visibility_state),
             ..task_row(run_id, task_key, FoldTaskState::Succeeded, 1)

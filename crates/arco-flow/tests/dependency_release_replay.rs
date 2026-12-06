@@ -424,13 +424,25 @@ async fn binding_marks_the_run_and_plan_events() {
     }));
 }
 
-/// The plan event only repeats the run event's binding. A plan whose plan
-/// event selects a rule its run event lacks is refused, while a plan bound
-/// through its run event alone (frozen before plan events carried the
-/// binding) stays valid.
+/// The run and plan events carry the identical binding: both bound or both
+/// unbound. A plan bound on only one of them is refused when it is frozen, and
+/// one already stored (as earlier revisions of this change froze run-only
+/// bindings) fails closed when it is recovered, so its events are never folded
+/// under either rule.
 #[tokio::test]
-async fn a_plan_event_cannot_bind_a_rule_its_run_event_lacks() {
+async fn a_plan_must_bind_both_events_or_neither() {
+    use sha2::Digest as _;
+    const MISMATCH: &str = "the run and plan events bind different fold capabilities";
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let unbind_plan_event = |plan: &mut AcceptedRunPlan| {
+        plan.events
+            .iter_mut()
+            .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }))
+            .unwrap()
+            .fold_capabilities
+            .clear();
+    };
+
     let mut plan_only = old_shape_plan();
     plan_only
         .events
@@ -440,23 +452,29 @@ async fn a_plan_event_cannot_bind_a_rule_its_run_event_lacks() {
         .fold_capabilities
         .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
     let error = plan_only.persist(&storage, RUN, PLAN).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("binds a rule its run event lacks"),
-        "{error}"
-    );
+    assert!(error.to_string().contains(MISMATCH), "{error}");
 
     let mut run_only = old_shape_plan().with_verified_output_release().unwrap();
-    run_only
-        .events
-        .iter_mut()
-        .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }))
-        .unwrap()
-        .fold_capabilities
-        .clear();
+    unbind_plan_event(&mut run_only);
     assert!(run_only.binds_verified_output_release());
-    run_only.persist(&storage, RUN, PLAN).await.unwrap();
+    let error = run_only.persist(&storage, RUN, PLAN).await.unwrap_err();
+    assert!(error.to_string().contains(MISMATCH), "{error}");
+
+    // A run-only plan already in storage is not recovered under either rule.
+    let bytes = arco_core::canonical_json::to_canonical_bytes(&run_only).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+    storage
+        .put_raw(
+            &format!("accepted_plans/{PLAN}.json"),
+            bytes::Bytes::from(bytes),
+            arco_core::WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    let error = load_accepted_run_plan(&storage, RUN, PLAN, &sha256)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(MISMATCH), "{error}");
 }
 
 /// A compactor folds no event that depends on a fold capability it does not

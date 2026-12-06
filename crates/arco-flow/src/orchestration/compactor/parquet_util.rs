@@ -103,6 +103,7 @@ fn tasks_schema() -> Arc<Schema> {
         Field::new("execution_lineage_ref", DataType::Utf8, true),
         Field::new("row_version", DataType::Utf8, false),
         Field::new("fold_capabilities", DataType::Utf8, true),
+        Field::new("materialization_code_version", DataType::Utf8, true),
     ]))
 }
 
@@ -771,6 +772,11 @@ pub fn write_tasks(rows: &[TaskRow]) -> Result<Bytes> {
                 Error::parquet(format!("failed to serialize task fold capabilities: {e}"))
             })?,
     );
+    let materialization_code_versions = StringArray::from(
+        rows.iter()
+            .map(|r| r.materialization_code_version.as_deref())
+            .collect::<Vec<_>>(),
+    );
 
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -804,6 +810,7 @@ pub fn write_tasks(rows: &[TaskRow]) -> Result<Bytes> {
             Arc::new(execution_lineage_refs),
             Arc::new(row_versions),
             Arc::new(fold_capabilities),
+            Arc::new(materialization_code_versions),
         ],
     )
     .map_err(|e| Error::parquet(format!("record batch build failed: {e}")))?;
@@ -2408,6 +2415,7 @@ pub fn read_tasks(bytes: &Bytes) -> Result<Vec<TaskRow>> {
         let execution_lineage_ref = col_string_opt(&batch, "execution_lineage_ref");
         let row_version = col_string(&batch, "row_version")?;
         let fold_capabilities = col_string_opt(&batch, "fold_capabilities");
+        let materialization_code_version = col_string_opt(&batch, "materialization_code_version");
 
         for row in 0..batch.num_rows() {
             // Projections written before the column existed carry no capabilities.
@@ -2482,6 +2490,15 @@ pub fn read_tasks(bytes: &Bytes) -> Result<Vec<TaskRow>> {
                 requires_visible_output: requires_visible_output
                     .is_some_and(|col| !col.is_null(row) && col.value(row)),
                 fold_capabilities,
+                materialization_code_version: materialization_code_version.as_ref().and_then(
+                    |col| {
+                        if col.is_null(row) {
+                            None
+                        } else {
+                            Some(col.value(row).to_string())
+                        }
+                    },
+                ),
                 materialization_id: materialization_id.as_ref().and_then(|col| {
                     if col.is_null(row) {
                         None
@@ -4019,6 +4036,7 @@ mod tests {
     fn test_tasks_roundtrip() {
         let rows = vec![TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: "run_01HQXYZ123".to_string(),
             task_key: "extract".to_string(),
             state: TaskState::Ready,
@@ -4119,6 +4137,7 @@ mod tests {
         let rows = vec![
             TaskRow {
                 fold_capabilities: std::collections::BTreeSet::default(),
+                materialization_code_version: None,
                 run_id: "run_visible".to_string(),
                 task_key: "visible_task".to_string(),
                 state: TaskState::Succeeded,
@@ -4150,6 +4169,7 @@ mod tests {
             },
             TaskRow {
                 fold_capabilities: std::collections::BTreeSet::default(),
+                materialization_code_version: None,
                 run_id: "run_failed".to_string(),
                 task_key: "failed_task".to_string(),
                 state: TaskState::Succeeded,
@@ -4665,6 +4685,7 @@ mod tests {
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Some("01A")])),
                 Arc::new(StringArray::from(vec![Option::<&str>::None])), // fold_capabilities
+                Arc::new(StringArray::from(vec![Option::<&str>::None])), // materialization_code_version
             ],
         )
         .expect("record batch");
@@ -4709,6 +4730,7 @@ mod tests {
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Some("01A")])),
                 Arc::new(StringArray::from(vec![Option::<&str>::None])), // fold_capabilities
+                Arc::new(StringArray::from(vec![Option::<&str>::None])), // materialization_code_version
             ],
         )
         .expect("record batch");
@@ -4767,15 +4789,17 @@ mod tests {
         assert!(parsed[0].execution_lineage_ref.is_none());
         // A projection written before plans carried a binding reads as unbound.
         assert!(parsed[0].fold_capabilities.is_empty());
+        assert!(parsed[0].materialization_code_version.is_none());
     }
 
     #[test]
-    fn test_tasks_fold_capabilities_roundtrip() {
+    fn test_tasks_binding_and_materialization_code_version_roundtrip() {
         let bound =
             std::collections::BTreeSet::from(["dependency_release.verified_output.v1".to_string()]);
         let mut rows = read_tasks(
             &write_tasks(&[TaskRow {
                 fold_capabilities: bound.clone(),
+                materialization_code_version: Some("code-v1".to_string()),
                 run_id: "run_bound".to_string(),
                 task_key: "up".to_string(),
                 state: TaskState::Blocked,
@@ -4808,6 +4832,8 @@ mod tests {
             .expect("write"),
         )
         .expect("read");
-        assert_eq!(rows.pop().expect("row").fold_capabilities, bound);
+        let row = rows.pop().expect("row");
+        assert_eq!(row.fold_capabilities, bound);
+        assert_eq!(row.materialization_code_version.as_deref(), Some("code-v1"));
     }
 }

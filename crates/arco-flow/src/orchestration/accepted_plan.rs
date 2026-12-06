@@ -286,15 +286,13 @@ impl AcceptedRunPlan {
                 "accepted plan requires unsupported fold capability '{capability}'"
             )));
         }
-        // The plan event repeats the run event's binding; it never selects a
-        // rule the run event lacks. Plans frozen before it carried the binding
-        // bind through the run event alone.
-        if !plan_event
-            .fold_capabilities
-            .is_subset(&run_event.fold_capabilities)
-        {
+        // The run and plan events carry the identical binding: both bound or
+        // both unbound. A plan bound on only one of them would fold its task
+        // events under a rule that depends on fold order, so it is invalid,
+        // and recovering one fails closed.
+        if plan_event.fold_capabilities != run_event.fold_capabilities {
             return Err(Error::configuration(
-                "accepted plan event binds a rule its run event lacks",
+                "accepted plan integrity: the run and plan events bind different fold capabilities",
             ));
         }
         if run != run_id

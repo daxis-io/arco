@@ -1655,6 +1655,7 @@ mod tests {
     fn task_row(run_id: &str, task_key: &str) -> TaskRow {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state: FoldTaskState::Running,
@@ -2417,6 +2418,7 @@ mod tests {
         let terminal = state.is_terminal();
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

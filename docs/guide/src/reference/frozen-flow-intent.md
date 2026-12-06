@@ -15,8 +15,9 @@ writer has established the shared fold-capability barrier, the frozen run event
 and the frozen plan event of a new manual run, rerun or automation-created run
 also carry the server-authored fold capability
 `dependency_release.verified_output.v1` in their envelopes'
-`fold_capabilities`. The protobuf envelope has no such field, so a client
-cannot set it.
+`fold_capabilities`. Both events carry the identical binding; a plan bound on
+only one of them is refused when frozen and fails closed when recovered. The
+protobuf envelope has no such field, so a client cannot set it.
 That capability binds the verified-output
 [dependency-release rule](./orchestration-product-contract.md#dependency-release).
 No run label selects fold semantics.

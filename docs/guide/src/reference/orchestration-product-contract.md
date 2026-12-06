@@ -205,8 +205,14 @@ Under this rule:
 - Once a run is `SUCCEEDED`, `FAILED` or `CANCELLED`, a later verification
   never changes its state.
 - Only a `Visible` output records `last_materialization_*` and its data version
-  in `partition_status`, timed by its publication. A computation-only task
-  keeps the behaviour described above.
+  in `partition_status`, timed by its publication, with the code version its
+  successful completion reported (the run's code version, which partition
+  freshness compares). A computation-only task keeps the behaviour described
+  above.
+- The run finishes at the latest of its tasks' completion times and its
+  verified outputs' publication times.
+- These records are the same in any fold order, including a replay that folds
+  the verification before the run's own trigger event.
 
 In the worker-pull pilot, native Delta publication records the output as
 `Visible` together with the completion, so it releases dependents in the same

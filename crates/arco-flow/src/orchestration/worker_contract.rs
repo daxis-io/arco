@@ -135,6 +135,7 @@ mod tests {
     fn task_row(partition_key: Option<&str>) -> TaskRow {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
             run_id: "run-123".to_string(),
             task_key: "analytics.daily_sales".to_string(),
             state: TaskState::Ready,

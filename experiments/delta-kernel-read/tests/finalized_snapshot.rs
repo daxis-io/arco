@@ -31,10 +31,17 @@ async fn append(coordinator: &DeltaCommitCoordinator, bytes: Bytes) -> TestResul
     Ok(())
 }
 
-async fn kernel_view(coordinator: &DeltaCommitCoordinator, version: i64) -> TestResult<InMemory> {
+const VIEW_BUDGET: u64 = 1024 * 1024;
+
+async fn kernel_view(
+    coordinator: &DeltaCommitCoordinator,
+    version: i64,
+    mut remaining: u64,
+) -> TestResult<InMemory> {
     let view = InMemory::new();
     for entry in coordinator.finalized_log_objects(version).await? {
-        let bytes = entry.read(u64::MAX).await?;
+        let bytes = entry.read(remaining).await?;
+        remaining -= u64::try_from(bytes.len())?;
         view.put(&Path::parse(entry.relative_path())?, bytes.into())
             .await?;
     }
@@ -52,7 +59,7 @@ async fn kernel_replays_only_the_finalized_prefix() -> TestResult {
             &data,
             &paths,
             v,
-            fixture::orders_parquet(&[100]),
+            fixture::orders_parquet(if v == 0 { &[1_000, -200] } else { &[300] }),
             &[
                 ("day", "date"),
                 ("amount_cents", "long"),
@@ -63,15 +70,15 @@ async fn kernel_replays_only_the_finalized_prefix() -> TestResult {
         .await;
         append(&coord, log.into()).await?;
     }
-    // Removal exercises Kernel semantics beyond the governed append-only disclosure profile.
+    // delta-rs 1.2.1 emitted these commits by deleting "amount_cents != 300", then all rows.
     append(
         &coord,
-        Bytes::from_static(b"{\"remove\":{\"path\":\"orders-0.parquet\",\"dataChange\":true}}\n"),
+        Bytes::from_static(include_bytes!("fixtures/delete-v2.json")),
     )
     .await?;
     data.put_raw(
         &paths.delta_log_json(3)?,
-        Bytes::from_static(b"stranded"),
+        Bytes::from_static(include_bytes!("fixtures/delete-v3.json")),
         WritePrecondition::DoesNotExist,
     )
     .await?;
@@ -82,7 +89,8 @@ async fn kernel_replays_only_the_finalized_prefix() -> TestResult {
         (2, vec!["orders-1.parquet"]),
     ] {
         let engine =
-            DefaultEngineBuilder::new(Arc::new(kernel_view(&coord, version).await?)).build();
+            DefaultEngineBuilder::new(Arc::new(kernel_view(&coord, version, VIEW_BUDGET).await?))
+                .build();
         // Even unpinned discovery in the private store can see only this verified prefix.
         let latest = Snapshot::builder_for("memory:///").build(&engine)?;
         let pin = u64::try_from(version)?;
@@ -128,6 +136,16 @@ async fn verified_view_rejects_changed_missing_and_oversized_objects() -> TestRe
     let coord = DeltaCommitCoordinator::with_paths(store.clone(), paths.clone());
     let log = Bytes::from_static(b"{\"commitInfo\":{}}\n");
     append(&coord, log.clone()).await?;
+    append(&coord, log.clone()).await?;
+    let prefix_size = 2 * u64::try_from(log.len())?;
+    kernel_view(&coord, 1, prefix_size).await?;
+    assert!(matches!(
+        kernel_view(&coord, 1, prefix_size - 1)
+            .await
+            .unwrap_err()
+            .downcast_ref(),
+        Some(PinnedReadError::Limit)
+    ));
     let entries = coord.finalized_log_objects(0).await?;
     assert!(matches!(
         entries[0].read(1).await,
@@ -138,12 +156,18 @@ async fn verified_view_rejects_changed_missing_and_oversized_objects() -> TestRe
         .put_raw(&path, vec![0; log.len()].into(), WritePrecondition::None)
         .await?;
     assert!(matches!(
-        kernel_view(&coord, 0).await.unwrap_err().downcast_ref(),
+        kernel_view(&coord, 0, VIEW_BUDGET)
+            .await
+            .unwrap_err()
+            .downcast_ref(),
         Some(PinnedReadError::Changed)
     ));
     store.delete(&path).await?;
     assert!(matches!(
-        kernel_view(&coord, 0).await.unwrap_err().downcast_ref(),
+        kernel_view(&coord, 0, VIEW_BUDGET)
+            .await
+            .unwrap_err()
+            .downcast_ref(),
         Some(PinnedReadError::Missing)
     ));
     let other_root = DeltaPaths::new(paths.table_id(), "warehouse/other")?;
@@ -159,7 +183,8 @@ async fn verified_view_rejects_changed_missing_and_oversized_objects() -> TestRe
 async fn kernel_rejects_a_finalized_history_without_table_metadata() -> TestResult {
     let coord = DeltaCommitCoordinator::new(scoped_store(), Uuid::now_v7());
     append(&coord, Bytes::from_static(b"{\"commitInfo\":{}}\n")).await?;
-    let engine = DefaultEngineBuilder::new(Arc::new(kernel_view(&coord, 0).await?)).build();
+    let engine =
+        DefaultEngineBuilder::new(Arc::new(kernel_view(&coord, 0, VIEW_BUDGET).await?)).build();
     assert!(
         Snapshot::builder_for("memory:///")
             .at_version(0)

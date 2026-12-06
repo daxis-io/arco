@@ -25,6 +25,7 @@ impl DeltaCommitCoordinator {
     pub async fn finalized_log_objects(&self, version: i64) -> Result<Vec<FinalizedLogObject<'_>>> {
         let digests = self.pinned_log_digests(version).await?;
         let root = self.paths.table_root();
+        // pinned_log_digests requires the full slice through version before returning it.
         (0..=version)
             .zip(digests)
             .map(|(index, digest)| {
@@ -106,21 +107,17 @@ pub async fn read_pinned_bytes(
     if meta.size == 0 {
         return Err(PinnedReadError::Changed);
     }
-    // A clamped range ending past EOF detects growth even when the old bytes are a prefix.
-    let end = meta.size.saturating_add(1).min(limit);
-    let bytes = store.get_range(path, 0..end).await?;
+    let bytes = store.get_range(path, 0..meta.size).await?;
     if u64::try_from(bytes.len()).ok() != Some(meta.size) || sha256_hex(&bytes) != digest {
         return Err(PinnedReadError::Changed);
     }
-    if end == meta.size {
-        // At the byte limit there is no room to probe EOF in the range request.
-        let after = store
-            .head_raw(path)
-            .await?
-            .ok_or(PinnedReadError::Missing)?;
-        if after.size != meta.size || after.version != meta.version || after.etag != meta.etag {
-            return Err(PinnedReadError::Changed);
-        }
+    // A digest of an exact range alone would accept the old prefix after an append.
+    let after = store
+        .head_raw(path)
+        .await?
+        .ok_or(PinnedReadError::Missing)?;
+    if after.size != meta.size || after.version != meta.version || after.etag != meta.etag {
+        return Err(PinnedReadError::Changed);
     }
     Ok(bytes)
 }

@@ -11,6 +11,7 @@ on:
       - 'crates/arco-uc/src/routes/table_reads/delta.rs'
       - '.cargo/config.toml'
       - 'Cargo.toml'
+      - 'deny.toml'
       - 'rust-toolchain.toml'
   push:
     branches: [main]
@@ -30,3 +31,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Test the finalized snapshot with the locked Kernel
         run: cargo test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@d9be7d8cda89035c9c843f78bd44d4f72d8403d4 # v2
+        with:
+          tool: cargo-deny@0.18.9
+      - name: Check the qualification lock against repository policy
+        run: cargo deny --manifest-path experiments/delta-kernel-read/Cargo.toml --locked check --config "$GITHUB_WORKSPACE/deny.toml"

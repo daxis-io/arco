@@ -263,16 +263,20 @@ workspace while the platform PR is pending.
   unfinalized objects from discovery. A converted path fails closed on
   unsupported history or a Kernel error, without legacy replay.
   The [isolated Rust test][delta-d1-test] builds Kernel snapshots from the
-  same coordinator-pinned objects consumed by governed reads. It also tests
-  removal in isolation. Production still admits only its append-only read
-  profile and runs its existing replay.
+  same coordinator-pinned objects consumed by governed reads. It replays a
+  delta-rs-generated removal and excludes the next valid removal until
+  finalized. Each log read consumes the remaining prefix byte budget.
+  Production still admits only its append-only read profile and runs its
+  existing replay.
 
   Supply the private in-memory store to the engine itself. Its JSON handler
   reads directly from that store. The storage and Parquet handlers can also
   fetch presigned URLs via HTTP. This qualification uses a fixed `memory:///`
   root, copies only numbered JSON commits and stops at scan metadata. Data
   paths are outputs. The test never sends them to a file reader. Checkpoints,
-  sidecars and data-file execution remain outside this cutover gate.
+  sidecars and data-file execution remain outside this cutover gate. D2
+  must qualify any additional I/O path against the same authorization,
+  digest and aggregate byte bounds before admitting it.
   [Engine construction][d1-engine], [JSON reads][d1-json],
   [Storage reads][d1-storage], [Parquet reads][d1-parquet].
 

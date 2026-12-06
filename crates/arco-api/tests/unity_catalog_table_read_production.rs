@@ -696,45 +696,81 @@ async fn production_owner_path_describes_a_committed_managed_delta_version() {
 
 #[tokio::test]
 async fn production_owner_path_rejects_changed_and_missing_committed_delta_objects() {
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    let (fixture, router, paths) = managed_delta_fixture(backend, STORAGE_ROOT, WORKSPACE).await;
+    let backend = Arc::new(arco_test_utils::storage::TracingMemoryBackend::new());
+    let (fixture, router, paths) =
+        managed_delta_fixture(backend.clone(), STORAGE_ROOT, WORKSPACE).await;
     let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
     let payload = delta_orders_commit(&fixture, &paths, 0, &[1_000, -200], None).await;
     commit_delta(&router, &fixture.table_id, &token, 0, &payload).await;
 
+    assert_delta_object_errors(&fixture, &router, &paths, &token).await;
+
+    let path = paths.delta_log_json(0).unwrap();
+    let meta = fixture.storage.head_raw(&path).await.unwrap().unwrap();
+    backend.inject_failure(meta.path);
+    let (status, error) = post_json(
+        &router,
+        &extension_path("table-descriptors", &fixture.table_id),
+        &token,
+        json!({"delta_version": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{error}");
+    assert_eq!(
+        error.pointer("/error/message").and_then(Value::as_str),
+        Some("table_read_storage_unavailable")
+    );
+    assert!(!error.to_string().contains(&path));
+}
+
+async fn assert_delta_object_errors(
+    fixture: &TableReadFixture,
+    router: &Router,
+    paths: &DeltaPaths,
+    token: &str,
+) {
     let descriptor_path = extension_path("table-descriptors", &fixture.table_id);
     for path in [
         paths.delta_log_json(0).unwrap(),
         format!("{}/orders-0.parquet", paths.table_root()),
     ] {
         let original = fixture.storage.get_raw(&path).await.unwrap();
+        if path.ends_with(".parquet") {
+            // Even an object exactly the total budget exceeds what remains after the log.
+            fixture
+                .storage
+                .put_raw(
+                    &path,
+                    vec![0; 8 * 1024 * 1024].into(),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+            let (status, error) =
+                post_json(router, &descriptor_path, token, json!({"delta_version": 0})).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{error}");
+            assert_eq!(
+                error.pointer("/error/message").and_then(Value::as_str),
+                Some("delta_read_limit_exceeded")
+            );
+        }
         let mut replacement = original.to_vec();
-        replacement[0] ^= 1;
+        *replacement.first_mut().expect("nonempty fixture object") ^= 1;
         fixture
             .storage
             .put_raw(&path, replacement.into(), WritePrecondition::None)
             .await
             .unwrap();
-        let (status, error) = post_json(
-            &router,
-            &descriptor_path,
-            &token,
-            json!({"delta_version": 0}),
-        )
-        .await;
+        let (status, error) =
+            post_json(router, &descriptor_path, token, json!({"delta_version": 0})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{error}");
         assert_eq!(
             error.pointer("/error/message").and_then(Value::as_str),
             Some("delta_read_object_identity_mismatch")
         );
         fixture.storage.delete(&path).await.unwrap();
-        let (status, error) = post_json(
-            &router,
-            &descriptor_path,
-            &token,
-            json!({"delta_version": 0}),
-        )
-        .await;
+        let (status, error) =
+            post_json(router, &descriptor_path, token, json!({"delta_version": 0})).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
         assert_eq!(
             error.pointer("/error/message").and_then(Value::as_str),
@@ -773,6 +809,7 @@ async fn finalized_delta_log_rejects_growth_between_head_and_range() {
     let entry = entries.first().unwrap();
     let path = paths.delta_log_json(0).unwrap();
     for limit in [payload.len() as u64, u64::MAX] {
+        let start = backend.operations().len();
         let mut read = std::pin::pin!(entry.read(limit));
         assert!(futures::poll!(&mut read).is_pending());
         tokio::time::advance(latency).await;
@@ -787,6 +824,12 @@ async fn finalized_delta_log_rejects_growth_between_head_and_range() {
             .await
             .unwrap();
         assert!(matches!(read.await, Err(PinnedReadError::Changed)));
+        assert!(matches!(&backend.operations()[start..], [
+            StorageOp::Head { .. },
+            StorageOp::Put { .. },
+            StorageOp::GetRange { path: key, start: 0, end },
+            StorageOp::Head { .. },
+        ] if key.ends_with(&path) && *end == payload.len() as u64));
         storage
             .put_raw(&path, payload.clone(), WritePrecondition::None)
             .await
@@ -868,6 +911,10 @@ async fn exercise_delta_owner_reads(
             evidence,
         )
         .await;
+    }
+    if evidence.is_some() {
+        // Exercise the same mutation and missing-object errors on the MinIO adapter.
+        assert_delta_object_errors(&fixture, &router, &paths, &token).await;
     }
     assert_delta_read_denials(
         backend,

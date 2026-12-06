@@ -1,0 +1,2 @@
+{"remove":{"path":"orders-0.parquet","dataChange":true,"deletionTimestamp":1796594699745,"extendedFileMetadata":true,"partitionValues":{},"size":1003}}
+{"commitInfo":{"timestamp":1796594699746,"operation":"DELETE","operationParameters":{"predicate":"amount_cents != 300"},"engineInfo":"delta-rs:py-1.2.1","readVersion":1,"operationMetrics":{"execution_time_ms":96,"num_added_files":0,"num_copied_rows":0,"num_deleted_rows":2,"num_removed_files":1,"rewrite_time_ms":31,"scan_time_ms":65},"clientVersion":"delta-rs.py-1.2.1"}}

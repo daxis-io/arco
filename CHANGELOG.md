@@ -114,7 +114,30 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `arco_flow_unknown_event_folds_total`.
 - Retry timers wait until the task's persisted retry deadline before emitting
   a dispatch request. Late timer requests cannot shorten an expiry retry.
-
+- **Behavior change for new Flow runs:** a run's selected partition key now
+  reaches only partitioned assets that accept it. Manual runs no longer stamp
+  the key on unpartitioned upstream or downstream tasks added by
+  `includeUpstream` or `includeDownstream`. Those tasks are planned and
+  dispatched without a key (no `partitionKey` in the envelope), and the run's
+  key creates no `partition_status` row for them. A row can still appear if a
+  worker reports a physical Delta partition (`deltaPartition`) in the task
+  output; it is keyed by that reported value. **Breaking:** a plan with a
+  partitioned asset that does not accept the key, such as a differently
+  partitioned upstream, is now rejected with `400` (automation:
+  `RunRequestRejected` for that request) instead of carrying a key that asset
+  cannot name. Manual runs and automation share this planner. A new rerun
+  validates every inherited key against the task's frozen partition
+  declaration. It drops the key from unpartitioned assets and rejects, with
+  `400`, a key a partitioned asset does not accept or a keyed task whose
+  declaration cannot be recovered. A time string accepted before the cutoff
+  stays valid. A retried rerun request with an existing reservation still
+  returns its frozen rerun. Accepted plans are frozen, so runs and reruns
+  accepted before this change recover and fold unchanged. **Migration:** a
+  worker or `partition_status` reader that took a run's key from an
+  unpartitioned upstream task must read it from the partitioned task instead.
+  Requests that pull a differently partitioned asset into a partitioned run,
+  or rerun a pre-upgrade run that stamped such a key, must select that asset
+  in its own run.
 - **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
   then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the

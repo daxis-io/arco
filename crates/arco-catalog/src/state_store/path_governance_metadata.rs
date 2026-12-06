@@ -366,7 +366,7 @@ pub(super) async fn stage_path_governance_declaration(
     let predicate_inputs = txn
         .read_set(
             &keys.predicate_point_keys(),
-            &[keys.descendant_range.clone()],
+            std::slice::from_ref(&keys.descendant_range),
         )
         .await?;
     txn.assert_inputs_unchanged(predicate_inputs).await?;

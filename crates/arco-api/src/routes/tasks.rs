@@ -1576,12 +1576,11 @@ pub(crate) async fn inspect_publication(
         .map_err(ApiError::bad_request)?
         .ok_or_else(|| ApiError::not_found("task not found"))?;
 
-    if let Some(Extension(claims)) = claims {
-        if claims.attempt != Some(row.attempt)
-            || claims.attempt_id.as_deref() != row.attempt_id.as_deref()
-        {
-            return Err(ApiError::unauthorized("task attempt scope mismatch"));
-        }
+    if let Some(Extension(claims)) = claims
+        && (claims.attempt != Some(row.attempt)
+            || claims.attempt_id.as_deref() != row.attempt_id.as_deref())
+    {
+        return Err(ApiError::unauthorized("task attempt scope mismatch"));
     }
     Ok(Json(publication_inspection_from_row(row)?))
 }

@@ -63,10 +63,10 @@ fn parse_limit(limit: Option<usize>) -> Result<usize, ApiError> {
 
 pub(super) fn catalog_list_request(query: &ListPageQuery) -> Result<CatalogListRequest, ApiError> {
     let request = CatalogListRequest::new(parse_limit(query.limit)?).map_err(ApiError::from)?;
-    Ok(query
-        .cursor
-        .as_ref()
-        .map_or(request.clone(), |cursor| request.with_page_token(cursor)))
+    let Some(cursor) = query.cursor.as_ref() else {
+        return Ok(request);
+    };
+    Ok(request.with_page_token(cursor))
 }
 
 fn encode_cursor(key: &str) -> Result<String, ApiError> {

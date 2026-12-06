@@ -2208,9 +2208,11 @@ fn a_transfer_checks_the_new_owner_against_the_servers_identity_configuration() 
     let authorizer = |configuration: Option<IdentityBinding>| {
         let authorizer =
             CatalogAuthorizer::new(manager.view(&[&table]), DecisionMode::Enforce, false);
-        configuration.map_or(authorizer.clone(), |configuration| {
+        if let Some(configuration) = configuration {
             authorizer.with_identity_configuration(configuration)
-        })
+        } else {
+            authorizer
+        }
     };
     assert!(
         authorizer(Some(binding()))

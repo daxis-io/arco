@@ -151,10 +151,10 @@ fn column_value(column: arco_catalog::writer::Column) -> Value {
         "position": column.ordinal,
         "nullable": column.is_nullable,
     });
-    if let Some(comment) = column.description {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("comment".to_string(), Value::String(comment));
-        }
+    if let Some(comment) = column.description
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("comment".to_string(), Value::String(comment));
     }
     value
 }
@@ -554,18 +554,18 @@ pub(crate) async fn delete_table(
         .await
         .map_err(common::map_catalog_error)?;
 
-    if is_iceberg_table(table.format.as_deref()) {
-        if let Ok(uuid) = Uuid::parse_str(&table.id) {
-            let pointer_path = IcebergPaths::pointer_path(&uuid);
-            let storage = common::scoped_storage(&state, &ctx)?;
-            if let Err(err) = storage.delete(&pointer_path).await {
-                tracing::warn!(
-                    error = %err,
-                    path = %pointer_path,
-                    table_uuid = %uuid,
-                    "Failed to delete Iceberg pointer file during UC table drop"
-                );
-            }
+    if is_iceberg_table(table.format.as_deref())
+        && let Ok(uuid) = Uuid::parse_str(&table.id)
+    {
+        let pointer_path = IcebergPaths::pointer_path(&uuid);
+        let storage = common::scoped_storage(&state, &ctx)?;
+        if let Err(err) = storage.delete(&pointer_path).await {
+            tracing::warn!(
+                error = %err,
+                path = %pointer_path,
+                table_uuid = %uuid,
+                "Failed to delete Iceberg pointer file during UC table drop"
+            );
         }
     }
 

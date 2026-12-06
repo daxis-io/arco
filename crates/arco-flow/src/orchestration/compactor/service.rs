@@ -119,18 +119,13 @@ const WORKER_PULL_L0_READ_CONCURRENCY: usize = 4;
 /// contain rows a fold removed in memory. Turning emission on does **not**
 /// repair that history: the projections must be rebuilt from the ledger.
 /// See `docs/runbooks/split-services-topology.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeltaTombstoneMode {
     /// Read, apply and preserve tombstones; never emit them.
+    #[default]
     Understand,
     /// Emit tombstones, stamp the delete-channel markers, and run retention.
     Emit,
-}
-
-impl Default for DeltaTombstoneMode {
-    fn default() -> Self {
-        Self::Understand
-    }
 }
 
 impl DeltaTombstoneMode {

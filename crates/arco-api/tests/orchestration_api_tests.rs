@@ -1,10 +1,12 @@
 //! Orchestration API tests for create/idempotency behavior.
 
 use anyhow::{Context, Result};
+use arco_test_utils::{StorageOp, TracingMemoryBackend};
 use axum::body::Body;
 use axum::http::{Method, StatusCode, header};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::sync::Arc;
 use tower::ServiceExt;
 
 use arco_api::server::ServerBuilder;
@@ -111,6 +113,245 @@ mod helpers {
     }
 }
 
+const PREVIEW: &str = "/api/v1/workspaces/test-workspace/runs/preview-selection";
+
+fn preview_router() -> (axum::Router, Arc<TracingMemoryBackend>) {
+    let backend = Arc::new(TracingMemoryBackend::new());
+    let router = ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    (router, backend)
+}
+
+async fn deploy_preview_manifest(router: axum::Router) -> Result<String> {
+    use serde_json::{Value, json};
+
+    let dependency = |ns, name| json!({"upstreamKey": {"namespace": ns, "name": name}});
+    let manifest = json!({
+        "manifestVersion": "1.0", "codeVersionId": "v1",
+        "assets": [
+            {"key":{"namespace":"raw","name":"orders"}, "id":"orders"},
+            {"key":{"namespace":"raw","name":"audit"}, "id":"audit"},
+            {"key":{"namespace":"raw","name":"customers"}, "id":"customers"},
+            {"key":{"namespace":"mart","name":"joined"}, "id":"joined", "dependencies":[
+                dependency("raw", "orders"), dependency("raw", "customers"),
+                dependency("raw", "audit"), dependency("raw", "orders")]},
+            {"key":{"namespace":"mart","name":"summary"}, "id":"summary", "dependencies":[
+                dependency("mart", "joined"), dependency("raw", "audit")]}
+        ]
+    });
+    let (status, deploy): (_, Value) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/manifests",
+        manifest,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{deploy}");
+    Ok(deploy
+        .get("manifestId")
+        .and_then(Value::as_str)
+        .context("manifest ID")?
+        .to_owned())
+}
+
+#[tokio::test]
+async fn preview_selection_reports_only_omitted_direct_upstreams() -> Result<()> {
+    use arco_core::{ApiPaths, ScopedStorage};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let (router, backend) = preview_router();
+    let manifest_id = deploy_preview_manifest(router.clone()).await?;
+    let storage = ScopedStorage::new(backend.clone(), "test-tenant", "test-workspace")?;
+    let bytes = storage
+        .get_raw(&ApiPaths::manifest_path(&manifest_id))
+        .await?;
+    let checksum = hex::encode(Sha256::digest(bytes));
+    backend.clear_operations();
+
+    let pair = |task, upstream| json!({"taskKey": task, "upstreamAssetKey": upstream});
+    for (request, expected) in [
+        (
+            json!({"selection":["mart/joined", "mart.joined"]}),
+            json!([
+                pair("mart.joined", "raw.audit"),
+                pair("mart.joined", "raw.customers"),
+                pair("mart.joined", "raw.orders")
+            ]),
+        ),
+        (
+            json!({"selection":["mart.joined"], "includeUpstream":true}),
+            json!([]),
+        ),
+        (
+            json!({"selection":["raw.orders"], "includeDownstream":true}),
+            json!([
+                pair("mart.joined", "raw.audit"),
+                pair("mart.joined", "raw.customers"),
+                pair("mart.summary", "raw.audit")
+            ]),
+        ),
+    ] {
+        let (status, preview): (_, Value) =
+            helpers::post_json_with_headers(router.clone(), PREVIEW, request, &[]).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            preview,
+            json!({
+                "manifestId": manifest_id, "manifestSha256": checksum, "codeVersionId": "v1",
+                "omittedUpstreams": expected
+            })
+        );
+    }
+
+    for (selection, expected_error) in [
+        (json!(["raw/missing"]), "unknown asset keys: raw.missing"),
+        (json!([]), "selection cannot be empty"),
+        (json!(["bad key"]), "asset key cannot contain whitespace"),
+    ] {
+        let request = json!({"selection": selection});
+        let (status, trigger): (_, Value) = helpers::post_json_with_headers(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/runs",
+            request.clone(),
+            &[],
+        )
+        .await?;
+        let (preview_status, preview): (_, Value) =
+            helpers::post_json_with_headers(router.clone(), PREVIEW, request, &[]).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(trigger["message"], expected_error);
+        assert_eq!(preview_status, status);
+        assert_eq!(preview["message"], trigger["message"]);
+    }
+    let operations = backend.operations();
+    assert!(
+        operations
+            .iter()
+            .all(|op| matches!(op, StorageOp::Get { path } if path.contains("/manifests/"))),
+        "expected only manifest reads, got {operations:?}"
+    );
+
+    let (status, run): (_, Value) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/runs",
+        json!({"selection":["mart.joined"]}),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    assert!(
+        backend
+            .operations()
+            .iter()
+            .any(|op| matches!(op, StorageOp::Put { .. }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_selection_rejects_other_modes_and_isolates_workspaces() -> Result<()> {
+    use serde_json::json;
+
+    let (router, backend) = preview_router();
+    backend.clear_operations();
+    for (field, value) in [
+        ("partitionKey", json!("region=s:east")),
+        ("partitions", json!([])),
+        ("runKey", json!("prior-run")),
+        ("labels", json!({})),
+        ("mode", json!("subset")),
+        ("parentRunId", json!("parent")),
+        ("backfillId", json!("backfill")),
+    ] {
+        let request = helpers::make_request_with_headers(
+            Method::POST,
+            PREVIEW,
+            Some(json!({"selection":["mart.joined"], (field):value})),
+            &[],
+        )?;
+        assert_eq!(
+            router.clone().oneshot(request).await?.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}"
+        );
+    }
+    for (uri, headers) in [
+        (
+            "/api/v1/workspaces/test-workspace/runs/preview-selection?mode=subset",
+            &[][..],
+        ),
+        (PREVIEW, &[("Idempotency-Key", "prior-run")][..]),
+    ] {
+        let request = helpers::make_request_with_headers(
+            Method::POST,
+            uri,
+            Some(json!({"selection":["mart.joined"]})),
+            headers,
+        )?;
+        assert_eq!(
+            router.clone().oneshot(request).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut unauthenticated = helpers::make_request_with_headers(
+        Method::POST,
+        PREVIEW,
+        Some(json!({"selection":["mart.joined"]})),
+        &[],
+    )?;
+    unauthenticated.headers_mut().remove("X-Tenant-Id");
+    assert_eq!(
+        router.clone().oneshot(unauthenticated).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let request = helpers::make_request_with_headers(
+        Method::POST,
+        "/api/v1/workspaces/other/runs/preview-selection",
+        Some(json!({"selection":["mart.joined"]})),
+        &[],
+    )?;
+    assert_eq!(
+        router.clone().oneshot(request).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(backend.operations().is_empty());
+
+    deploy_preview_manifest(router.clone()).await?;
+    backend.clear_operations();
+    let mut isolated = helpers::make_request_with_headers(
+        Method::POST,
+        "/api/v1/workspaces/other/runs/preview-selection",
+        Some(json!({"selection":["mart.joined"]})),
+        &[],
+    )?;
+    isolated
+        .headers_mut()
+        .insert("X-Workspace-Id", "other".parse()?);
+    let response = router.oneshot(isolated).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    let error: serde_json::Value = serde_json::from_slice(&body)?;
+    assert!(
+        error["message"]
+            .as_str()
+            .context("error message")?
+            .contains("no manifest deployed")
+    );
+
+    let operations = backend.operations();
+    assert!(
+        operations
+            .iter()
+            .all(|op| !matches!(op, StorageOp::Put { .. } | StorageOp::Delete { .. })),
+        "{operations:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn manual_and_backfill_partition_keys_share_window_rules() -> Result<()> {
     use arco_core::{ScopedStorage, storage::MemoryBackend};
@@ -177,7 +418,7 @@ async fn manual_and_backfill_partition_keys_share_window_rules() -> Result<()> {
 }
 
 #[tokio::test]
-async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
+async fn legacy_backfill_rejects_resume_but_cancels_its_child() -> Result<()> {
     use arco_core::{ScopedStorage, storage::MemoryBackend};
     use arco_flow::orchestration::{
         LedgerWriter,
@@ -221,9 +462,35 @@ async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
             changed_by: Some("operator".into()),
         },
     );
-    append_events_and_compact(&LedgerWriter::new(storage), None, vec![created, pause]).await?;
+    let make = |data| OrchestrationEvent::new("test-tenant", "test-workspace", data);
+    let run_key = "backfill:legacy:chunk:0";
+    let chunk = make(OrchestrationEventData::BackfillChunkPlanned {
+        backfill_id: "legacy".into(),
+        chunk_id: "legacy:0".into(),
+        chunk_index: 0,
+        partition_keys: vec!["2025-01-01".into()],
+        run_key: run_key.into(),
+        request_fingerprint: "fp".into(),
+    });
+    let run = make(OrchestrationEventData::RunTriggered {
+        run_id: "legacy-child".into(),
+        plan_id: "p".into(),
+        trigger: arco_flow::orchestration::events::TriggerInfo::Manual {
+            user_id: "operator".into(),
+        },
+        root_assets: vec![],
+        run_key: Some(run_key.into()),
+        labels: std::collections::HashMap::new(),
+        code_version: None,
+    });
+    append_events_and_compact(
+        &LedgerWriter::new(storage.clone()),
+        None,
+        vec![created, chunk, run, pause],
+    )
+    .await?;
     let (status, body): (_, ApiErrorResponse) = helpers::post_json_with_headers(
-        router,
+        router.clone(),
         "/api/v1/workspaces/test-workspace/backfills/legacy/resume",
         serde_json::json!({}),
         &[],
@@ -231,6 +498,13 @@ async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body.message, "legacy_shape_unsupported/unpinned_range");
+    let (status, row) = backfill_control(&router, "test-workspace", "legacy", "cancel").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["state"], "CANCELLED");
+    let (_, fold) = arco_flow::orchestration::compactor::MicroCompactor::new(storage)
+        .load_state()
+        .await?;
+    assert!(fold.runs["legacy-child"].cancel_requested);
     Ok(())
 }
 
@@ -553,5 +827,73 @@ async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error.code, "CONFLICT");
 
+    Ok(())
+}
+
+async fn backfill_control(
+    router: &axum::Router,
+    workspace: &str,
+    id: &str,
+    action: &str,
+) -> Result<(StatusCode, serde_json::Value)> {
+    helpers::post_json_with_headers(
+        router.clone(),
+        &format!("/api/v1/workspaces/{workspace}/backfills/{id}/{action}"),
+        serde_json::json!({}),
+        &[],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn backfill_controls_are_scoped_and_repeatable() -> Result<()> {
+    let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
+    let (status, response): (_, CreateBackfillResponse) = helpers::post_json_with_headers(
+        router.clone(),
+        "/api/v1/workspaces/test-workspace/backfills",
+        serde_json::json!({
+            "assetSelection": ["analytics.daily_sales"],
+            "partitionSelector": {"type": "explicit", "partitions": ["date=d:2025-01-01"]},
+            "clientRequestId": "controls"
+        }),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = &response.backfill_id;
+    for action in ["pause", "cancel"] {
+        for (workspace, backfill) in [("foreign", id.as_str()), ("test-workspace", "unknown")] {
+            assert_eq!(
+                backfill_control(&router, workspace, backfill, action)
+                    .await?
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    for (action, state, version) in [
+        ("pause", "PAUSED", 2),
+        ("pause", "PAUSED", 2),
+        ("resume", "RUNNING", 3),
+        ("cancel", "CANCELLED", 4),
+        ("cancel", "CANCELLED", 4),
+    ] {
+        let (status, row) = backfill_control(&router, "test-workspace", id, action).await?;
+        assert_eq!(status, StatusCode::OK, "{action}: {row}");
+        assert_eq!(row["state"], state);
+        assert_eq!(row["stateVersion"], version);
+    }
+    for action in ["pause", "resume"] {
+        let (status, error) = backfill_control(&router, "test-workspace", id, action).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            error["message"]
+                .as_str()
+                .context("conflict reason")?
+                .to_lowercase()
+                .contains("cancelled")
+        );
+    }
     Ok(())
 }

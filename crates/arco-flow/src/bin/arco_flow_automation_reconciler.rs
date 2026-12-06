@@ -33,8 +33,8 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::{
-    append_events_and_compact, append_events_at_epoch, load_backfill_cut,
-    refresh_lease_expiry_support,
+    append_events_and_compact, append_events_and_compact_from_snapshot, append_events_at_epoch,
+    load_backfill_cut, refresh_lease_expiry_support,
 };
 use arco_flow::orchestration::interim_manifest_planning::{
     PartitionResolutionError, ProjectionPartitionResolver, freeze_rejection, legacy_backfill_shape,
@@ -202,6 +202,31 @@ async fn run_handler(
     let mut backfill_events = Vec::new();
     let mut global_error = None;
     let storage = state.ledger.storage();
+    if fold_state
+        .backfills
+        .values()
+        .any(|row| row.state == arco_flow::orchestration::events::BackfillState::Cancelled)
+    {
+        let mut service =
+            arco_flow::orchestration::state::OrchestrationStateService::new(storage.clone());
+        if let Some(url) = &state.orch_compactor_url {
+            service = service.with_orchestration_compactor_url(url.clone());
+        }
+        match service
+            .cancel_backfill_children(&fold_state, None, "automation")
+            .await
+        {
+            Ok(count) => {
+                summary.backfill_events += count;
+                published += count;
+            }
+            Err(error) => {
+                global_error = Some(Error::dispatch(format!(
+                    "retry backfill child cancellation: {error}"
+                )));
+            }
+        }
+    }
     if published > 0 {
         (_, fold_state) = state.compactor.load_state().await?;
     }
@@ -328,27 +353,25 @@ async fn run_handler(
                 continue;
             }
         };
-        if can_plan_chunk {
-            if let Some(pin) = partition_pin.take() {
-                let current = match deployed
-                    .get_or_try_init(|| load_deployed_manifest(&storage))
-                    .await
-                {
-                    Ok(current) => current,
-                    Err(error) => {
-                        global_error.get_or_insert(error);
-                        continue;
-                    }
-                };
-                if let Err(error) = pin.check(current) {
-                    match error.freeze_backfill_rejection(&storage, backfill).await {
-                        Ok(event) => backfill_events.push(event),
-                        Err(error) => {
-                            global_error.get_or_insert(error);
-                        }
-                    }
+        if can_plan_chunk && let Some(pin) = partition_pin.take() {
+            let current = match deployed
+                .get_or_try_init(|| load_deployed_manifest(&storage))
+                .await
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    global_error.get_or_insert(error);
                     continue;
                 }
+            };
+            if let Err(error) = pin.check(current) {
+                match error.freeze_backfill_rejection(&storage, backfill).await {
+                    Ok(event) => backfill_events.push(event),
+                    Err(error) => {
+                        global_error.get_or_insert(error);
+                    }
+                }
+                continue;
             }
         }
         admissible.insert(id.as_str(), partition_pin);
@@ -367,7 +390,8 @@ async fn run_handler(
     }
     // These events recover already-published requests or reject an immutable pin/selector.
     // They cannot start a run. The fold deduplicates their stable keys.
-    summary.backfill_events = backfill_events.len();
+    published += backfill_events.len();
+    summary.backfill_events += backfill_events.len();
     if !backfill_events.is_empty() {
         append_events_and_compact(&state.ledger, url, backfill_events).await?;
     }
@@ -376,7 +400,7 @@ async fn run_handler(
         0
     };
     if !controllers.is_empty() || !legacy.is_empty() {
-        summary.backfill_events += publish_at_fresh_cut(&state, |fresh| {
+        let count = publish_at_fresh_cut(&state, |fresh| {
             let mut events = Vec::new();
             for (id, controller, checked) in &controllers {
                 let Some(row) = fresh.backfills.get(*id) else {
@@ -404,9 +428,11 @@ async fn run_handler(
         })
         .await
         .unwrap_or_else(&mut defer_backfill_error);
+        summary.backfill_events += count;
+        published += count;
     }
 
-    let (_, refreshed) = state.compactor.load_state().await?;
+    let (run_manifest, refreshed) = state.compactor.load_state().await?;
     let prepared = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
         .with_orphan_request_grace(state.orphan_request_grace)
@@ -416,20 +442,26 @@ async fn run_handler(
         .iter()
         .filter_map(|event| match &event.data {
             OrchestrationEventData::RunTriggered { run_id, labels, .. }
-                if labels.contains_key("arco.backfill_id")
-                    && !refreshed.runs.contains_key(run_id) =>
+                if labels.contains_key("arco.backfill_id") =>
             {
                 Some(run_id.clone())
             }
             _ => None,
         })
         .collect();
-    let (admissions, independent): (Vec<_>, Vec<_>) = prepared.into_iter().partition(|event| {
+    let (backfill_plans, independent): (Vec<_>, Vec<_>) = prepared.into_iter().partition(|event| {
         event
             .data
             .run_id()
             .is_some_and(|id| backfill_runs.contains(id))
     });
+    let (recoveries, admissions): (Vec<_>, Vec<_>) =
+        backfill_plans.into_iter().partition(|event| {
+            event
+                .data
+                .run_id()
+                .is_some_and(|id| refreshed.runs.contains_key(id))
+        });
     summary.run_request_events = independent.len();
     if !independent.is_empty() {
         // Only rejections need to survive the move into the ledger writer.
@@ -451,9 +483,22 @@ async fn run_handler(
             admit_prepared_backfill_runs(fresh, &admissions)
         })
         .await
+        .unwrap_or_else(&mut defer_backfill_error);
+    }
+    if !recoveries.is_empty() {
+        // A pause permits a started child to finish receiving its plan, but cancellation stops it.
+        let count = recoveries.len();
+        summary.run_request_events += append_events_and_compact_from_snapshot(
+            &state.ledger,
+            url,
+            recoveries,
+            Some(&run_manifest),
+        )
+        .await
+        .map(|()| count)
         .unwrap_or_else(defer_backfill_error);
     }
-    published += summary.backfill_events + summary.run_request_events;
+    published += summary.run_request_events;
     summary.total_events = published;
 
     if let Some(error) = global_error {
@@ -2312,6 +2357,134 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn controls_gate_admission_and_recover_partial_chunk_and_cancel() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        deploy_test_manifest(
+            &storage,
+            "current",
+            &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x",
+                 "partitioning":{"dimensions":[{"name":"day","kind":"time","granularity":"day"}]}}
+            ]),
+        )
+        .await;
+        let state = backfill_test_state(&storage, 3);
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        let change = |from_state, to_state, state_version| {
+            event(OrchestrationEventData::BackfillStateChanged {
+                backfill_id: "bf".into(),
+                from_state,
+                to_state,
+                state_version,
+                changed_by: Some("operator".into()),
+            })
+        };
+        let chunk = |index| {
+            event(OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: "bf".into(),
+                chunk_id: format!("bf:{index}"),
+                chunk_index: index,
+                partition_keys: vec![format!("day=d:2025-01-0{}", index + 1)],
+                run_key: format!("backfill:bf:chunk:{index}:v2"),
+                request_fingerprint: "fp".into(),
+            })
+        };
+        let created = event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "bf".into(),
+            asset_selection: vec!["a.x".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: (1..=3).map(|i| format!("day=d:2025-01-0{i}")).collect(),
+            },
+            total_partitions: 3,
+            chunk_size: 1,
+            max_concurrent_runs: 2,
+            parent_backfill_id: None,
+        });
+        append_events_and_compact(&state.ledger, None, vec![created, chunk(0)])
+            .await
+            .unwrap();
+        let (snapshot, _) = state.compactor.load_state().await.unwrap();
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Running, BackfillState::Paused, 2)],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !append_events_at_epoch(&state.ledger, None, vec![chunk(1)], snapshot.epoch)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(
+                &storage,
+                &state.compactor.load_current_manifest_only().await.unwrap()
+            )
+            .await,
+            LedgerFreshness::Current
+        );
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
+        let (_, paused) = state.compactor.load_state().await.unwrap();
+        assert_eq!(paused.backfills["bf"].planned_chunks, 1);
+        assert!(paused.run_key_index.is_empty());
+
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Paused, BackfillState::Running, 3)],
+        )
+        .await
+        .unwrap();
+        let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+        let (_, resumed) = state.compactor.load_state().await.unwrap();
+        assert_eq!(resumed.backfills["bf"].planned_chunks, 2);
+        assert_eq!(resumed.runs.len(), 2);
+        assert_eq!(
+            resumed.backfill_chunks["bf:0"].run_key,
+            paused.backfill_chunks["bf:0"].run_key
+        );
+        assert_eq!(
+            resumed.backfill_chunks["bf:1"].partition_keys,
+            vec!["day=d:2025-01-02"]
+        );
+        // Simulate a caller that committed the parent and disconnected before cancelling children.
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Running, BackfillState::Cancelled, 4)],
+        )
+        .await
+        .unwrap();
+        let sweep = Box::pin(run_handler(State(state.clone()))).await.unwrap().0;
+        assert_eq!(sweep.backfill_events, 2);
+        assert_eq!(sweep.total_events, 2);
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
+        let (_, cancelled) = state.compactor.load_state().await.unwrap();
+        assert_eq!(cancelled.backfills["bf"].state, BackfillState::Cancelled);
+        assert_eq!(cancelled.backfills["bf"].planned_chunks, 2);
+        assert!(cancelled.runs.values().all(|run| run.cancel_requested));
     }
 
     #[tokio::test]

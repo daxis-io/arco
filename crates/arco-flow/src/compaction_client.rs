@@ -290,12 +290,11 @@ mod tests {
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn extract_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
-            if !message.trim().is_empty() {
-                return message.trim().to_string();
-            }
-        }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(message) = value.get("error").and_then(serde_json::Value::as_str)
+        && !message.trim().is_empty()
+    {
+        return message.trim().to_string();
     }
 
     let trimmed = body.trim();

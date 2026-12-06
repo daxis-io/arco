@@ -785,7 +785,7 @@ mod tests {
             .expect("put should succeed");
 
         let url = backend
-            .signed_url("test.txt", Duration::from_secs(3600))
+            .signed_url("test.txt", Duration::from_hours(1))
             .await
             .expect("signed_url should succeed");
 

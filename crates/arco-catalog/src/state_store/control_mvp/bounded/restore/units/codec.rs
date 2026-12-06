@@ -566,8 +566,8 @@ mod tests {
             + size_of::<bool>()
             + 4 * (align_of::<usize>() - 1);
         assert!(entry_bound <= 128, "all field orders including padding");
-        // Pinned repr(C) Rust 1.88 B-tree layout, with a conservative pointer
-        // substitute for Option<NonNull<InternalNode>> and node child pointers.
+        // Model Rust 1.95 B-tree node sizes. The internal node is repr(C).
+        // Use conservative pointer-sized stand-ins for parent and child links.
         let leaf = Layout::new::<usize>()
             .extend(Layout::new::<MaybeUninit<u16>>())
             .expect("parent index")

@@ -123,13 +123,26 @@ such repairs (eight at the default). A conditional acquisition for the
 proposed batch can follow each repair. One workspace per bucket is the
 supported dogfood topology until the D1 per-workspace lock.
 
-Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
-in-flight runs without starting any more legacy chunk runs, then fail once with
-a reason and must be recreated. The API provides create, list, get, resume and
-chunks routes. It has no pause, cancel, or `retry_failed` route. Failed backfills,
-chunks, and partition runs can expose a `failureReason`. Terminal states remain
-terminal. Projection merges select the greatest
-state version and then row version.
+Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
+`/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
+runs continue. Resume continues planning from the existing chunks. Cancel makes
+the backfill `CANCELLED` immediately and requests cancellation of each child
+whose execution is still non-terminal, using the same operation as cancelling
+that run directly. Children that have finished computing may finish publishing
+required outputs. Their chunks settle normally and the parent stays cancelled.
+A cancelled child's chunk shows `FAILED`. A requested chunk whose children never
+started stays `PLANNED`. Repeating pause or cancel returns the current backfill.
+If a child cancellation request fails, cancel returns HTTP 503 with the parent
+already `CANCELLED`. A repeat cancel or an automation activation retries
+outstanding requests.
+
+The first terminal transition folded wins. Invalid transitions return HTTP 409.
+A missing backfill or a foreign workspace returns HTTP 404. Pre-upgrade backfills
+with legacy chunks or unpinned range/filter selectors can be cancelled. If left
+running, they finish in-flight runs and then fail with a reason. Resuming one
+requires recreation. Failed backfills, chunks, and partition runs can expose
+a `failureReason`. Projection merges select the greatest state version and then
+row version.
 
 ## Partition scope
 

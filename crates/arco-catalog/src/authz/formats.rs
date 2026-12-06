@@ -625,10 +625,12 @@ pub async fn admit_write_level(storage: &ScopedStorage, level: u32) -> Result<()
 ///
 /// Only the offline bootstrap and cutover tooling calls this; no request
 /// path does. It exists only with the `format-marker-admin` feature (or in
-/// this crate's tests). No runtime binary's normal build selects that
-/// feature, which the storage access contract test checks for every binary
-/// target with any of its features; test builds, and an `--all-features`
-/// build of this crate, do. Republishing the identical marker is idempotent.
+/// this crate's tests). The normal build of the binary packages, alone or
+/// together and with any of their own features, never selects that
+/// feature, and the release image builds only those packages, which the
+/// storage access contract test checks; test builds and a
+/// `--workspace --all-features` build do select it. Republishing the
+/// identical marker is idempotent.
 /// A different existing marker is never replaced.
 ///
 /// # Errors

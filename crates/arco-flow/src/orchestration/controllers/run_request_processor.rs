@@ -18,7 +18,7 @@ use crate::orchestration::accepted_plan::ACCEPTED_PLAN_SHA256_LABEL;
 use crate::orchestration::compactor::FoldState;
 use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow, RunKeyIndexRow};
 use crate::orchestration::events::{
-    BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
+    OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
 };
 use crate::orchestration::interim_manifest_planning::{
     AutomationPlanRequest, BackfillPartitionPin, ManifestSnapshot, freeze_plan, freeze_rejection,
@@ -150,9 +150,7 @@ impl RunRequestProcessor {
             }
             let chunk = backfill_chunk_for_key(state, key);
             let backfill = chunk.and_then(|chunk| state.backfills.get(&chunk.backfill_id));
-            if !run_exists
-                && backfill.is_some_and(|backfill| backfill.state != BackfillState::Running)
-            {
+            if backfill.is_some_and(|row| !row.state.admits_child(run_exists)) {
                 continue;
             }
             if let Some(chunk) =
@@ -261,7 +259,7 @@ impl RunRequestProcessor {
                                             message: "backfill plan has no backfill".into(),
                                         }
                                     })?;
-                                if backfill.state != BackfillState::Running {
+                                if !backfill.state.admits_child(false) {
                                     return Ok(None);
                                 }
                                 let active = admitted.entry(backfill_id.clone()).or_default();
@@ -334,14 +332,13 @@ impl RunRequestProcessor {
                         })?;
                         freeze_plan(storage, &key.run_id, &plan_id, plan).await?
                     };
-                    if let Some(run) = state.runs.get(&key.run_id) {
-                        if run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256) {
-                            return Err(PlanningError::Integrity {
-                                reason: "FrozenPlanMismatch",
-                                message: "existing automation run has a mismatched frozen plan"
-                                    .into(),
-                            });
-                        }
+                    if let Some(run) = state.runs.get(&key.run_id)
+                        && run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256)
+                    {
+                        return Err(PlanningError::Integrity {
+                            reason: "FrozenPlanMismatch",
+                            message: "existing automation run has a mismatched frozen plan".into(),
+                        });
                     }
                     let Some(OrchestrationEvent {
                         data:
@@ -440,7 +437,7 @@ pub fn admit_prepared_backfill_runs(
         else {
             continue;
         };
-        if parent.state != BackfillState::Running
+        if !parent.state.admits_child(false)
             || state.runs.contains_key(run_id)
             || state
                 .idempotency_keys
@@ -739,7 +736,7 @@ mod tests {
     use std::{ops::Range, time::Duration};
 
     use crate::orchestration::compactor::fold::{RunKeyIndexRow, ScheduleTickRow};
-    use crate::orchestration::events::TickStatus;
+    use crate::orchestration::events::{BackfillState, TickStatus};
 
     struct ManifestReadFailure {
         inner: MemoryBackend,

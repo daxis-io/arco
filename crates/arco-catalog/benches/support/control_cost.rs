@@ -103,7 +103,7 @@ pub struct BackendCounts {
     pub metadata_decode_calls: u64,
     pub metadata_decode_bytes: u64,
 
-    pub phases: BTreeMap<String, BackendCounts>,
+    pub phases: BTreeMap<String, Self>,
     pub replayed_rows: u64,
     pub maintenance_render_rows: u64,
     pub full_checksum_calls: u64,

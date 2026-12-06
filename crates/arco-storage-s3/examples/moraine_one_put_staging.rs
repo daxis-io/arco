@@ -1,0 +1,186 @@
+//! Fresh process for one staging qualification operation.
+use std::env;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use arco_core::ScopedStorage;
+use arco_storage_s3::S3StorageBackend;
+use serde_json::{Value, json};
+
+mod moraine;
+use moraine::{Result, TENANT};
+
+fn emit(value: &Value) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()
+}
+
+static SCOPE: OnceLock<(String, String)> = OnceLock::new();
+
+fn check_scope(method: &str, host: &str, path: &str) {
+    if !matches!(method, "GET" | "HEAD" | "PUT")
+        || !SCOPE
+            .get()
+            .is_some_and(|(expected, root)| host == expected && path.starts_with(root))
+    {
+        let _ = emit(&json!({"error":"request outside admitted scope"}));
+        std::process::exit(1);
+    }
+}
+
+fn observe_http(method: &str, retry: usize, status: Option<u16>) {
+    static HEADS: AtomicU8 = AtomicU8::new(0);
+    if emit(&json!({"method": method, "retry": retry, "status": status})).is_err() {
+        std::process::exit(1);
+    }
+    match env::var("MORAINE_FAULT").as_deref() {
+        Ok("lost") if method == "PUT" && status.is_some_and(|s| (200..300).contains(&s)) => {
+            // The HTTP client received and recorded S3's reply. No adapter or caller sees it.
+            std::process::exit(86);
+        }
+        Ok(side @ ("left" | "right"))
+            if method == "HEAD"
+                && status == Some(200)
+                && HEADS.fetch_add(1, Ordering::SeqCst) == 1 =>
+        {
+            rendezvous(side).unwrap_or_else(|_| std::process::exit(1));
+        }
+        _ => {}
+    }
+}
+
+fn rendezvous(side: &str) -> Result<()> {
+    let peer = if side == "left" { "right" } else { "left" };
+    std::fs::File::create_new(side)?;
+    let start = Instant::now();
+    while !std::path::Path::new(peer).try_exists()? {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err("race rendezvous timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn target(mode: &str) -> Result<(String, String)> {
+    let bucket = env::var("MORAINE_BUCKET")?;
+    let prefix = env::var("MORAINE_PREFIX")?;
+    if !prefix
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with("moraine-one-put-"))
+        || prefix.split('/').any(|p| {
+            p.is_empty()
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        || bucket.is_empty()
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return Err("invalid bucket or run prefix".into());
+    }
+    let local = mode == "rehearsal";
+    if local {
+        let endpoint = env::var("AWS_ENDPOINT")?;
+        let port: u16 = endpoint
+            .strip_prefix("http://127.0.0.1:")
+            .ok_or("expected loopback")?
+            .parse()?;
+        if port == 0
+            || endpoint != format!("http://127.0.0.1:{port}")
+            || bucket != "moraine-loopback"
+            || env::var("AWS_ACCESS_KEY_ID")? != "moraine-test"
+            || env::var("AWS_SECRET_ACCESS_KEY")? != "moraine-test"
+            || env::var("AWS_ALLOW_HTTP")? != "true"
+        {
+            return Err("expected synthetic rehearsal configuration".into());
+        }
+    } else if mode != "staging"
+        || env::var("AWS_SESSION_TOKEN")?.is_empty()
+        || env::var("AWS_CONFIG_FILE")? != "/dev/null"
+        || env::var("AWS_SHARED_CREDENTIALS_FILE")? != "/dev/null"
+        || env::var("AWS_EC2_METADATA_DISABLED")? != "true"
+    {
+        return Err("staging or rehearsal mode required".into());
+    }
+    for (key, _) in env::vars_os() {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        let allowed = matches!(
+            key.as_str(),
+            "AWS_DEFAULT_REGION"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_ACCESS_KEY_ID"
+                | "AWS_SECRET_ACCESS_KEY"
+                | "AWS_EC2_METADATA_DISABLED"
+                | "AWS_SERVER_SIDE_ENCRYPTION"
+                | "AWS_SSE_KMS_KEY_ID"
+                | "AWS_SSE_BUCKET_KEY_ENABLED"
+                | "AWS_REQUEST_PAYER"
+        ) || (!local && key == "AWS_SESSION_TOKEN")
+            || (local && (key == "AWS_ENDPOINT" || key == "AWS_ALLOW_HTTP"));
+        if (key.starts_with("AWS_") && !allowed)
+            || matches!(key.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+        {
+            return Err("unexpected client configuration".into());
+        }
+    }
+    if env::var("AWS_ACCESS_KEY_ID")?.is_empty()
+        || env::var("AWS_SECRET_ACCESS_KEY")?.is_empty()
+        || env::var("AWS_DEFAULT_REGION")?.is_empty()
+    {
+        return Err("runner-provided AWS chain credentials and region required".into());
+    }
+    Ok((bucket, prefix))
+}
+
+async fn run() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let [mode, workspace, command, rest @ ..] = args.as_slice() else {
+        return Err("expected mode, workspace, command".into());
+    };
+    let (bucket, prefix) = target(mode)?;
+    let host = if mode == "rehearsal" {
+        "127.0.0.1".into()
+    } else {
+        format!("s3.{}.amazonaws.com", env::var("AWS_DEFAULT_REGION")?)
+    };
+    let scope = format!("/{bucket}/{prefix}/tenant%3D{TENANT}/workspace%3D{workspace}/");
+    SCOPE.set((host, scope)).map_err(|_| "duplicate scope")?;
+    object_store::QUALIFICATION_HTTP_OBSERVER
+        .set(object_store::QualificationHttpObserver {
+            before: check_scope,
+            after: observe_http,
+        })
+        .map_err(|_| "duplicate observer")?;
+    let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(&bucket)?), TENANT, workspace)?
+        .with_storage_prefix(&prefix)?;
+    let start = Instant::now();
+    if command == "inspect" {
+        let image = storage.get_raw(moraine::OBJECT).await?;
+        return Ok(emit(
+            &json!({"image":serde_json::from_slice::<Value>(&image)?}),
+        )?);
+    }
+    let outcome = moraine::operation(storage, workspace, command, rest).await?;
+    let elapsed_ns = start.elapsed().as_nanos();
+    Ok(emit(&json!({"outcome":outcome, "elapsed_ns":elapsed_ns}))?)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::process::ExitCode {
+    if run().await.is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        // Provider errors can contain URLs, headers or response bodies.
+        let _ = emit(&json!({"error":"actor operation or configuration failed"}));
+        std::process::ExitCode::FAILURE
+    }
+}

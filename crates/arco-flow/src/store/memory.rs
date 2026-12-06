@@ -529,8 +529,8 @@ mod tests {
     async fn get_zombie_tasks_dispatched() -> Result<()> {
         let config = TaskTimeoutConfig {
             dispatch_ack_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(60),
-            max_execution_time: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_mins(1),
+            max_execution_time: Duration::from_hours(1),
         };
         let store = InMemoryStore::with_timeout_config(config);
 
@@ -558,8 +558,8 @@ mod tests {
     async fn get_zombie_tasks_running() -> Result<()> {
         let config = TaskTimeoutConfig {
             dispatch_ack_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(60),
-            max_execution_time: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_mins(1),
+            max_execution_time: Duration::from_hours(1),
         };
         let store = InMemoryStore::with_timeout_config(config);
 

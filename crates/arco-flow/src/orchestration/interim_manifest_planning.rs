@@ -593,13 +593,13 @@ fn normalize_static_dimension_value(
         ));
     };
 
-    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty()) {
-        if !values.contains(raw) {
-            return Err(PartitionKeyError::new(
-                "ValueNotAllowed",
-                format!("dimension '{}' value '{}' is not allowed", dim.name, raw),
-            ));
-        }
+    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty())
+        && !values.contains(raw)
+    {
+        return Err(PartitionKeyError::new(
+            "ValueNotAllowed",
+            format!("dimension '{}' value '{}' is not allowed", dim.name, raw),
+        ));
     }
 
     Ok((ScalarValue::String(raw.clone()), false))
@@ -2559,7 +2559,7 @@ mod tests {
             scope_inherited_partition_key(&daily, &wrong_type, now)
                 .unwrap_err()
                 .reason,
-            "InvalidPartitionKey"
+            "PartitionValueTypeMismatch"
         );
         // An unpartitioned asset runs without the inherited key.
         let src = PartitioningSpec::from_value(&snapshot.partitioning["g.src"]);

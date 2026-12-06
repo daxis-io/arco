@@ -511,11 +511,11 @@ impl GarbageCollector {
                 );
 
                 for meta in entries {
-                    if let Some(last_modified) = meta.last_modified {
-                        if last_modified < cutoff && !protection.protects_object(meta.path.as_str())
-                        {
-                            old_events.push(meta.path.to_string());
-                        }
+                    if let Some(last_modified) = meta.last_modified
+                        && last_modified < cutoff
+                        && !protection.protects_object(meta.path.as_str())
+                    {
+                        old_events.push(meta.path.to_string());
                     }
                 }
             }
@@ -586,26 +586,26 @@ impl GarbageCollector {
 
             for meta in entries {
                 let path = meta.path.to_string();
-                if let Some(version_dir) = extract_snapshot_version_dir(&path) {
-                    if let Some(version) = extract_version_number(&version_dir) {
-                        let ts = meta.last_modified.unwrap_or_else(Utc::now);
+                if let Some(version_dir) = extract_snapshot_version_dir(&path)
+                    && let Some(version) = extract_version_number(&version_dir)
+                {
+                    let ts = meta.last_modified.unwrap_or_else(Utc::now);
 
-                        // Update or insert
-                        if let Some(existing) =
-                            version_dirs.iter_mut().find(|(d, _, _)| *d == version_dir)
-                        {
-                            if ts > existing.2 {
-                                existing.2 = ts;
-                            }
-                        } else {
-                            version_dirs.push((version_dir, version, ts));
+                    // Update or insert
+                    if let Some(existing) =
+                        version_dirs.iter_mut().find(|(d, _, _)| *d == version_dir)
+                    {
+                        if ts > existing.2 {
+                            existing.2 = ts;
                         }
+                    } else {
+                        version_dirs.push((version_dir, version, ts));
                     }
                 }
             }
 
             // Sort by version descending
-            version_dirs.sort_by(|a, b| b.1.cmp(&a.1));
+            version_dirs.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
             // Skip the first N (keep_snapshots), mark the rest for deletion if old enough
             for (dir, _version, last_modified) in version_dirs
@@ -2355,7 +2355,7 @@ mod tests {
     }
 
     /// Regression for #344: the orphan phase must actually delete a genuine
-    /// aged orphan in mutation mode. The old age guard HEADed the directory
+    /// aged orphan in mutation mode. The old age guard `HEADed` the directory
     /// prefix (never an object), so `delete_prefix` was unreachable and
     /// `orphaned_snapshots_deleted` was structurally always zero.
     #[tokio::test]

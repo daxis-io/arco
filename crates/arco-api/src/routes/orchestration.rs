@@ -5,6 +5,7 @@
 //! ## Routes
 //!
 //! - `POST   /workspaces/{workspace_id}/runs` - Trigger a new run
+//! - `POST   /workspaces/{workspace_id}/runs/preview-selection` - Preview omitted upstreams
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}` - Get run by ID
 //! - `GET    /workspaces/{workspace_id}/runs` - List runs
 //! - `POST   /workspaces/{workspace_id}/runs/{run_id}/cancel` - Cancel a run
@@ -24,7 +25,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::Query as AxumQuery;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -103,6 +104,46 @@ pub struct TriggerRunRequest {
     /// Additional labels for the run.
     #[serde(default)]
     pub labels: HashMap<String, String>,
+}
+
+/// Asset selection for a fresh manual run.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PreviewSelectionRequest {
+    /// Root asset keys, in dotted or slash form.
+    #[serde(default)]
+    #[schema(required = true, min_items = 1, max_items = 10000)]
+    selection: Vec<String>,
+    /// Include upstream dependencies of the selection.
+    #[serde(default)]
+    include_upstream: bool,
+    /// Include downstream dependents of the selection.
+    #[serde(default)]
+    include_downstream: bool,
+}
+
+/// Direct dependency outside the expanded selection, in canonical dotted keys.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OmittedUpstream {
+    /// Selected task.
+    task_key: String,
+    /// Direct upstream asset omitted from the selection.
+    upstream_asset_key: String,
+}
+
+/// Advisory result for the currently deployed workspace manifest.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreviewSelectionResponse {
+    /// Deployed manifest identifier.
+    manifest_id: String,
+    /// SHA-256 of the exact stored manifest bytes.
+    manifest_sha256: String,
+    /// Code version of the deployed manifest.
+    code_version_id: String,
+    /// Unique pairs sorted by task key, then upstream asset key.
+    omitted_upstreams: BTreeSet<OmittedUpstream>,
 }
 
 #[allow(dead_code)]
@@ -2309,19 +2350,19 @@ fn normalize_filter_bounds(
     let end = filters.get(END).map(|value| value.trim());
     let end_alias = filters.get(PARTITION_END).map(|value| value.trim());
 
-    if let (Some(primary), Some(alias)) = (start, start_alias) {
-        if primary != alias {
-            return Err(ApiError::bad_request(
-                "filter selector start bounds are conflicting",
-            ));
-        }
+    if let (Some(primary), Some(alias)) = (start, start_alias)
+        && primary != alias
+    {
+        return Err(ApiError::bad_request(
+            "filter selector start bounds are conflicting",
+        ));
     }
-    if let (Some(primary), Some(alias)) = (end, end_alias) {
-        if primary != alias {
-            return Err(ApiError::bad_request(
-                "filter selector end bounds are conflicting",
-            ));
-        }
+    if let (Some(primary), Some(alias)) = (end, end_alias)
+        && primary != alias
+    {
+        return Err(ApiError::bad_request(
+            "filter selector end bounds are conflicting",
+        ));
     }
 
     let start = start
@@ -3019,24 +3060,27 @@ fn validate_partitions_limits(partitions: &[PartitionValue]) -> Result<(), ApiEr
 }
 
 fn validate_trigger_run_request_limits(request: &TriggerRunRequest) -> Result<(), ApiError> {
+    if request.selection.is_empty() {
+        return Err(ApiError::bad_request("selection cannot be empty"));
+    }
     validate_selection_limits(&request.selection)?;
     validate_labels_limits(&request.labels)?;
     validate_partitions_limits(&request.partitions)?;
 
-    if let Some(run_key) = request.run_key.as_deref() {
-        if run_key.len() > MAX_RUN_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
-            )));
-        }
+    if let Some(run_key) = request.run_key.as_deref()
+        && run_key.len() > MAX_RUN_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
+        )));
     }
 
-    if let Some(partition_key) = request.partition_key.as_deref() {
-        if partition_key.len() > MAX_PARTITION_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "partitionKey exceeds max length ({MAX_PARTITION_KEY_LEN})"
-            )));
-        }
+    if let Some(partition_key) = request.partition_key.as_deref()
+        && partition_key.len() > MAX_PARTITION_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "partitionKey exceeds max length ({MAX_PARTITION_KEY_LEN})"
+        )));
     }
 
     Ok(())
@@ -4167,22 +4211,93 @@ async fn reconcile_reserved_plan(
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
-    if let Ok(folded) = load_orchestration_state(ctx, state).await {
-        if let Some(run) = folded.runs.get(&reservation.run_id) {
-            let tasks: Vec<_> = folded
-                .tasks
-                .values()
-                .filter(|task| task.run_id == reservation.run_id)
-                .collect();
-            if !tasks.is_empty() {
-                return Ok(map_run_row_state(run, &tasks));
-            }
+    if let Ok(folded) = load_orchestration_state(ctx, state).await
+        && let Some(run) = folded.runs.get(&reservation.run_id)
+    {
+        let tasks: Vec<_> = folded
+            .tasks
+            .values()
+            .filter(|task| task.run_id == reservation.run_id)
+            .collect();
+        if !tasks.is_empty() {
+            return Ok(map_run_row_state(run, &tasks));
         }
     }
     if !pilot {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
     Ok(RunStateResponse::Pending)
+}
+
+/// Preview the direct upstreams omitted by a fresh manual selection.
+///
+/// Reads the deployed manifest without creating a run or checking input availability.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/runs/preview-selection",
+    params(("workspace_id" = String, Path, description = "Workspace ID")),
+    request_body = PreviewSelectionRequest,
+    responses(
+        (status = 200, description = "Selection preview", body = PreviewSelectionResponse),
+        (status = 400, description = "Invalid selection, missing manifest, query parameters, or Idempotency-Key", body = ApiErrorBody),
+        (status = 401, description = "Authentication required", body = ApiErrorBody),
+        (status = 404, description = "Workspace not found", body = ApiErrorBody),
+        (status = 422, description = "Unsupported or invalid request field")
+    ),
+    tag = "Orchestration",
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn preview_selection(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path(workspace_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    Json(preview): Json<PreviewSelectionRequest>,
+) -> Result<Json<PreviewSelectionResponse>, ApiError> {
+    ensure_workspace(&ctx, &workspace_id)?;
+    if query.is_some_and(|value| !value.is_empty()) || headers.contains_key("Idempotency-Key") {
+        return Err(ApiError::bad_request(
+            "selection preview does not accept query parameters or Idempotency-Key",
+        ));
+    }
+
+    let request = TriggerRunRequest {
+        selection: preview.selection,
+        include_upstream: preview.include_upstream,
+        include_downstream: preview.include_downstream,
+        partitions: Vec::new(),
+        partition_key: None,
+        run_key: None,
+        labels: HashMap::new(),
+    };
+    validate_trigger_run_request_limits(&request)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let context = load_run_plan_context(&storage, &request).await?;
+    let tasks = build_task_defs_for_request(
+        &context,
+        &request,
+        None,
+        state.config.partition_time_string_cutoff,
+    )?;
+    let selected: HashSet<&str> = tasks.iter().map(|task| task.key.as_str()).collect();
+    let mut omitted_upstreams = BTreeSet::new();
+    for task in &tasks {
+        for upstream in context.graph.upstream_of(&task.key) {
+            if !selected.contains(upstream.as_str()) {
+                omitted_upstreams.insert(OmittedUpstream {
+                    task_key: task.key.clone(),
+                    upstream_asset_key: upstream.clone(),
+                });
+            }
+        }
+    }
+    Ok(Json(PreviewSelectionResponse {
+        manifest_id: context.accepted_manifest.manifest_id,
+        manifest_sha256: context.accepted_manifest.sha256,
+        code_version_id: context.code_version_id,
+        omitted_upstreams,
+    }))
 }
 
 /// Trigger a new run.
@@ -4224,11 +4339,6 @@ pub(crate) async fn trigger_run(
 
     ensure_workspace(&ctx, &workspace_id)?;
     let user_id = user_id_for_events(&ctx);
-
-    // Validate selection
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
 
     let mut request = request;
     if request.run_key.is_none() {
@@ -4580,12 +4690,12 @@ pub(crate) async fn rerun_run(
 
     validate_labels_limits(&request.labels)?;
     validate_selection_limits(&request.selection)?;
-    if let Some(run_key) = request.run_key.as_deref() {
-        if run_key.len() > MAX_RUN_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
-            )));
-        }
+    if let Some(run_key) = request.run_key.as_deref()
+        && run_key.len() > MAX_RUN_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
+        )));
     }
 
     reject_reserved_lineage_labels(&request.labels)?;
@@ -5066,10 +5176,6 @@ pub(crate) async fn backfill_run_key(
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
 
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
-
     let fingerprint_request = TriggerRunRequest {
         selection: request.selection.clone(),
         include_upstream: request.include_upstream,
@@ -5129,13 +5235,13 @@ pub(crate) async fn backfill_run_key(
         )));
     }
 
-    if let Some(cutoff) = state.config.run_key_fingerprint_cutoff {
-        if existing.created_at >= cutoff {
-            return Err(ApiError::conflict(format!(
-                "run_key '{}' missing fingerprint after cutoff",
-                existing.run_key
-            )));
-        }
+    if let Some(cutoff) = state.config.run_key_fingerprint_cutoff
+        && existing.created_at >= cutoff
+    {
+        return Err(ApiError::conflict(format!(
+            "run_key '{}' missing fingerprint after cutoff",
+            existing.run_key
+        )));
     }
 
     let path = reservation_path(&request.run_key);
@@ -5524,10 +5630,10 @@ pub(crate) async fn get_run_logs(
     let limit = parse_log_page_limit(query.limit)?;
     let start_after = query.cursor.as_deref().map(decode_log_cursor).transpose()?;
 
-    if let Some(ref task_key) = query.task_key {
-        if !is_valid_task_key(task_key) {
-            return Err(ApiError::bad_request("invalid task_key"));
-        }
+    if let Some(ref task_key) = query.task_key
+        && !is_valid_task_key(task_key)
+    {
+        return Err(ApiError::bad_request("invalid task_key"));
     }
 
     let prefix = query.task_key.map_or_else(
@@ -5688,10 +5794,10 @@ pub(crate) async fn upsert_schedule(
     let schedule_state = fold_state.schedule_state.get(schedule_id.as_str());
     let requested_schedule = request.clone();
 
-    if let Some(existing) = existing {
-        if schedule_definition_matches_request(existing, &request) {
-            return Ok((StatusCode::OK, Json(map_schedule(existing, schedule_state))));
-        }
+    if let Some(existing) = existing
+        && schedule_definition_matches_request(existing, &request)
+    {
+        return Ok((StatusCode::OK, Json(map_schedule(existing, schedule_state))));
     }
 
     let backend = state.storage_backend()?;
@@ -6500,12 +6606,69 @@ pub(crate) async fn get_backfill(
     Ok(Json(response))
 }
 
-/// Resume a paused backfill if its persisted shape remains supported.
+/// Pause new chunk and child-run admissions. In-flight runs continue.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause",
+    params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
+              (status = 409, description = "Backfill cannot be paused", body = ApiErrorBody)),
+    tag = "Orchestration", security(("bearerAuth" = []))
+)]
+pub(crate) async fn pause_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path((workspace_id, backfill_id)): Path<(String, String)>,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Paused,
+    ))
+    .await
+}
+
+/// Cancel the backfill and stop new admissions.
+///
+/// The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.
+/// Children awaiting publication may finish publishing and their chunks settle normally.
+/// A cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.
+/// If a child cancellation request fails, retry this endpoint to finish outstanding requests.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel",
+    params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
+              (status = 409, description = "Backfill cannot be cancelled", body = ApiErrorBody),
+              (status = 503, description = "Backfill is cancelled; retry outstanding child cancellations", body = ApiErrorBody)),
+    tag = "Orchestration", security(("bearerAuth" = []))
+)]
+pub(crate) async fn cancel_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path((workspace_id, backfill_id)): Path<(String, String)>,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Cancelled,
+    ))
+    .await
+}
+
+/// Resume a paused backfill from its existing chunks if its persisted shape remains supported.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume",
     params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
-    responses((status = 200, description = "Backfill resumed", body = BackfillResponse),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
               (status = 409, description = "Backfill cannot be resumed", body = ApiErrorBody)),
     tag = "Orchestration", security(("bearerAuth" = []))
 )]
@@ -6513,23 +6676,36 @@ pub(crate) async fn resume_backfill(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
     Path((workspace_id, backfill_id)): Path<(String, String)>,
-) -> Result<impl IntoResponse, ApiError> {
-    ensure_workspace(&ctx, &workspace_id)?;
-    require_legacy_flow_writes(&state.config)?;
-    let fold_state = load_orchestration_state(&ctx, &state).await?;
-    let backfill = fold_state
-        .backfills
-        .get(&backfill_id)
-        .ok_or_else(|| ApiError::not_found(format!("backfill not found: {backfill_id}")))?;
-    if let Some(reason) = backfill_failure_reason(&fold_state, &backfill_id) {
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Running,
+    ))
+    .await
+}
+
+async fn validate_backfill_resume(
+    storage: &ScopedStorage,
+    fold_state: &FoldState,
+    backfill: &BackfillRow,
+) -> Result<(), ApiError> {
+    if let Some(reason) = backfill_failure_reason(fold_state, &backfill.backfill_id) {
         return Err(ApiError::conflict(reason));
     }
-    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    if backfill.state != BackfillState::Paused {
+        return Err(ApiError::conflict(format!(
+            "cannot resume a {:?} backfill",
+            backfill.state
+        )));
+    }
     let pin = match &backfill.partition_selector {
         PartitionSelector::Range { .. } | PartitionSelector::Filter { .. } => {
             arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest(
-                &storage,
-                &backfill_id,
+                storage,
+                &backfill.backfill_id,
             )
             .await
             .map_err(|error| {
@@ -6543,44 +6719,84 @@ pub(crate) async fn resume_backfill(
     };
     if let Some(reason) = arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
         backfill,
-        &fold_state,
+        fold_state,
         pin.is_some(),
     ) {
         return Err(ApiError::conflict(format!(
             "legacy_shape_unsupported/{reason}"
         )));
     }
-    if backfill.state != BackfillState::Paused {
-        return Err(ApiError::conflict("backfill is not paused"));
+    Ok(())
+}
+
+async fn change_backfill_state(
+    state: &AppState,
+    ctx: &RequestContext,
+    workspace_id: &str,
+    backfill_id: &str,
+    target: BackfillState,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    ensure_workspace(ctx, workspace_id)?;
+    require_legacy_flow_writes(&state.config)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let mut projection = load_orchestration_state(ctx, state).await?;
+    let missing = || ApiError::not_found(format!("backfill not found: {backfill_id}"));
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    if target == BackfillState::Running {
+        validate_backfill_resume(&storage, &projection, row).await?;
     }
-    let event = OrchestrationEvent::new(
-        &ctx.tenant,
-        &workspace_id,
-        OrchestrationEventData::BackfillStateChanged {
-            backfill_id: backfill_id.clone(),
-            from_state: BackfillState::Paused,
-            to_state: BackfillState::Running,
-            state_version: backfill.state_version.saturating_add(1),
-            changed_by: ctx.user_id.clone(),
-        },
-    );
-    append_event_and_compact(&state.config, storage, event, Some(ctx.request_id.as_str())).await?;
-    let updated = load_orchestration_state(&ctx, &state).await?;
-    let row = updated
-        .backfills
-        .get(&backfill_id)
-        .ok_or_else(|| ApiError::not_found("backfill not found"))?;
-    if row.state != BackfillState::Running {
-        return Err(ApiError::conflict(
-            "backfill resume lost to a concurrent state change",
-        ));
+    let invalid_transition = |from| {
+        ApiError::conflict(format!(
+            "cannot change backfill from {from:?} to {target:?}"
+        ))
+    };
+    if row.state != target {
+        if !BackfillState::is_valid_transition(row.state, target) {
+            return Err(invalid_transition(row.state));
+        }
+        let event = OrchestrationEvent::new(
+            &ctx.tenant,
+            workspace_id,
+            OrchestrationEventData::BackfillStateChanged {
+                backfill_id: backfill_id.to_string(),
+                from_state: row.state,
+                to_state: target,
+                state_version: row.state_version.saturating_add(1),
+                changed_by: ctx.user_id.clone(),
+            },
+        );
+        append_event_and_compact(&state.config, storage, event, Some(ctx.request_id.as_str()))
+            .await?;
+        projection = load_orchestration_state(ctx, state).await?;
     }
-    let chunks: Vec<&BackfillChunkRow> = updated
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    if row.state != target {
+        return Err(invalid_transition(row.state));
+    }
+    if target == BackfillState::Cancelled {
+        let requested = state_service_for_cancel(ctx, state)?
+            .cancel_backfill_children(&projection, Some(backfill_id), &user_id_for_events(ctx))
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, backfill_id, "child cancellation still pending");
+                ApiError::from_status_and_message(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    "Backfill is cancelled. Retry to finish outstanding child cancellations.",
+                )
+            })?;
+        if requested > 0 {
+            projection = load_orchestration_state(ctx, state).await?;
+        }
+    }
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    let chunks = projection
         .backfill_chunks
         .values()
         .filter(|chunk| chunk.backfill_id == backfill_id)
-        .collect();
-    Ok(Json(map_backfill(row, &chunks)))
+        .collect::<Vec<_>>();
+    let mut response = map_backfill(row, &chunks);
+    response.failure_reason = backfill_failure_reason(&projection, backfill_id);
+    Ok(Json(response))
 }
 
 /// List backfill chunks.
@@ -6690,10 +6906,10 @@ pub(crate) async fn list_partitions(
         .partition_status
         .values()
         .filter(|p| {
-            if let Some(ref asset_key) = query.asset_key {
-                if &p.asset_key != asset_key {
-                    return false;
-                }
+            if let Some(ref asset_key) = query.asset_key
+                && &p.asset_key != asset_key
+            {
+                return false;
             }
             if query.stale_only.unwrap_or(false) && p.stale_since.is_none() {
                 return false;
@@ -6797,6 +7013,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
+        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(
@@ -6865,6 +7082,14 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(get_backfill),
         )
         .route(
+            "/workspaces/:workspace_id/backfills/:backfill_id/pause",
+            post(pause_backfill),
+        )
+        .route(
+            "/workspaces/:workspace_id/backfills/:backfill_id/cancel",
+            post(cancel_backfill),
+        )
+        .route(
             "/workspaces/:workspace_id/backfills/:backfill_id/resume",
             post(resume_backfill),
         )
@@ -6905,6 +7130,100 @@ mod tests {
         let unavailable = backfill_manifest_load_error(arco_core::Error::storage("offline").into());
         let response = unavailable.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn repeated_backfill_cancel_retries_outstanding_children() -> Result<()> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let backend = Arc::new(FailLedgerPutsBackend::new());
+        let router = crate::server::ServerBuilder::new()
+            .debug(true)
+            .storage_backend(backend.clone())
+            .build()
+            .test_router();
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        let compactor = MicroCompactor::new(storage.clone());
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        let keys = vec!["a".to_string(), "b".to_string()];
+        let mut events = vec![event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "bf".into(),
+            asset_selection: vec!["analytics.daily".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: keys.clone(),
+            },
+            total_partitions: 2,
+            chunk_size: 1,
+            max_concurrent_runs: 2,
+            parent_backfill_id: None,
+        })];
+        for (index, key) in (0_u32..).zip(keys) {
+            let run_key = format!("backfill:bf:chunk:{index}");
+            events.push(event(OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: "bf".into(),
+                chunk_id: format!("bf:{index}"),
+                chunk_index: index,
+                partition_keys: vec![key.clone()],
+                run_key: run_key.clone(),
+                request_fingerprint: key.clone(),
+            }));
+            events.push(event(OrchestrationEventData::RunTriggered {
+                run_id: key,
+                plan_id: format!("plan-{index}"),
+                trigger: TriggerInfo::Manual {
+                    user_id: "operator".into(),
+                },
+                root_assets: vec![],
+                run_key: Some(run_key),
+                labels: HashMap::new(),
+                code_version: None,
+            }));
+        }
+        arco_flow::orchestration::flow_service::append_events_and_compact(
+            &LedgerWriter::new(storage),
+            None,
+            events,
+        )
+        .await?;
+        let post = |action: &str| {
+            router.clone().oneshot(
+                Request::post(format!(
+                    "/api/v1/workspaces/workspace/backfills/bf/{action}"
+                ))
+                .header("X-Tenant-Id", "tenant")
+                .header("X-Workspace-Id", "workspace")
+                .body(Body::empty())
+                .expect("request"),
+            )
+        };
+        backend.fail_next_child_cancel.store(true, Ordering::SeqCst);
+        assert_eq!(
+            post("cancel").await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (_, partial) = compactor.load_state().await?;
+        assert_eq!(partial.backfills["bf"].state, BackfillState::Cancelled);
+        assert_eq!(
+            partial.runs.values().filter(|r| r.cancel_requested).count(),
+            1
+        );
+
+        assert_eq!(post("cancel").await?.status(), StatusCode::OK);
+        let (repaired, done) = compactor.load_state().await?;
+        assert!(done.runs.values().all(|r| r.cancel_requested));
+        assert_eq!(
+            done.backfills["bf"].state_version,
+            partial.backfills["bf"].state_version
+        );
+        assert_eq!(post("pause").await?.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            compactor.load_current_manifest_only().await?.revision_ulid,
+            repaired.revision_ulid
+        );
+        Ok(())
     }
 
     #[test]
@@ -7013,6 +7332,7 @@ mod tests {
     struct FailLedgerPutsBackend {
         inner: MemoryBackend,
         fail_ledger_puts: AtomicBool,
+        fail_next_child_cancel: AtomicBool,
     }
 
     #[derive(Debug, Default)]
@@ -7226,6 +7546,7 @@ mod tests {
             Self {
                 inner: MemoryBackend::new(),
                 fail_ledger_puts: AtomicBool::new(false),
+                fail_next_child_cancel: AtomicBool::new(false),
             }
         }
 
@@ -7309,6 +7630,17 @@ mod tests {
             data: Bytes,
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
+            if self.fail_next_child_cancel.load(Ordering::SeqCst)
+                && serde_json::from_slice::<OrchestrationEvent>(&data).is_ok_and(|event| {
+                    matches!(
+                        event.data,
+                        OrchestrationEventData::RunCancelRequested { .. }
+                    )
+                })
+                && self.fail_next_child_cancel.swap(false, Ordering::SeqCst)
+            {
+                return Err(CoreError::storage("injected run cancellation failure"));
+            }
             if self.fail_ledger_puts.load(Ordering::SeqCst)
                 && (path.contains("/ledger/orchestration/")
                     || path.starts_with("ledger/orchestration/"))
@@ -8888,7 +9220,7 @@ mod tests {
 
     #[test]
     fn test_build_chunk_counts_index_groups_by_backfill() {
-        let rows = vec![
+        let rows = [
             BackfillChunkRow {
                 tenant_id: "tenant".to_string(),
                 workspace_id: "workspace".to_string(),
@@ -9850,9 +10182,8 @@ mod tests {
         )
         .await;
 
-        let err = match result {
-            Ok(_) => panic!("expected overlong Idempotency-Key to be rejected"),
-            Err(err) => err,
+        let Err(err) = result else {
+            panic!("expected overlong Idempotency-Key to be rejected");
         };
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert!(err.message().contains("runKey exceeds max length"));

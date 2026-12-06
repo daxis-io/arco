@@ -522,13 +522,14 @@ fn catalog_snapshot_put_bytes(ops: &[SpyOp]) -> (usize, usize, usize) {
     let mut total_bytes = 0;
     let mut commits_bytes = 0;
     for op in ops {
-        if let SpyOp::Put { path, byte_len, .. } = op {
-            if path.contains("snapshots/catalog/") && path.ends_with(".parquet") {
-                put_count += 1;
-                total_bytes += byte_len;
-                if path.ends_with("commits.parquet") {
-                    commits_bytes += byte_len;
-                }
+        if let SpyOp::Put { path, byte_len, .. } = op
+            && path.contains("snapshots/catalog/")
+            && path.ends_with(".parquet")
+        {
+            put_count += 1;
+            total_bytes += byte_len;
+            if path.ends_with("commits.parquet") {
+                commits_bytes += byte_len;
             }
         }
     }

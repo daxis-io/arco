@@ -962,7 +962,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn append_events_and_compact",
+          "item": "fn append_events_and_compact_from_snapshot",
           "shows": [
             "caller"
           ]
@@ -4354,7 +4354,7 @@
         },
         {
           "file": "crates/arco-iceberg/src/transactions.rs",
-          "item": "fn compare_and_swap",
+          "item": "fn put_cas",
           "shows": [
             "overwrite"
           ]

@@ -32,7 +32,7 @@ fn shutdown_timeout_and_critical_grace_have_defaults() {
         parse_shutdown_timeout(Some("  ")).unwrap(),
         Duration::from_secs(30)
     );
-    assert_eq!(parse_critical_grace(None).unwrap(), Duration::from_secs(60));
+    assert_eq!(parse_critical_grace(None).unwrap(), Duration::from_mins(1));
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn shutdown_windows_accept_bounded_whole_seconds() {
     );
     assert_eq!(
         parse_critical_grace(Some(" 3600 ")).unwrap(),
-        Duration::from_secs(3600)
+        Duration::from_hours(1)
     );
 }
 
@@ -149,7 +149,7 @@ async fn dropping_every_handle_is_not_a_shutdown_request() {
 
 #[test]
 fn deadlines_are_anchored_at_the_signal() {
-    let lifecycle = lifecycle(Duration::from_secs(10), Duration::from_secs(60));
+    let lifecycle = lifecycle(Duration::from_secs(10), Duration::from_mins(1));
     assert_eq!(lifecycle.deadline_at(), None);
     assert_eq!(lifecycle.critical_deadline_at(), None);
     lifecycle.shutdown().trigger();
@@ -160,7 +160,7 @@ fn deadlines_are_anchored_at_the_signal() {
     );
     assert_eq!(
         lifecycle.critical_deadline_at(),
-        Some(triggered + Duration::from_secs(60))
+        Some(triggered + Duration::from_mins(1))
     );
 
     // A critical grace shorter than the drain window never shortens it.

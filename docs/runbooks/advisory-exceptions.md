@@ -124,7 +124,7 @@ The probes exit 101 without changing the lockfile. The crates.io index has no
 newer release inside the locked ranges: reqsign 0.16.5, opendal 0.55.0 and
 iceberg 0.8.0 are the latest of their lines, and every reqsign 0.16 release that
 iceberg 0.8.0 accepts requires `^0.37`. The next Iceberg client line, 0.9,
-requires Rust 1.92, above the workspace's 1.88 toolchain.
+requires Rust 1.92, above the workspace's toolchain at the time of those probes.
 
 At review time, try upgrading each locked quick-xml line to 0.41 or later and
 inspect the constraint Cargo reports. Retire this exception, the `[bans]`

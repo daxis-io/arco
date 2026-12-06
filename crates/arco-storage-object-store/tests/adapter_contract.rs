@@ -83,23 +83,21 @@ impl ObjectStore for TestStore {
         let requested = options.range.clone();
         let range = requested.is_some();
         let mut result = self.inner.get_opts(location, options).await?;
-        if range {
-            if let Some(extra) = &self.extra_range_body {
-                let bytes = result.bytes().await?;
-                result = self.inner.get_opts(location, GetOptions::default()).await?;
-                result.range = 0..bytes.len();
-                result.payload =
-                    object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
-                        Ok(bytes),
-                        Ok(extra.clone()),
-                    ])));
-            }
+        if range && let Some(extra) = &self.extra_range_body {
+            let bytes = result.bytes().await?;
+            result = self.inner.get_opts(location, GetOptions::default()).await?;
+            result.range = 0..bytes.len();
+            result.payload =
+                object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                    Ok(bytes),
+                    Ok(extra.clone()),
+                ])));
         }
-        if let Some(size) = self.range_size_override {
-            if let Some(object_store::GetRange::Bounded(range)) = requested {
-                result.meta.size = size;
-                result.range = range.start..range.end.min(size);
-            }
+        if let Some(size) = self.range_size_override
+            && let Some(object_store::GetRange::Bounded(range)) = requested
+        {
+            result.meta.size = size;
+            result.range = range.start..range.end.min(size);
         }
         Ok(result)
     }

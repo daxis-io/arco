@@ -514,13 +514,13 @@ fn normalize_static_dimension_value(
         ));
     };
 
-    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty()) {
-        if !values.contains(raw) {
-            return Err(PartitionKeyError::new(
-                "ValueNotAllowed",
-                format!("dimension '{}' value '{}' is not allowed", dim.name, raw),
-            ));
-        }
+    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty())
+        && !values.contains(raw)
+    {
+        return Err(PartitionKeyError::new(
+            "ValueNotAllowed",
+            format!("dimension '{}' value '{}' is not allowed", dim.name, raw),
+        ));
     }
 
     Ok((ScalarValue::String(raw.clone()), false))

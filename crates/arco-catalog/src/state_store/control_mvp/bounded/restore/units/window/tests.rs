@@ -2851,13 +2851,11 @@ async fn singleton_comparison_rejects_forged_observations_and_unsupported_bounda
                 }
             ));
         }
-        let error = match super::super::singleton::prepare(
-            &mut io, &mut route, &owned, &expected, &selected,
-        )
-        .await
-        {
-            Ok(_) => panic!("accepted singleton case {case}"),
-            Err(e) => e,
+        let Err(error) =
+            super::super::singleton::prepare(&mut io, &mut route, &owned, &expected, &selected)
+                .await
+        else {
+            panic!("accepted singleton case {case}");
         };
         println!("singleton refusal {case}: {error}");
         assert_eq!(io.writing_evidence(), (0, 0));
@@ -3119,13 +3117,12 @@ async fn singleton_comparison_rejects_foreign_owner_final_route_and_current_tamp
                 Some(1024 * 1024),
                 || {
                     let mut p = selected.progress.value().clone();
-                    if case == 2 {
-                        if let SingletonState::Pending {
+                    if case == 2
+                        && let SingletonState::Pending {
                             current: Some(w), ..
                         } = &mut p.singleton_state
-                        {
-                            w.value_sha256 = prefixed_sha256(b"forged");
-                        }
+                    {
+                        w.value_sha256 = prefixed_sha256(b"forged");
                     }
                     Ok(p)
                 },
@@ -4375,11 +4372,10 @@ async fn mixed_final_rejects_forged_nonzero_standard_overlap_ordinal() {
                 current: Some(witness),
                 ..
             } = state
+                && witness.row_ordinal == 1
             {
-                if witness.row_ordinal == 1 {
-                    witness.row_ordinal = 0;
-                    changed = true;
-                }
+                witness.row_ordinal = 0;
+                changed = true;
             }
         }
     }

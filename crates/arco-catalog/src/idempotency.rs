@@ -544,7 +544,7 @@ pub trait IdempotencyStore: Send + Sync {
         expected_version: &ObjectVersion,
     ) -> Result<FinalizeResult>;
 
-    /// Takes over a stale InProgress marker using CAS.
+    /// Takes over a stale `InProgress` marker using CAS.
     async fn takeover(
         &self,
         stale_marker: &CatalogIdempotencyMarker,

@@ -987,7 +987,7 @@ mod tests {
         // socket I/O. Bound the handshake separately so a missing POST fails too.
         let request_received = tokio::task::spawn_blocking(move || {
             receipt
-                .recv_timeout(Duration::from_secs(60))
+                .recv_timeout(Duration::from_mins(1))
                 .expect("compactor received the POST");
             receipt
         });

@@ -85,38 +85,38 @@ impl LeaderElector for InMemoryLeaderElector {
         let now = Utc::now();
 
         // Check if there's an existing valid lease
-        if let Some(lease) = leases.get(lock_key) {
-            if lease.expires_at > now {
-                // Lease is still valid - check if we already own it
-                if lease.instance_id == instance_id {
-                    // We already have the lease - renew it
-                    let new_lease = Lease {
-                        instance_id: instance_id.to_string(),
-                        token: Self::generate_token(),
-                        expires_at: now
-                            + chrono::Duration::from_std(self.lease_duration)
-                                .unwrap_or(chrono::Duration::seconds(30)),
-                    };
-                    let token = new_lease.token.clone();
-                    leases.insert(lock_key.to_string(), new_lease);
-                    drop(leases);
-
-                    return Ok(LeadershipResult::Acquired {
-                        lease_token: token,
-                        lease_duration: self.lease_duration,
-                    });
-                }
-
-                // Someone else has the lease
-                let current_leader = lease.instance_id.clone();
+        if let Some(lease) = leases.get(lock_key)
+            && lease.expires_at > now
+        {
+            // Lease is still valid - check if we already own it
+            if lease.instance_id == instance_id {
+                // We already have the lease - renew it
+                let new_lease = Lease {
+                    instance_id: instance_id.to_string(),
+                    token: Self::generate_token(),
+                    expires_at: now
+                        + chrono::Duration::from_std(self.lease_duration)
+                            .unwrap_or(chrono::Duration::seconds(30)),
+                };
+                let token = new_lease.token.clone();
+                leases.insert(lock_key.to_string(), new_lease);
                 drop(leases);
 
-                return Ok(LeadershipResult::NotLeader {
-                    current_leader: Some(current_leader),
+                return Ok(LeadershipResult::Acquired {
+                    lease_token: token,
+                    lease_duration: self.lease_duration,
                 });
             }
-            // Lease has expired - fall through to acquire
+
+            // Someone else has the lease
+            let current_leader = lease.instance_id.clone();
+            drop(leases);
+
+            return Ok(LeadershipResult::NotLeader {
+                current_leader: Some(current_leader),
+            });
         }
+        // Lease has expired - fall through to acquire
 
         // Acquire the lease
         let new_lease = Lease {

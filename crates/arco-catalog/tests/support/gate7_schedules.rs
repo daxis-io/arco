@@ -245,7 +245,11 @@ async fn run(boundary: usize, mode: usize, fault: Fault) {
                     if boundary == 6 {
                         let needle = format!("/{PROJECTION_OUTBOX_ACK_DOMAIN}/head/current.json");
                         let schedule = f.backend.arm(needle, 0, fault);
-                        deliver(&schedule, acks.retire_acknowledgements(&[delivery.clone()])).await;
+                        deliver(
+                            &schedule,
+                            acks.retire_acknowledgements(std::slice::from_ref(&delivery)),
+                        )
+                        .await;
                         f.backend.expire_lease(&f.storage).await;
                     }
                     // Retire and reconcile the acknowledgement before any source trim.

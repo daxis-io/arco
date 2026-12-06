@@ -93,7 +93,7 @@ impl Default for RepairAutomationConfig {
         Self {
             // Zero idle requires explicit opt-in to the resident repair loop.
             mode: RepairAutomationMode::Disabled,
-            interval: Duration::from_secs(300),
+            interval: Duration::from_mins(5),
             scope: OrchestrationRepairScope::Full,
             warn_implicit_disabled: false,
         }
@@ -1189,7 +1189,7 @@ mod tests {
             RepairAutomationMode::Disabled,
             "the default must not spawn the repair loop"
         );
-        assert_eq!(config.interval, std::time::Duration::from_secs(300));
+        assert_eq!(config.interval, std::time::Duration::from_mins(5));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
         assert!(!config.should_spawn_loop());
     }

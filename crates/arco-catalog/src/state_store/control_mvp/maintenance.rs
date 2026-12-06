@@ -1160,22 +1160,21 @@ impl LoadedJob {
                 {
                     return Err(invariant_violation("invalid maintenance activation"));
                 }
-                if let Some(digest) = &revision.attempt {
-                    if !attempts.contains_key(digest) {
-                        if revision.status != MaintenanceStatus::Publishing || attempts.len() >= 16
-                        {
-                            return Err(invariant_violation(
-                                "unselected or excessive maintenance attempts",
-                            ));
-                        }
-                        let attempt = read_attempt(store, id, &descriptor, digest).await?;
-                        if attempt.ordinal != attempts.len() {
-                            return Err(invariant_violation(
-                                "discontinuous maintenance attempt ordinal",
-                            ));
-                        }
-                        attempts.insert(digest.clone(), attempt);
+                if let Some(digest) = &revision.attempt
+                    && !attempts.contains_key(digest)
+                {
+                    if revision.status != MaintenanceStatus::Publishing || attempts.len() >= 16 {
+                        return Err(invariant_violation(
+                            "unselected or excessive maintenance attempts",
+                        ));
                     }
+                    let attempt = read_attempt(store, id, &descriptor, digest).await?;
+                    if attempt.ordinal != attempts.len() {
+                        return Err(invariant_violation(
+                            "discontinuous maintenance attempt ordinal",
+                        ));
+                    }
+                    attempts.insert(digest.clone(), attempt);
                 }
                 if let Some(receipt) = &revision.receipt {
                     let page = pages

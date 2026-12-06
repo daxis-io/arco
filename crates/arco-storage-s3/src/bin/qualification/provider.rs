@@ -285,7 +285,7 @@ impl Manifest {
             }
         }
         let build: serde_json::Value = serde_json::from_slice(&fs::read(&self.build_inputs.path)?)?;
-        if build.get("rust").and_then(serde_json::Value::as_str) != Some("1.88.0")
+        if build.get("rust").and_then(serde_json::Value::as_str) != Some("1.95.0")
             || build
                 .get("cargo_lock_sha256")
                 .and_then(serde_json::Value::as_str)

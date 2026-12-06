@@ -636,16 +636,16 @@ where
         );
     }
 
-    if let Some(progress_pct) = progress_pct {
-        if progress_pct > 100 {
-            return finish_callback(
-                "heartbeat",
-                CallbackResult::BadRequest(CallbackError::invalid_argument(
-                    "progressPct",
-                    "must be between 0 and 100",
-                )),
-            );
-        }
+    if let Some(progress_pct) = progress_pct
+        && progress_pct > 100
+    {
+        return finish_callback(
+            "heartbeat",
+            CallbackResult::BadRequest(CallbackError::invalid_argument(
+                "progressPct",
+                "must be between 0 and 100",
+            )),
+        );
     }
 
     // Look up current task state

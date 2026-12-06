@@ -55,10 +55,10 @@ async fn publish_epoch(
                         .into(),
             })?;
     }
-    if let Ok(WriteResult::Success { version }) = outcome {
-        if !version.is_empty() {
-            return Ok(version);
-        }
+    if let Ok(WriteResult::Success { version }) = outcome
+        && !version.is_empty()
+    {
+        return Ok(version);
     }
     match read_epoch(storage, budget).await {
         Ok(Some((selected, version))) if selected == *record => Ok(version),
@@ -342,15 +342,14 @@ impl RetentionMutationEpoch {
         guard: &mut LockGuard<ScopedStorage>,
         budget: &mut WorkspaceIoBudget,
     ) -> Result<()> {
-        if let Some(intent) = &self.record.armed_retained_pointer {
-            if !proof
+        if let Some(intent) = &self.record.armed_retained_pointer
+            && !proof
                 .as_ref()
                 .is_some_and(|proof| proof.pointer.proves_visible(intent))
-            {
-                return Err(validation(
-                    "armed snapshot recovery requires exact retained membership",
-                ));
-            }
+        {
+            return Err(validation(
+                "armed snapshot recovery requires exact retained membership",
+            ));
         }
         budget.extend_retention_lock(guard).await?;
         match read_epoch(self.bounded_storage()?, budget).await? {
@@ -1401,22 +1400,22 @@ mod tests {
             let mut meta = self.inner.head(path).await?;
             if self.is_target(path) {
                 let call = self.heads.fetch_add(1, SeqCst);
-                if self.mode() == Fault::Unstable {
-                    if let Some(meta) = &mut meta {
-                        meta.version = format!("unstable-{call}");
-                    }
+                if self.mode() == Fault::Unstable
+                    && let Some(meta) = &mut meta
+                {
+                    meta.version = format!("unstable-{call}");
                 }
             }
-            if self.is_target(path) {
-                if let Some(meta) = &meta {
-                    self.head_owned_bytes.fetch_add(
-                        size_of::<ObjectMeta>()
-                            + meta.path.capacity()
-                            + meta.version.capacity()
-                            + meta.etag.as_ref().map_or(0, String::capacity),
-                        SeqCst,
-                    );
-                }
+            if self.is_target(path)
+                && let Some(meta) = &meta
+            {
+                self.head_owned_bytes.fetch_add(
+                    size_of::<ObjectMeta>()
+                        + meta.path.capacity()
+                        + meta.version.capacity()
+                        + meta.etag.as_ref().map_or(0, String::capacity),
+                    SeqCst,
+                );
             }
             Ok(meta)
         }

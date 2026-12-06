@@ -565,7 +565,7 @@ impl AntiEntropyJob {
                     })?
                     .is_some()
                 {
-                    Ok(legacy_path.to_string())
+                    Ok(legacy_path.clone())
                 } else {
                     Err(AntiEntropyError::WatermarkError {
                         message: format!(
@@ -609,10 +609,9 @@ impl AntiEntropyJob {
         }
 
         if let (Some(last_compaction_at), Some(last_modified)) = (last_compaction_at, last_modified)
+            && last_modified > last_compaction_at
         {
-            if last_modified > last_compaction_at {
-                return true;
-            }
+            return true;
         }
 
         false

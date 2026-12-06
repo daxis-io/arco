@@ -203,14 +203,14 @@ impl ReadyDispatchController {
             return None;
         }
 
-        if let Some(run) = state.runs.get(&task.run_id) {
-            if run.cancel_requested {
-                return Some(ReadyDispatchAction::Skip {
-                    run_id: task.run_id.clone(),
-                    task_key: task.task_key.clone(),
-                    reason: "run_cancel_requested".to_string(),
-                });
-            }
+        if let Some(run) = state.runs.get(&task.run_id)
+            && run.cancel_requested
+        {
+            return Some(ReadyDispatchAction::Skip {
+                run_id: task.run_id.clone(),
+                task_key: task.task_key.clone(),
+                reason: "run_cancel_requested".to_string(),
+            });
         }
 
         // Determine the attempt number for dispatch

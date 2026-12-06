@@ -938,10 +938,10 @@ pub fn managed_placement(
     {
         return Err(AdmissionFailure::ManagedRootNotAssociated);
     }
-    if let (Some(schema_root), Some(catalog_root)) = (schema_managed_root, catalog_managed_root) {
-        if !schema_root.same_scope(catalog_root.tenant_id(), catalog_root.workspace_id()) {
-            return Err(AdmissionFailure::ManagedPlacementScopeMismatch);
-        }
+    if let (Some(schema_root), Some(catalog_root)) = (schema_managed_root, catalog_managed_root)
+        && !schema_root.same_scope(catalog_root.tenant_id(), catalog_root.workspace_id())
+    {
+        return Err(AdmissionFailure::ManagedPlacementScopeMismatch);
     }
     let root = schema_managed_root
         .or(catalog_managed_root)

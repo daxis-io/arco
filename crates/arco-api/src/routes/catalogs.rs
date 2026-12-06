@@ -45,9 +45,10 @@ fn authority_write_options(ctx: &RequestContext) -> arco_catalog::WriteOptions {
     let options = arco_catalog::WriteOptions::default()
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
-    ctx.idempotency_key
-        .as_deref()
-        .map_or(options.clone(), |key| options.with_idempotency_key(key))
+    let Some(key) = ctx.idempotency_key.as_deref() else {
+        return options;
+    };
+    options.with_idempotency_key(key)
 }
 
 fn uses_control_v1(state: &AppState, ctx: &RequestContext) -> bool {
@@ -477,18 +478,17 @@ pub(crate) async fn create_catalog(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }
@@ -793,18 +793,17 @@ pub(crate) async fn create_schema(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }
@@ -1134,18 +1133,17 @@ pub(crate) async fn register_table_in_schema(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }

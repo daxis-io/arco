@@ -4161,7 +4161,7 @@ impl ControlMvpMaintenanceWorker {
                     )
                     .await?;
                 for object in &page.objects {
-                    let path = object.path.to_string();
+                    let path = object.path.clone();
                     let id = path
                         .strip_prefix(&manifest_prefix)
                         .and_then(|path| path.strip_suffix(".json"))
@@ -4316,7 +4316,7 @@ impl ControlMvpMaintenanceWorker {
             .objects
             .into_iter()
             .filter_map(|object| {
-                let path = object.path.to_string();
+                let path = object.path.clone();
                 let suffix = if directory_phase {
                     path.strip_prefix(&directory_prefix)
                         .and_then(|path| path.strip_prefix("pages/"))
@@ -4608,10 +4608,9 @@ impl ControlMvpMaintenanceWorker {
         }
         if let Some(cursor) = continuation
             && self.lifecycle.as_legacy_scoped().is_some()
+            && let Some(plan) = maintenance::expired_pin_page(self, now, cursor).await?
         {
-            if let Some(plan) = maintenance::expired_pin_page(self, now, cursor).await? {
-                return Ok(plan);
-            }
+            return Ok(plan);
         }
         let base_prefix = format!("{}/", self.store.paths.base_prefix());
         let mut protected = BTreeSet::new();
@@ -9329,8 +9328,7 @@ fn segment_rows_for_state(state: &ControlMvpStateObject) -> Vec<ControlMvpSegmen
                 logical_ordinal: state
                     .outbox_start_ordinal
                     .unwrap_or(0)
-                    .checked_add(u64::try_from(ordinal).unwrap_or(u64::MAX))
-                    .unwrap_or(u64::MAX),
+                    .saturating_add(u64::try_from(ordinal).unwrap_or(u64::MAX)),
                 origin_sequence: entry.origin_sequence,
                 expires_at_ms: None,
             }

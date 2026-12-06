@@ -2438,7 +2438,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2475,7 +2475,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2511,7 +2511,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2547,7 +2547,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2584,7 +2584,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?

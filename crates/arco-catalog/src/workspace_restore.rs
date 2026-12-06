@@ -1829,9 +1829,7 @@ impl WorkspaceRestoreService {
         let request_bytes = encode_workspace_restore_request(request)?;
         let request_sha256 = prefixed_sha256(&request_bytes);
         let journal_path = restore_journal_path(request.restore_id())?;
-        let mut applying_before_preflight = None;
-
-        if let Some((journal, version)) =
+        let applying_before_preflight = if let Some((journal, version)) =
             self.load_optional_journal(request.restore_id(), io).await?
         {
             let durable_request_bytes = self.read_record(&journal.request_path, io).await?.0;
@@ -1957,9 +1955,11 @@ impl WorkspaceRestoreService {
                     .resume_attempt(request, attempt, journal, version, io)
                     .await;
             }
-            applying_before_preflight = Some((journal, version));
             // Full source/participant preflight happens below before mutation.
-        }
+            Some((journal, version))
+        } else {
+            None
+        };
 
         let source = request.source()?;
         let now = if io.is_bounded() {
@@ -2441,11 +2441,7 @@ impl WorkspaceRestoreService {
         let replacement_sha256 = prefixed_sha256(&replacement_bytes);
 
         let required_domains = journal.required_domains.iter().cloned().collect();
-        if adopting_orphan {
-            self.fence_restore_source(request, source_cut, &required_domains, &replacement, io)
-                .await?;
-            self.fence_journal_unchanged(&journal, &version, io).await?;
-        } else {
+        if !adopting_orphan {
             let candidate = replacement_journal_candidate(
                 &journal,
                 &replacement,
@@ -2488,10 +2484,10 @@ impl WorkspaceRestoreService {
                     "replacement restore attempt is no longer ready",
                 ));
             }
-            self.fence_restore_source(request, source_cut, &required_domains, &replacement, io)
-                .await?;
-            self.fence_journal_unchanged(&journal, &version, io).await?;
         }
+        self.fence_restore_source(request, source_cut, &required_domains, &replacement, io)
+            .await?;
+        self.fence_journal_unchanged(&journal, &version, io).await?;
 
         // No new durable record is written until every completed receipt, carried
         // participant, source reference, and newly planned participant validates.
@@ -3132,11 +3128,11 @@ impl WorkspaceRestoreService {
                     Err(error) => {
                         // Transfer arrived error ownership to the outer invocation
                         // before inspection, recovery, or any cleanup await.
-                        if let Some(budget) = io.bounded() {
-                            if budget.charge_error(&error).is_err() {
-                                mutation.mark_uncertain();
-                                return Err(error);
-                            }
+                        if let Some(budget) = io.bounded()
+                            && budget.charge_error(&error).is_err()
+                        {
+                            mutation.mark_uncertain();
+                            return Err(error);
                         }
                         match self
                             .inspect_participant(adapter.as_ref(), participant, io)

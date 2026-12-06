@@ -5273,13 +5273,13 @@ fn ownership_follows_the_longest_prefix_for_each_component() {
         }
     }
     for family in &families {
-        if let Some(group) = family.shared_prefix_group {
-            if !groups.iter().any(|declared| declared.id == group) {
-                problems.push(format!(
-                    "{}: unknown shared-prefix group {group}",
-                    family.id
-                ));
-            }
+        if let Some(group) = family.shared_prefix_group
+            && !groups.iter().any(|declared| declared.id == group)
+        {
+            problems.push(format!(
+                "{}: unknown shared-prefix group {group}",
+                family.id
+            ));
         }
     }
     assert!(

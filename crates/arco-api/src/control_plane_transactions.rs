@@ -261,9 +261,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
         let meta = self.resolve_commit_metadata()?;
-        let outcome = self
-            .execute_orchestration_batch(&meta, batch, false)
-            .await?;
+        let outcome = Box::pin(self.execute_orchestration_batch(&meta, batch, false)).await?;
         Ok(CommitOrchestrationBatchResponse {
             receipt: Some(orchestration_receipt_to_proto(&outcome.receipt)),
             repair_pending: outcome.repair_pending,

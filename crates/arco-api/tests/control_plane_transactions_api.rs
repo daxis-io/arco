@@ -3645,6 +3645,7 @@ async fn pre_upgrade_idempotency_marker_does_not_exempt_ulid_format() -> Result<
         created_at: Utc::now(),
         visible_at: None,
         tx_record: None,
+        binding: None,
     };
     let path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, key);
     let bytes = Bytes::from(serde_json::to_vec(&marker)?);

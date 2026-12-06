@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
+  starts an emulator, the packaged API and Flow controllers, and the SDK
+  worker, then deploys and runs a two-step DAG. A resident driver calls the
+  existing controller endpoints with bounded retries. The driver is local
+  only, not zero-idle, and not a durable wake. The stack opts in to the new
+  `ARCO_FLOW_BIND_IP` listener setting to keep the Flow endpoints on loopback.
+  Ctrl-C cancels startup and lets the launcher finish stopping its children.
+  Existing deployments keep their current bind address and need no migration.
 
 - Assets read verified upstream inputs: `GET /api/v1/tasks/{taskId}/inputs/{inputName}?attempt=<n>&attemptId=<id>`, authenticated only by the task token and fenced to the current attempt like the callbacks (404 outside the token's tenant and workspace, 401 for a superseded attempt, 409 for a stale attempt identity or an attempt that is not dispatched or running). The run's accepted, frozen plan binds each input name, the upstream asset's canonical key in version 1, to an upstream task in the same run. Arco serves that task's owner-verified (`Visible`) publication only. It checks the stored object's version, size and SHA-256 against the bound descriptor while reading it in bounded ranges, and sends nothing until all of it matched, with the checksum in `x-arco-input-checksum-sha256`. An upstream output that is not verified yet is 409 `input_not_visible` with `Retry-After` (retryable). An upstream that publishes no output (`publishes_output=False`) is 422 `input_not_published`. An upstream the task declares but the run did not select is 422 `input_not_in_run`; serving the latest verified materialization of an upstream outside the run is a follow-up. Any other name is 404 `input_not_found`. A publication over `ARCO_FLOW_TASK_INPUT_MAX_BYTES` (default 4 MiB, 1 byte to 256 MiB) is 413 with `limitBytes`, before any of it is read. A storage error or an object that no longer matches its descriptor is 500 with no bytes. Reads share the upload route's per-process permits (see Changed).
 - The dispatch envelope carries the optional, versioned `inputs` (proto field 19, `WorkerTaskInputs`): `{"version": 1, "bindings": [{"name", "assetKey", "taskKey"}]}`, the accepted plan's bindings for the task. Runs with an accepted plan always carry it, even with no bindings; envelopes from older control planes and legacy runs omit it.

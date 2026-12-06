@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+- `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
+  deployed manifest identity and the direct upstreams omitted by a fresh manual
+  asset selection. Previewing a selection creates no run.
+
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
   starts an emulator, the packaged API and Flow controllers, and the SDK
   worker, then deploys and runs a two-step DAG. A resident driver calls the
@@ -78,6 +83,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
+
+- **BREAKING for orchestration transaction clients:** Standalone orchestration batches and root orchestration participants accept only `RunCancelRequested`. Use `POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs instead of submitting `RunTriggered` or `RunRequested`. Submit task lifecycle facts through the task-token callback routes. The event key must be `cancel_req:{run_id}`. The API sets `requested_by` from the authenticated principal and derives ledger time from the canonical ULID. At first admission the ULID may be up to 300 seconds old and up to 10 seconds ahead by default. These limits are configurable with `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1–300) and `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29). Matching retries and newly validated staged handles do not recheck the clock window. New cancellation transactions return 404 for unknown runs and 409 for terminal runs, without writing a transaction. **Drain in-flight direct and root orchestration transactions before upgrading.** The request hash now includes the ULID-derived timestamp and authenticated actor, so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and `RunRequested` now return 400, and reusing an idempotency key under a different principal returns 409. Restage pending orchestration handles created under older admission rules in a new handle. Previously published histories fold as before.
+
 - **Rust API:** `WorkerDispatchEnvelope` now has a public `inputs` field. Rust callers constructing the envelope with a struct literal must set it (use `inputs: None` if there are no bindings).
 
 - **Python SDK worker behavior:** an asset with parameters after `ctx` no longer fails with "assets with dependencies are not supported by the minimal worker". Each `AssetIn["ns.name"]` parameter is supplied as a lazy input. A parameter that is not an `AssetIn[...]` and has no default fails the attempt as a non-retryable `USER_CODE` error that names it. `AssetIn` still refuses direct instantiation.
@@ -112,12 +121,45 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `arco_flow_unknown_event_folds_total`.
 - Retry timers wait until the task's persisted retry deadline before emitting
   a dispatch request. Late timer requests cannot shorten an expiry retry.
-
+- **Behavior change for new Flow runs:** a run's selected partition key now
+  reaches only partitioned assets that accept it. Manual runs no longer stamp
+  the key on unpartitioned upstream or downstream tasks added by
+  `includeUpstream` or `includeDownstream`. Those tasks are planned and
+  dispatched without a key (no `partitionKey` in the envelope), and the run's
+  key creates no `partition_status` row for them. A row can still appear if a
+  worker reports a physical Delta partition (`deltaPartition`) in the task
+  output; it is keyed by that reported value. **Breaking:** a plan with a
+  partitioned asset that does not accept the key, such as a differently
+  partitioned upstream, is now rejected with `400` (automation:
+  `RunRequestRejected` for that request) instead of carrying a key that asset
+  cannot name. Manual runs and automation share this planner. A new rerun
+  validates every inherited key against the task's frozen partition
+  declaration. It drops the key from unpartitioned assets and rejects, with
+  `400`, a key a partitioned asset does not accept or a keyed task whose
+  declaration cannot be recovered. A time string accepted before the cutoff
+  stays valid. A retried rerun request with an existing reservation still
+  returns its frozen rerun. Accepted plans are frozen, so runs and reruns
+  accepted before this change recover and fold unchanged. **Migration:** a
+  worker or `partition_status` reader that took a run's key from an
+  unpartitioned upstream task must read it from the partitioned task instead.
+  Requests that pull a differently partitioned asset into a partitioned run,
+  or rerun a pre-upgrade run that stamped such a key, must select that asset
+  in its own run.
 - **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
   then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the
   workspace backfill list, get and chunks routes and recreate affected backfills.
-  The API has no pause or cancel routes and legacy backfills cannot be drained.
+  The API has no pause, cancel, or `retry_failed` routes. It lets already started
+  legacy runs finish but never starts another legacy-chunk request.
+  `RunRequestRejected`, `BackfillLegacyRejected`, and `BackfillPlanningFailed`
+  record planning failures in the ledger. Backfill list/get and chunks responses
+  expose optional `failureReason` fields on backfills, chunks, and partition runs.
+  If a redeploy invalidates the asset or partitioning for an entire pinned
+  range or filter, the backfill fails once instead of rejecting each partition.
+  Unresolved automation requests use the server-minted event ID time for the
+  grace period (`ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`, default 30).
+  Backfill creation returns 400 for invalid manifest metadata and 503 for
+  storage failures.
   New backfills require a deployed manifest and canonical explicit partition keys.
   `maxConcurrentRuns` limits active partition runs rather than chunks. A chunk
   `runKey` is a versioned prefix, `runId` is absent, and `partitionRuns` lists
@@ -141,7 +183,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   declaration; the worker-pull pilot does not support automation.
 - **Python SDK worker behavior:** when the dispatch envelope says a task requires a verified output, an asset that returns `None`, a non-pyarrow value (pandas and polars frames included) or a table with no columns now fails its attempt. The failure is a non-retryable `USER_CODE` error whose message names the asset and the fix. Before this change, such a run was reported `RUNNING` forever and `arco-flow run --wait` never returned. An upload rejected for size (413) is also non-retryable, and its error gives the limit and the Parquet file's size. Other upload failures are retryable `INFRASTRUCTURE` errors. Migration: return a pyarrow Table or RecordBatch from these assets and install `arco-flow[parquet]` where the worker runs. When the envelope marks the output as not required, the worker never uploads or sends a descriptor, even for a returned table, and logs that the table is not published. An envelope that omits the field (an older control plane) publishes a returned table when it can and otherwise completes without one. Busy uploads (503 or 429 with `Retry-After`) are retried up to five times. A 409 saying this attempt can no longer publish (`publication_already_bound`, `task_already_terminal`, `attempt_already_completed`, `attempt_not_active`, or an attempt mismatch) is reported as non-retryable. Other 409s, such as `output_conflict`, stay retryable. `arco-flow run --wait` now prints a non-successful final state as an error.
 - **Completion callback:** only publications whose `objectPath` resolves into the reserved task output keys are newly constrained. Resolution follows the object-store adapter's `object_store::path::Path::from` (locked object_store 0.11.2): empty segments are dropped, `.` and `..` are encoded, and control, non-ASCII and reserved characters are percent-encoded. The reserved keys are `outputs/{run}/{task}/attempt-*/part-*.parquet`, with the fixed literals matched in any ASCII case. Such a path must be written canonically (otherwise 400) and must be exactly the completing attempt's own key (otherwise 409); both checks run before verification. This means an upload orphaned by one attempt can never be bound by another, even through an alias spelling. Every other publication path, including non-ASCII or `~` paths and replays of already-accepted completions, is handled exactly as before, and the verifier is unchanged. Migration: workers must not publish their own outputs under keys that resolve into `outputs/{run}/{task}/attempt-*/part-*.parquet`. General path binding for every publication is deferred (A-2c).
-- **Rust API:** `arco_worker_contract::WorkerDispatchEnvelope` gains `requires_visible_output: Option<bool>`, `arco_worker_contract::CallbackErrorResponse` and `arco_flow::orchestration::callbacks::CallbackError` gain `limit_bytes: Option<u64>` (proto `WorkerCallbackError` field 8), and `arco_api::config::Config` gains the serde-defaulted `task_output_max_bytes` and `task_output_max_concurrent_uploads`. Update struct literals, for example with `requires_visible_output: None` and `limit_bytes: None`.
+- **Rust API:** `arco_worker_contract::WorkerDispatchEnvelope` gains `requires_visible_output: Option<bool>`, `arco_worker_contract::CallbackErrorResponse` and `arco_flow::orchestration::callbacks::CallbackError` gain `limit_bytes: Option<u64>` (proto `WorkerCallbackError` field 8), and `arco_api::config::Config` gains the serde-defaulted `task_output_max_bytes`, `task_output_max_concurrent_uploads`, `orchestration_event_id_max_skew_secs`, and `orchestration_event_id_max_future_skew_secs`. Update struct literals, for example with `requires_visible_output: None` and `limit_bytes: None`.
 
 - The flow compactor no longer starts periodic repair automation by default. Deployments that need the previous diagnostic loop must set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run`; set `enforce` explicitly for the existing repair attempts. If the mode is unset while its interval or scope is set, startup warns that the loop is disabled. Without the loop, `arco_flow_orch_repair_backlog_count`, `arco_flow_orch_repair_backlog_age_seconds`, `arco_flow_orch_repair_automation_runs_total`, `arco_flow_orch_repair_automation_findings_total`, `arco_flow_orch_repair_completion_latency_seconds`, and `arco_flow_orch_repair_repeat_findings_total` receive no loop updates. The flow branches of `ArcoControlPlaneRepairAutomationFailures`, `ArcoControlPlaneRepairBacklogAgeHigh`, and `ArcoControlPlaneRepairBacklogCountHigh` consequently lose their input series. Orphans accumulate by default, and enforcement does not provide effective orphan GC because each fresh report is quarantined. Use the authenticated `/internal/reconcile` report to inspect findings.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.
@@ -164,6 +206,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom image builds:** the repository `Dockerfile` builds one distroless image with every service binary and all storage providers, instead of one Debian image per `BIN`. `arco-api` runs by default; select another service by naming its binary as the command. The `BIN` and `FEATURES` build arguments are gone; `ARCO_BINARIES` selects a subset that must include `arco-api`. The image runs as uid 65532 with no shell or package manager, pins every base image by digest, carries OCI labels and the license, and its `HEALTHCHECK` runs `arco-api healthcheck`.
 - `Dockerfile.local-uat` runs the local pipeline UAT as the unprivileged user 10001 instead of root, and the `Container Image` workflow runs that UAT in it. `release-sbom.yml` declares permissions per job instead of for the whole workflow.
 
+- **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
+
 ### Fixed
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.
 - A Delta coordinator without a root binding no longer binds its root over a log it never reserved. Stage, commit and owner appends return 409 `delta_coordinator_root_migration_required` before writing anything when the log version the coordinator would reserve next already exists. For a table with no committed history at a registered location other than `tables/{table_id}`, any object under that location's `_delta_log/` counts; at the default root, version 0 and the `_last_checkpoint` pointer, which a checkpointed log keeps after its cleanup removed version 0, are checked by exact key. A request that loses the first bind to a concurrent writer, which binds the root and then commits, is not refused: it reads the new state and goes ahead. Previously the coordinator bound such a root, and the first commit left a reservation that no later commit could recover. A log under `tables/{table_id}` that has no coordinator state is refused even when the new payload's bytes match it, for example an event-stream bootstrap log at version 0.
@@ -181,6 +225,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   - The GCS adapter answers a compare-and-swap token whose generation is missing, or is not a positive signed 64-bit integer in canonical decimal form, as a lost precondition, and does not send it. GCS is expected to answer a non-numeric generation with 400, and a generation of `0` made the write create-if-absent, so it could create a missing object.
 - The vendored object_store, which parses S3, R2, Azure, GCS and HTTP storage XML, now resolves quick-xml 0.41.0, the release RustSec lists as patched for RUSTSEC-2026-0194 and RUSTSEC-2026-0195. A provider response with a start tag that declares more than 256 namespaces now fails as an invalid response. The duplicate-attribute check is much cheaper, but it is not resistant to attribute names crafted to collide, so a hostile provider can still make one start tag cost quadratic CPU; that residual RUSTSEC-2026-0194 risk stays open on #327. The older quick-xml copies remain only in the Iceberg REST test client. PR CI rejects any other dependency path to them: `cargo deny check bans` checks the edges cargo-deny resolves, and `.github/scripts/check_locked_bans.py` checks every edge in Cargo.lock, including ones that cargo-deny 0.18.9 leaves out.
 - A failed or abandoned metastore ledger append no longer wedges its workspace. One storage error, lost response or dropped request after an append reserved its sequence used to leave the ledger head unsettled for good: either every Unity Catalog and native Delta authorization, storage-governance publication and credential vending decision in the workspace denied closed, or every later governance write at that sequence returned 409. The ledger now settles each reserved slot through its event key, which the original event and a new no-op `append_aborted` event race for create-if-absent, so exactly one of them lands. A writer whose own storage call fails commits if its byte-identical event landed and otherwise aborts its slot, so a failed append consumes its sequence and the retried request takes the next one. The next read rolls a landed event into the latest watermark at once and aborts the slot that the pending watermark names once it has been idle for 60 s (a lower reserved slot, which only writers that choose sequences ahead of the head leave, after 300 s), and the next writer that collides with a reservation idle for 300 s without a pending watermark aborts it; inside those bounds reads keep denying closed. After a slot settles, vending, managed Delta allocation and governed table-location checks stay deny-closed as stale until the storage-governance projection is republished by the next governance write or by an administrator: `POST {mount}/storage-governance/projection/republish` under the Unity Catalog mount prefix (default `/api/2.1/unity-catalog`), or, on a managed Delta deployment without the Unity Catalog facade, an identical replay of the native managed-root `PUT`. The counters `arco_metastore_ledger_rejections_total{operation,reason}`, `arco_metastore_ledger_repairs_total{action,trigger}` and `arco_authz_permission_view_unavailable_total{surface,reason}` and tenant- and workspace-scoped logs report the head (`docs/runbooks/metastore-ledger-head.md`). **Roll forward only:** a binary older than this change cannot replay a ledger that holds an `append_aborted` event and fails closed for that workspace, so do not roll back past this change once a workspace has settled a slot. A read of an unsettled head now writes: wherever Unity Catalog or managed Delta is enabled, the API needs create on `ledger/metastore/` and `ledger/metastore-sequences/`, delete on `ledger/metastore-sequences/`, and create and overwrite by version match on `ledger/metastore-latest/`, as the storage access contract now states. The contract also grants the storage-governance projection writes (`snapshots/metastore/`, `manifests/metastore_projection/` and the projection pointer), which it used to list for Unity Catalog only, wherever managed Delta is enabled, because the native managed-root routes publish the projection.
+- The Flow dispatcher stops worker enqueue calls on a full queue and caps
+  worker dispatch attempts with `ARCO_FLOW_DISPATCH_ATTEMPT_CAP` (default twice
+  the creation burst cap, minimum the burst cap). A failed row preparation is
+  reported without stopping other dispatches or timers. The scan start varies
+  across activations without storing a cursor. No migration or new storage
+  permissions are needed.
 
 ### Fixed
 

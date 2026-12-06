@@ -1529,7 +1529,7 @@ fn table_read_rs256_jwt(tenant: &str, workspace: &str, principal: &str) -> Strin
     }
 
     let exp = SystemTime::now()
-        .checked_add(Duration::from_secs(60 * 60))
+        .checked_add(Duration::from_hours(1))
         .expect("JWT expiry")
         .duration_since(UNIX_EPOCH)
         .expect("system time")

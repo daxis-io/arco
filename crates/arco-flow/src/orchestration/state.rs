@@ -1370,7 +1370,7 @@ mod tests {
             ])
             .await
             .expect("append authority events");
-        let published_events = vec![first.clone(), published_middle, last.clone()];
+        let published_events = [first.clone(), published_middle, last.clone()];
         let published_paths = published_events
             .iter()
             .map(LedgerWriter::event_path)

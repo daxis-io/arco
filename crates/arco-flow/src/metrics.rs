@@ -80,6 +80,9 @@ pub mod names {
     pub const ORCH_CALLBACK_DURATION_SECONDS: &str = "arco_orch_callback_duration_seconds";
     /// Counter: Orchestration controller actions emitted.
     pub const ORCH_CONTROLLER_ACTIONS_TOTAL: &str = "arco_orch_controller_actions_total";
+    /// Counter: Worker dispatch candidates that failed before enqueue.
+    pub const DISPATCH_PREPARATION_FAILED_TOTAL: &str =
+        "arco_flow_dispatch_preparation_failed_total";
     /// Counter: Lease expiry proposals that did not apply.
     pub const LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL: &str =
         "arco_flow_lease_expiry_precondition_failed_total";
@@ -254,6 +257,10 @@ pub fn register_metrics() {
     describe_counter!(
         names::ORCH_CONTROLLER_ACTIONS_TOTAL,
         "Orchestration controller actions emitted"
+    );
+    describe_counter!(
+        names::DISPATCH_PREPARATION_FAILED_TOTAL,
+        "Worker dispatch candidates that failed before enqueue"
     );
     describe_counter!(
         names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL,

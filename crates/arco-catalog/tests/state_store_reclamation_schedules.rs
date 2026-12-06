@@ -180,13 +180,13 @@ impl Backend {
     }
     fn take(&self, path: &str) -> Option<Arc<Schedule>> {
         let mut armed = self.armed.lock().unwrap();
-        if let Some(s) = armed.as_mut() {
-            if path.contains(&s.needle) {
-                if s.skip.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                    s.skip.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                } else {
-                    return armed.take();
-                }
+        if let Some(s) = armed.as_mut()
+            && path.contains(&s.needle)
+        {
+            if s.skip.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                s.skip.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                return armed.take();
             }
         }
         None
@@ -259,13 +259,11 @@ impl StorageBackend for Backend {
             .unwrap()
             .as_ref()
             .is_some_and(|schedule| schedule.needle.starts_with("RANGE "));
-        if range_armed {
-            if let Some(schedule) = self.take(&format!("RANGE {path}")) {
-                assert!(matches!(schedule.fault, Fault::PauseAfter));
-                schedule.issued.notify_one();
-                schedule.respond.acquire().await.unwrap().forget();
-                schedule.finished.notify_one();
-            }
+        if range_armed && let Some(schedule) = self.take(&format!("RANGE {path}")) {
+            assert!(matches!(schedule.fault, Fault::PauseAfter));
+            schedule.issued.notify_one();
+            schedule.respond.acquire().await.unwrap().forget();
+            schedule.finished.notify_one();
         }
         Ok(bytes)
     }
@@ -1626,15 +1624,16 @@ struct RootOracle {
 }
 impl RootOracle {
     fn until(&self) -> DateTime<Utc> {
-        self.export.as_ref().map_or(
-            self.snapshot.retained_until(),
+        self.export.as_ref().map_or_else(
+            || self.snapshot.retained_until(),
             CreateWorkspaceExportRequest::retained_until,
         )
     }
     fn pin(&self) -> &str {
-        self.export
-            .as_ref()
-            .map_or(self.snapshot.pin_id(), CreateWorkspaceExportRequest::pin_id)
+        self.export.as_ref().map_or_else(
+            || self.snapshot.pin_id(),
+            CreateWorkspaceExportRequest::pin_id,
+        )
     }
     fn active(&self, now: DateTime<Utc>) -> bool {
         !self.released && now < self.until()
@@ -3222,3 +3221,7 @@ async fn driver_continues_past_a_horizon_superseded_by_a_rewritten_purged_key() 
         Some(Bytes::from_static(b"value"))
     );
 }
+
+/// Opt-in Moraine same-path GC ordering proof over this target's scheduled backend.
+#[path = "support/moraine_gc_order.rs"]
+mod moraine_gc_order;

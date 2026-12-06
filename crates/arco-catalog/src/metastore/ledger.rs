@@ -55,7 +55,7 @@ const WATERMARK_PENDING: &str = "metastore latest watermark update is pending";
 /// Once the pending watermark covers a slot, only the writer's single-attempt
 /// event write can still be in flight, and every authorized request in the
 /// workspace denies closed until the slot settles, so this bound is short.
-pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(60);
+pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(1);
 
 /// How long a reservation that the pending watermark does not cover may lack
 /// its event before settlement presumes the append abandoned.
@@ -63,7 +63,7 @@ pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(60);
 /// Such a reservation blocks only writers at its sequence. The bound matches
 /// the idempotency marker stale timeout and covers the retried reads an
 /// append makes before it raises the pending watermark.
-pub const RESERVED_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(300);
+pub const RESERVED_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(5);
 
 /// Widest span of slots that a reader, or a writer whose sequence is taken,
 /// settles in one call while the latest watermark marker exists.
@@ -566,10 +566,10 @@ impl MetastoreLedger {
         if let Some(pending) = pending.as_ref() {
             upper_bound = upper_bound.max(pending.watermark.sequence);
         }
-        if latest.is_none() {
-            if let Some(discovered) = self.latest_watermark_from_sequence_markers().await? {
-                upper_bound = upper_bound.max(discovered.sequence);
-            }
+        if latest.is_none()
+            && let Some(discovered) = self.latest_watermark_from_sequence_markers().await?
+        {
+            upper_bound = upper_bound.max(discovered.sequence);
         }
         if upper_bound <= current_sequence {
             return Ok(());

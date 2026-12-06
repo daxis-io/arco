@@ -37,6 +37,39 @@ Representative variables include:
   [request size limits](../operations/deploying.md#request-size-limits) for sizing.
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
+### Orchestration transactions
+
+`CommitOrchestrationBatch` and the orchestration participant of
+`CommitRootTransaction` accept only `RunCancelRequested`. To start a run, use
+`POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs. Report
+task lifecycle facts through task-token callbacks.
+
+Newly submitted or staged cancellation events require a canonical ULID and
+the event key `cancel_req:{run_id}`. The API records the authenticated principal
+as `requested_by` and derives ledger time from the ULID, not the caller's
+`timestamp`. Retain the same ID and transaction idempotency key on retries.
+
+| Variable | Default | Range | Initial admission check |
+|---|---:|---:|---|
+| `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` | 300 | 1–300 | Maximum age of the ULID in seconds |
+| `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` | 10 | 1–29 | Maximum number of seconds the ULID can lead the server clock |
+
+Keep `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` strictly below the
+Flow runtime's `ARCO_FLOW_ORCH_MAX_COMPACTION_LAG_SECS` (default 30 seconds).
+Otherwise, a permitted future event can stall controllers that depend on the
+compaction watermark.
+
+New cancellation transactions return 404 for unknown runs and 409 for terminal
+runs without writing a transaction. Matching retries and replays of validated
+staged cancellations do not reopen the clock window.
+
+**Drain in-flight direct and root orchestration transactions before upgrading.**
+The request hash now includes the ULID-derived timestamp and authenticated actor,
+so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and
+`RunRequested` now return 400, and reusing an idempotency key under a different
+principal returns 409. Restage pending orchestration handles created under the
+old rules in a new handle. Published ledger history is unchanged.
+
 ## Flow Services
 
 Dispatcher/sweeper/compactor binaries consume environment-driven configuration under:
@@ -50,6 +83,11 @@ Set `ARCO_PARTITION_TIME_STRING_CUTOFF` to the same RFC 3339 timestamp on the
 API and automation reconciler. For day and hour dimensions, after that time
 both require tagged date or timestamp values; before it, they normalize legacy time strings.
 Leaving it unset preserves the legacy normalization behavior.
+
+The automation reconciler uses `ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`
+(default 30) to give a request's companion ledger event time to become visible.
+The interval starts at the request event ID's server-minted time, independent
+of the producer timestamp. Set it to 0 to disable the grace period.
 
 The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
 `disabled`, so it starts no periodic repair loop. Set it explicitly to

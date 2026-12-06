@@ -1086,10 +1086,10 @@ impl Directory {
         {
             return Err(validation_failed("invalid directory scan bounds"));
         }
-        if let Some(c) = cursor {
-            if c.root != *root || c.lower != lower || c.upper.as_deref() != upper {
-                return Err(validation_failed("directory cursor root or query mismatch"));
-            }
+        if let Some(c) = cursor
+            && (c.root != *root || c.lower != lower || c.upper.as_deref() != upper)
+        {
+            return Err(validation_failed("directory cursor root or query mismatch"));
         }
         if upper == Some(lower) {
             return Ok(Page {

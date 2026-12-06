@@ -29,8 +29,11 @@ The upstream empty-parent behavior is preserved.
 ## Scope and provenance
 
 The vendor directories contain the existing published source and license/notice
-files, plus the fix and regression tests in src/data.rs. Registry-generated
-Cargo.lock and local .cargo-ok are omitted. Cargo.toml and Cargo.toml.orig retain
+files, plus the fix and regression tests in `src/data.rs`. The 54.3.1 copy also
+makes inferred return lifetimes explicit (`Extend<'_>` and `ExtendNullBits<'_>`)
+in ten `src/transform/` files for Rust 1.95. Those lint-only edits change the
+local file hashes without changing the validation behavior or the pristine
+archive identities. Registry-generated Cargo.lock and local .cargo-ok are omitted. Cargo.toml and Cargo.toml.orig retain
 their published content. Cargo resolves both existing versions through explicit
 patch aliases; the lockfile removes only their registry source/checksum entries.
 

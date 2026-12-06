@@ -159,12 +159,12 @@ impl ArmedRetainedPointerIntent {
         {
             return Err(validation("retained pointer intent checksum mismatch"));
         }
-        if let RetainedPointerIntentPrecondition::MatchesVersion { version } = &self.precondition {
-            if version.is_empty() || version.len() > 4096 || version.chars().any(char::is_control) {
-                return Err(validation(
-                    "retained pointer intent requires a bounded nonempty version",
-                ));
-            }
+        if let RetainedPointerIntentPrecondition::MatchesVersion { version } = &self.precondition
+            && (version.is_empty() || version.len() > 4096 || version.chars().any(char::is_control))
+        {
+            return Err(validation(
+                "retained pointer intent requires a bounded nonempty version",
+            ));
         }
         Ok(())
     }
@@ -1584,16 +1584,15 @@ mod tests {
             .expect("seed max epoch");
         let mut guard = acquire(&storage).await;
 
-        let error = match RetentionMutationEpoch::claim(
+        let Err(error) = RetentionMutationEpoch::claim(
             storage.clone(),
             &mut guard,
             RetentionMutationKind::WorkspaceSnapshotFinalize,
             SNAPSHOT_ID,
         )
         .await
-        {
-            Ok(_) => panic!("durable epoch overflow must fail closed"),
-            Err(error) => error,
+        else {
+            panic!("durable epoch overflow must fail closed");
         };
         assert!(matches!(
             error,

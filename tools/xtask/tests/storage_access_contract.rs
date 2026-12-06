@@ -113,6 +113,8 @@ const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/o
 const FLOW_PATHS: &str = "crates/arco-core/src/flow_paths.rs";
 const FLOW_RECONCILER: &str = "crates/arco-flow/src/orchestration/compactor/reconciler.rs";
 const FLOW_SERVICE: &str = "crates/arco-flow/src/orchestration/flow_service.rs";
+const FLOW_INTERIM_PLANNING: &str =
+    "crates/arco-flow/src/orchestration/interim_manifest_planning.rs";
 const FLOW_STATE: &str = "crates/arco-flow/src/orchestration/state.rs";
 const FLOW_SWEEPER: &str = "crates/arco-flow/src/bin/arco_flow_sweeper.rs";
 const FLOW_SWEEPER_SERVICE: &str = "crates/arco-flow/src/orchestration/sweeper_service.rs";
@@ -1774,7 +1776,9 @@ fn state_kernel_families() -> Vec<Family> {
 
 #[allow(clippy::too_many_lines)]
 fn manifest_families() -> Vec<Family> {
-    use Component::{AntiEntropy, Api, Compactor, FlowDispatcher, FlowSweeper};
+    use Component::{
+        AntiEntropy, Api, Compactor, FlowAutomationReconciler, FlowDispatcher, FlowSweeper,
+    };
     use Op::{Create, List, Overwrite, Read};
     let tier1 = [
         CatalogDomain::Catalog,
@@ -2034,6 +2038,7 @@ fn manifest_families() -> Vec<Family> {
             samples: vec![ApiPaths::manifest_path(SAMPLE_ULID)],
             access: vec![
                 always(Api, &[Read, Create, List]).except(&[FORMAT_MARKER_PATH]),
+                always(FlowAutomationReconciler, &[Read]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
             ],
@@ -2069,6 +2074,12 @@ fn manifest_families() -> Vec<Family> {
                     Read,
                     ACCEPTED_PLAN,
                     Item::Fn("load_accepted_run_plan"),
+                    "ApiPaths::manifest_path(&manifest.manifest_id)",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_backfill_manifest"),
                     "ApiPaths::manifest_path(&manifest.manifest_id)",
                 ),
             ],
@@ -2112,7 +2123,10 @@ fn manifest_families() -> Vec<Family> {
             prefix: ApiPaths::MANIFEST_LATEST_INDEX_PATH.into(),
             key_template: "manifests/_index.json",
             samples: strings([ApiPaths::MANIFEST_LATEST_INDEX_PATH]),
-            access: vec![always(Api, &[Read, Create, Overwrite])],
+            access: vec![
+                always(Api, &[Read, Create, Overwrite]),
+                always(FlowAutomationReconciler, &[Read]),
+            ],
             create: UNCONDITIONAL,
             overwrite: UNCONDITIONAL,
             unreached: None,
@@ -2140,6 +2154,12 @@ fn manifest_families() -> Vec<Family> {
                     ORCHESTRATION_ROUTES,
                     Item::Fn("load_latest_manifest"),
                     "storage.get_raw(MANIFEST_LATEST_INDEX_PATH)",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_deployed_manifest"),
+                    "ApiPaths::manifest_latest_index_path()",
                 ),
             ],
             note: "deploy_manifest overwrites the latest-manifest index without a precondition",
@@ -2596,6 +2616,7 @@ fn orchestration_families() -> Vec<Family> {
             samples: strings(["accepted_plans/plan_01.json"]),
             access: vec![
                 always(Api, &[Read, Create]),
+                always(FlowAutomationReconciler, &[Read, Create]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
             ],
@@ -2628,7 +2649,74 @@ fn orchestration_families() -> Vec<Family> {
                     "let bytes = read_metadata(storage, &plan_path(plan_id)?).await?;",
                 ),
             ],
-            note: "trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it",
+            note: "manual and automation runs freeze plans create-only; dispatch and sweep load them",
+        },
+        Family {
+            id: "orchestration-backfill-manifests",
+            root: Root::Workspace,
+            prefix: "backfill_planning/".into(),
+            key_template: "backfill_planning/{backfill_id}.json",
+            samples: strings(["backfill_planning/bf_01.json"]),
+            access: vec![
+                always(Api, &[Read, Create]),
+                always(FlowAutomationReconciler, &[Read]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("backfill_manifest_path"),
+                    r#""backfill_planning/{backfill_id}.json""#,
+                ),
+                does(
+                    Create,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("pin_backfill_manifest"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_backfill_manifest"),
+                    "read_metadata(storage, &path)",
+                ),
+            ],
+            note: "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
+        },
+        Family {
+            id: "orchestration-automation-rejections",
+            root: Root::Workspace,
+            prefix: "automation_rejections/".into(),
+            key_template: "automation_rejections/{request_digest}.json",
+            samples: strings(["automation_rejections/abcd.json"]),
+            access: vec![always(FlowAutomationReconciler, &[Read, Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    r#""automation_rejections/{digest}.json""#,
+                ),
+                does(
+                    Create,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "read_metadata(storage, &path)",
+                ),
+            ],
+            note: "automation reserves a stable event identity for each rejected request or legacy backfill",
         },
         Family {
             id: "orchestration-task-logs",
@@ -5442,10 +5530,13 @@ fn write_grants_exclude_protected_keys() {
 
 /// Defense in depth for the protected format-capability marker: the marker
 /// writer is compiled only with `arco-catalog`'s `format-marker-admin` feature
-/// (or in that crate's own tests), and only dev-dependencies enable the
-/// feature, so no runtime binary contains a code path that writes the marker.
-/// The unreached-writer confinement below also keeps production code from
-/// calling it outside `authz/formats.rs`.
+/// (or in that crate's own tests). Only dev-dependencies enable the feature,
+/// and the normal build of every workspace package with a binary target,
+/// with any of its own features, never selects it (checked with `cargo tree
+/// -e no-dev`), so no runtime binary contains a code path that writes the
+/// marker. Test builds, and an `--all-features` build of `arco-catalog`
+/// itself, do select it. The unreached-writer confinement below also keeps
+/// production code from calling it outside `authz/formats.rs`.
 #[test]
 fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
     const FEATURE: &str = "format-marker-admin";
@@ -5498,6 +5589,68 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
         "only dev-dependencies may enable {FEATURE}:\n{}",
         problems.join("\n")
     );
+
+    // The normal build of every package with a binary target.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let metadata = std::process::Command::new(&cargo)
+        .current_dir(repo_root())
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .output()
+        .expect("cargo metadata");
+    assert!(metadata.status.success(), "cargo metadata failed");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata.stdout).expect("cargo metadata JSON");
+    let runtime_packages: Vec<String> = metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .filter(|package| {
+            package["name"] != "xtask"
+                && package["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|target| {
+                        target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+                    })
+                })
+        })
+        .filter_map(|package| package["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        runtime_packages.iter().any(|name| name == "arco-api"),
+        "the runtime binaries include arco-api: {runtime_packages:?}"
+    );
+    for package in &runtime_packages {
+        for features in [None, Some("--all-features")] {
+            let mut tree = std::process::Command::new(&cargo);
+            tree.current_dir(repo_root()).args([
+                "tree",
+                "-p",
+                package,
+                "-e",
+                "no-dev",
+                "-f",
+                "{p} [{f}]",
+                "--prefix",
+                "none",
+                "--locked",
+            ]);
+            if let Some(flag) = features {
+                tree.arg(flag);
+            }
+            let output = tree.output().expect("cargo tree");
+            assert!(output.status.success(), "cargo tree -p {package} failed");
+            let text = String::from_utf8_lossy(&output.stdout);
+            let selected: Vec<&str> = text
+                .lines()
+                .filter(|line| line.starts_with("arco-catalog ") && line.contains(FEATURE))
+                .collect();
+            assert!(
+                selected.is_empty(),
+                "the normal build of {package} ({features:?}) selects {FEATURE}: {selected:?}"
+            );
+        }
+    }
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its

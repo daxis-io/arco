@@ -1672,6 +1672,7 @@ impl CatalogWriter {
 
     fn idempotency_store(&self) -> IdempotencyStoreImpl<ScopedStorage> {
         IdempotencyStoreImpl::new(Arc::new(self.storage.clone()))
+            .with_scope(self.storage.scope().clone())
     }
 
     fn idempotency_request_hash(value: &serde_json::Value) -> Result<String> {
@@ -2963,7 +2964,9 @@ impl CatalogWriter {
         Ok(opts)
     }
 
-    async fn append_catalog_transaction_event<T: CatalogEventPayload + serde::Serialize + Sync>(
+    async fn append_catalog_transaction_event<
+        T: CatalogEventPayload + crate::tier1_events::LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         guard: &crate::lock::LockGuard<dyn StorageBackend>,
         payload: &T,

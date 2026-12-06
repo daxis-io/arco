@@ -592,46 +592,44 @@ pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<NewFor
     })
 }
 
-/// The write-path check for one serialized payload: the activation check,
-/// plus a [`NewFormatPermit`] when the payload carries an owner.
+/// The write-path check for a ledger payload that needs format level `level`.
+///
+/// The level comes from the payload's typed
+/// [`crate::tier1_events::LedgerPayloadFormat`] classification. The
+/// activation check always runs; a level above the old formats also needs a
+/// [`NewFormatPermit`] for this storage's scope, and a level this binary does
+/// not know is refused.
 ///
 /// # Errors
 ///
 /// Returns the activation check's refusal, or an unsupported-format error
-/// for an owned payload without a permit.
-pub async fn admit_write_payload(
-    storage: &ScopedStorage,
-    payload: &serde_json::Value,
-) -> Result<()> {
+/// for a new-format payload without a permit or of an unknown level.
+pub async fn admit_write_level(storage: &ScopedStorage, level: u32) -> Result<()> {
     let gate = load_format_gate(storage, FormatAccess::Write).await?;
-    if json_carries_owner(payload) && new_format_permit(&gate, storage.scope()).is_none() {
+    if level == 0 {
+        return Ok(());
+    }
+    if level > ADR045_FORMAT_LEVEL_1 {
         return Err(CatalogError::UnsupportedAuthorityFormat {
-            message: "an owned catalog record needs the scope's format-capability marker and a binary that writes format level 1".into(),
+            message: format!("ledger payload format level {level} is unknown to this binary"),
         });
     }
-    Ok(())
-}
-
-/// Whether a serialized payload carries a catalog owner anywhere in it.
-#[must_use]
-pub fn json_carries_owner(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
-            (matches!(key.as_str(), "owner_principal_id" | "ownerPrincipalId") && !value.is_null())
-                || json_carries_owner(value)
-        }),
-        serde_json::Value::Array(items) => items.iter().any(json_carries_owner),
-        _ => false,
-    }
+    new_format_permit(&gate, storage.scope())
+        .map(|_| ())
+        .ok_or_else(|| CatalogError::UnsupportedAuthorityFormat {
+            message: "an owned catalog record needs the scope's format-capability marker and a binary that writes format level 1".into(),
+        })
 }
 
 /// Publishes a marker with `DoesNotExist`.
 ///
 /// Only the offline bootstrap and cutover tooling calls this; no request
 /// path does. It exists only with the `format-marker-admin` feature (or in
-/// this crate's tests), which no runtime binary enables, so runtime binaries
-/// contain no code path that writes the marker. Republishing the identical
-/// marker is idempotent. A different existing marker is never replaced.
+/// this crate's tests). No runtime binary's normal build selects that
+/// feature, which the storage access contract test checks for every binary
+/// target with any of its features; test builds, and an `--all-features`
+/// build of this crate, do. Republishing the identical marker is idempotent.
+/// A different existing marker is never replaced.
 ///
 /// # Errors
 ///
@@ -974,6 +972,38 @@ mod tests {
         require_new_format_writes(&analytics)
             .await
             .expect("a permit under the marker");
+    }
+
+    /// ADR-045 P2a review round 4 (blocker 5): the ledger write check reads
+    /// the payload's declared format level. Level 0 passes the activation
+    /// check alone; level 1 needs a permit, which this reader binary never
+    /// holds, with or without a marker; a level this binary does not know is
+    /// refused.
+    #[tokio::test]
+    async fn ledger_payloads_are_admitted_by_their_declared_format_level() {
+        let analytics = storage(Arc::new(MemoryBackend::new()), "analytics");
+        admit_write_level(&analytics, 0)
+            .await
+            .expect("old formats before the marker");
+        for level in [ADR045_FORMAT_LEVEL_1, ADR045_FORMAT_LEVEL_1 + 1] {
+            assert!(matches!(
+                admit_write_level(&analytics, level).await,
+                Err(CatalogError::UnsupportedAuthorityFormat { .. })
+            ));
+        }
+        let mut marker =
+            FormatCapabilityMarkerV1::new(&workspace(), attestation()).expect("marker");
+        marker.minimum = FormatCapabilities::new(1, 0);
+        publish_format_marker(&analytics, &marker)
+            .await
+            .expect("publish");
+        admit_write_level(&analytics, 0)
+            .await
+            .expect("old formats under a marker this binary meets");
+        assert!(matches!(
+            admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
     }
 
     /// Refuses every operation on the marker key and serves everything else.

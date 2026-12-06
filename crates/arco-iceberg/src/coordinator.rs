@@ -109,6 +109,26 @@ impl Default for CoordinatorConfig {
     }
 }
 
+/// Admits an existing transaction record for a request with `request_hash`
+/// and caller binding `request` (ADR-045 section 7.1): the same request hash
+/// and, for a bound record, the same binding. Every mismatch, including a
+/// request without a principal against a bound record, is the conflict for a
+/// reused key with another request, which discloses nothing about the record.
+fn admit_existing(
+    existing: &TransactionRecord,
+    request_hash: &str,
+    request: Option<&arco_core::ReplayBinding>,
+) -> Result<(), MultiTableCommitError> {
+    if existing.request_hash != request_hash || existing.admit_replay(request).is_err() {
+        return Err(IcebergError::Conflict {
+            message: "Idempotency key reused with different request".to_string(),
+            error_type: "CommitFailedException",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 struct PreparedTable {
     table_uuid: Uuid,
     namespace: String,
@@ -117,16 +137,6 @@ struct PreparedTable {
     new_metadata_location: String,
     new_snapshot_id: Option<i64>,
     new_last_sequence_number: i64,
-}
-
-/// Admits a bound record loaded from storage for a rewrite with the
-/// request's new-format permit (ADR-045 section 14.3). Without a permit the
-/// store refuses to write a bound record, so the rewrite fails closed.
-fn admit_loaded(
-    record: &mut TransactionRecord,
-    permit: Option<&arco_catalog::authz::formats::NewFormatPermit>,
-) -> IcebergResult<()> {
-    permit.map_or(Ok(()), |permit| record.authorize_binding(permit))
 }
 
 /// Binds a new record to the request's caller when the request carries a
@@ -178,7 +188,11 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         governance: TableLocationGovernance,
         config: CoordinatorConfig,
     ) -> Self {
-        let tx_store = TransactionStoreImpl::new(Arc::clone(&storage));
+        // The transaction store writes into the request's storage scope: a
+        // binding is introduced only with a permit for that scope (ADR-045
+        // section 14.3).
+        let tx_store =
+            TransactionStoreImpl::new(Arc::clone(&storage)).with_scope(governance.scope().clone());
         Self {
             storage,
             pointer_store,
@@ -245,13 +259,6 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         workspace: &str,
         bindings: arco_catalog::ReplayBindings,
     ) -> Result<MultiTableCommitResult, MultiTableCommitError> {
-        // The request's new-format permit (ADR-045 section 14.3), after the
-        // marker. A bound record loaded from storage is rewritten (aborted)
-        // only with it; without one, that rewrite fails closed.
-        let permit = bindings
-            .record
-            .as_ref()
-            .map(|record| record.permit().clone());
         // Step 1: Validate inputs
         IdempotencyMarker::validate_uuidv7(&tx_id).map_err(|e| IcebergError::BadRequest {
             message: format!("Invalid transaction ID: {e}"),
@@ -291,15 +298,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Step 2: Check idempotency
         if let Some((existing, existing_version)) = self.tx_store.load(&tx_id).await? {
-            if existing.request_hash != request_hash
-                || existing.admit_replay(bindings.request.as_ref()).is_err()
-            {
-                return Err(IcebergError::Conflict {
-                    message: "Idempotency key reused with different request".to_string(),
-                    error_type: "CommitFailedException",
-                }
-                .into());
-            }
+            admit_existing(&existing, &request_hash, bindings.request.as_ref())?;
 
             match existing.status {
                 TransactionStatus::Committed => {
@@ -322,8 +321,8 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                 }
                 TransactionStatus::Preparing => {
                     if existing.is_stale(self.config.transaction_timeout) {
-                        let mut aborted = existing.abort("Stale transaction aborted by retry");
-                        admit_loaded(&mut aborted, permit.as_ref())?;
+                        // Binding-preserving rewrite: no permit needed.
+                        let aborted = existing.abort("Stale transaction aborted by retry");
                         if let TransactionCasResult::Success { .. } = self
                             .tx_store
                             .compare_and_swap(&aborted, &existing_version)
@@ -350,19 +349,10 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
             CreateTransactionResult::Exists { record, .. } => {
-                // Race: another request created it first. The winner may be
-                // another request, so apply the same digest and binding
-                // checks as a found record before disclosing its status or
-                // metadata locations (ADR-045 section 7.1).
-                if record.request_hash != tx_record.request_hash
-                    || record.admit_replay(bindings.request.as_ref()).is_err()
-                {
-                    return Err(IcebergError::Conflict {
-                        message: "Idempotency key reused with different request".to_string(),
-                        error_type: "CommitFailedException",
-                    }
-                    .into());
-                }
+                // Race: another request created it first. The same digest and
+                // binding admission as a found record applies before anything
+                // about it is disclosed.
+                admit_existing(&record, &tx_record.request_hash, bindings.request.as_ref())?;
                 return Self::handle_existing_transaction(*record);
             }
         };
@@ -375,7 +365,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut prepared: Vec<PreparedTable> = Vec::with_capacity(sorted_tables.len());
         for table_input in &sorted_tables {
             match self
-                .prepare_table(table_input, &tx_id, tenant, workspace, permit.as_ref())
+                .prepare_table(table_input, &tx_id, tenant, workspace)
                 .await
             {
                 Ok(prep) => prepared.push(prep),
@@ -501,7 +491,6 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         tx_id: &str,
         tenant: &str,
         workspace: &str,
-        permit: Option<&arco_catalog::authz::formats::NewFormatPermit>,
     ) -> Result<PreparedTable, MultiTableCommitError> {
         // Load pointer
         let (pointer, pointer_version) = self
@@ -536,9 +525,9 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                                 table_uuid = %input.table_uuid,
                                 "Aborting stale transaction during prepare"
                             );
-                            let mut aborted =
+                            // Binding-preserving rewrite: no permit needed.
+                            let aborted =
                                 other_tx.abort("Stale transaction aborted during prepare");
-                            admit_loaded(&mut aborted, permit)?;
                             if let TransactionCasResult::Success { .. } = self
                                 .tx_store
                                 .compare_and_swap(&aborted, &other_tx_version)

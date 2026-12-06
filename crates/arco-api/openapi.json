@@ -3577,6 +3577,60 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Resume a paused backfill if its persisted shape remains supported.",
+        "operationId": "resume_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Backfill resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/manifests": {
       "get": {
         "tags": [
@@ -5757,6 +5811,13 @@
             "description": "Zero-indexed chunk number.",
             "minimum": 0
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First partition planning failure, when present."
+          },
           "partitionKeys": {
             "type": "array",
             "items": {
@@ -5764,20 +5825,59 @@
             },
             "description": "Partition keys in this chunk."
           },
+          "partitionRuns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BackfillPartitionRunResponse"
+            },
+            "description": "Per-partition run keys and their resolved IDs for run-per-partition chunks."
+          },
           "runId": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Run ID if resolved."
+            "description": "Legacy chunk run ID if resolved; omitted for run-per-partition chunks."
           },
           "runKey": {
             "type": "string",
-            "description": "Run key for this chunk."
+            "description": "Legacy run key, or a versioned prefix for per-partition run keys."
           },
           "state": {
             "$ref": "#/components/schemas/ChunkStateResponse",
             "description": "Chunk state."
+          }
+        }
+      },
+      "BackfillPartitionRunResponse": {
+        "type": "object",
+        "description": "Run associated with one partition in a backfill chunk.",
+        "required": [
+          "partitionKey",
+          "runKey"
+        ],
+        "properties": {
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Planning rejection reason, when the request was rejected."
+          },
+          "partitionKey": {
+            "type": "string",
+            "description": "Partition key included in this run."
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Run ID once the request has been folded."
+          },
+          "runKey": {
+            "type": "string",
+            "description": "Deterministic run key."
           }
         }
       },
@@ -5822,10 +5922,17 @@
             "format": "date-time",
             "description": "When the backfill was created."
           },
+          "failureReason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable reason when a legacy backfill cannot be planned."
+          },
           "maxConcurrentRuns": {
             "type": "integer",
             "format": "int32",
-            "description": "Maximum concurrent chunk runs.",
+            "description": "Maximum concurrent partition runs.",
             "minimum": 0
           },
           "partitionSelector": {
@@ -6375,7 +6482,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Maximum concurrent chunk runs (0 uses default).",
+            "description": "Maximum concurrent partition runs (0 uses default).",
             "minimum": 0
           },
           "partitionSelector": {

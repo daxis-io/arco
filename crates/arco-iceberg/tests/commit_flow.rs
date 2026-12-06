@@ -314,6 +314,119 @@ async fn test_commit_table_rejects_set_snapshot_ref_to_unknown_snapshot() {
     ));
 }
 
+/// ADR-045 P2a review round 4 (blocker 2): a stale transaction record that a
+/// writer-level binary bound to its caller does not wedge its table. An
+/// unrelated single-table commit aborts it with a version-matched status
+/// change that keeps the binding byte for byte (it introduces nothing, so
+/// this reader needs no permit) and then commits; the aborter never receives
+/// the bound transaction's metadata. A bound transaction that is not stale is
+/// left alone and the commit is asked to retry.
+#[tokio::test]
+async fn a_stale_bound_transaction_is_aborted_with_its_binding_kept() {
+    for stale in [true, false] {
+        let fixture = Fixture::new().await;
+        let service = CommitService::new(
+            Arc::clone(&fixture.storage),
+            TableLocationGovernance::new((*fixture.storage).clone(), &fixture.workspace),
+        );
+        let pointer_store = PointerStoreImpl::new(Arc::clone(&fixture.storage));
+        let tx_id = Uuid::now_v7().to_string();
+        let bound_location = format!(
+            "tenant={}/workspace={}/warehouse/orders/metadata/alice-{tx_id}.metadata.json",
+            fixture.tenant, fixture.workspace
+        );
+        let mut record = serde_json::to_value(
+            arco_iceberg::transactions::TransactionRecord::new_preparing(
+                tx_id.clone(),
+                "alice_hash".into(),
+            ),
+        )
+        .expect("encode");
+        record["binding"] = serde_json::to_value(
+            arco_core::ReplayBinding::new(
+                fixture.storage.scope(),
+                "alice",
+                "iceberg_multi_table_commit",
+                "alice_hash",
+            )
+            .expect("binding"),
+        )
+        .expect("binding");
+        if stale {
+            record["started_at"] =
+                serde_json::to_value(chrono::Utc::now() - chrono::Duration::hours(1))
+                    .expect("started_at");
+        }
+        let record_path = arco_iceberg::transactions::TransactionRecord::storage_path(&tx_id);
+        fixture
+            .storage
+            .put(
+                &record_path,
+                Bytes::from(serde_json::to_vec(&record).expect("bytes")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("a writer-level binary wrote the bound record");
+        let (pointer, pointer_version) = pointer_store
+            .load(&fixture.table_uuid)
+            .await
+            .expect("load")
+            .expect("pointer");
+        pointer_store
+            .compare_and_swap(
+                &fixture.table_uuid,
+                &pointer_version,
+                &pointer
+                    .clone()
+                    .with_pending(arco_iceberg::pointer::PendingPointerUpdate {
+                        tx_id: tx_id.clone(),
+                        metadata_location: bound_location.clone(),
+                        snapshot_id: Some(1),
+                        last_sequence_number: 1,
+                        prepared_at: chrono::Utc::now(),
+                    }),
+            )
+            .await
+            .expect("pending");
+
+        let request = commit_request(301);
+        let request_hash =
+            canonical_request_hash(&serde_json::to_value(&request).expect("request"))
+                .expect("hash");
+        let result = service
+            .commit_table(
+                fixture.table_uuid,
+                "sales",
+                &fixture.table,
+                request,
+                request_hash,
+                Uuid::now_v7().to_string(),
+                UpdateSource::IcebergRest {
+                    client_info: None,
+                    principal: None,
+                },
+                &fixture.tenant,
+                &fixture.workspace,
+            )
+            .await;
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fixture.storage.get_raw(&record_path).await.expect("record"))
+                .expect("json");
+        assert_eq!(stored["binding"], record["binding"], "stale={stale}");
+        if stale {
+            let response = result.expect("the commit proceeds after the abort");
+            assert_ne!(response.metadata_location, bound_location);
+            assert_eq!(stored["status"], "ABORTED");
+        } else {
+            assert!(
+                matches!(result, Err(CommitError::RetryAfter { .. })),
+                "{result:?}"
+            );
+            assert_eq!(stored["status"], "PREPARING");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_commit_table_idempotent_replay_returns_cached_response() {
     let fixture = Fixture::new().await;
@@ -3308,6 +3421,108 @@ mod multi_table_transactions {
         }
     }
 
+    /// ADR-045 P2a review round 4 (blocker 3, backported from the writer
+    /// commit): a request that loses the transaction record create to
+    /// another request applies the same digest and binding admission as a
+    /// found record. This reader's request has no principal, so a winner
+    /// bound by a writer-level binary is the conflict, committed or still
+    /// preparing, and its metadata locations and progress are never
+    /// disclosed; an unbound winner with the same digest still answers.
+    #[tokio::test]
+    async fn the_loser_of_a_transaction_create_race_rechecks_the_winners_binding() {
+        for (preparing, bound) in [(false, true), (true, true), (false, false), (true, false)] {
+            let race = Arc::new(TransactionCreateRaceBackend {
+                inner: Arc::new(TracingMemoryBackend::new()),
+                winner: Mutex::new(None),
+            });
+            let fixture = MultiTableFixture::with_backend(race.clone()).await;
+            let table1_uuid = fixture.table1_uuid;
+            let tenant = fixture.tenant.clone();
+            let workspace = fixture.workspace.clone();
+            let storage = Arc::new(fixture.storage);
+            let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+            let coordinator = MultiTableTransactionCoordinator::new(
+                Arc::clone(&storage),
+                Arc::clone(&pointer_store),
+                TableLocationGovernance::new((*storage).clone(), "analytics"),
+            );
+            let tx_id = Uuid::now_v7().to_string();
+
+            let preparing_winner = arco_iceberg::transactions::TransactionRecord::new_preparing(
+                tx_id.clone(),
+                "same_hash".into(),
+            )
+            .with_table(arco_iceberg::transactions::TransactionTableEntry {
+                table_uuid: table1_uuid,
+                namespace: "sales".into(),
+                table_name: "orders".into(),
+                base_pointer_version: "v1".into(),
+                new_metadata_location:
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json".into(),
+                new_snapshot_id: Some(1),
+                new_last_sequence_number: 1,
+            });
+            let winner = if preparing {
+                preparing_winner
+            } else {
+                preparing_winner.commit()
+            };
+            let mut winner = serde_json::to_value(&winner).expect("encode");
+            if bound {
+                // Alice's request, served by a writer-level binary, wrote it.
+                winner["binding"] = serde_json::to_value(
+                    arco_core::ReplayBinding::new(
+                        &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+                        "alice",
+                        "iceberg_multi_table_commit",
+                        "same_hash",
+                    )
+                    .expect("binding"),
+                )
+                .expect("binding");
+            }
+            *race.winner.lock().expect("winner") =
+                Some(Bytes::from(serde_json::to_vec(&winner).expect("encode")));
+
+            let result = coordinator
+                .commit(
+                    tx_id,
+                    "same_hash".to_string(),
+                    vec![table_commit_input(table1_uuid, "sales", "orders", 3201)],
+                    UpdateSource::IcebergRest {
+                        client_info: None,
+                        principal: None,
+                    },
+                    &tenant,
+                    &workspace,
+                )
+                .await;
+            match (bound, preparing) {
+                (true, _) => {
+                    let error = result.expect_err("binding mismatch");
+                    assert!(
+                        matches!(
+                            &error,
+                            MultiTableCommitError::Iceberg(arco_iceberg::error::IcebergError::Conflict {
+                                message,
+                                ..
+                            }) if message == "Idempotency key reused with different request"
+                        ),
+                        "preparing={preparing}: {error:?}"
+                    );
+                }
+                (false, true) => assert!(
+                    matches!(result, Err(MultiTableCommitError::RetryAfter { .. })),
+                    "{result:?}"
+                ),
+                (false, false) => assert_eq!(
+                    result.expect("an unbound winner").tables[0].metadata_location,
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json"
+                ),
+            }
+        }
+    }
+
     /// Review round 2, blocker 2: a request that loses the transaction
     /// record create to another principal's request applies the same digest
     /// and binding checks as a found record, so it never receives the other
@@ -3316,7 +3531,7 @@ mod multi_table_transactions {
     /// the same holds while the winner is still preparing: another principal
     /// gets the conflict, not the in-progress status.
     #[tokio::test]
-    async fn the_loser_of_a_transaction_create_race_rechecks_the_winners_binding() {
+    async fn the_loser_of_a_create_race_never_sees_another_principals_record() {
         let binding = |principal: &str| {
             arco_core::ReplayBinding::new(
                 &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),

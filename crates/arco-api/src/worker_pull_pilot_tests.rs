@@ -185,6 +185,35 @@ async fn call(
 }
 
 #[tokio::test]
+async fn pilot_rejects_schedule_and_backfill_creation() {
+    let fixture = Fixture::new();
+    let router = fixture.router(true);
+    let user = jwt(WORKSPACE);
+    let schedule = json!({"cronExpression":"0 * * * *", "timezone":"UTC", "catchupWindowMinutes":60, "maxCatchupTicks":1, "assetSelection":["proof.alpha"], "enabled":true});
+    let (schedule_status, _) = call(
+        &router,
+        Method::PUT,
+        "/api/v1/workspaces/pilot-workspace/schedules/daily",
+        &user,
+        None,
+        schedule,
+    )
+    .await;
+    assert_eq!(schedule_status, StatusCode::CONFLICT);
+    let backfill = json!({"assetSelection":["proof.alpha"], "partitionSelector":{"type":"explicit", "partitions":["region=s:YQ"]}, "clientRequestId":"pilot-backfill"});
+    let (backfill_status, _) = call(
+        &router,
+        Method::POST,
+        "/api/v1/workspaces/pilot-workspace/backfills",
+        &user,
+        None,
+        backfill,
+    )
+    .await;
+    assert_eq!(backfill_status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn pilot_requires_explicit_opt_out_at_deploy_and_trigger() {
     let fixture = Fixture::new();
     let router = fixture.router(true);

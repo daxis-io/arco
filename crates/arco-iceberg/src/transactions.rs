@@ -156,8 +156,8 @@ pub struct TransactionRecord {
     binding: Option<arco_core::ReplayBinding>,
 
     /// The new-format permit this process holds for writing `binding`; never
-    /// persisted. A record decoded from storage has none until
-    /// [`Self::authorize_binding`].
+    /// persisted. A record decoded from storage has none: its binding is
+    /// only kept by an in-place rewrite.
     #[serde(skip)]
     binding_permit: Option<Box<NewFormatPermit>>,
 }
@@ -165,7 +165,7 @@ pub struct TransactionRecord {
 fn unpermitted_binding() -> IcebergError {
     IcebergError::from(arco_catalog::CatalogError::UnsupportedAuthorityFormat {
         message:
-            "a bound transaction record is written only with a new-format permit for its scope"
+            "a bound transaction record is introduced only with a new-format permit for its store's scope, and otherwise only rewritten in place"
                 .into(),
     })
 }
@@ -204,30 +204,36 @@ impl TransactionRecord {
         self
     }
 
-    /// Admits a bound record decoded from storage for a rewrite by this
-    /// process, with a permit for the binding's scope. An unbound record
-    /// needs no permit.
+    /// The store's write check for this record's binding (ADR-045 section
+    /// 14.3), into a store for `destination`:
     ///
-    /// # Errors
-    ///
-    /// Returns an unsupported-format error for a permit of another scope.
-    pub fn authorize_binding(&mut self, permit: &NewFormatPermit) -> IcebergResult<()> {
-        if let Some(binding) = &self.binding {
-            if !permit.covers_bound(&binding.scope) {
-                return Err(unpermitted_binding());
-            }
-            self.binding_permit = Some(Box::new(permit.clone()));
-        }
-        Ok(())
-    }
-
-    /// Refuses to persist a bound record without a new-format permit for
-    /// its binding's scope.
-    fn require_write_permit(&self) -> IcebergResult<()> {
-        match (&self.binding, &self.binding_permit) {
-            (None, _) => Ok(()),
-            (Some(binding), Some(permit)) if permit.covers_bound(&binding.scope) => Ok(()),
-            (Some(_), _) => Err(unpermitted_binding()),
+    /// - an unbound record is always written;
+    /// - a binding this process introduced ([`Self::bind`]) needs a permit
+    ///   for the destination's scope, which must also be the binding's;
+    /// - a binding decoded from storage is written only by a version-matched
+    ///   rewrite of its own record (`rewrite`), such as aborting a stale
+    ///   transaction, which keeps it byte for byte and introduces nothing; it
+    ///   is never written by a create, and never into another scope.
+    fn require_binding_write(
+        &self,
+        destination: Option<&arco_core::AuthorityScope>,
+        rewrite: bool,
+    ) -> IcebergResult<()> {
+        let Some(binding) = &self.binding else {
+            return Ok(());
+        };
+        let allowed = self.binding_permit.as_ref().map_or_else(
+            || rewrite && destination.is_none_or(|destination| binding.scope.is(destination)),
+            |permit| {
+                destination.is_some_and(|destination| {
+                    permit.covers(destination) && binding.scope.is(destination)
+                })
+            },
+        );
+        if allowed {
+            Ok(())
+        } else {
+            Err(unpermitted_binding())
         }
     }
 
@@ -378,20 +384,34 @@ pub trait TransactionStore: Send + Sync {
 /// Implementation of `TransactionStore` using `StorageBackend`.
 pub struct TransactionStoreImpl<S> {
     storage: Arc<S>,
+    /// The scope the store writes into, for the binding check.
+    scope: Option<arco_core::AuthorityScope>,
 }
 
 impl<S: StorageBackend> TransactionStoreImpl<S> {
-    /// Creates a new transaction store.
+    /// Creates a new transaction store. Without [`Self::with_scope`] it
+    /// introduces no binding.
     #[must_use]
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            scope: None,
+        }
+    }
+
+    /// The scope the store writes into: a binding is introduced only with a
+    /// new-format permit for this scope.
+    #[must_use]
+    pub fn with_scope(mut self, scope: arco_core::AuthorityScope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
 #[async_trait]
 impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
     async fn create(&self, record: &TransactionRecord) -> IcebergResult<CreateTransactionResult> {
-        record.require_write_permit()?;
+        record.require_binding_write(self.scope.as_ref(), false)?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -460,7 +480,7 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
         record: &TransactionRecord,
         expected_version: &ObjectVersion,
     ) -> IcebergResult<TransactionCasResult> {
-        record.require_write_permit()?;
+        record.require_binding_write(self.scope.as_ref(), true)?;
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -547,30 +567,65 @@ mod tests {
         );
     }
 
-    /// ADR-045 P2a review round 3 (blocker 2): the store writes a bound
-    /// record only with a new-format permit for the binding's scope. This
-    /// reader binary never holds one, so a bound record decoded from storage
-    /// is refused on create and on compare-and-swap, and nothing is written.
+    /// ADR-045 P2a review rounds 3 and 4 (blocker 2): a bound record
+    /// decoded from storage is never created by this binary, which holds no
+    /// permit, but a version-matched rewrite of its own record (aborting a
+    /// stale transaction) keeps the binding byte for byte and needs none; a
+    /// rewrite into another scope is refused.
     #[tokio::test]
-    async fn bound_records_are_never_written_without_a_permit() {
+    async fn decoded_bindings_are_never_introduced_and_only_rewritten_in_place() {
         let storage = Arc::new(MemoryBackend::new());
-        let store = TransactionStoreImpl::new(Arc::clone(&storage));
+        let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
+        let store = TransactionStoreImpl::new(Arc::clone(&storage)).with_scope(analytics);
         let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
         value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
-        let record: TransactionRecord = serde_json::from_value(value).expect("decode");
+        value["status"] = "PREPARING".into();
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("committed_at");
+        let record: TransactionRecord = serde_json::from_value(value.clone()).expect("decode");
         assert!(store.create(&record).await.is_err());
+        assert!(storage.list("").await.expect("list").is_empty());
+
+        let path = TransactionRecord::storage_path(&record.tx_id);
+        let WriteResult::Success { version } = storage
+            .put(
+                &path,
+                Bytes::from(serde_json::to_vec(&value).expect("bytes")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("a writer-level binary wrote it")
+        else {
+            panic!("written");
+        };
+        let (loaded, loaded_version) = store
+            .load(&record.tx_id)
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(loaded_version.as_str(), version);
+        let foreign = TransactionStoreImpl::new(Arc::clone(&storage))
+            .with_scope(arco_core::AuthorityScope::workspace("acme", "other").expect("scope"));
+        let aborted = loaded.abort("stale");
         assert!(
-            store
-                .compare_and_swap(&record, &ObjectVersion::new("1"))
+            foreign
+                .compare_and_swap(&aborted, &loaded_version)
                 .await
                 .is_err()
         );
-        assert!(storage.list("").await.expect("list").is_empty());
-        let unbound: TransactionRecord = serde_json::from_str(PRE_P2_RECORD).expect("decode");
         assert!(matches!(
-            store.create(&unbound).await.expect("create"),
-            CreateTransactionResult::Success { .. }
+            store
+                .compare_and_swap(&aborted, &loaded_version)
+                .await
+                .expect("abort in place"),
+            TransactionCasResult::Success { .. }
         ));
+        let stored: serde_json::Value =
+            serde_json::from_slice(&storage.get(&path).await.expect("bytes")).expect("json");
+        assert_eq!(stored["binding"], value["binding"]);
+        assert_eq!(stored["status"], "ABORTED");
     }
 
     #[test]

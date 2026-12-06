@@ -24,6 +24,22 @@ reading and historical test runs are recorded as inventory, never as results.
   requirement and the observed behaviour for an owner decision; ignored.
   Section 6 gives the arguments for and against each.
 
+## Follow-up: automation planning in PR #535
+
+The original observations below are retained at their original pin. The
+PR #535 follow-up changes three known gaps to passing cases:
+`G0-AUTO-DEPS`, `G0-AUTO-PLAN`, and `G0-BACKFILL-PARTITIONS`. The schedule
+case selects all four assets explicitly; automation uses the manual default
+and does not add unselected upstream assets. The backfill case selects one
+asset and verifies one run per canonical partition key. The harness uses the
+shared manifest-backed range resolver and request-recovery path. The focused
+`cargo test -j 1 -p arco-api --all-features --test flow_engine_baseline_g0 g0_f_ -- --nocapture`
+run passed four collected cases, including all three listed above; two separate
+entry-point limitation cases remained ignored. On PR #535's merged validation
+head `0fb6dd6cdf27c397605c2235bc4b940e4184ed29`, the complete default G0
+harness collected 18 cases: 12 passed and 6 remained ignored. The three known
+gaps listed above flipped to passing in this PR.
+
 ## 1. Pins and toolchains
 
 | Item | Value |

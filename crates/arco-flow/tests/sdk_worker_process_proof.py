@@ -20,6 +20,15 @@ Cases:
 - ``oversizedOutputFails``: an output larger than the API's default upload
   cap (4 MiB) is refused with 413, and the task fails with an error that
   names the limit. Nothing is stored at the attempt key.
+- ``joinReadsInputs``: two source assets publish tables, and a join asset
+  that declares both as ``AssetIn[...]`` parameters reads them with
+  ``.read()`` through ``GET /api/v1/tasks/{taskId}/inputs/{inputName}`` and
+  publishes a table derived from them. The join's envelope binds both inputs,
+  its published contents are the join of the sources, and the run reaches
+  ``SUCCEEDED``.
+- ``unreadableInputFails``: an asset that reads the input of an upstream
+  that publishes no output (``publishes_output=False``) is refused with 422,
+  and the task fails, not retryably, with an error that says why.
 
 The worker never receives storage credentials.
 
@@ -30,6 +39,7 @@ Run with Moto/boto3 installed and the SDK installed with its Parquet extra:
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import shutil
@@ -170,9 +180,16 @@ def ready(url):
 
 
 def run_asset(asset_key, sdk_env, project):
+    """Run ``arco-flow run --wait`` for one asset; returns its single envelope."""
+    code, envelopes, output = run_assets(asset_key, sdk_env, project)
+    assert len(envelopes) == 1, (asset_key, envelopes, output)
+    return code, envelopes[0], output
+
+
+def run_assets(asset_key, sdk_env, project, *extra):
     """Run ``arco-flow run --wait`` while acting as scheduler and queue."""
     cli = subprocess.Popen(
-        [ARCO_FLOW, 'run', asset_key, '--wait', '--timeout', str(DEADLINE_SECONDS)],
+        [ARCO_FLOW, 'run', asset_key, *extra, '--wait', '--timeout', str(DEADLINE_SECONDS)],
         env=sdk_env, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     envelopes = []
     deadline = time.monotonic() + DEADLINE_SECONDS
@@ -183,8 +200,17 @@ def run_asset(asset_key, sdk_env, project):
         time.sleep(0.5)
     output = cli.stdout.read()
     (ROOT / ('cli-' + asset_key + '.log')).write_text(output)
-    assert len(envelopes) == 1, (asset_key, envelopes, output)
-    return cli.returncode, envelopes[0], output
+    return cli.returncode, envelopes, output
+
+
+def stored_table(s3, publication):
+    """Read a verified publication back from the emulator as a table."""
+    import pyarrow.parquet as pq
+
+    key = f"tenant={TENANT}/workspace={WORKSPACE}/{publication['objectPath']}"
+    stored = s3.get_object(Bucket=BUCKET, Key=key)['Body'].read()
+    assert hashlib.sha256(stored).hexdigest() == publication['checksumSha256']
+    return pq.read_table(io.BytesIO(stored))
 
 
 def write_project(project):
@@ -218,6 +244,45 @@ def write_project(project):
             import os
 
             return pa.table({"blob": pa.array([os.urandom(64) for _ in range(100_000)])})
+    '''))
+    (project / 'assets' / 'sales.py').write_text(dedent('''
+        import pyarrow as pa
+
+        from arco_flow import AssetContext, AssetIn, asset
+
+
+        @asset(namespace="raw")
+        def orders(ctx: AssetContext) -> pa.Table:
+            return pa.table({"order_id": [1, 2, 3, 4], "customer_id": [10, 10, 20, 30],
+                             "amount": [5.0, 7.5, 3.0, 1.0]})
+
+
+        @asset(namespace="raw")
+        def customers(ctx: AssetContext) -> pa.Table:
+            return pa.table({"customer_id": [10, 20, 30], "region": ["eu", "us", "eu"]})
+
+
+        @asset(namespace="raw", publishes_output=False)
+        def audit(ctx: AssetContext) -> None:
+            """A computation-only asset: it publishes no output."""
+            return None
+
+
+        @asset(namespace="mart")
+        def revenue(
+            ctx: AssetContext,
+            orders: AssetIn["raw.orders"],
+            customers: AssetIn["raw.customers"],
+        ) -> pa.Table:
+            """Join both sources and aggregate revenue by region."""
+            joined = orders.read().join(customers.read(), keys="customer_id")
+            return joined.group_by("region").aggregate([("amount", "sum")]).sort_by("region")
+
+
+        @asset(namespace="mart")
+        def audited(ctx: AssetContext, audit: AssetIn["raw.audit"]) -> pa.Table:
+            """Read an upstream that has nothing to read."""
+            return audit.read()
     '''))
 
 
@@ -342,6 +407,40 @@ try:
                      "part-00000.parquet")
     assert s3.list_objects_v2(Bucket=BUCKET, Prefix=oversized_key).get('KeyCount') == 0
     receipt['cases']['oversizedOutputFails'] = 'passed'
+
+    # Success: a join reads two verified inputs through the input route.
+    code, envelopes, output = run_assets('mart.revenue', sdk_env, project, '--include-upstream')
+    assert code == 0, output
+    by_task = {envelope['taskKey']: envelope for envelope in envelopes}
+    assert sorted(by_task) == ['mart.revenue', 'raw.customers', 'raw.orders'], sorted(by_task)
+    joined = by_task['mart.revenue']
+    assert joined['inputs'] == {'version': 1, 'bindings': [
+        {'name': 'raw.customers', 'assetKey': 'raw.customers', 'taskKey': 'raw.customers'},
+        {'name': 'raw.orders', 'assetKey': 'raw.orders', 'taskKey': 'raw.orders'},
+    ]}, joined['inputs']
+    assert by_task['raw.orders']['inputs'] == {'version': 1, 'bindings': []}
+    run = request(f"{API}/api/v1/workspaces/{WORKSPACE}/runs/{joined['runId']}", token=user_token())
+    assert run['state'] == 'SUCCEEDED', run
+    inspected = request(f"{API}/api/v1/tasks/{quote(joined['taskId'], safe='')}/publication",
+                        token=joined['taskToken'])
+    table = stored_table(s3, inspected['publication'])
+    assert table.column('region').to_pylist() == ['eu', 'us'], table
+    assert table.column('amount_sum').to_pylist() == [13.5, 3.0], table
+    receipt['cases']['joinReadsInputs'] = 'passed'
+
+    # Failure: the input's upstream publishes no output.
+    code, envelopes, output = run_assets('mart.audited', sdk_env, project, '--include-upstream')
+    assert code != 0, output
+    reader = next(envelope for envelope in envelopes if envelope['taskKey'] == 'mart.audited')
+    assert reader['inputs']['bindings'][0]['name'] == 'raw.audit', reader['inputs']
+    run = request(f"{API}/api/v1/workspaces/{WORKSPACE}/runs/{reader['runId']}", token=user_token())
+    assert run['state'] == 'FAILED', run
+    task = next(t for t in run['tasks'] if t['taskKey'] == 'mart.audited')
+    message = json.dumps(task)
+    assert 'Input raw.audit of asset mart.audited cannot be read' in message, task
+    assert 'publishes_output=False' in message, task
+    assert task['attempt'] == 1, task
+    receipt['cases']['unreadableInputFails'] = 'passed'
 
     receipt['status'] = 'passed'
 finally:

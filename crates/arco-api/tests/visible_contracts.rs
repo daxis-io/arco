@@ -5,6 +5,9 @@
 mod spy_backend;
 #[path = "support/control_plane_transactions.rs"]
 mod support;
+#[path = "support/transaction_runs.rs"]
+mod transaction_runs;
+use transaction_runs::seed_runs;
 
 use std::sync::Arc;
 
@@ -24,7 +27,7 @@ use support::{
     FailPrefixOnNoneBackend, FailReadsAfterTriggerPutBackend, TENANT, WORKSPACE,
     catalog_create_default_schema_request, load_catalog_tx_record, load_idempotency_record,
     load_orchestration_tx_record, orchestration_request, post_error_json, post_protobuf,
-    test_router_with_backend,
+    scoped_storage, test_router_with_backend,
 };
 
 fn scoped_path(path: &str) -> String {
@@ -302,11 +305,16 @@ async fn commit_orchestration_batch_keeps_visible_success_when_pointer_readback_
     );
     let backend: Arc<dyn StorageBackend> = Arc::new(FailReadsAfterTriggerPutBackend::new(
         pointer_path.clone(),
-        1,
+        2,
         vec![pointer_path.clone()],
         vec![pointer_path],
         2,
     ));
+    seed_runs(
+        &scoped_storage(backend.clone()),
+        &["run-visible-boundary-01"],
+    )
+    .await?;
     let router = test_router_with_backend(backend.clone());
 
     let first = orchestration_request(
@@ -363,6 +371,7 @@ async fn commit_orchestration_batch_repairs_missing_visible_idempotency_from_tx_
         scoped_path("transactions/idempotency/orchestration/"),
         1,
     ));
+    seed_runs(&scoped_storage(inner.clone()), &["run-orch-repair-idem-01"]).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     spy.set_fail_on_list(true);
     let backend: Arc<dyn StorageBackend> = spy.clone();
@@ -438,6 +447,7 @@ async fn commit_orchestration_batch_repairs_missing_orchestration_tx_record_from
         scoped_path("transactions/orchestration/"),
         1,
     ));
+    seed_runs(&scoped_storage(inner.clone()), &["run-orch-repair-tx-01"]).await?;
     let spy = Arc::new(SpyBackend::new(inner));
     spy.set_fail_on_list(true);
     let backend: Arc<dyn StorageBackend> = spy.clone();

@@ -759,10 +759,9 @@ message BackfillStateChanged {
 
 // Authoritative typed orchestration event envelope for cross-process commits.
 //
-// This file intentionally exposes the append-only event contract consumed by
-// `CommitOrchestrationBatch` and root transactions. Storage-only event shapes
-// should live outside the public proto tree instead of being tunneled here as
-// ad hoc JSON payloads.
+// The transaction APIs admit only RunCancelRequested. Other variants are
+// retained for the typed event contract and do not grant append authority.
+// Storage-only event shapes should live outside the public proto tree.
 message OrchestrationEventEnvelope {
   string event_id = 1;
   uint32 event_version = 2;

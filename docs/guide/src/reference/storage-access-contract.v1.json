@@ -2830,7 +2830,7 @@
       "code": [
         {
           "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
-          "item": "fn freeze_rejection",
+          "item": "fn freeze_rejection_with_kind",
           "shows": [
             "key",
             "read",

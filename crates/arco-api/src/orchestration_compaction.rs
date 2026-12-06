@@ -13,9 +13,48 @@ use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::fold_capabilities;
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration_compaction_lock_path;
+use arco_proto::arco::orchestration::v1::{
+    OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
+};
 
 use crate::config::Config;
 use crate::error::ApiError;
+
+/// Checks cancellation targets against one committed snapshot before transaction admission.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot cannot be read or a cancellation target is missing or terminal.
+pub async fn validate_cancellable_runs(
+    storage: ScopedStorage,
+    events: &[OrchestrationEventEnvelope],
+) -> Result<(), ApiError> {
+    let (_, state) = MicroCompactor::new(storage)
+        .load_state()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to load orchestration state for transaction admission");
+            ApiError::internal("could not load orchestration state")
+        })?;
+    for envelope in events {
+        let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
+            return Err(ApiError::internal(
+                "expected a cancellation event at admission",
+            ));
+        };
+        let run_id = &cancel.run_id;
+        let run = state
+            .runs
+            .get(run_id)
+            .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+        if run.state.is_terminal() {
+            return Err(ApiError::conflict(format!(
+                "run is already terminal: {run_id}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Appends an orchestration event and compacts it while holding the shared lock.
 ///
@@ -540,39 +579,6 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_delay_server(delay: Duration) -> String {
-        let app = Router::new().route(
-            "/compact",
-            post(move || {
-                let delay = delay;
-                async move {
-                    tokio::time::sleep(delay).await;
-                    (
-                        StatusCode::OK,
-                        Json(OrchestrationCompactionResponse {
-                            events_processed: 1,
-                            delta_id: None,
-                            manifest_id: "00000000000000000001".to_string(),
-                            manifest_revision: "manifest-rev".to_string(),
-                            pointer_version: "ptr-1".to_string(),
-                            visibility_status: VisibilityStatus::Visible,
-                            repair_pending: false,
-                        }),
-                    )
-                }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
     async fn spawn_bearer_server(expected_auth: &'static str) -> String {
         let app = Router::new().route(
             "/compact",
@@ -954,9 +960,28 @@ mod tests {
         assert_eq!(err.status(), StatusCode::CONFLICT);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn append_events_and_compact_times_out_remote_compactor_requests() {
-        let url = spawn_delay_server(Duration::from_secs(10)).await;
+        let (received, receipt) = std::sync::mpsc::channel();
+        let app = Router::new().route(
+            "/compact",
+            post(move |Json(_): Json<OrchestrationCompactRequest>| {
+                let _ = received.send(());
+                std::future::pending::<StatusCode>()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        // A blocking task inhibits Tokio's automatic time advance during real
+        // socket I/O. Bound the handshake separately so a missing POST fails too.
+        let request_received = tokio::task::spawn_blocking(move || {
+            receipt
+                .recv_timeout(Duration::from_secs(60))
+                .expect("compactor received the POST");
+            receipt
+        });
         let config = Config {
             debug: false,
             orchestration_compactor_url: Some(url.into()),
@@ -988,16 +1013,21 @@ mod tests {
         )
         .await;
 
-        match result {
-            Ok(inner) => {
-                let err = inner.expect_err("timed out compaction must fail");
-                assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-                assert!(err.message().contains("timed out"));
-            }
-            Err(elapsed) => panic!(
-                "outer timeout elapsed; remote orchestration compaction still lacks a client timeout: {elapsed}"
-            ),
-        }
+        server.abort();
+        let receipt = request_received.await.unwrap();
+        assert!(
+            receipt.try_recv().is_err(),
+            "unexpected second POST /compact"
+        );
+        let err = result
+            .expect("the client timeout must fire within eight virtual seconds")
+            .expect_err("timed out compaction must fail");
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            err.message()
+                .contains("orchestration compaction request timed out"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

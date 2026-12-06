@@ -2578,10 +2578,9 @@ impl FoldState {
     ///
     /// Returns `None` for ids that are not ULIDs (deterministic test ids,
     /// legacy events) or whose millisecond falls outside the representable
-    /// range; callers fall back to the event timestamp, which is what those
-    /// events have always used. No wall clock is consulted, so replay stays
-    /// byte-stable.
-    fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
+    /// range. Retry scheduling falls back to the event timestamp in that case.
+    /// No wall clock is consulted, so replay stays byte-stable.
+    pub(crate) fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
         let ulid = Ulid::from_string(event_id).ok()?;
         let millis = i64::try_from(ulid.timestamp_ms()).ok()?;
         DateTime::<Utc>::from_timestamp_millis(millis)
@@ -5187,20 +5186,54 @@ mod tests {
 
     #[test]
     fn base_fold_golden_history_replays_identically() {
+        // Expected rows were captured by replaying these same events on 7185fa02.
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/lease_expiry_base_replay.json"
         ))
         .unwrap();
         let events: Vec<OrchestrationEvent> =
             serde_json::from_value(fixture["events"].clone()).unwrap();
-        let expected: TaskRow = serde_json::from_value(fixture["task"].clone()).unwrap();
+        let (failure, before_failure) = events.split_last().unwrap();
         let mut state = FoldState::new();
-        for event in events {
-            state.fold_event(&event);
+        for event in before_failure {
+            state.fold_event(event);
+        }
+        let key = ("run1".into(), "extract".into());
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task_before_failure"]
+        );
+
+        state.fold_event(failure);
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.runs["run1"]).unwrap(),
+            fixture["run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["idempotency_keys"]
+        );
+
+        let terminal_events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["terminal_events"].clone()).unwrap();
+        for event in &terminal_events {
+            state.fold_event(event);
         }
         assert_eq!(
-            state.tasks.get(&("run1".into(), "extract".into())),
-            Some(&expected)
+            serde_json::to_value(&state.runs["run-terminal"]).unwrap(),
+            fixture["terminal_run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&("run-terminal".into(), "extract".into())]).unwrap(),
+            fixture["terminal_task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["terminal_idempotency_keys"]
         );
     }
 

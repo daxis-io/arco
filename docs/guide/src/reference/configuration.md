@@ -49,9 +49,21 @@ as `requested_by` and derives ledger time from the ULID, not the caller's
 | `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` | 300 | 1–300 | Maximum age of the ULID in seconds |
 | `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` | 10 | 1–29 | Maximum number of seconds the ULID can lead the server clock |
 
-Matching retries and replays of validated staged cancellations do not reopen the
-clock window. Pending orchestration handles staged under earlier rules must be
-restaged in a new handle. Published ledger history is unchanged.
+Keep `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` strictly below the
+Flow runtime's `ARCO_FLOW_ORCH_MAX_COMPACTION_LAG_SECS` (default 30 seconds).
+Otherwise, a permitted future event can stall controllers that depend on the
+compaction watermark.
+
+New cancellation transactions return 404 for unknown runs and 409 for terminal
+runs without writing a transaction. Matching retries and replays of validated
+staged cancellations do not reopen the clock window.
+
+**Drain in-flight direct and root orchestration transactions before upgrading.**
+The request hash now includes the ULID-derived timestamp and authenticated actor,
+so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and
+`RunRequested` now return 400, and reusing an idempotency key under a different
+principal returns 409. Restage pending orchestration handles created under the
+old rules in a new handle. Published ledger history is unchanged.
 
 ## Flow Services
 

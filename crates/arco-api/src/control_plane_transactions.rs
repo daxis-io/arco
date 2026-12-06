@@ -39,6 +39,7 @@ use arco_core::control_plane_transactions::{
 };
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::WritePrecondition;
+use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, SourceRef};
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration::proto::event_from_proto_envelope;
@@ -2303,6 +2304,37 @@ impl<'a> ControlPlaneTransactionService<'a> {
         })
     }
 
+    async fn validate_cancellable_runs(
+        &self,
+        batch: &OrchestrationBatchMutation,
+    ) -> Result<(), ApiError> {
+        let (_, state) = MicroCompactor::new(self.storage.clone())
+            .load_state()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "failed to load orchestration state for transaction admission");
+                ApiError::internal("could not load orchestration state")
+            })?;
+        for envelope in &batch.events {
+            let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
+                return Err(ApiError::internal(
+                    "expected a cancellation event at admission",
+                ));
+            };
+            let run_id = &cancel.run_id;
+            let run = state
+                .runs
+                .get(run_id)
+                .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+            if run.state.is_terminal() {
+                return Err(ApiError::conflict(format!(
+                    "run is already terminal: {run_id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn claim_idempotency(
         &self,
         domain: ControlPlaneTxDomain,
@@ -2312,19 +2344,30 @@ impl<'a> ControlPlaneTransactionService<'a> {
         policy: IdempotencyClaimPolicy<'_>,
         admission: Option<&OrchestrationBatchMutation>,
     ) -> Result<IdempotencyClaim, ApiError> {
-        let _handle_identity_guard =
-            if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
-                handles::guard_legacy_handle_identity(
-                    self,
-                    domain,
-                    kind,
-                    meta.idempotency_key.as_str(),
-                )
-                .await?
-            } else {
-                None
-            };
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
+        // Check a new public cancellation before reserving any identities. An
+        // exact replay may itself be what made the run terminal.
+        let mut existing_claim = policy.expected_tx_id().is_some();
+        if !existing_claim && let Some(batch) = admission {
+            existing_claim = self
+                .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+                .await?
+                .is_some();
+            if !existing_claim {
+                batch.validate_event_ids(Utc::now(), &self.state.config)?;
+                self.validate_cancellable_runs(batch).await?;
+            }
+        }
+
+        if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
+            handles::guard_legacy_handle_identity(
+                self,
+                domain,
+                kind,
+                meta.idempotency_key.as_str(),
+            )
+            .await?;
+        }
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {
                 tx_id: Ulid::new().to_string(),
@@ -2337,20 +2380,8 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 tx_record: None,
             };
 
-            let claim_write = if policy.expected_tx_id().is_some() {
+            let claim_write = if existing_claim {
                 WriteOutcome::PreconditionFailed
-            } else if let Some(batch) = admission {
-                if self
-                    .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
-                    .await?
-                    .is_some()
-                {
-                    WriteOutcome::PreconditionFailed
-                } else {
-                    batch.validate_event_ids(Utc::now(), &self.state.config)?;
-                    self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
-                        .await?
-                }
             } else {
                 self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
                     .await?
@@ -4023,11 +4054,18 @@ fn root_request_hash(
     mutations: &[RootMutation],
     meta: &ResolvedRequestMetadata,
 ) -> Result<String, ApiError> {
-    let value = serde_json::json!({
-        "mutations": mutations
+    hash_root_mutations(
+        mutations
             .iter()
-            .map(|mutation| mutation.request_hash_value(meta))
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|mutation| mutation.request_hash_value(meta)),
+    )
+}
+
+fn hash_root_mutations(
+    mutations: impl Iterator<Item = Result<serde_json::Value, ApiError>>,
+) -> Result<String, ApiError> {
+    let value = serde_json::json!({
+        "mutations": mutations.collect::<Result<Vec<_>, _>>()?,
     });
     prefixed_request_hash(&value)
         .map_err(|error| ApiError::bad_request(format!("failed to hash root request: {error}")))

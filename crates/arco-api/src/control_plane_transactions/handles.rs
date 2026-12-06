@@ -45,9 +45,9 @@ use arco_proto::arco::controlplane::v1::{
 use super::{
     CatalogMutation, ControlPlaneTransactionService, OrchestrationBatchMutation,
     RESERVED_ROOT_CHILD_KEY_PREFIX, ResolvedRequestMetadata, RootMutation, canonical_event_id_time,
-    controller_owned_event, root_domain_commit_from_catalog, root_domain_commit_from_orchestration,
-    root_request_hash, stamp_cancellation_principal, validate_event_id_window,
-    validate_transaction_event_key,
+    controller_owned_event, hash_root_mutations, root_domain_commit_from_catalog,
+    root_domain_commit_from_orchestration, sanitize_runtime_events_for_request_hash,
+    stamp_cancellation_principal, validate_event_id_window, validate_transaction_event_key,
 };
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -875,7 +875,6 @@ fn validate_events(
     }
     let mut event_paths = BTreeSet::new();
     for event in events {
-        canonical_event_id_time(&event.event_id)?;
         if event.server_heartbeat_version.is_some() {
             return Err(ApiError::bad_request(
                 "heartbeat fold version is server-authored",
@@ -1903,12 +1902,11 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
                     "handle:{}:mutation:{:020}",
                     handle.handle_id, mutation.ordinal
                 );
-                let metadata = self.handle_metadata(&identity, &identity);
                 Ok(ControlPlaneHandleParticipant {
                     ordinal: mutation.ordinal,
                     kind: mutation.kind,
                     domain: mutation.mutation.domain(),
-                    request_hash: self.staged_request_hash(mutation, &metadata)?,
+                    request_hash: Self::staged_request_hash(mutation)?,
                     request_id: identity.clone(),
                     idempotency_key: identity,
                     tx_id: None,
@@ -1919,24 +1917,27 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
             .collect()
     }
 
-    fn staged_request_hash(
-        &self,
-        staged: &PersistedHandleMutation,
-        metadata: &ResolvedRequestMetadata,
-    ) -> Result<String, ApiError> {
+    fn staged_request_hash(staged: &PersistedHandleMutation) -> Result<String, ApiError> {
         match &staged.mutation {
             StagedMutation::Catalog { operation } => operation.to_runtime().request_hash(),
             StagedMutation::Orchestration { events } => {
                 OrchestrationBatchMutation { events: Vec::new() }.request_hash_for_events(events)
             }
+            // Hash the frozen bytes, not a new public request. Admission rules must
+            // not alter the identity of legacy participants during exact-path reads.
             StagedMutation::Root { mutations } => {
-                let request = root_request_from_staged(mutations)?;
-                let mutations = request
-                    .mutations
-                    .iter()
-                    .map(RootMutation::from_proto)
-                    .collect::<Result<Vec<_>, _>>()?;
-                root_request_hash(&mutations, metadata)
+                hash_root_mutations(mutations.iter().map(|mutation| match mutation {
+                    StagedRootMutation::Catalog { operation } => Ok(serde_json::json!({
+                        "domain": "catalog",
+                        "request": operation.to_runtime().request_hash_value()?,
+                    })),
+                    StagedRootMutation::Orchestration { events } => Ok(serde_json::json!({
+                        "domain": "orchestration",
+                        "request": OrchestrationBatchMutation::request_hash_value_for_events(
+                            &sanitize_runtime_events_for_request_hash(events),
+                        )?,
+                    })),
+                }))
             }
         }
     }
@@ -1946,11 +1947,10 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         participant: &ControlPlaneHandleParticipant,
         staged: &PersistedHandleMutation,
     ) -> Result<(), ApiError> {
-        let metadata = self.handle_metadata(&participant.request_id, &participant.idempotency_key);
         if participant.ordinal != staged.ordinal
             || participant.kind != staged.kind
             || participant.domain != staged.mutation.domain()
-            || participant.request_hash != self.staged_request_hash(staged, &metadata)?
+            || participant.request_hash != Self::staged_request_hash(staged)?
         {
             return Err(ApiError::internal(
                 "prepared handle participant does not match its immutable staged mutation",
@@ -2457,6 +2457,8 @@ impl ControlPlaneTransactionHandleService<'_> {
                         "transaction handle is expired and terminal",
                     ));
                 }
+                // Rejection before this CAS leaves the handle abortable and expirable.
+                self.load_execution_staged(&stored.record).await?;
                 ensure_revision_capacity(
                     &stored.record,
                     remaining_participant_count(&stored.record)
@@ -2545,6 +2547,24 @@ impl ControlPlaneTransactionHandleService<'_> {
         }
     }
 
+    async fn load_execution_staged(
+        &self,
+        handle: &ControlPlaneHandleRecord,
+    ) -> Result<Vec<PersistedHandleMutation>, ApiError> {
+        let staged = self.load_all_staged(handle).await?;
+        if staged.len() != handle.participants.len() {
+            return Err(ApiError::internal(
+                "prepared transaction handle participant set is inconsistent",
+            ));
+        }
+        for (mutation, participant) in staged.iter().zip(&handle.participants) {
+            if participant.low_level_status != Some(ControlPlaneTxStatus::Visible) {
+                mutation.validate_orchestration_execution()?;
+            }
+        }
+        Ok(staged)
+    }
+
     async fn drive_commit(
         &self,
         mut stored: VersionedHandle,
@@ -2558,16 +2578,7 @@ impl ControlPlaneTransactionHandleService<'_> {
                 "repair-required transaction handle must use recovery",
             ));
         }
-        let staged = self.load_all_staged(&stored.record).await?;
-        if staged.len() != stored.record.participants.len() {
-            return Err(ApiError::internal(
-                "prepared transaction handle participant set is inconsistent",
-            ));
-        }
-
-        for mutation in &staged {
-            mutation.validate_orchestration_execution()?;
-        }
+        let staged = self.load_execution_staged(&stored.record).await?;
 
         self.ensure_drive_revision_capacity(&stored.record)?;
 

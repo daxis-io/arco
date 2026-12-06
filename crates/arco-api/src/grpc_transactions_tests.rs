@@ -39,6 +39,9 @@ use arco_proto::arco::orchestration::v1::{
     TaskOutcome, orchestration_event_envelope,
 };
 
+#[path = "../tests/support/transaction_runs.rs"]
+mod transaction_runs;
+
 const TENANT: &str = "test-tenant";
 const WORKSPACE: &str = "test-workspace";
 const TEST_JWT_SECRET: &str = "grpc-transaction-secret";
@@ -537,6 +540,8 @@ async fn grpc_apply_catalog_ddl_supports_create_catalog_and_rename_table() -> Re
 #[tokio::test]
 async fn grpc_commit_orchestration_batch_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    transaction_runs::seed_runs(&storage, &["run-grpc-orch-01"]).await?;
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request =
         orchestration_request("idem-grpc-orch-01", "req-grpc-orch-01", "run-grpc-orch-01");
@@ -605,6 +610,8 @@ async fn grpc_commit_orchestration_batch_rejects_task_finished_failure_events() 
 #[tokio::test]
 async fn grpc_commit_root_transaction_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    transaction_runs::seed_runs(&storage, &["run-grpc-root-01"]).await?;
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request = root_request(
         "idem-grpc-root-01",

@@ -4571,6 +4571,7 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
             ("type", "TaskFinished"),
             ("key", "derived key"),
             ("format", "canonical ULID"),
+            ("format-abort", "canonical ULID"),
             ("timestamp", "timestamp must match"),
         ] {
             let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
@@ -4604,10 +4605,6 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
                     .await
                     .expect("stage orchestration");
             }
-            let prepared = handles
-                .prepare_handle(id, token, now)
-                .await
-                .expect("prepare");
             rewrite_staged_and_rebind(backend.clone(), id, 1, |wire| {
                 wire.as_object_mut()
                     .expect("staged object")
@@ -4636,12 +4633,18 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
                             .expect("encode legacy task event");
                     }
                     "key" => event["idempotency_key"] = serde_json::json!("finished:R:T:1"),
-                    "format" => event["event_id"] = serde_json::json!("legacy-non-ulid"),
+                    "format" | "format-abort" => {
+                        event["event_id"] = serde_json::json!("legacy-non-ulid");
+                    }
                     "timestamp" => event["timestamp"] = serde_json::json!("2100-01-01T00:00:00Z"),
                     _ => {}
                 }
             })
             .await;
+            let prepared = handles
+                .prepare_handle(id, token, now)
+                .await
+                .expect("prepare");
             let error = handles
                 .commit_handle(id, token, now)
                 .await
@@ -4650,6 +4653,9 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
                 error.message().contains(expected),
                 "root={root} case={case}: {error:?}"
             );
+            let refused = handles.get_handle(id).await.expect("read refused handle");
+            assert_eq!(refused.status, ControlPlaneHandleStatus::Prepared);
+            assert_eq!(refused.revision, prepared.revision);
             let participant = &prepared.participants[0];
             let storage = ctx.scoped_storage(backend).expect("scoped storage");
             assert!(
@@ -4661,6 +4667,25 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
                     .await
                     .expect("head participant claim")
                     .is_none()
+            );
+            let terminal = if case == "format" {
+                handles
+                    .expire_handle(id, token, prepared.expires_at)
+                    .await
+                    .expect("non-ULID legacy handle can expire")
+            } else {
+                handles
+                    .abort_handle(id, token, now)
+                    .await
+                    .expect("legacy handle can abort")
+            };
+            assert_eq!(
+                terminal.status,
+                if case == "format" {
+                    ControlPlaneHandleStatus::Expired
+                } else {
+                    ControlPlaneHandleStatus::Aborted
+                }
             );
         }
     }

@@ -52,6 +52,9 @@ use arco_proto::arco::orchestration::v1::orchestration_event_envelope;
 use chrono::Utc;
 #[path = "support/control_plane_transactions.rs"]
 mod support;
+#[path = "support/transaction_runs.rs"]
+mod transaction_runs;
+use transaction_runs::seed_runs as seed_transaction_runs;
 
 use support::{
     TENANT, WORKSPACE, catalog_create_catalog_request, catalog_create_default_schema_request,
@@ -1473,6 +1476,7 @@ async fn apply_catalog_ddl_preserves_proto_column_ordinals_via_transaction_layer
 async fn commit_orchestration_batch_returns_visible_receipt_and_persists_lookup_record()
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-orch-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let request = orchestration_request("idem-orch-01", "req-orch-01", "run-orch-01");
 
@@ -1549,6 +1553,11 @@ async fn commit_orchestration_batch_returns_visible_receipt_and_persists_lookup_
 async fn orchestration_finalize_recovers_lost_exact_record_write_response() -> Result<()> {
     let backend = Arc::new(VisibleCatalogRecordFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
+    seed_transaction_runs(
+        &scoped_storage(erased.clone()),
+        &["run-orch-record-first-lost-response-01"],
+    )
+    .await?;
     let router = test_router_with_backend(erased.clone());
     let idempotency_key = "idem-orch-record-first-lost-response-01";
     let request = orchestration_request(
@@ -1603,7 +1612,9 @@ async fn orchestration_finalize_recovers_lost_exact_record_write_response() -> R
 #[tokio::test]
 async fn commit_orchestration_batch_replays_same_idempotency_key_and_rejects_hash_conflicts()
 -> Result<()> {
-    let router = test_router();
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-replay-01"]).await?;
+    let router = test_router_with_backend(backend);
     let first = orchestration_request("idem-orch-replay-01", "req-orch-replay-01", "run-replay-01");
     let second =
         orchestration_request("idem-orch-replay-01", "req-orch-replay-02", "run-replay-01");
@@ -1743,6 +1754,11 @@ async fn commit_orchestration_batch_marks_ambiguous_remote_compaction_repair_pen
 async fn commit_orchestration_batch_rejects_repair_pending_replay_with_different_body() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(
+        &scoped_storage(backend.clone()),
+        &["run-orch-repair-body-mismatch"],
+    )
+    .await?;
     let url = spawn_compacts_then_errors_server(backend.clone()).await;
     let mut config = arco_api::config::Config {
         orchestration_compactor_url: Some(url.into()),
@@ -1887,6 +1903,11 @@ async fn commit_orchestration_batch_rejects_repair_pending_replay_with_different
 async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_paths() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(
+        &scoped_storage(backend.clone()),
+        &["run-orch-ambiguous-stored-paths"],
+    )
+    .await?;
     let url = spawn_compacts_then_errors_server(backend.clone()).await;
     let mut config = arco_api::config::Config {
         orchestration_compactor_url: Some(url.into()),
@@ -1991,6 +2012,11 @@ async fn commit_orchestration_batch_repairs_ambiguous_append_from_stored_event_p
 #[tokio::test]
 async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(
+        &scoped_storage(backend.clone()),
+        &["run-root-lock-scope-01"],
+    )
+    .await?;
     let root_lock_path = ControlPlaneTxPaths::root_lock();
     // A live lock at the bucket-root key stands in for another workspace's
     // root transaction, or for a replica that still locks there. It must not
@@ -2048,6 +2074,7 @@ async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Re
 #[tokio::test]
 async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-squat-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     // Root transactions derive their participants' idempotency keys as
     // `root:{key}:{domain}` and share each domain's namespace with caller keys.
@@ -2154,36 +2181,6 @@ async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -
         assert_eq!(commit.tx_id, child.tx_id);
     }
 
-    Ok(())
-}
-
-async fn seed_transaction_runs(storage: &arco_core::ScopedStorage, run_ids: &[&str]) -> Result<()> {
-    use arco_flow::orchestration::events::{
-        OrchestrationEvent, OrchestrationEventData, TriggerInfo,
-    };
-    use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
-
-    let events = run_ids
-        .iter()
-        .map(|run_id| {
-            OrchestrationEvent::new(
-                TENANT,
-                WORKSPACE,
-                OrchestrationEventData::RunTriggered {
-                    run_id: (*run_id).into(),
-                    plan_id: format!("plan-{run_id}"),
-                    trigger: TriggerInfo::Manual {
-                        user_id: "trusted-producer".into(),
-                    },
-                    root_assets: Vec::new(),
-                    run_key: None,
-                    labels: std::collections::HashMap::new(),
-                    code_version: None,
-                },
-            )
-        })
-        .collect();
-    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, events).await?;
     Ok(())
 }
 
@@ -2305,8 +2302,76 @@ async fn cancellation_ledger_uses_authenticated_actor_and_bounded_timestamp() ->
 }
 
 #[tokio::test]
+async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writes() -> Result<()> {
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        seed_transaction_runs(&storage, &["terminal-run"]).await?;
+        let router = test_router_with_backend(backend.clone());
+
+        let cancel = orchestration_request("cancel-first", "cancel-first", "terminal-run");
+        let (_, response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
+            router.clone(),
+            "/api/v1/transactions/commitOrchestrationBatch",
+            &cancel,
+            "cancel-first",
+            "cancel-first",
+        )
+        .await?;
+        assert!(response.receipt.is_some());
+        let (_, state) = MicroCompactor::new(storage).load_state().await?;
+        assert!(state.runs["terminal-run"].state.is_terminal());
+
+        let snapshot = |objects: Vec<ObjectMeta>| {
+            objects
+                .into_iter()
+                .map(|object| (object.path, object.version))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot(backend.list("").await?);
+        for (run_id, expected) in [
+            ("unknown-run", StatusCode::NOT_FOUND),
+            ("terminal-run", StatusCode::CONFLICT),
+        ] {
+            let key = format!("reject-{run_id}");
+            let (status, body) = if root {
+                // Include a catalog participant so a late check would write it.
+                let request = root_request(&key, &key, "must-not-be-created", run_id);
+                post_error_json(
+                    router.clone(),
+                    "/api/v1/transactions/commitRootTransaction",
+                    &request,
+                    &key,
+                    &key,
+                )
+                .await?
+            } else {
+                let batch = orchestration_request(&key, &key, run_id);
+                post_error_json(
+                    router.clone(),
+                    "/api/v1/transactions/commitOrchestrationBatch",
+                    &batch,
+                    &key,
+                    &key,
+                )
+                .await?
+            };
+            assert_eq!(status, expected, "root={root}, run={run_id}: {body}");
+            assert_eq!(
+                snapshot(backend.list("").await?),
+                before,
+                "root={root}, run={run_id}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn commit_orchestration_batch_accepts_run_cancel_requested() -> Result<()> {
-    let router = test_router();
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-cancel"]).await?;
+    let router = test_router_with_backend(backend);
     let request = orchestration_request("cancel", "cancel", "run-cancel");
     let (_, response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
         router,
@@ -2322,7 +2387,9 @@ async fn commit_orchestration_batch_accepts_run_cancel_requested() -> Result<()>
 
 #[tokio::test]
 async fn commit_orchestration_batch_replays_semantically_equivalent_typed_events() -> Result<()> {
-    let router = test_router();
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-typed-01"]).await?;
+    let router = test_router_with_backend(backend);
     let first = orchestration_request("idem-orch-typed-01", "req-orch-typed-01", "run-typed-01");
     let mut replay =
         orchestration_request("idem-orch-typed-01", "req-orch-typed-02", "run-typed-01");
@@ -2361,6 +2428,7 @@ async fn commit_orchestration_batch_replays_semantically_equivalent_typed_events
 async fn commit_root_transaction_returns_visible_receipt_and_persists_lookup_record() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let request = root_request(
         "idem-root-01",
@@ -2500,6 +2568,7 @@ async fn commit_root_transaction_returns_visible_receipt_and_persists_lookup_rec
 async fn commit_root_transaction_replays_same_idempotency_key_and_keeps_audit_receipt_stable()
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-replay-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let first = root_request(
         "idem-root-replay-01",
@@ -2579,7 +2648,9 @@ async fn commit_root_transaction_replays_same_idempotency_key_and_keeps_audit_re
 #[tokio::test]
 async fn commit_root_transaction_replays_semantically_equivalent_typed_orchestration_participants()
 -> Result<()> {
-    let router = test_router();
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-typed-01"]).await?;
+    let router = test_router_with_backend(backend);
     let first = root_request(
         "idem-root-typed-01",
         "req-root-typed-01",
@@ -2754,6 +2825,7 @@ async fn commit_root_transaction_propagates_repair_pending_when_root_commit_rece
 -> Result<()> {
     let fail_prefix = format!("tenant={TENANT}/workspace={WORKSPACE}/commits/root/");
     let backend: Arc<dyn StorageBackend> = Arc::new(FailPrefixBackend::new(fail_prefix, 1));
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-repair-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let request = root_request(
         "idem-root-repair-01",
@@ -2790,6 +2862,7 @@ async fn commit_root_transaction_propagates_repair_pending_when_root_commit_rece
 async fn commit_root_transaction_retries_with_fresh_tx_id_after_super_manifest_failure()
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(FailRootSuperManifestBackend::new(1));
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-root-retry-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let first = root_request(
         "idem-root-retry-01",
@@ -3128,6 +3201,11 @@ async fn commit_root_transaction_retries_same_metastore_key_and_rejects_body_con
 async fn commit_root_transaction_captures_mixed_metastore_hash_before_not_implemented() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(
+        &scoped_storage(backend.clone()),
+        &["run-root-metastore-mixed-01"],
+    )
+    .await?;
     let router = test_router_with_backend(backend.clone());
     let mut request = root_request(
         "idem-root-metastore-mixed-01",
@@ -3224,7 +3302,12 @@ async fn apply_catalog_ddl_retries_same_key_after_missing_tx_record_is_stale() -
 async fn commit_orchestration_batch_marks_failed_attempt_aborted_and_retries_same_key() -> Result<()>
 {
     let fail_prefix = format!("tenant={TENANT}/workspace={WORKSPACE}/ledger/orchestration/");
-    let backend: Arc<dyn StorageBackend> = Arc::new(FailPrefixBackend::new(fail_prefix, 1));
+    let fault = Arc::new(FailPrefixBackend::new(fail_prefix, 0));
+    let backend: Arc<dyn StorageBackend> = fault.clone();
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-stale-prepared-01"]).await?;
+    fault
+        .remaining_failures
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     let config = arco_api::config::Config {
         idempotency_stale_timeout_secs: 0,
         ..Default::default()
@@ -3402,6 +3485,7 @@ async fn transaction_event_ids_cannot_advance_compaction_frontier_outside_skew()
     use arco_proto::arco::controlplane::v1::OrchestrationBatchSpec;
 
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["good-run", "next-run"]).await?;
     let router = test_router_with_backend(backend.clone());
     let mut good = orchestration_request("good-event", "good-event", "good-run");
     good.events[0].event_id = ulid::Ulid::new().to_string();
@@ -3552,6 +3636,7 @@ async fn admitted_orchestration_and_root_retries_survive_event_id_skew_window() 
     use arco_proto::arco::controlplane::v1::OrchestrationBatchSpec;
     for root in [false, true] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        seed_transaction_runs(&scoped_storage(backend.clone()), &["retry-window"]).await?;
         let initial = test_router_with_backend(backend.clone());
         let strict = test_router_with_config_backend(
             arco_api::config::Config {
@@ -3703,6 +3788,7 @@ async fn apply_catalog_ddl_does_not_create_legacy_catalog_manifest_mirror() -> R
 async fn commit_orchestration_batch_does_not_create_legacy_orchestration_manifest_mirror()
 -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-repair-01"]).await?;
     let router = test_router_with_backend(backend.clone());
     let request =
         orchestration_request("idem-orch-repair-01", "req-orch-repair-01", "run-repair-01");

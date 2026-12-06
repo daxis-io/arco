@@ -991,9 +991,9 @@ mod tests {
 
     /// ADR-045 P2a review round 4 (blocker 5): the ledger write check reads
     /// the payload's declared format level. Level 0 passes the activation
-    /// check alone; level 1 needs a permit, which this reader binary never
-    /// holds, with or without a marker; a level this binary does not know is
-    /// refused.
+    /// check alone; level 1 needs a permit, which this writer binary holds
+    /// only under an active marker; a level this binary does not know is
+    /// refused, with or without a marker.
     #[tokio::test]
     async fn ledger_payloads_are_admitted_by_their_declared_format_level() {
         let analytics = storage(Arc::new(MemoryBackend::new()), "analytics");
@@ -1015,8 +1015,11 @@ mod tests {
         admit_write_level(&analytics, 0)
             .await
             .expect("old formats under a marker this binary meets");
+        admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1)
+            .await
+            .expect("level 1 with this writer's permit under the marker");
         assert!(matches!(
-            admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1).await,
+            admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1 + 1).await,
             Err(CatalogError::UnsupportedAuthorityFormat { .. })
         ));
     }

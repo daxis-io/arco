@@ -4589,7 +4589,7 @@ async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() 
                 .expect("handle service");
             let now = Utc::now();
             let created = handles
-                .create_handle(Duration::from_secs(600), now)
+                .create_handle(Duration::from_mins(10), now)
                 .await
                 .expect("create handle");
             let id = &created.handle.handle_id;
@@ -4709,7 +4709,7 @@ async fn staged_orchestration_replays_and_commits_after_event_id_skew_window() {
             ControlPlaneTransactionHandleService::new(&state, ctx.clone()).expect("handle service");
         let now = Utc::now();
         let created = handles
-            .create_handle(Duration::from_secs(3600), now)
+            .create_handle(Duration::from_hours(1), now)
             .await
             .expect("create handle");
         let timestamp = u64::try_from(now.timestamp_millis() - 10_000).expect("positive time");

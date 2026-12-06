@@ -2688,6 +2688,8 @@ impl ControlCatalogAuthority {
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        table_lookup_tests::after_index_read().await;
         self.load_table(&id)
             .await
             .map(|value| value.map(Table::from))
@@ -6758,6 +6760,9 @@ mod bounded_catalog_tests {
         assert_eq!(catalog.updated_at, 42);
     }
 }
+
+#[cfg(test)]
+mod table_lookup_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

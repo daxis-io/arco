@@ -1102,3 +1102,7 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
 
 #[path = "support/table_lookup_benchmark.rs"]
 mod table_lookup_benchmark;
+
+#[cfg(feature = "test-utils")]
+#[path = "support/table_columns_revision.rs"]
+mod table_columns_revision;

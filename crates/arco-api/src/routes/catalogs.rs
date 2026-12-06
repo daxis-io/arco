@@ -393,9 +393,7 @@ pub(crate) async fn create_catalog(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store =
-        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
     let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
         &storage,
         ctx.catalog_caller().as_ref(),
@@ -708,9 +706,7 @@ pub(crate) async fn create_schema(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store =
-        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
     let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
         &storage,
         ctx.catalog_caller().as_ref(),
@@ -1038,9 +1034,7 @@ pub(crate) async fn register_table_in_schema(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store =
-        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
     let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
         &storage,
         ctx.catalog_caller().as_ref(),

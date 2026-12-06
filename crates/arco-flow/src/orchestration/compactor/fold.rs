@@ -4964,6 +4964,24 @@ mod tests {
             serde_json::to_value(&state.idempotency_keys).unwrap(),
             fixture["idempotency_keys"]
         );
+
+        let terminal_events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["terminal_events"].clone()).unwrap();
+        for event in &terminal_events {
+            state.fold_event(event);
+        }
+        assert_eq!(
+            serde_json::to_value(&state.runs["run-terminal"]).unwrap(),
+            fixture["terminal_run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&("run-terminal".into(), "extract".into())]).unwrap(),
+            fixture["terminal_task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["terminal_idempotency_keys"]
+        );
     }
 
     #[test]

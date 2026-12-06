@@ -97,18 +97,22 @@ idempotency keys rather than attempt IDs.
 `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION` and `ARCO_FLOW_DISPATCH_BURST_CAP` each
 default to 100 and accept positive integers. The dispatch burst cap counts
 successful or deduplicated worker creations. `ARCO_FLOW_DISPATCH_ATTEMPT_CAP`
-counts every worker enqueue call, including failures and deduplications. It
-accepts a positive integer and defaults to twice the configured burst cap.
-The dispatcher stops worker enqueue calls for the current activation as soon
-as the queue reports full.
+limits worker dispatch candidates, including preparation failures and all
+enqueue calls. It defaults to twice the burst cap and must be at least as
+large. The dispatcher stops worker enqueue calls for this activation as soon
+as the queue reports full. A row that cannot be prepared is reported in the
+response and logged, and increments
+`arco_flow_dispatch_preparation_failed_total`. The dispatcher still considers
+other rows and reconciles timers.
 
-Each workspace stores the last attempted dispatch ID at
-`orchestration/dispatch/cursor.json`. The next activation resumes after that ID
-and wraps around, so failures at the front of the outbox do not block later
-work. The dispatcher needs read, create and conditional overwrite access to
-that key, even when compaction is remote. Existing workspaces start without
-a cursor and need no backfill. The reap cap is a rate limit, not an outage
-detector; outage suppression is Stage 2.
+The dispatcher sorts pending rows by ID, hashes the activation's UTC second
+to pick a starting row, and wraps at the end of the pending list. This is
+best-effort round-robin. Activations within the same second can start at the
+same row. For a stable set of `N` pending rows, if distinct buckets distribute
+starts independently and uniformly, the chance a given row has not started
+first after `k` activations is about `(1 - 1/N)^k`. There is no hard
+starvation deadline. The reap cap is a rate limit, not an outage detector.
+Outage suppression is Stage 2.
 
 ## Rollback
 

@@ -108,7 +108,6 @@ const FLOW_AUTOMATION_RECONCILER: &str =
 const FLOW_COMPACTOR_MAIN: &str = "crates/arco-flow/src/bin/arco_flow_compactor.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
-const FLOW_DISPATCHER_SERVICE: &str = "crates/arco-flow/src/orchestration/dispatcher_service.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
 const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
 const FLOW_INPUT_READ: &str = "crates/arco-flow/src/orchestration/callbacks/input_read.rs";
@@ -2892,38 +2891,6 @@ fn orchestration_families() -> Vec<Family> {
                 ),
             ],
             note: "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
-        },
-        Family {
-            id: "orchestration-dispatch-cursor",
-            root: Root::Workspace,
-            prefix: "orchestration/dispatch/cursor.json".into(),
-            key_template: "orchestration/dispatch/cursor.json",
-            samples: strings(["orchestration/dispatch/cursor.json"]),
-            access: vec![always(FlowDispatcher, &[Read, Create, Overwrite])],
-            create: CREATE_ONLY,
-            overwrite: COMPARE_AND_SWAP,
-            unreached: None,
-            shared_prefix_group: None,
-            anchors: vec![
-                key(
-                    FLOW_DISPATCHER_SERVICE,
-                    Item::Const("DISPATCH_CURSOR_PATH"),
-                    r#""orchestration/dispatch/cursor.json""#,
-                ),
-                does(
-                    Create,
-                    FLOW_DISPATCHER_SERVICE,
-                    Item::Fn("order_dispatch_scan"),
-                    "return Ok(Some(WritePrecondition::DoesNotExist));",
-                ),
-                does(
-                    Overwrite,
-                    FLOW_DISPATCHER_SERVICE,
-                    Item::Fn("order_dispatch_scan"),
-                    "Ok(Some(WritePrecondition::MatchesVersion(meta.version)))",
-                ),
-            ],
-            note: "the dispatcher records the last attempted dispatch ID so later activations resume after it, even with remote compaction",
         },
     ]
 }

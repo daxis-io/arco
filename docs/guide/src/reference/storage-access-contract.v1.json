@@ -3120,6 +3120,51 @@
       ]
     },
     {
+      "id": "orchestration-dispatch-cursor",
+      "root": "workspace",
+      "prefix": "orchestration/dispatch/cursor.json",
+      "key_template": "orchestration/dispatch/cursor.json",
+      "description": "the dispatcher records the last attempted dispatch ID so later activations resume after it, even with remote compaction",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": [
+          "if-match"
+        ]
+      },
+      "access": [
+        {
+          "component": "flow-dispatcher",
+          "operations": [
+            "read",
+            "create",
+            "overwrite"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/dispatcher_service.rs",
+          "item": "const DISPATCH_CURSOR_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/dispatcher_service.rs",
+          "item": "fn order_dispatch_scan",
+          "shows": [
+            "create",
+            "overwrite"
+          ]
+        }
+      ]
+    },
+    {
       "id": "retention-mutation-epoch",
       "root": "workspace",
       "prefix": "retention/coordination/mutation-epoch.json",

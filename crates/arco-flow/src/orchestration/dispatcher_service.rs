@@ -14,14 +14,18 @@ use serde::Serialize;
 use crate::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer, enqueue_worker_dispatch};
 use crate::error::Error;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
+use crate::orchestration::compactor::{DispatchOutboxRow, DispatchStatus, MicroCompactor};
 use crate::orchestration::controllers::{
     DispatchAction, DispatcherController, ReadyDispatchController, TimerAction, TimerController,
 };
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use crate::orchestration::flow_service::append_events_and_compact;
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
-use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
+use arco_core::{
+    Redacted, ScopedStorage, TaskTokenConfig, WritePrecondition, mint_task_token_for_attempt,
+};
+
+const DISPATCH_CURSOR_PATH: &str = "orchestration/dispatch/cursor.json";
 
 /// Operator-selected Flow dispatch endpoints and authentication settings.
 #[derive(Clone)]
@@ -66,6 +70,7 @@ pub struct DispatcherServiceState {
     timer_target_audience: Option<String>,
     timer_queue: Option<String>,
     dispatch_burst_cap: usize,
+    dispatch_attempt_cap: usize,
 }
 
 impl DispatcherServiceState {
@@ -73,7 +78,9 @@ impl DispatcherServiceState {
     ///
     /// # Errors
     ///
-    /// Rejects another root kind or an invalid task-token lifetime.
+    /// Rejects another root kind, an invalid task-token lifetime, or an invalid dispatch cap.
+    /// The positive integer `ARCO_FLOW_DISPATCH_ATTEMPT_CAP` defaults to twice
+    /// `ARCO_FLOW_DISPATCH_BURST_CAP` (100 by default).
     pub fn new(
         storage: ScopedStorage,
         task_queue: Arc<dyn HttpTaskEnqueuer>,
@@ -86,15 +93,11 @@ impl DispatcherServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
-        let dispatch_burst_cap = match std::env::var("ARCO_FLOW_DISPATCH_BURST_CAP") {
-            Ok(value) => value
-                .parse::<usize>()
-                .ok()
-                .filter(|cap| *cap > 0)
-                .ok_or_else(|| Error::configuration("invalid ARCO_FLOW_DISPATCH_BURST_CAP"))?,
-            Err(std::env::VarError::NotPresent) => 100,
-            Err(_) => return Err(Error::configuration("invalid ARCO_FLOW_DISPATCH_BURST_CAP")),
-        };
+        let dispatch_burst_cap = positive_env_cap("ARCO_FLOW_DISPATCH_BURST_CAP", 100)?;
+        let dispatch_attempt_cap = positive_env_cap(
+            "ARCO_FLOW_DISPATCH_ATTEMPT_CAP",
+            dispatch_burst_cap.saturating_mul(2),
+        )?;
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -111,7 +114,21 @@ impl DispatcherServiceState {
             timer_target_audience: config.timer_target_audience,
             timer_queue: config.timer_queue,
             dispatch_burst_cap,
+            dispatch_attempt_cap,
         })
+    }
+}
+
+fn positive_env_cap(name: &str, default: usize) -> Result<usize, Error> {
+    let invalid = || Error::configuration(format!("invalid {name}"));
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|cap| *cap > 0)
+            .ok_or_else(invalid),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(_) => Err(invalid()),
     }
 }
 
@@ -196,6 +213,30 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+async fn order_dispatch_scan(
+    storage: &ScopedStorage,
+    rows: &mut [DispatchOutboxRow],
+) -> Result<Option<WritePrecondition>, Error> {
+    rows.sort_by(|left, right| left.dispatch_id.cmp(&right.dispatch_id));
+    if rows
+        .iter()
+        .filter(|row| row.status == DispatchStatus::Pending)
+        .nth(1)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(meta) = storage.head_raw(DISPATCH_CURSOR_PATH).await? else {
+        return Ok(Some(WritePrecondition::DoesNotExist));
+    };
+    let bytes = storage.get_raw(DISPATCH_CURSOR_PATH).await?;
+    let cursor: String = serde_json::from_slice(&bytes)
+        .map_err(|err| Error::serialization(format!("invalid dispatch cursor: {err}")))?;
+    let start = rows.partition_point(|row| row.dispatch_id <= cursor);
+    rows.rotate_left(start);
+    Ok(Some(WritePrecondition::MatchesVersion(meta.version)))
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_handler(
     State(state): State<DispatcherServiceState>,
@@ -237,15 +278,19 @@ async fn run_handler(
     }
 
     let mut outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
-    outbox_rows.sort_by(|left, right| left.dispatch_id.cmp(&right.dispatch_id));
-    // Failed enqueue attempts must not consume the creation budget.
-    let dispatcher = DispatcherController::with_defaults().with_burst_cap(usize::MAX);
+    let storage = state.ledger.storage();
+    let cursor_precondition = order_dispatch_scan(&storage, &mut outbox_rows).await?;
+
+    // Build only as many queue creations as this activation can attempt.
+    let dispatcher =
+        DispatcherController::with_defaults().with_burst_cap(state.dispatch_attempt_cap);
     let dispatch_actions = dispatcher.reconcile(&manifest, &outbox_rows);
 
     let mut dispatch_events = Vec::new();
     let mut dispatch_enqueued = 0;
     let mut dispatch_deduplicated = 0;
     let mut dispatch_failed = 0;
+    let mut last_attempted = None;
     let mut errors = Vec::new();
 
     for action in &dispatch_actions {
@@ -307,11 +352,12 @@ async fn run_handler(
             .get(run_id)
             .ok_or_else(|| Error::dispatch("dispatch run is missing"))?;
         crate::orchestration::accepted_plan::populate_accepted_payload(
-            &state.ledger.storage(),
+            &storage,
             run,
             &mut envelope,
         )
         .await?;
+        last_attempted = Some(dispatch_id);
         let result = enqueue_worker_dispatch(
             state.task_queue.as_ref(),
             cloud_task_id,
@@ -358,6 +404,7 @@ async fn run_handler(
                     id: dispatch_id.clone(),
                     message: "queue full".to_string(),
                 });
+                break;
             }
             Err(err) => {
                 dispatch_failed += 1;
@@ -377,6 +424,17 @@ async fn run_handler(
             dispatch_events,
         )
         .await?;
+    }
+
+    if let (Some(cursor_precondition), Some(dispatch_id)) = (cursor_precondition, last_attempted) {
+        let bytes = serde_json::to_vec(dispatch_id).map_err(|err| {
+            Error::serialization(format!("failed to encode dispatch cursor: {err}"))
+        })?;
+        // Leave a concurrent writer's cursor in place if this scan lost the race.
+        let _ = storage
+            .put_raw(DISPATCH_CURSOR_PATH, bytes.into(), cursor_precondition)
+            .await
+            .map_err(Error::from)?;
     }
 
     let timer_rows: Vec<_> = fold_state.timers.values().cloned().collect();

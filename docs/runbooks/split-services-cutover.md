@@ -95,11 +95,20 @@ an expired worker, so external operations need stable run, task, and operation
 idempotency keys rather than attempt IDs.
 
 `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION` and `ARCO_FLOW_DISPATCH_BURST_CAP` each
-default to 100 and accept positive integers. Lower these limits to reduce the
-blast radius of a callback outage; subsequent activations reconsider the
-remaining work. The dispatch cap counts successful or deduplicated creations;
-at most cadence times cap creations per unit of time are issued. The reap cap
-is a rate limit, not an outage detector; outage suppression is Stage 2.
+default to 100 and accept positive integers. The dispatch burst cap counts
+successful or deduplicated worker creations. `ARCO_FLOW_DISPATCH_ATTEMPT_CAP`
+counts every worker enqueue call, including failures and deduplications. It
+accepts a positive integer and defaults to twice the configured burst cap.
+The dispatcher stops worker enqueue calls for the current activation as soon
+as the queue reports full.
+
+Each workspace stores the last attempted dispatch ID at
+`orchestration/dispatch/cursor.json`. The next activation resumes after that ID
+and wraps around, so failures at the front of the outbox do not block later
+work. The dispatcher needs read, create and conditional overwrite access to
+that key, even when compaction is remote. Existing workspaces start without
+a cursor and need no backfill. The reap cap is a rate limit, not an outage
+detector; outage suppression is Stage 2.
 
 ## Rollback
 

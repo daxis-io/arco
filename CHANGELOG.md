@@ -155,6 +155,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - `Dockerfile.local-uat` runs the local pipeline UAT as the unprivileged user 10001 instead of root, and the `Container Image` workflow runs that UAT in it. `release-sbom.yml` declares permissions per job instead of for the whole workflow.
 
 ### Fixed
+- The Flow dispatcher stops worker enqueue calls on a full queue and bounds all
+  enqueue attempts, including failures, with `ARCO_FLOW_DISPATCH_ATTEMPT_CAP`
+  (default twice the creation burst cap). A per-workspace cursor rotates
+  attempts across activations. Existing deployments need no data backfill,
+  but must grant the dispatcher read, create and conditional overwrite access
+  to `orchestration/dispatch/cursor.json` before upgrading.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.
 - A Delta coordinator without a root binding no longer binds its root over a log it never reserved. Stage, commit and owner appends return 409 `delta_coordinator_root_migration_required` before writing anything when the log version the coordinator would reserve next already exists. For a table with no committed history at a registered location other than `tables/{table_id}`, any object under that location's `_delta_log/` counts; at the default root, version 0 and the `_last_checkpoint` pointer, which a checkpointed log keeps after its cleanup removed version 0, are checked by exact key. A request that loses the first bind to a concurrent writer, which binds the root and then commits, is not refused: it reads the new state and goes ahead. Previously the coordinator bound such a root, and the first commit left a reservation that no later commit could recover. A log under `tables/{table_id}` that has no coordinator state is refused even when the new payload's bytes match it, for example an event-stream bootstrap log at version 0.
 - The replay step of `docs/runbooks/disaster-recovery-coordinator-orchestration.md` sends the bearer token and the original `Idempotency-Key` header and takes `read_version` from the reservation. As written it returned 400 for the missing header, and with the header it returned 409 for any reservation after version 0.

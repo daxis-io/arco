@@ -2904,6 +2904,11 @@ fn api_error_from_state_service_error(error: FlowStateServiceError) -> ApiError 
             run_id,
             run_state_from_flow(state)
         )),
+        FlowStateServiceError::AwaitingPublication { run_id } => {
+            ApiError::run_awaiting_publication(format!(
+                "run {run_id} has finished executing and awaits owner verification of its output; it cannot be cancelled"
+            ))
+        }
         FlowStateServiceError::InvalidRunListCursor { .. } => {
             ApiError::bad_request("invalid cursor")
         }
@@ -5306,7 +5311,7 @@ pub(crate) async fn list_runs(
     responses(
         (status = 200, description = "Run cancelled", body = CancelRunResponse),
         (status = 404, description = "Run not found", body = ApiErrorBody),
-        (status = 409, description = "Run already completed", body = ApiErrorBody),
+        (status = 409, description = "Run already completed, or code run_awaiting_publication: every task has finished and the run awaits owner verification of its output", body = ApiErrorBody),
         (status = 503, description = "Cancellation needs a retry", body = ApiErrorBody),
     ),
     tag = "Orchestration",
@@ -8179,6 +8184,15 @@ mod tests {
             },
         );
         assert_eq!(terminal.status(), StatusCode::CONFLICT);
+        assert_eq!(terminal.code(), "CONFLICT");
+
+        let awaiting = api_error_from_state_service_error(
+            arco_flow::orchestration::state::StateServiceError::AwaitingPublication {
+                run_id: "held".to_string(),
+            },
+        );
+        assert_eq!(awaiting.status(), StatusCode::CONFLICT);
+        assert_eq!(awaiting.code(), "run_awaiting_publication");
 
         let invalid_cursor = api_error_from_state_service_error(
             arco_flow::orchestration::state::StateServiceError::InvalidRunListCursor {

@@ -360,6 +360,16 @@ impl Harness {
         body
     }
 
+    async fn cancel(&self, run_id: &str) -> (StatusCode, Value) {
+        self.request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/runs/{run_id}/cancel"),
+            Some(json!({ "reason": "operator" })),
+            None,
+        )
+        .await
+    }
+
     async fn fold(&self) -> FoldState {
         MicroCompactor::new(self.storage.clone())
             .load_state()
@@ -1184,4 +1194,86 @@ async fn concurrent_identical_late_claims_both_succeed() {
     let run = h.run(&run_id).await;
     assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
     assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+}
+
+/// A run whose tasks have all finished and that only awaits owner
+/// verification of its output has stopped executing, so it is not
+/// cancellable. The cancel route refuses it with a distinct reason, records
+/// nothing, and the verification settles the run.
+async fn refused_cancel_of_a_run_awaiting_publication(
+    h: &Harness,
+    run_key: &str,
+) -> (String, WorkerDispatchEnvelope) {
+    let run_id = h.trigger(&[RAW], run_key).await;
+    assert!(h.bound(&run_id).await);
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [RAW]);
+    let raw = handed[0].clone();
+    h.start(&raw).await;
+    assert_eq!(h.complete(&raw, None).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    assert_eq!(task(&run, RAW)["state"], "SUCCEEDED", "{run}");
+
+    let (status, body) = h.cancel(&run_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "run_awaiting_publication", "{body}");
+    let fold = h.fold().await;
+    assert!(!fold.runs[&run_id].cancel_requested);
+    assert_eq!(fold.runs[&run_id].state, RunState::Running);
+    assert_eq!(h.run(&run_id).await["state"], "RUNNING");
+    (run_id, raw)
+}
+
+#[tokio::test]
+async fn cancel_of_a_run_awaiting_publication_is_refused_and_verification_succeeds_it() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let (run_id, raw) =
+        refused_cancel_of_a_run_awaiting_publication(&h, "gate-cancel-visible").await;
+
+    let publication = h.publish(&raw, false).await;
+    assert_eq!(h.complete(&raw, Some(publication)).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "SUCCEEDED", "{run}");
+    assert_eq!(h.fold().await.runs[&run_id].state, RunState::Succeeded);
+
+    // A finished run refuses cancellation as before.
+    let (status, body) = h.cancel(&run_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "CONFLICT", "{body}");
+}
+
+#[tokio::test]
+async fn cancel_of_a_run_awaiting_publication_then_failed_verification_fails_it() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let (run_id, raw) =
+        refused_cancel_of_a_run_awaiting_publication(&h, "gate-cancel-forged").await;
+
+    let forged = h.publish(&raw, true).await;
+    assert_eq!(h.complete(&raw, Some(forged)).await, StatusCode::OK);
+    let run = h.run(&run_id).await;
+    assert_eq!(run["state"], "FAILED", "{run}");
+    let fold = h.fold().await;
+    assert_eq!(fold.runs[&run_id].state, RunState::Failed);
+    assert!(!fold.runs[&run_id].cancel_requested);
+}
+
+#[tokio::test]
+async fn gated_run_with_an_executing_task_stays_cancellable() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-cancel-executing").await;
+    assert!(h.bound(&run_id).await);
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [RAW]);
+    h.start(&handed[0]).await;
+
+    let (status, body) = h.cancel(&run_id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "CANCELLING", "{body}");
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, REPORT)["state"], "CANCELLED", "{run}");
+    assert!(h.fold().await.runs[&run_id].cancel_requested);
 }

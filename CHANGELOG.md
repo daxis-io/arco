@@ -188,8 +188,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   the run, instead of letting them run. The run projection and catalog run index
   then report `FAILED` like the API, and rerun-from-failure plans the unverified
   upstream again. While verification is pending, dependents wait and the run
-  stays `RUNNING`, in the run projection too. There is no publication deadline
-  yet. Only `Visible` outputs record `last_materialization_*` in partition
+  stays `RUNNING`, in the run projection too. A run whose tasks have all
+  finished and that only awaits verification is not cancellable: the run
+  cancel route returns `409` with code `run_awaiting_publication`
+  (`StateServiceError::AwaitingPublication` for embedders), and the fold
+  ignores a cancel request for it, so the verification settles it as
+  `SUCCEEDED` or `FAILED`. A run with a task still waiting or executing stays
+  cancellable, and a finished run's state never changes on a later
+  verification. There is no publication deadline yet, so a run whose last
+  required output is never published stays `RUNNING`; the planned publication
+  deadline is the follow-up that bounds it. Only `Visible` outputs record
+  `last_materialization_*` in partition
   status. The rule is bound per run by the server-authored fold capability
   `dependency_release.verified_output.v1` on the frozen run event, never by a
   run label. Runs accepted before this release keep their previous behavior, as

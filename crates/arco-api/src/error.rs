@@ -108,6 +108,14 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
     }
 
+    /// Refuses to cancel a run that has finished executing and only awaits
+    /// owner verification of a required output (`409`, code
+    /// `run_awaiting_publication`). The verification settles the run; a
+    /// caller cancelling many runs can skip it as it skips a finished run.
+    pub fn run_awaiting_publication(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "run_awaiting_publication", message)
+    }
+
     /// Returns an error response when the request media type is not supported.
     pub fn unsupported_media_type(message: impl Into<String>) -> Self {
         Self::new(

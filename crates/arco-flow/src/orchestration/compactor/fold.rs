@@ -2064,6 +2064,30 @@ impl FoldState {
         }
     }
 
+    /// Returns whether a run is held open only by owner verification of its
+    /// outputs: it is bound to the verified-output rule, every task is
+    /// terminal, and a successful task's required output is not yet
+    /// `Visible`.
+    ///
+    /// Such a run has stopped executing, so it is not cancellable: the
+    /// verification settles it. Runs without the binding never qualify.
+    #[must_use]
+    pub fn run_awaits_publication(&self, run_id: &str) -> bool {
+        let Some(run) = self.runs.get(run_id) else {
+            return false;
+        };
+        dependency_release::releases_on_verified_output(run)
+            && !run.state.is_terminal()
+            && run.tasks_total > 0
+            && run.tasks_completed == run.tasks_total
+            && self.tasks.values().any(|task| {
+                task.run_id == run_id
+                    && task.requires_visible_output
+                    && task.state == TaskState::Succeeded
+                    && task.output_visibility_state != Some(OutputVisibilityState::Visible)
+            })
+    }
+
     fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
         let Some(chunk) = self
             .backfill_chunks
@@ -2151,7 +2175,9 @@ impl FoldState {
     ) -> bool {
         // Check if run exists and is not already terminal
         let run_is_terminal = self.runs.get(run_id).is_some_and(|r| r.state.is_terminal());
-        if run_is_terminal {
+        // A bound run that only awaits owner verification has stopped
+        // executing: like a terminal run, it is not cancelled.
+        if run_is_terminal || self.run_awaits_publication(run_id) {
             return false;
         }
 
@@ -2765,8 +2791,10 @@ impl FoldState {
                     }
                     run.row_version = event_id.to_string();
 
-                    // Check if run is complete
-                    if run.tasks_completed == run.tasks_total {
+                    // Check if run is complete. A run bound to the
+                    // verified-output rule is settled below instead, so it
+                    // never enters a terminal state it would have to leave.
+                    if run.tasks_completed == run.tasks_total && !verified_output_release {
                         run.state = if run.tasks_cancelled > 0 {
                             RunState::Cancelled
                         } else if run.tasks_failed > 0 {
@@ -2982,6 +3010,11 @@ impl FoldState {
     /// Such a run is complete only when every task is terminal and no
     /// successful task still awaits verification of a required output, so the
     /// run row and the catalog run index agree with the public run state.
+    ///
+    /// A terminal run (`Succeeded`, `Failed` or `Cancelled`) is never moved:
+    /// a late verification cannot change how a finished run ended. The fold
+    /// leaves completion of a bound run to this function, so a bound run only
+    /// becomes terminal here or through cancellation.
     fn settle_verified_output_run(
         &mut self,
         run_id: &str,
@@ -2991,7 +3024,7 @@ impl FoldState {
         let Some(run) = self.runs.get(run_id) else {
             return;
         };
-        if run.tasks_completed < run.tasks_total {
+        if run.state.is_terminal() || run.tasks_completed < run.tasks_total {
             return;
         }
         let state = if run.tasks_cancelled > 0 {
@@ -4437,6 +4470,9 @@ impl FoldState {
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) {
+        // A run bound to the verified-output rule is completed by
+        // `settle_verified_output_run`, which every caller runs afterwards.
+        let verified_output_release = self.releases_on_verified_output(run_id);
         // Queue of (upstream_key, resolution_for_this_edge)
         // The first task uses the initial resolution (FAILED/SKIPPED/CANCELLED)
         // Transitive resolution depends on the initial outcome.
@@ -4499,7 +4535,7 @@ impl FoldState {
                             run.row_version = event_id.to_string();
 
                             // Check if run is complete
-                            if run.tasks_completed == run.tasks_total {
+                            if run.tasks_completed == run.tasks_total && !verified_output_release {
                                 run.state = if run.tasks_cancelled > 0 {
                                     RunState::Cancelled
                                 } else if run.tasks_failed > 0 {

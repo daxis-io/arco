@@ -575,7 +575,9 @@ impl OrchestrationStateService {
     /// # Errors
     ///
     /// Returns not-found for missing runs, terminal-run rejection for terminal
-    /// runs, or storage/compaction errors from the underlying ledger path.
+    /// runs, [`StateServiceError::AwaitingPublication`] for a run that has
+    /// finished executing and only awaits owner verification of its output, or
+    /// storage/compaction errors from the underlying ledger path.
     pub async fn cancel_run(
         &self,
         request: CancelRunRequest,
@@ -616,6 +618,13 @@ impl OrchestrationStateService {
                     run_id,
                     state: map_run_state(run.state),
                 });
+            }
+
+            // Cancelling stops execution. A run whose tasks have all finished
+            // and that only awaits owner verification of its output has
+            // nothing left to stop; the fold would ignore the request too.
+            if state.run_awaits_publication(&run_id) {
+                return Err(StateServiceError::AwaitingPublication { run_id });
             }
 
             let ledger = LedgerWriter::new(self.storage.clone());
@@ -789,6 +798,17 @@ pub enum StateServiceError {
         run_id: String,
         /// Public terminal state.
         state: RunStateView,
+    },
+    /// Every task of the run is terminal, and the run is held open only by
+    /// owner verification of a required output (a run bound to
+    /// `dependency_release.verified_output.v1`). It has stopped executing, so
+    /// there is nothing to cancel; the verification settles it. A caller that
+    /// cancels many runs, such as a backfill cancel, can skip such a run as it
+    /// skips a terminal one.
+    #[error("run {run_id} is awaiting publication verification and cannot be cancelled")]
+    AwaitingPublication {
+        /// Run identifier.
+        run_id: String,
     },
     /// Run list cursor was not a valid numeric offset.
     #[error("invalid run list cursor: {cursor}")]
@@ -2040,6 +2060,58 @@ mod tests {
             .expect("get run")
             .expect("run exists");
         assert_eq!(run.state, RunStateView::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn state_service_refuses_to_cancel_a_run_awaiting_publication() {
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let storage = test_storage();
+        let run_id = "run-awaiting-publication";
+        let attempt_id = attempt_id(run_id, "extract", 1);
+        let mut triggered = run_triggered_event(&storage, run_id, 1);
+        triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        seed_events(
+            &storage,
+            vec![
+                triggered,
+                plan_created_event(
+                    &storage,
+                    run_id,
+                    vec![required_output_task_def("extract", vec![])],
+                    2,
+                ),
+                task_started_event(&storage, run_id, "extract", 1, &attempt_id, 3),
+                // Computation succeeded; the output is not yet verified.
+                task_finished_event(&storage, run_id, "extract", 1, &attempt_id, 4),
+            ],
+        )
+        .await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let before_count = ledger_event_count(&storage).await;
+
+        let error = service
+            .cancel_run(CancelRunRequest {
+                run_id: run_id.to_string(),
+                reason: Some("operator_requested".to_string()),
+                requested_by: "operator@example.com".to_string(),
+            })
+            .await
+            .expect_err("a run awaiting publication is not cancellable");
+
+        assert!(
+            matches!(&error, StateServiceError::AwaitingPublication { run_id: id } if id == run_id),
+            "{error:?}"
+        );
+        assert_eq!(ledger_event_count(&storage).await, before_count);
+        let run = service
+            .get_run(run_id)
+            .await
+            .expect("get run")
+            .expect("run exists");
+        assert_eq!(run.state, RunStateView::Running);
     }
 
     #[tokio::test]

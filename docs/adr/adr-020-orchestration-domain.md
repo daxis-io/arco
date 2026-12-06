@@ -207,9 +207,16 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
 
 **Consequences.** Existing histories keep their meaning. A replay test pins an
 old-shape plan and history, with and without that historical label, to the
-projection the fold produced before the rule was added. There is no
-publication deadline yet, so a required output that is never published leaves
-its run `RUNNING` until it is cancelled.
+projection the fold produced before the rule was added. A run whose tasks have
+all finished and that only awaits verification has stopped executing, so it is
+not cancellable: the fold ignores a cancel request for it, and the API refuses
+one with `409` `run_awaiting_publication`. A verification never moves a run out
+of `SUCCEEDED`, `FAILED` or `CANCELLED`. Runs without the binding cancel as
+before; a second replay test pins that to a projection captured before the
+rule. There is no publication deadline yet, so a required output that is never
+published leaves its run `RUNNING`: cancellable while dependents still wait, and
+not cancellable once every task has finished. The planned publication deadline
+bounds such runs.
 
 ## Acceptance and lease expiry addendum
 

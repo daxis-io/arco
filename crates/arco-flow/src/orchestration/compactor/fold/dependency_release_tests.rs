@@ -590,3 +590,127 @@ fn historical_client_label_does_not_select_the_rule() {
     );
     assert_eq!(task(&state, "down").state, TaskState::Ready);
 }
+
+fn cancel(state: &mut FoldState) {
+    state.fold_event(&event(OrchestrationEventData::RunCancelRequested {
+        run_id: RUN.into(),
+        reason: None,
+        requested_by: "operator".into(),
+    }));
+}
+
+/// A bound run whose only task succeeded and whose output awaits owner
+/// verification.
+fn awaiting_publication() -> FoldState {
+    let mut state = run(true, &[("leaf", &[], true)]);
+    start(&mut state, "leaf", 1);
+    complete(
+        &mut state,
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    state
+}
+
+#[test]
+fn cancel_of_a_run_awaiting_publication_is_a_no_op_and_verification_succeeds_it() {
+    let mut state = awaiting_publication();
+    assert!(state.run_awaits_publication(RUN));
+    let before = state.runs[RUN].clone();
+
+    cancel(&mut state);
+
+    // Like a cancel on a terminal run: nothing is cancelled or recorded.
+    assert_eq!(state.runs[RUN], before);
+    assert!(!state.runs[RUN].cancel_requested);
+    assert_eq!(public_run(&state).state, RunStateView::Running);
+
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Visible);
+    assert_eq!(state.runs[RUN].state, RunState::Succeeded);
+    assert_eq!(public_run(&state).state, RunStateView::Succeeded);
+    assert!(!state.run_awaits_publication(RUN));
+}
+
+#[test]
+fn cancel_of_a_run_awaiting_publication_then_failed_verification_fails_it() {
+    let mut state = awaiting_publication();
+    cancel(&mut state);
+    assert_eq!(state.runs[RUN].state, RunState::Running);
+
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Failed);
+    assert_eq!(state.runs[RUN].state, RunState::Failed);
+    assert!(!state.runs[RUN].cancel_requested);
+    assert_eq!(public_run(&state).state, RunStateView::Failed);
+}
+
+#[test]
+fn gated_run_with_an_executing_task_stays_cancellable() {
+    let mut state = run(true, UP_DOWN);
+    start(&mut state, "up", 1);
+    assert!(!state.run_awaits_publication(RUN));
+
+    cancel(&mut state);
+    assert!(state.runs[RUN].cancel_requested);
+    assert_eq!(task(&state, "down").state, TaskState::Cancelled);
+    assert_eq!(state.runs[RUN].state, RunState::Running);
+    assert_eq!(public_run(&state).state, RunStateView::Cancelling);
+
+    complete(
+        &mut state,
+        "up",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    assert_eq!(state.runs[RUN].state, RunState::Cancelled);
+    verify(&mut state, "up", 1, OutputVisibilityState::Visible);
+    assert_eq!(state.runs[RUN].state, RunState::Cancelled);
+}
+
+#[test]
+fn unbound_run_never_awaits_publication() {
+    let mut state = run(false, &[("leaf", &[], true)]);
+    start(&mut state, "leaf", 1);
+    complete(
+        &mut state,
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    // The run row is terminal under the old rule, so a cancel is refused as
+    // for any terminal run.
+    assert_eq!(state.runs[RUN].state, RunState::Succeeded);
+    assert!(!state.run_awaits_publication(RUN));
+    let before = state.runs[RUN].clone();
+    cancel(&mut state);
+    assert_eq!(state.runs[RUN], before);
+}
+
+#[test]
+fn settle_never_moves_a_run_out_of_a_terminal_state() {
+    // Projections folded before cancellation refused runs awaiting
+    // publication can hold such a run as Cancelled with no cancelled task.
+    for (terminal, verdict) in [
+        (RunState::Cancelled, OutputVisibilityState::Visible),
+        (RunState::Cancelled, OutputVisibilityState::Failed),
+        (RunState::Failed, OutputVisibilityState::Visible),
+        (RunState::Succeeded, OutputVisibilityState::Failed),
+    ] {
+        let mut state = awaiting_publication();
+        let completed_at = Utc::now();
+        {
+            let run = state.runs.get_mut(RUN).unwrap();
+            run.state = terminal;
+            run.completed_at = Some(completed_at);
+        }
+
+        verify(&mut state, "leaf", 1, verdict);
+
+        let run = &state.runs[RUN];
+        assert_eq!(run.state, terminal, "{terminal:?} after {verdict:?}");
+        assert_eq!(run.completed_at, Some(completed_at));
+    }
+}

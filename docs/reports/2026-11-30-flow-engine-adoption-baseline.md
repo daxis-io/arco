@@ -669,9 +669,11 @@ otherwise.
   `G0-PUB-GATE`).
 - Backlog from `G0-PUB-GATE`: there is no publication deadline. A required
   output that is never published leaves its dependents waiting and its run
-  `RUNNING` until the run is cancelled; retention, which expires only
-  terminal runs, keeps it until then. A deadline would need a durable,
-  replay-stable expiry that fails the output, plus the same propagation.
+  `RUNNING`. The run can be cancelled while dependents still wait. Once every
+  task has finished, it only awaits publication and is not cancellable (`409`
+  `run_awaiting_publication`). Retention, which expires only terminal runs,
+  keeps it. A deadline would need a durable, replay-stable expiry that fails
+  the output, plus the same propagation.
 - Automation runs gained accepted plans in PR #535. Decision D-9 binds them to
   the same dependency-release rule through the shared freeze path.
 - A replacement engine must keep every PASS case passing. The multi-asset

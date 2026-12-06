@@ -4612,7 +4612,7 @@
             }
           },
           "409": {
-            "description": "Run already completed",
+            "description": "Run already completed, or code run_awaiting_publication: every task has finished and the run awaits owner verification of its output",
             "content": {
               "application/json": {
                 "schema": {

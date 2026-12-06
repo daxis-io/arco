@@ -24,7 +24,8 @@ use crate::error::ApiError;
 ///
 /// # Errors
 ///
-/// Returns an error if the snapshot cannot be read or a cancellation target is missing or terminal.
+/// Returns an error if the snapshot cannot be read or a cancellation target is missing, terminal,
+/// or awaiting publication (code `run_awaiting_publication`).
 pub async fn validate_cancellable_runs(
     storage: ScopedStorage,
     events: &[OrchestrationEventEnvelope],
@@ -50,6 +51,14 @@ pub async fn validate_cancellable_runs(
         if run.state.is_terminal() {
             return Err(ApiError::conflict(format!(
                 "run is already terminal: {run_id}"
+            )));
+        }
+        // A run that only awaits owner verification has stopped executing;
+        // the fold would ignore the cancel, so admission refuses it as the
+        // run cancel route does.
+        if state.run_awaits_publication(run_id) {
+            return Err(ApiError::run_awaiting_publication(format!(
+                "run is awaiting publication: {run_id}"
             )));
         }
     }

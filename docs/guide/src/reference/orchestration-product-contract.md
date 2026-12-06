@@ -189,6 +189,18 @@ run label or other client input selects it. Under this rule:
   worker replays the same claim and verification runs again.
 - While a required verification is pending, dependents wait and the run stays
   `RUNNING`.
+- Cancelling stops execution. A run whose tasks have all finished, and that is
+  held `RUNNING` only by a pending verification, has nothing left to stop, so
+  it is not cancellable. `POST .../runs/{run_id}/cancel` returns `409` with code
+  `run_awaiting_publication` and records nothing, and a `RunCancelRequested`
+  event for such a run folds as a no-op, as it does for a finished run. The
+  verification settles the run: `SUCCEEDED` once every required output is
+  `Visible`, or `FAILED` on a definitive rejection. A run with a task that is
+  still waiting, queued or executing stays cancellable. Callers that cancel
+  many runs, such as a backfill cancel, skip such a run as they skip a finished
+  one.
+- Once a run is `SUCCEEDED`, `FAILED` or `CANCELLED`, a later verification
+  never changes its state.
 - Only a `Visible` output records `last_materialization_*` and its data version
   in `partition_status`, timed by its publication. A computation-only task
   keeps the behaviour described above.
@@ -208,9 +220,13 @@ computation success, so their histories fold unchanged. So do:
 operator-built plans.
 
 Known gap (backlog): there is no publication deadline yet. A required output
-that is never published stays `Pending`, so its dependents wait and the run
-stays `RUNNING` until it is cancelled. Projection retention expires only
-terminal runs, so such a run is also retained until it is cancelled.
+that is never published stays `Pending`. While it has dependents still waiting,
+the run can be cancelled, which cancels them. Once every task has finished, the
+run is awaiting publication and cannot be cancelled, so it stays `RUNNING`.
+Projection retention expires only terminal runs, so such a run is also
+retained. The planned publication deadline is the follow-up that bounds these
+runs: it would fail an output that is not verified in time, which settles the
+run.
 
 ## Fold-capability rollout
 

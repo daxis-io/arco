@@ -2341,6 +2341,144 @@ async fn cancellation_ledger_uses_authenticated_actor_and_bounded_timestamp() ->
     Ok(())
 }
 
+/// Seeds a run bound to the verified-output rule whose only task succeeded
+/// and whose required output awaits owner verification.
+async fn seed_run_awaiting_publication(
+    storage: &arco_core::ScopedStorage,
+    run_id: &str,
+) -> Result<()> {
+    use arco_flow::orchestration::events::{
+        OrchestrationEvent, OrchestrationEventData, TaskDef, TaskOutcome, TriggerInfo,
+    };
+    use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+    use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
+
+    let timestamp = Utc::now() - chrono::Duration::minutes(1);
+    let timestamp_ms = u64::try_from(timestamp.timestamp_millis())?;
+    let attempt_id = format!("{run_id}-extract-1");
+    let facts = vec![
+        OrchestrationEventData::RunTriggered {
+            run_id: run_id.into(),
+            plan_id: format!("plan-{run_id}"),
+            trigger: TriggerInfo::Manual {
+                user_id: "trusted-producer".into(),
+            },
+            root_assets: Vec::new(),
+            run_key: None,
+            labels: std::collections::HashMap::new(),
+            code_version: None,
+        },
+        OrchestrationEventData::PlanCreated {
+            run_id: run_id.into(),
+            plan_id: format!("plan-{run_id}"),
+            tasks: vec![TaskDef {
+                key: "extract".into(),
+                depends_on: Vec::new(),
+                asset_key: Some("asset.extract".into()),
+                partition_key: None,
+                max_attempts: 1,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: true,
+            }],
+        },
+        OrchestrationEventData::TaskStarted {
+            run_id: run_id.into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id: attempt_id.clone(),
+            worker_id: "worker".into(),
+        },
+        OrchestrationEventData::TaskFinished {
+            run_id: run_id.into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id,
+            worker_id: "worker".into(),
+            outcome: TaskOutcome::Succeeded,
+            materialization_id: None,
+            error_message: None,
+            output: None,
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress_json: None,
+            asset_key: Some("asset.extract".into()),
+            partition_key: None,
+            code_version: None,
+        },
+    ];
+    let mut events = Vec::new();
+    for (offset, data) in (0_u64..).zip(facts) {
+        let mut event = OrchestrationEvent::new(storage.tenant_id(), storage.workspace_id(), data);
+        event.timestamp = timestamp;
+        event.event_id = ulid::Ulid::from_parts(timestamp_ms + offset, 0).to_string();
+        events.push(event);
+    }
+    events[0]
+        .fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, events).await?;
+    Ok(())
+}
+
+/// A run that has finished executing and only awaits owner verification is not
+/// cancellable through a transaction either: admission refuses it before any
+/// write, with the same reason as the run cancel route.
+#[tokio::test]
+async fn transaction_cancellations_reject_a_run_awaiting_publication_without_writes() -> Result<()>
+{
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        seed_run_awaiting_publication(&storage, "held-run").await?;
+        let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert!(state.run_awaits_publication("held-run"));
+        let router = test_router_with_backend(backend.clone());
+
+        let before = backend
+            .list("")
+            .await?
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let key = format!("held-{root}");
+        let (status, body) = if root {
+            let request = root_request(&key, &key, "must-not-be-created", "held-run");
+            post_error_json(
+                router.clone(),
+                "/api/v1/transactions/commitRootTransaction",
+                &request,
+                &key,
+                &key,
+            )
+            .await?
+        } else {
+            let batch = orchestration_request(&key, &key, "held-run");
+            post_error_json(
+                router.clone(),
+                "/api/v1/transactions/commitOrchestrationBatch",
+                &batch,
+                &key,
+                &key,
+            )
+            .await?
+        };
+        assert_eq!(status, StatusCode::CONFLICT, "root={root}: {body}");
+        assert_eq!(
+            body["code"], "run_awaiting_publication",
+            "root={root}: {body}"
+        );
+        let after = backend
+            .list("")
+            .await?
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(after, before, "root={root}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writes() -> Result<()> {
     for root in [false, true] {

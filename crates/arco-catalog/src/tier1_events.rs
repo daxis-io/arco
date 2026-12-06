@@ -160,7 +160,7 @@ fn keeps_every_field(stored: &serde_json::Value, typed: &serde_json::Value) -> b
             stored.iter().all(|(key, value)| {
                 typed
                     .get(key)
-                    .map_or(value.is_null(), |typed| keeps_every_field(value, typed))
+                    .map_or_else(|| value.is_null(), |typed| keeps_every_field(value, typed))
             })
         }
         (serde_json::Value::Array(stored), serde_json::Value::Array(typed)) => {

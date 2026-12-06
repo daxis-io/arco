@@ -72,6 +72,36 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- Flow lease expiry is checked against the observed running attempt and row
+  version when folded. A heartbeat or completion accepted first wins; a retry
+  can overlap an expired attempt, so execution is at least once.
+  Callbacks from an expired attempt are acknowledged but ignored by the fold
+  until Stage 1b; a late success after an accepted expiry no longer wins and
+  the task re-runs. Use stable run + task + operation idempotency keys for
+  side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
+  it limits how far the reaper clock may be ahead of the heartbeat receiver.
+  Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
+  on the compactors. For an idle workspace with a remote compactor, call its
+  authenticated `POST /internal/refresh-fold-capability` route, then verify
+  `lease_expiry.v1` on the selected manifest before enabling the flag on the
+  sweeper and reconciler. With in-process compaction, the sweeper can publish
+  the marker itself after readers are upgraded. See the
+  [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
+  Once the marker is visible, heartbeat writers emit server heartbeat version 2,
+  which folds timestamps monotonically. Events without the version retain their
+  original overwrite behavior on replay. Dispatch creations and expiry proposals
+  default to at most 100 per activation, configurable through
+  `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
+  New task-related deltas merge in selected-chain order, while older deltas
+  retain row-version ordering. The marker is sticky, so an older compactor
+  fails closed until a capable version is restored. The new counters are
+  `arco_flow_lease_expiry_refresh_failed_total`,
+  `arco_flow_lease_expiry_precondition_failed_total`,
+  `arco_flow_lease_expiry_limit_total`, and
+  `arco_flow_unknown_event_folds_total`.
+- Retry timers wait until the task's persisted retry deadline before emitting
+  a dispatch request. Late timer requests cannot shorten an expiry retry.
+
 - **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
   then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the
@@ -148,6 +178,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- `OrchestrationManifest` adds `fold_capabilities` and
+  `fold_capability_base_schema_version`; `OrchestrationEvent` adds
+  `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;
+  `L0Delta` adds `task_acceptance_ordered`, and
+  `Repair::FailStaleRunningTask` adds the observed row version, heartbeat, and
+  timeout. Dispatch controller lag constructor arguments remain accepted but
+  no longer suppress dispatch; configure the burst cap instead.
 - `Config` wraps `metrics_secret`, `compactor_url`, and `orchestration_compactor_url`. `JwtConfig` wraps `hs256_secret` and `rs256_public_key_pem`. `CompactorAuthConfig` wraps `static_bearer_token` and `metadata_url`. `AuditConfig` wraps `actor_hmac_key`. `ControlV1CursorKeyConfig` no longer implements `Serialize`.
 - `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
 - `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.

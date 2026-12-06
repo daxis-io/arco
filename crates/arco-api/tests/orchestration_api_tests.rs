@@ -726,32 +726,39 @@ async fn plan_created_backfill(
 struct PreviewParityCase {
     name: &'static str,
     request: serde_json::Value,
-    chunk_size: u32,
+    /// Expected `chunkSize` and `maxConcurrentRuns` after defaults.
+    settings: (u32, u32),
     chunks: u32,
     /// Every key in planning order.
     keys: Vec<String>,
 }
 
+/// A day key spelled as a string value, which planning normalizes to a date.
+fn string_day_key(day: &str) -> String {
+    let mut key = arco_core::partition::PartitionKey::new();
+    key.insert(
+        "date",
+        arco_core::partition::ScalarValue::String(day.to_owned()),
+    );
+    key.canonical_string()
+}
+
 fn backfill_preview_parity_cases() -> Result<Vec<PreviewParityCase>> {
     let jan_first = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).context("date")?;
-    let explicit = vec![
-        "date=d:2025-01-03".to_owned(),
-        "date=d:2025-01-01".to_owned(),
-        "date=d:2025-01-02".to_owned(),
-    ];
-    let case = |name, request, chunk_size, chunks, keys| PreviewParityCase {
+    let case = |name, request, settings, chunks, keys| PreviewParityCase {
         name,
         request,
-        chunk_size,
+        settings,
         chunks,
         keys,
     };
+    let year = || serde_json::json!({"type": "range", "start": "2025-01-01", "end": "2025-12-31"});
     Ok(vec![
         case(
             "static range in string order includes p10 and p11; defaults apply",
             serde_json::json!({"assetSelection": ["analytics.by_part"],
                 "partitionSelector": {"type": "range", "start": "p1", "end": "p2"}}),
-            10,
+            (10, 2),
             1,
             ["p1", "p10", "p11", "p2"].map(static_key).to_vec(),
         ),
@@ -760,7 +767,7 @@ fn backfill_preview_parity_cases() -> Result<Vec<PreviewParityCase>> {
             serde_json::json!({"assetSelection": ["analytics.by_part"],
                 "partitionSelector": {"type": "range", "start": "a", "end": "p10"},
                 "chunkSize": 1, "maxConcurrentRuns": 8}),
-            1,
+            (1, 8),
             2,
             ["p1", "p10"].map(static_key).to_vec(),
         ),
@@ -770,44 +777,59 @@ fn backfill_preview_parity_cases() -> Result<Vec<PreviewParityCase>> {
                 "partitionSelector": {"type": "filter",
                     "filters": {"partition_start": "p2", "partition_end": "zz"}},
                 "chunkSize": 1, "maxConcurrentRuns": 8}),
-            1,
+            (1, 8),
             2,
             ["p2", "p3"].map(static_key).to_vec(),
         ),
         case(
-            "explicit keys keep request order",
+            "explicit keys keep request order and normalize a string-spelled day",
             serde_json::json!({"assetSelection": ["analytics.daily_sales"],
-                "partitionSelector": {"type": "explicit", "partitions": explicit},
+                "partitionSelector": {"type": "explicit", "partitions": [
+                    "date=d:2025-01-03", string_day_key("2025-01-01"), "date=d:2025-01-02"]},
                 "chunkSize": 2, "maxConcurrentRuns": 8}),
+            (2, 8),
             2,
-            2,
-            explicit,
+            [
+                "date=d:2025-01-03",
+                "date=d:2025-01-01",
+                "date=d:2025-01-02",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ),
         case(
-            "daily range of exactly 100 keys is not truncated",
+            "chunk size equal to 100 keys plans one untruncated chunk",
             serde_json::json!({"assetSelection": ["analytics.daily_sales"],
                 "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-04-10"},
-                "chunkSize": 7, "maxConcurrentRuns": 32}),
-            7,
-            15,
+                "chunkSize": 100, "maxConcurrentRuns": 8}),
+            (100, 8),
+            1,
             daily_keys(jan_first, 100),
         ),
         case(
-            "daily range of 101 keys is truncated",
+            "one key past the chunk size plans a second chunk and truncates",
             serde_json::json!({"assetSelection": ["analytics.daily_sales"],
                 "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-04-11"},
-                "chunkSize": 101, "maxConcurrentRuns": 8}),
-            101,
-            1,
+                "chunkSize": 100, "maxConcurrentRuns": 8}),
+            (100, 8),
+            2,
             daily_keys(jan_first, 101),
         ),
         case(
             "daily range of a year is truncated",
             serde_json::json!({"assetSelection": ["analytics.daily_sales"],
-                "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-12-31"},
-                "chunkSize": 10, "maxConcurrentRuns": 64}),
-            10,
+                "partitionSelector": year(), "chunkSize": 10, "maxConcurrentRuns": 64}),
+            (10, 64),
             37,
+            daily_keys(jan_first, 365),
+        ),
+        case(
+            "settings above i32::MAX, up to u32::MAX, plan one chunk",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": year(), "chunkSize": 4_294_967_295_u32,
+                "maxConcurrentRuns": 3_000_000_000_u32}),
+            (u32::MAX, 3_000_000_000),
+            1,
             daily_keys(jan_first, 365),
         ),
     ])
@@ -846,7 +868,11 @@ async fn assert_preview_without_writing(
         "{name}"
     );
     assert_eq!(preview.code_version_id, "preview-v1", "{name}");
-    assert_eq!(preview.chunk_size, case.chunk_size, "{name}");
+    assert_eq!(
+        (preview.chunk_size, preview.max_concurrent_runs),
+        case.settings,
+        "{name}"
+    );
     assert_eq!(preview.total_partitions, total, "{name}");
     assert_eq!(preview.total_chunks, case.chunks, "{name}");
     assert_eq!(preview.total_runs, total, "{name}");
@@ -978,6 +1004,13 @@ fn backfill_preview_rejection_cases() -> Vec<(&'static str, serde_json::Value, &
             "partition selector contains duplicate keys",
         ),
         (
+            "explicit keys that normalize to the same day",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "explicit",
+                    "partitions": ["date=d:2025-01-01", string_day_key("2025-01-01")]}}),
+            "partition selector contains duplicate keys",
+        ),
+        (
             "explicit key outside the asset's partitioning",
             serde_json::json!({"assetSelection": ["analytics.daily_sales"],
                 "partitionSelector": {"type": "explicit", "partitions": ["part=s:cDE"]}}),
@@ -1008,13 +1041,22 @@ async fn backfill_preview_rejects_like_create_without_writing() -> Result<()> {
             .await?;
     }
 
-    // Idempotency inputs, other workspaces, and missing authentication.
+    // Out-of-range settings, idempotency inputs, other workspaces, and missing authentication.
     let valid = serde_json::json!({"assetSelection": ["analytics.by_part"],
         "partitionSelector": {"type": "range", "start": "p1", "end": "p2"}});
     backend.clear_operations();
     let mut with_client_request_id = valid.clone();
     with_client_request_id["clientRequestId"] = serde_json::json!("preview-key");
+    let mut above_u32 = valid.clone();
+    above_u32["chunkSize"] = serde_json::json!(u64::from(u32::MAX) + 1);
     for (name, uri, body, headers, expected) in [
+        (
+            "chunkSize above u32::MAX",
+            BACKFILL_PREVIEW,
+            above_u32,
+            &[][..],
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
         (
             "clientRequestId",
             BACKFILL_PREVIEW,
@@ -1044,6 +1086,16 @@ async fn backfill_preview_rejects_like_create_without_writing() -> Result<()> {
             "{name}"
         );
     }
+    // Create rejects the same out-of-range setting.
+    let mut create_above_u32 = valid.clone();
+    create_above_u32["chunkSize"] = serde_json::json!(u64::from(u32::MAX) + 1);
+    create_above_u32["clientRequestId"] = serde_json::json!("above-u32");
+    let request =
+        helpers::make_request_with_headers(Method::POST, BACKFILLS, Some(create_above_u32), &[])?;
+    assert_eq!(
+        router.clone().oneshot(request).await?.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let mut unauthenticated =
         helpers::make_request_with_headers(Method::POST, BACKFILL_PREVIEW, Some(valid), &[])?;
     unauthenticated.headers_mut().remove("X-Tenant-Id");

@@ -74,22 +74,27 @@ actually included; unread objects are not skipped or fetched speculatively.
 backfill against the authenticated workspace's currently deployed manifest
 without creating it. Send the planning fields of a create request:
 `assetSelection`, `partitionSelector`, and optionally `chunkSize` and
-`maxConcurrentRuns`. Omitted or zero values use the create defaults (10 and 2).
+`maxConcurrentRuns`. Both settings accept 0 to 4294967295, as for create, and
+omitted or zero values use the create defaults (10 and 2).
 
 ```json
 {"assetSelection": ["analytics.daily_sales"],
  "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-12-31"}}
 ```
 
-Preview runs the same validation, eligibility checks, deployed-manifest
-lookup, and partition resolution as create. A request that create rejects with
-HTTP 400 gets the same status and message from preview. The response contains:
+Preview runs create's planning: the same selection and selector validation,
+eligibility checks, deployed-manifest lookup, and partition resolution. A
+planning error, such as an invalid selection, selector or partition key, or a
+missing deployed manifest, gets the same status and message from create and
+preview. Create's idempotency checks do not run, so its missing-key and
+key-reuse errors never apply to preview. The response contains:
 
 - `manifestId`, `manifestSha256` (the SHA-256 of the stored manifest bytes),
   and `codeVersionId`, which identify the deployed manifest the plan was
   resolved against. A created range or filter backfill pins this manifest to
   resolve its partitions, and every created backfill records its code version.
-- `chunkSize` and `maxConcurrentRuns`, after defaults.
+- `chunkSize` and `maxConcurrentRuns`, after defaults. These and the counts
+  below are unsigned 32-bit integers.
 - `totalPartitions`, the number of selected partitions. `totalChunks` is
   `totalPartitions` divided by `chunkSize`, rounded up. `totalRuns` counts one
   partition run per partition.
@@ -98,7 +103,10 @@ HTTP 400 gets the same status and message from preview. The response contains:
   the manifest's partition order: static values compare in string order, so
   `p10` sorts between `p1` and `p2`, and bounds outside the declared values
   select only the declared values between them. Explicit selectors keep
-  request order. `truncated` is `true` when later keys are omitted, and
+  request order, and each key is returned as create stores it, normalized
+  against the asset's partitioning. For example, while string-spelled time
+  values are still accepted, a day sent as a string value is returned in its
+  `d:` form. `truncated` is `true` when later keys are omitted, and
   `lastPartitionKey` is always the final key.
 
 Preview takes no idempotency key. A `clientRequestId` body field returns
@@ -108,12 +116,14 @@ fresh create. A create that reuses an accepted key with the same payload
 returns the original backfill, planned when it was first accepted, whatever a
 later preview shows.
 
-Other unsupported body fields return HTTP 422. HTTP 400 also covers an empty
-or multi-asset selection, an unknown asset, a malformed, reversed, or empty
-range, an unsupported filter, an invalid or duplicate explicit key, and a
-missing or invalid deployed manifest. Missing or invalid authentication returns
-HTTP 401, and a workspace ID in the URL that differs from the authenticated
-workspace returns HTTP 404. As for create, a worker-pull pilot deployment
+Any other unknown top-level body field, and a setting outside 0 to 4294967295,
+returns HTTP 422. Fields inside `partitionSelector` are parsed exactly as for
+create. HTTP 400 also covers an empty or multi-asset selection, an unknown
+asset, a malformed, reversed, or empty range, an unsupported filter, an invalid
+explicit key or two that normalize to the same key, and a missing or invalid
+deployed manifest. Missing or invalid authentication returns HTTP 401, and a
+workspace ID in the URL that differs from the authenticated workspace returns
+HTTP 404. As for create, a worker-pull pilot deployment
 returns HTTP 409, and HTTP 503 means the deployed manifest could not be read
 and the request can be retried.
 

@@ -3840,7 +3840,7 @@
             }
           },
           "422": {
-            "description": "Unsupported or invalid request field"
+            "description": "Unknown top-level field, including clientRequestId, or a malformed body"
           },
           "503": {
             "description": "Deployed manifest temporarily unavailable",
@@ -8346,8 +8346,9 @@
               "integer",
               "null"
             ],
-            "format": "int32",
+            "format": "int64",
             "description": "Number of partitions per chunk (0 uses default).",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "maxConcurrentRuns": {
@@ -8355,8 +8356,9 @@
               "integer",
               "null"
             ],
-            "format": "int32",
+            "format": "int64",
             "description": "Maximum concurrent partition runs (0 uses default).",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "partitionSelector": {
@@ -8385,8 +8387,9 @@
         "properties": {
           "chunkSize": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "description": "Number of partitions per chunk, after defaults.",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "codeVersionId": {
@@ -8407,8 +8410,9 @@
           },
           "maxConcurrentRuns": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "description": "Maximum concurrent partition runs, after defaults.",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "partitionKeys": {
@@ -8420,20 +8424,23 @@
           },
           "totalChunks": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "description": "Chunks the backfill plans: `totalPartitions` divided by `chunkSize`, rounded up.",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "totalPartitions": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "description": "Partitions the backfill selects.",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "totalRuns": {
             "type": "integer",
-            "format": "int32",
+            "format": "int64",
             "description": "Partition runs the backfill requests, one per partition.",
+            "maximum": 4294967295,
             "minimum": 0
           },
           "truncated": {

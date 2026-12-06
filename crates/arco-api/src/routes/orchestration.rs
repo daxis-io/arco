@@ -1014,9 +1014,11 @@ pub struct PreviewBackfillRequest {
     pub partition_selector: PartitionSelectorRequest,
     /// Number of partitions per chunk (0 uses default).
     #[serde(default)]
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub chunk_size: Option<u32>,
     /// Maximum concurrent partition runs (0 uses default).
     #[serde(default)]
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub max_concurrent_runs: Option<u32>,
 }
 
@@ -1031,14 +1033,19 @@ pub struct PreviewBackfillResponse {
     /// Code version of the deployed manifest.
     pub code_version_id: String,
     /// Number of partitions per chunk, after defaults.
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub chunk_size: u32,
     /// Maximum concurrent partition runs, after defaults.
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub max_concurrent_runs: u32,
     /// Partitions the backfill selects.
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub total_partitions: u32,
     /// Chunks the backfill plans: `totalPartitions` divided by `chunkSize`, rounded up.
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub total_chunks: u32,
     /// Partition runs the backfill requests, one per partition.
+    #[schema(format = Int64, minimum = 0, maximum = 4_294_967_295_u32)]
     pub total_runs: u32,
     /// Leading partition keys in planning order, at most 100.
     pub partition_keys: Vec<String>,
@@ -6368,8 +6375,9 @@ fn backfill_create_input(
 
 /// Partitions of a fresh backfill, resolved against the deployed manifest.
 struct FreshBackfillPlan {
-    /// Every selected partition key, in the order chunks take them.
-    partition_keys: Vec<String>,
+    /// Range or filter keys in the order chunks take them. `None` for an
+    /// explicit selector, whose normalized keys replace the input's keys.
+    range_keys: Option<Vec<String>>,
     /// Deployed manifest the keys were resolved against.
     manifest: arco_flow::orchestration::accepted_plan::AcceptedManifestRef,
     /// Code version of that manifest.
@@ -6412,7 +6420,7 @@ async fn plan_fresh_backfill(
             "unknown asset key: {canonical}"
         )));
     }
-    let partition_keys = match &mut input.partition_selector {
+    let range_keys = match &mut input.partition_selector {
         PartitionSelector::Explicit { partition_keys } => {
             validate_explicit_partition_keys(partition_keys)?;
             let roots = [canonical];
@@ -6431,8 +6439,8 @@ async fn plan_fresh_backfill(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             validate_explicit_partition_keys(&normalized)?;
-            partition_keys.clone_from(&normalized);
-            normalized
+            *partition_keys = normalized;
+            None
         }
         selector => {
             let (start, end) = match selector {
@@ -6464,12 +6472,12 @@ async fn plan_fresh_backfill(
             input.total_partitions = u32::try_from(keys.len())
                 .map_err(|_| ApiError::bad_request("too many partitions"))?;
             input.partition_manifest = Some(snapshot.manifest.clone());
-            keys
+            Some(keys)
         }
     };
     input.code_version = Some(snapshot.code_version_id.clone());
     Ok(FreshBackfillPlan {
-        partition_keys,
+        range_keys,
         manifest: snapshot.manifest,
         code_version_id: snapshot.code_version_id,
     })
@@ -6491,7 +6499,7 @@ async fn plan_fresh_backfill(
         (status = 401, description = "Authentication required", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
         (status = 409, description = "Legacy orchestration writes are disabled", body = ApiErrorBody),
-        (status = 422, description = "Unsupported or invalid request field"),
+        (status = 422, description = "Unknown top-level field, including clientRequestId, or a malformed body"),
         (status = 503, description = "Deployed manifest temporarily unavailable", body = ApiErrorBody),
     ),
     tag = "Orchestration",
@@ -6527,10 +6535,22 @@ pub(crate) async fn preview_backfill(
 
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
     let FreshBackfillPlan {
-        mut partition_keys,
+        range_keys,
         manifest,
         code_version_id,
     } = plan_fresh_backfill(&state, &storage, &mut input).await?;
+    let BackfillCreateInput {
+        partition_selector,
+        total_partitions,
+        chunk_size,
+        max_concurrent_runs,
+        ..
+    } = input;
+    let mut partition_keys = match (range_keys, partition_selector) {
+        (Some(keys), _) => keys,
+        (None, PartitionSelector::Explicit { partition_keys }) => partition_keys,
+        (None, _) => return Err(ApiError::internal("backfill plan has no partitions")),
+    };
 
     let last_partition_key = partition_keys
         .last()
@@ -6543,11 +6563,11 @@ pub(crate) async fn preview_backfill(
         manifest_id: manifest.manifest_id,
         manifest_sha256: manifest.sha256,
         code_version_id,
-        chunk_size: input.chunk_size,
-        max_concurrent_runs: input.max_concurrent_runs,
-        total_partitions: input.total_partitions,
-        total_chunks: input.total_partitions.div_ceil(input.chunk_size),
-        total_runs: input.total_partitions,
+        chunk_size,
+        max_concurrent_runs,
+        total_partitions,
+        total_chunks: total_partitions.div_ceil(chunk_size),
+        total_runs: total_partitions,
         partition_keys,
         truncated,
         last_partition_key,

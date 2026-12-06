@@ -371,6 +371,10 @@ async fn run_handler(
     if !backfill_events.is_empty() {
         append_events_and_compact(&state.ledger, url, backfill_events).await?;
     }
+    let mut defer_backfill_error = |error| {
+        global_error.get_or_insert(error);
+        0
+    };
     if !controllers.is_empty() || !legacy.is_empty() {
         summary.backfill_events += publish_at_fresh_cut(&state, |fresh| {
             let mut events = Vec::new();
@@ -398,7 +402,8 @@ async fn run_handler(
             }
             events
         })
-        .await?;
+        .await
+        .unwrap_or_else(&mut defer_backfill_error);
     }
 
     let (_, refreshed) = state.compactor.load_state().await?;
@@ -445,7 +450,8 @@ async fn run_handler(
         summary.run_request_events += publish_at_fresh_cut(&state, |fresh| {
             admit_prepared_backfill_runs(fresh, &admissions)
         })
-        .await?;
+        .await
+        .unwrap_or_else(defer_backfill_error);
     }
     published += summary.backfill_events + summary.run_request_events;
     summary.total_events = published;
@@ -501,10 +507,25 @@ async fn publish_at_fresh_cut(
         }
         let events = propose(&fold);
         let count = events.len();
-        if count == 0 || append_events_at_epoch(&state.ledger, url, events, cut.epoch).await? {
+        if count == 0 {
+            return Ok(0);
+        }
+        if append_events_at_epoch(&state.ledger, url, events, cut.epoch).await? {
+            metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "won")
+                .increment(1);
             return Ok(count);
         }
+        metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "lost")
+            .increment(1);
     }
+    metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "exhausted")
+        .increment(1);
+    tracing::warn!(
+        tenant_id = %state.tenant_id,
+        workspace_id = %state.workspace_id,
+        retries = state.backfill_cas_retries,
+        "backfill publication exhausted its freshness and CAS retry budget"
+    );
     Ok(0)
 }
 
@@ -1033,6 +1054,41 @@ mod tests {
         )
     }
 
+    fn pending_schedule_request(key: &str) -> Vec<OrchestrationEvent> {
+        let tick = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::ScheduleTicked {
+                schedule_id: "schedule".into(),
+                scheduled_for: Utc::now(),
+                tick_id: "tick".into(),
+                definition_version: "v1".into(),
+                asset_selection: vec!["a.x".into()],
+                partition_selection: None,
+                status: arco_flow::orchestration::events::TickStatus::Triggered,
+                run_key: Some(key.into()),
+                request_fingerprint: Some("fp".into()),
+            },
+        );
+        let request = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunRequested {
+                run_key: key.into(),
+                request_fingerprint: "fp".into(),
+                asset_selection: vec!["a.x".into()],
+                partition_selection: None,
+                trigger_source_ref: arco_flow::orchestration::events::SourceRef::Schedule {
+                    schedule_id: "schedule".into(),
+                    tick_id: "tick".into(),
+                },
+                labels: HashMap::new(),
+                code_version: None,
+            },
+        );
+        vec![tick, request]
+    }
+
     fn heartbeat() -> OrchestrationEvent {
         OrchestrationEvent::new(
             "tenant",
@@ -1098,6 +1154,9 @@ mod tests {
 
     #[tokio::test]
     async fn released_unpublished_acquisition_is_repaired_before_backfill_planning() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
         let state = backfill_test_state(&storage, 3);
@@ -1145,6 +1204,11 @@ mod tests {
         );
         let (_, folded) = state.compactor.load_state().await.unwrap();
         assert_eq!(folded.backfill_chunks.len(), 1);
+        assert!(
+            handle
+                .render()
+                .contains(r#"arco_flow_backfill_cas_total{outcome="stale_repaired"} 1"#)
+        );
     }
 
     #[tokio::test]
@@ -1192,6 +1256,105 @@ mod tests {
         assert!(summary.backfill_events > 0);
         let (_, folded) = state.compactor.load_state().await.unwrap();
         assert_eq!(folded.backfill_chunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn due_schedule_publishes_past_an_abandoned_snapshot_and_plans_backfill() {
+        let backend = Arc::new(AutomationTestBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        let state = backfill_test_state(&storage, 0);
+        deploy_test_manifest(
+            &storage,
+            "m1",
+            &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x",
+                 "partitioning":{"dimensions":[{"name":"region","kind":"static","values":["a"]}]}},
+                {"key":{"namespace":"a","name":"s"},"id":"s"}
+            ]),
+        )
+        .await;
+        let schedule = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::ScheduleDefinitionUpserted {
+                schedule_id: "busy".into(),
+                cron_expression: "* * * * *".into(),
+                timezone: "UTC".into(),
+                catchup_window_minutes: 2,
+                max_catchup_ticks: 1,
+                asset_selection: vec!["a.s".into()],
+                code_version: None,
+                enabled: true,
+            },
+        );
+        append_events_and_compact(&state.ledger, None, vec![backfill_created("bf"), schedule])
+            .await
+            .unwrap();
+        backend
+            .fail_compaction_publish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            append_events_and_compact(&state.ledger, None, vec![backfill_created("abandoned")])
+                .await
+                .is_err()
+        );
+
+        let summary = Box::pin(run_handler(State(state.clone()))).await.unwrap().0;
+        assert_eq!(summary.schedule_events, 2);
+        let (cut, folded) = state.compactor.load_state().await.unwrap();
+        assert!(folded.runs.values().any(|run| {
+            run.run_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sched:busy:"))
+        }));
+        assert_eq!(folded.backfill_chunks.len(), 1);
+        assert_eq!(folded.runs.len(), 2);
+        assert!(!folded.backfills.contains_key("abandoned"));
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &cut).await,
+            LedgerFreshness::Current
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_publish_error_still_admits_independent_schedule_request() {
+        let backend = Arc::new(AutomationTestBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+        let state = backfill_test_state(&storage, 0);
+        deploy_test_manifest(
+            &storage,
+            "m1",
+            &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x"}
+            ]),
+        )
+        .await;
+        let key = "schedule:tick";
+        let mut seed = pending_schedule_request(key);
+        seed.push(backfill_created("bf"));
+        append_events_and_compact(&state.ledger, None, seed)
+            .await
+            .unwrap();
+        backend
+            .fail_compaction_publish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = Box::pin(run_handler(State(state.clone())))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("injected compactor publish failure"),
+            "{error:?}"
+        );
+        let (_, folded) = state.compactor.load_state().await.unwrap();
+        assert!(folded.backfill_chunks.is_empty());
+        assert_eq!(folded.runs.len(), 1);
+        assert!(
+            folded
+                .runs
+                .values()
+                .any(|run| run.run_key.as_deref() == Some(key))
+        );
     }
 
     #[tokio::test]
@@ -1278,6 +1441,9 @@ mod tests {
 
     #[tokio::test]
     async fn distinct_backfill_requests_at_one_cut_admit_only_the_cas_winner() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
         let state = backfill_test_state(&storage, 0);
@@ -1306,6 +1472,7 @@ mod tests {
             .reconcile_accepted(&storage, &prepared(&requests[1]))
             .await
             .unwrap();
+        let stale_first = admit_prepared_backfill_runs(&folded, &first);
         let entered = Arc::new(tokio::sync::Notify::new());
         let released = Arc::new(tokio::sync::Notify::new());
         *backend.cas_pause.lock().await = Some((entered.clone(), released.clone()));
@@ -1348,6 +1515,23 @@ mod tests {
             .count();
         assert_eq!(physical_runs, folded.runs.len());
         assert_eq!(physical_runs, 1);
+        let metrics = handle.render();
+        for outcome in ["won", "lost", "exhausted"] {
+            assert!(
+                metrics.contains(&format!(
+                    r#"arco_flow_backfill_cas_total{{outcome="{outcome}"}} 1"#
+                )),
+                "{metrics}"
+            );
+        }
+
+        // Negative control: ordinary acquisition can still publish the loser's stale proposal.
+        append_events_and_compact(&state.ledger, None, stale_first)
+            .await
+            .unwrap();
+        let (_, over_admitted) = state.compactor.load_state().await.unwrap();
+        assert_eq!(over_admitted.backfills["bf"].max_concurrent_runs, 1);
+        assert_eq!(over_admitted.runs.len(), 2);
     }
 
     #[tokio::test]
@@ -1642,38 +1826,7 @@ mod tests {
             .await
             .unwrap();
         let key = "schedule:tick";
-        let tick = OrchestrationEvent::new(
-            "tenant",
-            "workspace",
-            OrchestrationEventData::ScheduleTicked {
-                schedule_id: "schedule".into(),
-                scheduled_for: Utc::now(),
-                tick_id: "tick".into(),
-                definition_version: "v1".into(),
-                asset_selection: vec!["a.x".into()],
-                partition_selection: None,
-                status: arco_flow::orchestration::events::TickStatus::Triggered,
-                run_key: Some(key.into()),
-                request_fingerprint: Some("fp".into()),
-            },
-        );
-        let request = OrchestrationEvent::new(
-            "tenant",
-            "workspace",
-            OrchestrationEventData::RunRequested {
-                run_key: key.into(),
-                request_fingerprint: "fp".into(),
-                asset_selection: vec!["a.x".into()],
-                partition_selection: None,
-                trigger_source_ref: arco_flow::orchestration::events::SourceRef::Schedule {
-                    schedule_id: "schedule".into(),
-                    tick_id: "tick".into(),
-                },
-                labels: HashMap::new(),
-                code_version: None,
-            },
-        );
-        append_events_and_compact(&ledger, None, vec![tick, request])
+        append_events_and_compact(&ledger, None, pending_schedule_request(key))
             .await
             .unwrap();
         assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());

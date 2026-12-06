@@ -221,6 +221,10 @@ pub async fn load_backfill_cut(
     append_with_guard(ledger, orch_compactor_url, Vec::new(), guard, compactor).await?;
     (manifest, state) = compactor.load_state().await?;
     witness = ledger_freshness_witness(&storage, &manifest).await;
+    if witness.is_ok() {
+        metrics::counter!(crate::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_repaired")
+            .increment(1);
+    }
     Ok((manifest, state, freshness_from_witness(witness)))
 }
 

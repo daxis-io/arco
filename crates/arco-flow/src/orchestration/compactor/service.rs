@@ -1079,8 +1079,9 @@ impl MicroCompactor {
                 } else {
                     let mut next =
                         next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?;
-                    if event_paths.is_empty() && fencing_token.is_some() {
-                        // A failed pointer publish can leave immutable successors outside the selected chain.
+                    // A non-empty publish tries create-only first. On retry the pointer has
+                    // been reloaded; skip abandoned IDs and CAS against that selected parent.
+                    if fencing_token.is_some() && (event_paths.is_empty() || retry_attempt > 0) {
                         while self
                             .storage
                             .head_raw(&orchestration_manifest_snapshot_path(&next))

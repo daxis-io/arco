@@ -47,13 +47,13 @@ def exercise(fixture, run):
         assert rows[-1]["path"].endswith(f"/{OBJECT}")
         assert rows[-1]["if_match"] == rows[0]["etag"] == rows[2]["etag"], rows
 
-    def assert_create(image, request, result):
+    def assert_mutation(image, request, result, action="create"):
         key, name, description = request
         digest = hashlib.sha256(
-            json.dumps(["create", name, description], separators=(",", ":")).encode()
+            json.dumps([action, name, description], separators=(",", ":")).encode()
         ).hexdigest()
         assert image["receipts"][key] == {"digest": digest, "result": result}
-        assert image["outbox"][key] == {"action": "create", "catalog_id": result["id"]}
+        assert image["outbox"][key] == {"action": action, "catalog_id": result["id"]}
         assert result["name"] == name and result["description"] == description
 
     bootstrap("one")
@@ -72,7 +72,7 @@ def exercise(fixture, run):
     check_applied(rows)
     image = fixture.image("one")
     assert image["sequence"] == 2 and set(image["catalogs"]) == {"example", "seed"}
-    assert_create(image, ORIGINAL, normal)
+    assert_mutation(image, ORIGINAL, normal)
 
     bootstrap("lost")
     _, rows = phase(
@@ -89,7 +89,7 @@ def exercise(fixture, run):
     assert image["sequence"] == 1
     assert list(image["catalogs"]) == ["example"]
     assert list(image["receipts"]) == list(image["outbox"]) == [ORIGINAL[0]]
-    assert_create(image, ORIGINAL, original)
+    assert_mutation(image, ORIGINAL, original)
     replay, _ = phase(
         "lost-fresh-replay",
         "lost",
@@ -133,7 +133,7 @@ def exercise(fixture, run):
         "action": "edit",
         "catalog_id": original["id"],
     }
-    assert_create(image, ORIGINAL, original)
+    assert_mutation(image, ORIGINAL, original)
     phase(
         "lost-count-refusal", "lost", "create", *SEED, status="count-cap", requests=pin
     )
@@ -193,7 +193,7 @@ def exercise(fixture, run):
     image = fixture.image("pending")
     assert image["sequence"] == 1 and image["catalogs"] == {"example": replay}
     assert list(image["receipts"]) == list(image["outbox"]) == [ORIGINAL[0]]
-    assert_create(image, ORIGINAL, replay)
+    assert_mutation(image, ORIGINAL, replay)
 
     bootstrap("race")
     # Hold a real request across a competing successful publication.
@@ -228,6 +228,54 @@ def exercise(fixture, run):
     assert [(r["method"], r["response"]) for r in rows] == pin and rows[0][
         "etag"
     ] != rows[2]["etag"]
+
+    bootstrap("equal-size")
+    # Shorten the visible description enough to offset the new receipt and intent.
+    padded = (*ORIGINAL[:2], "d" * 239)
+    empty_edit = (*EDIT[:2], "")
+    original, rows = phase(
+        "equal-size-seed",
+        "equal-size",
+        "create",
+        *padded,
+        status="applied",
+        requests=publish,
+    )
+    check_applied(rows)
+    old_bytes, old_etag = fixture.snapshot("equal-size")
+    with run.concurrent(
+        "equal-size-torn-create", "equal-size", "create", *SEED
+    ) as torn:
+        changed, rows = phase(
+            "equal-size-winning-edit",
+            "equal-size",
+            "edit",
+            *empty_edit,
+            status="applied",
+            requests=publish,
+        )
+        check_applied(rows)
+        winning_bytes, winning_etag = fixture.snapshot("equal-size")
+
+    result, rows = torn.outcome
+    first, read, last = rows[:3]
+    assert first["etag"] == read["etag"] == old_etag != winning_etag == last["etag"]
+    assert old_bytes != winning_bytes
+    assert first["content_length"] == read["response_bytes"] == last["content_length"]
+    assert first["content_length"] == len(old_bytes) == len(winning_bytes)
+    observed = [(r["method"], r["response"]) for r in rows]
+    assert result["status"] == "unresolved" and observed == pin, (
+        "equal-size torn create must stop before PUT",
+        result,
+        observed,
+    )
+    assert fixture.snapshot("equal-size") == (winning_bytes, winning_etag)
+    image = json.loads(winning_bytes)
+    assert changed == {**original, "description": ""}
+    assert image["sequence"] == 2 and image["catalogs"] == {"example": changed}
+    assert set(image["receipts"]) == set(image["outbox"]) == {padded[0], empty_edit[0]}
+    assert_mutation(image, padded, original)
+    assert_mutation(image, empty_edit, changed, "edit")
 
     seed, _ = run("stock-cold-seed", "stock", "stock-create", *SEED)
     result, rows = run("stock-matched-create", "stock", "stock-create", *ORIGINAL)
@@ -267,11 +315,12 @@ class Fixture:
         self.trace = []
         self.actors = {}
 
-    def image(self, workspace):
+    def snapshot(self, workspace):
         with self.lock:
-            return json.loads(
-                self.objects[f"tenant={TENANT}/workspace={workspace}/{OBJECT}"][0]
-            )
+            return self.objects[f"tenant={TENANT}/workspace={workspace}/{OBJECT}"]
+
+    def image(self, workspace):
+        return json.loads(self.snapshot(workspace)[0])
 
     def apply(self, key, body, row):
         etag = '"' + hashlib.sha256(body).hexdigest() + '"'
@@ -296,7 +345,8 @@ class Fixture:
                 row["etag"] = previous[1]
 
         if (actor.label == "race-loser" and method == "PUT") or (
-            actor.label == "race-torn-observation" and method == "GET"
+            actor.label in {"race-torn-observation", "equal-size-torn-create"}
+            and method == "GET"
         ):
             actor.held.set()
             assert actor.release.wait(15), actor.label
@@ -395,6 +445,8 @@ class Actor:
                     status, headers, data = fixture.dispatch(actor, row, request)
                     with fixture.lock:
                         row["response"] = status
+                        if status != "dropped":
+                            row["content_length"] = len(data)
                         row["response_bytes"] = (
                             len(data) if self.command != "HEAD" else 0
                         )

@@ -73,6 +73,9 @@ pub mod names {
     pub const ORCH_CALLBACKS_TOTAL: &str = "arco_orch_callbacks_total";
     /// Counter: Total orchestration callback errors.
     pub const ORCH_CALLBACK_ERRORS_TOTAL: &str = "arco_orch_callback_errors_total";
+    /// Counter: Task input reads refused because the shared transfer pool was full.
+    pub const TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL: &str =
+        "arco_flow_task_input_capacity_exhausted_total";
     /// Histogram: Orchestration callback latency in seconds.
     pub const ORCH_CALLBACK_DURATION_SECONDS: &str = "arco_orch_callback_duration_seconds";
     /// Counter: Orchestration controller actions emitted.
@@ -239,6 +242,10 @@ pub fn register_metrics() {
     describe_counter!(
         names::ORCH_CALLBACK_ERRORS_TOTAL,
         "Total orchestration callback errors"
+    );
+    describe_counter!(
+        names::TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL,
+        "Task input reads refused because the shared transfer pool was full"
     );
     describe_histogram!(
         names::ORCH_CALLBACK_DURATION_SECONDS,

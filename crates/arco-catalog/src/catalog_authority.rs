@@ -2668,7 +2668,7 @@ impl ControlCatalogAuthority {
         Ok(schemas)
     }
 
-    /// Gets a table by exact catalog, schema, and table names.
+    /// Gets a table by exact catalog, schema, and table names at one authority revision.
     ///
     /// # Errors
     ///
@@ -2679,20 +2679,32 @@ impl ControlCatalogAuthority {
         schema: &str,
         table: &str,
     ) -> Result<Option<Table>> {
-        let Some(schema) = self.get_schema(catalog, schema).await? else {
+        let Some(reader) = self.store.read_current().await? else {
             return Ok(None);
         };
-        let Some(id) = self
-            .lookup_name(TABLE_KIND, Some(&schema.id), table)
-            .await?
+        let Some(schema) = get_schema_from_reader(&reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        let Some(id) =
+            lookup_name_from_reader(&reader, TABLE_KIND, Some(&schema.id), table).await?
         else {
             return Ok(None);
         };
         #[cfg(test)]
         table_lookup_tests::after_index_read().await;
-        self.load_table(&id)
-            .await
-            .map(|value| value.map(Table::from))
+        let bytes = reader
+            .get(&object_key(TABLE_KIND, &id))
+            .await?
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: format!("table name index points to missing object {id}"),
+            })?;
+        let record = decode_table(&bytes)?;
+        if record.id != id || record.schema_id != schema.id || record.name != table {
+            return Err(CatalogError::InvariantViolation {
+                message: format!("table name index does not match its object {id}"),
+            });
+        }
+        Ok(Some(Table::from(record)))
     }
 
     /// Lists tables under one exact catalog/schema pair.

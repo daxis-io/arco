@@ -6977,6 +6977,43 @@ impl ArcoStateReader for ControlMvpStateStore {
 }
 
 impl ControlMvpStateStore {
+    /// Selects the authenticated current revision once for a compound read.
+    pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
+        let (token, source) = if self.authority_format == 8 {
+            let base = self.pin_bounded_base().await?;
+            let Some(token) = base.token(self) else {
+                return Ok(None);
+            };
+            (
+                token,
+                ControlMvpRetainedSource::Bounded {
+                    store: Box::new(self.clone()),
+                    base: Box::new(base),
+                },
+            )
+        } else {
+            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
+                return Ok(None);
+            };
+            let manifest = self.load_manifest_for_pointer(&pointer).await?;
+            let token = self
+                .token(pointer.manifest_id, pointer.logical_sequence)
+                .with_manifest_witness(pointer.manifest_checksum_sha256);
+            (
+                token,
+                ControlMvpRetainedSource::Manifest {
+                    store: Box::new(self.clone()),
+                    manifest: Box::new(manifest),
+                },
+            )
+        };
+        Ok(Some(ControlMvpRetainedReader {
+            scope: self.scope.clone(),
+            token,
+            source,
+        }))
+    }
+
     async fn retained_reader_at(&self, token: StateToken) -> Result<ControlMvpRetainedReader> {
         if token.scope() != &self.scope {
             return Err(validation_failed(

@@ -4508,6 +4508,87 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/runs/preview-selection": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Preview the direct upstreams omitted by a fresh manual selection.",
+        "description": "Reads the deployed manifest without creating a run or checking input availability.",
+        "operationId": "preview_selection",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "description": "Workspace ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSelectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Selection preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSelectionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid selection, missing manifest, query parameters, or Idempotency-Key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unsupported or invalid request field"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/runs/run-key/backfill": {
       "post": {
         "tags": [
@@ -8067,6 +8148,24 @@
           }
         }
       },
+      "OmittedUpstream": {
+        "type": "object",
+        "description": "Direct dependency outside the expanded selection, in canonical dotted keys.",
+        "required": [
+          "taskKey",
+          "upstreamAssetKey"
+        ],
+        "properties": {
+          "taskKey": {
+            "type": "string",
+            "description": "Selected task."
+          },
+          "upstreamAssetKey": {
+            "type": "string",
+            "description": "Direct upstream asset omitted from the selection."
+          }
+        }
+      },
       "PartitionSelectorRequest": {
         "oneOf": [
           {
@@ -8446,6 +8545,65 @@
           "truncated": {
             "type": "boolean",
             "description": "Whether `partitionKeys` omits later keys."
+          }
+        }
+      },
+      "PreviewSelectionRequest": {
+        "type": "object",
+        "description": "Asset selection for a fresh manual run.",
+        "required": [
+          "selection"
+        ],
+        "properties": {
+          "includeDownstream": {
+            "type": "boolean",
+            "description": "Include downstream dependents of the selection."
+          },
+          "includeUpstream": {
+            "type": "boolean",
+            "description": "Include upstream dependencies of the selection."
+          },
+          "selection": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Root asset keys, in dotted or slash form.",
+            "maxItems": 10000,
+            "minItems": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "PreviewSelectionResponse": {
+        "type": "object",
+        "description": "Advisory result for the currently deployed workspace manifest.",
+        "required": [
+          "manifestId",
+          "manifestSha256",
+          "codeVersionId",
+          "omittedUpstreams"
+        ],
+        "properties": {
+          "codeVersionId": {
+            "type": "string",
+            "description": "Code version of the deployed manifest."
+          },
+          "manifestId": {
+            "type": "string",
+            "description": "Deployed manifest identifier."
+          },
+          "manifestSha256": {
+            "type": "string",
+            "description": "SHA-256 of the exact stored manifest bytes."
+          },
+          "omittedUpstreams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OmittedUpstream"
+            },
+            "description": "Unique pairs sorted by task key, then upstream asset key.",
+            "uniqueItems": true
           }
         }
       },

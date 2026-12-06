@@ -773,13 +773,15 @@ mod tests {
         }
     }
 
-    struct FailBackfillPinReads {
+    #[derive(Default)]
+    struct AutomationTestBackend {
         inner: MemoryBackend,
         fail: std::sync::atomic::AtomicBool,
+        admission_readers: Option<(tokio::sync::Barrier, std::sync::atomic::AtomicUsize)>,
     }
 
     #[async_trait::async_trait]
-    impl arco_core::storage::StorageBackend for FailBackfillPinReads {
+    impl arco_core::storage::StorageBackend for AutomationTestBackend {
         async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
             self.inner.get(path).await
         }
@@ -788,6 +790,13 @@ mod tests {
             path: &str,
             range: std::ops::Range<u64>,
         ) -> arco_core::Result<Bytes> {
+            if path.ends_with(arco_core::ApiPaths::manifest_latest_index_path()) {
+                if let Some((barrier, readers)) = &self.admission_readers {
+                    if readers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        barrier.wait().await;
+                    }
+                }
+            }
             self.inner.get_range(path, range).await
         }
         async fn put(
@@ -863,8 +872,11 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_activations_admit_one_run_at_capacity_one() {
-        let storage =
-            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let backend = Arc::new(AutomationTestBackend {
+            admission_readers: Some((tokio::sync::Barrier::new(2), 0.into())),
+            ..Default::default()
+        });
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
         let state = AppState {
             tenant_id: "tenant".into(),
             workspace_id: "workspace".into(),
@@ -905,11 +917,43 @@ mod tests {
         )
         .await
         .unwrap();
-        let (first, second) = tokio::join!(
-            Box::pin(run_handler(State(state.clone()))),
-            Box::pin(run_handler(State(state.clone())))
+        // Publish the two requests first. Both activations then wait at the manifest
+        // index read after loading the same admission cut and before either can publish.
+        let (manifest, fold) = state.compactor.load_state().await.unwrap();
+        let resolver = partition_resolver(&storage, &fold.backfills).await.unwrap();
+        let chunks = BackfillController::new(Arc::new(resolver)).reconcile(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            &fold.backfills,
+            &fold.backfill_chunks,
+            &fold.runs,
         );
-        let _ = (first.unwrap(), second.unwrap());
+        append_events_and_compact(&state.ledger, None, chunks)
+            .await
+            .unwrap();
+        let cut = state.compactor.load_current_manifest_only().await.unwrap();
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(
+                Box::pin(run_handler(State(state.clone()))),
+                Box::pin(run_handler(State(state.clone())))
+            )
+        })
+        .await
+        .unwrap();
+        let mut published = [
+            first.unwrap().0.run_request_events,
+            second.unwrap().0.run_request_events,
+        ];
+        published.sort_unstable();
+        assert_eq!(published, [0, 2]);
+        assert_eq!(
+            state
+                .compactor
+                .load_current_manifest_only()
+                .await
+                .unwrap()
+                .epoch,
+            cut.epoch + 1
+        );
         assert_eq!(
             Box::pin(run_handler(State(state.clone())))
                 .await
@@ -1114,9 +1158,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn transient_pin_outage_does_not_terminally_fail_backfill() {
-        let backend = Arc::new(FailBackfillPinReads {
-            inner: MemoryBackend::new(),
+        let backend = Arc::new(AutomationTestBackend {
             fail: std::sync::atomic::AtomicBool::new(true),
+            ..Default::default()
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
         storage

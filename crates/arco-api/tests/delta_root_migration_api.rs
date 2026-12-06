@@ -773,6 +773,53 @@ async fn configured_owner_tables_must_resolve_to_the_default_root() {
     }
 }
 
+/// ADR-045 section 14.3: an applying migration writes coordinator state, so a
+/// scope whose format-capability marker requires a higher writer level than
+/// this binary refuses it before any write; a dry run is still served.
+#[tokio::test]
+async fn an_applying_migration_is_refused_under_a_marker_above_this_writer() {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, minimums_above_this_writer,
+        publish_format_marker,
+    };
+
+    let harness = Harness::new(true).await;
+    let location = "warehouse/sales/gated_orders";
+    let table_id = harness.create_table("gated_orders", Some(location)).await;
+    let paths = DeltaPaths::new(table_id, location).expect("registered root");
+    harness.seed_v030(&paths, 2, None).await;
+    let mut marker = FormatCapabilityMarkerV1::new(
+        harness.storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    marker.minimum = minimums_above_this_writer();
+    publish_format_marker(&harness.storage, &marker)
+        .await
+        .expect("publish marker");
+    let before = harness.objects().await;
+    let id = table_id.to_string();
+    let operator = Some(OPERATOR_GROUP);
+
+    let (status, _, body) = harness
+        .migrate(&id, &json!({ "apply": true }), operator)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["code"], "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
+        "{body}"
+    );
+    assert_eq!(harness.objects().await, before, "nothing is written");
+
+    let (status, _, body) = harness.migrate(&id, &json!({}), operator).await;
+    assert_eq!(status, StatusCode::OK, "a dry run only reads: {body}");
+    assert_eq!(harness.objects().await, before);
+}
+
 #[tokio::test]
 async fn the_route_is_not_mounted_without_the_operator_endpoints() {
     let harness = Harness::new(false).await;

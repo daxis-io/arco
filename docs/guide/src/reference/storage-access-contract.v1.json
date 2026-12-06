@@ -1517,6 +1517,65 @@
       ]
     },
     {
+      "id": "format-capability-marker",
+      "root": "workspace",
+      "prefix": "manifests/format-capability-marker.json",
+      "key_template": "manifests/format-capability-marker.json",
+      "description": "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": "only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "const FORMAT_MARKER_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "fn load_format_marker",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/catalog_authority.rs",
+          "item": "fn require_format_writes",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact_catalog",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
       "id": "catalog-root-manifest",
       "root": "workspace",
       "prefix": "manifests/root.manifest.json",
@@ -1604,7 +1663,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1613,7 +1675,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1769,7 +1834,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1777,7 +1845,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1840,7 +1911,10 @@
             "create",
             "list"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "flow-automation-reconciler",
@@ -3502,7 +3576,7 @@
         },
         {
           "file": "crates/arco-uc/src/routes/common.rs",
-          "item": "fn catalog_authority",
+          "item": "fn catalog_authority_unchecked",
           "shows": [
             "caller"
           ]
@@ -4672,6 +4746,27 @@
         "orchestration-deploy-manifests"
       ],
       "reason": "catalog domain pointers, immutable domain manifest snapshots and orchestration deploy manifests sit directly under manifests/ and differ only in their file names, so a grant scoped to the prefix gives every writer of one of them the same operations on the others"
+    }
+  ],
+  "write_exclusions": [
+    {
+      "family": "format-capability-marker",
+      "root": "workspace",
+      "key": "manifests/format-capability-marker.json",
+      "denied_operations": [
+        "create",
+        "overwrite",
+        "delete"
+      ],
+      "excluded_from": [
+        "api:catalog-domain-pointers",
+        "compactor:catalog-domain-pointers",
+        "api:catalog-manifest-snapshots",
+        "compactor:catalog-manifest-snapshots",
+        "api:orchestration-deploy-manifests"
+      ],
+      "only_writer": "the offline bootstrap and cutover tooling",
+      "reason": "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation"
     }
   ]
 }

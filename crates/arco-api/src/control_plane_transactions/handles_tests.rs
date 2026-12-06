@@ -638,6 +638,7 @@ async fn seed_aborted_catalog_claim(
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -885,6 +886,7 @@ async fn seed_visible_catalog_claim(
         created_at: now,
         visible_at: Some(now),
         tx_record: None,
+        binding: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -1710,6 +1712,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         created_at: now,
         visible_at: Some(now),
         tx_record: Some(serde_json::to_value(cached_record).expect("cached record value")),
+        binding: None,
     };
     put_json(
         backend.clone(),
@@ -1962,6 +1965,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -3303,6 +3307,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
         created_at: now,
         visible_at: None,
         tx_record: None,
+        binding: None,
     };
     let low_record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -3447,6 +3452,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         };
         let record = ControlPlaneTxRecord::<serde_json::Value> {
             tx_id: tx_id.clone(),
@@ -3686,6 +3692,7 @@ async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -3914,6 +3921,7 @@ async fn frozen_catalog_authorizer_rejects_claims_not_owned_by_the_exact_staged_
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -4275,6 +4283,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         created_at: now,
         visible_at: None,
         tx_record: None,
+        binding: None,
     };
     let record = ControlPlaneTxRecord::<serde_json::Value> {
         tx_id: tx_id.clone(),
@@ -6556,6 +6565,7 @@ async fn exact_aborted_root_without_child_claim_recovers_in_place() {
         created_at: now,
         visible_at: None,
         tx_record: None,
+        binding: None,
     };
     put_json(
         erased.clone(),
@@ -6623,6 +6633,7 @@ async fn handle_shaped_public_key_keeps_legacy_aborted_retry_behavior() {
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -6710,6 +6721,7 @@ async fn frozen_root_handle_wrapper_never_replaces_an_aborted_claim() {
             created_at: now,
             visible_at: None,
             tx_record: None,
+            binding: None,
         },
     )
     .await;
@@ -6803,6 +6815,7 @@ async fn post_lock_root_visibility_must_match_the_frozen_request_hash() {
             created_at: now,
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(&record).expect("cached root record")),
+            binding: None,
         },
     )
     .await;
@@ -7806,6 +7819,7 @@ async fn typed_invalid_cached_catalog_visibility_never_mutates_exact_or_marker()
                 tx_record: predecessor
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached catalog record")),
+                binding: None,
             },
         )
         .await;
@@ -7938,6 +7952,7 @@ async fn typed_invalid_cached_orchestration_visibility_never_mutates_exact_or_ma
                 tx_record: predecessor
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached orchestration record")),
+                binding: None,
             },
         )
         .await;
@@ -8066,6 +8081,7 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
                 tx_record: predecessor
                     .caches_visible_record()
                     .then(|| serde_json::to_value(&cached).expect("cached root record")),
+                binding: None,
             },
         )
         .await;
@@ -8201,6 +8217,7 @@ async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens
                 created_at: now,
                 visible_at: Some(now),
                 tx_record: Some(serde_json::to_value(record).expect("cached catalog record")),
+                binding: None,
             },
         )
         .await;
@@ -8509,6 +8526,7 @@ async fn direct_orchestration_visible_authority_requires_its_audit_receipt() {
             created_at: now,
             visible_at: Some(now),
             tx_record: Some(serde_json::to_value(record).expect("cached orchestration record")),
+            binding: None,
         },
     )
     .await;
@@ -8573,6 +8591,7 @@ async fn child_claim_without_root_marker_is_durably_retained_for_every_entry_poi
                 created_at: now,
                 visible_at: None,
                 tx_record: None,
+                binding: None,
             },
         )
         .await;

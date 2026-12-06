@@ -865,13 +865,16 @@ pub(crate) async fn list_manifests(
     let mut manifests = Vec::new();
     for entry in entries {
         let path = entry.path.as_str();
-        // Skip non-JSON files and potential index files
+        // Skip non-JSON files, potential index files, and the ADR-045
+        // format-capability marker, which shares the prefix but is no
+        // deploy manifest.
         let is_json = std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         if !is_json
             || path.ends_with("_index.json")
             || path.starts_with(MANIFEST_IDEMPOTENCY_PREFIX)
+            || path == arco_catalog::authz::formats::FORMAT_MARKER_PATH
         {
             continue;
         }

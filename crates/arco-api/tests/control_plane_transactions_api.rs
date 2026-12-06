@@ -756,6 +756,7 @@ impl StorageBackend for ReplaceIdempotencyBeforeFinalizeBackend {
                             created_at: Utc::now(),
                             visible_at: None,
                             tx_record: None,
+                            binding: None,
                         };
                         self.inner
                             .put(
@@ -853,6 +854,45 @@ async fn apply_catalog_ddl_returns_visible_receipt_and_persists_lookup_record() 
         Some(receipt.tx_id.as_str())
     );
 
+    Ok(())
+}
+
+/// ADR-045 P2 review (blocker 1): a format-capability marker whose writer
+/// minimum is above this binary's writer level makes the transaction service
+/// refuse the claim before writing anything.
+#[tokio::test]
+async fn apply_catalog_ddl_is_refused_in_a_scope_whose_marker_needs_a_newer_writer() -> Result<()> {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(Arc::clone(&backend));
+    let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    let mut marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )?;
+    marker.minimum = arco_catalog::authz::formats::minimums_above_this_writer();
+    publish_format_marker(&storage, &marker).await?;
+    let (status, error) = post_error_json(
+        router,
+        "/api/v1/transactions/applyCatalogDdl",
+        &catalog_create_catalog_request("idem-gated-01", "req-gated-01", "gated"),
+        "idem-gated-01",
+        "req-gated-01",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["code"], "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT");
+    assert!(
+        storage.list("transactions/idempotency/").await?.is_empty(),
+        "no claim is written"
+    );
     Ok(())
 }
 

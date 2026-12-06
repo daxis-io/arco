@@ -968,10 +968,12 @@ impl Lifecycle {
         hurried
     }
 
+    /// The channel keeps only the latest phase. Hold a critical section while waiting for grace.
     #[cfg(test)]
     async fn wait_for_watchdog(&self, phase: WatchdogPhase) {
         let mut phases = self.exit.watchdog_phase.subscribe();
-        tokio::time::timeout(self.config.critical_grace, phases.wait_for(|p| *p == phase))
+        let timeout = self.config.shutdown_timeout + self.config.critical_grace;
+        tokio::time::timeout(timeout, phases.wait_for(|p| *p == phase))
             .await
             .unwrap_or_else(|_| panic!("watchdog did not reach {phase:?}"))
             .expect("lifecycle holds the sender");
@@ -1007,9 +1009,9 @@ fn sleep_until(deadline: Instant) {
 /// Adapts a listener into an accept stream that ends, and closes the
 /// listener, once `shutdown` fires.
 ///
-/// Use it for `tonic`, which keeps its incoming stream alive while it
-/// drains: closing the socket makes new connections fail fast instead of
-/// queueing in the kernel backlog until the process exits.
+/// When polled after shutdown, the stream drops the listener and disconnects
+/// clients queued in its accept backlog. Connections already accepted by
+/// `tonic` can finish draining.
 pub fn incoming_until_shutdown(
     listener: TcpListener,
     shutdown: Shutdown,

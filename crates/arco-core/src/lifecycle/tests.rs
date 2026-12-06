@@ -606,6 +606,7 @@ async fn a_second_signal_ends_the_grace_wait() {
 
     // The second signal cannot claim (the watchdog owns the exit), but it
     // ends the wait so the owner exits now instead of after 30 s.
+    let signalled = Instant::now();
     lifecycle.request_immediate_exit();
     assert!(!lifecycle.claim_forced_exit());
     let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
@@ -615,6 +616,11 @@ async fn a_second_signal_ends_the_grace_wait() {
     assert_eq!(
         *lifecycle.exit.watchdog_phase.borrow(),
         WatchdogPhase::Hurried
+    );
+    assert!(
+        signalled.elapsed() < Duration::from_secs(10),
+        "second signal took {:?} to end the grace wait",
+        signalled.elapsed()
     );
     assert_eq!(verdict.critical_abandoned, 1);
     assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
@@ -637,6 +643,7 @@ async fn a_second_signal_during_the_response_linger_ends_it() {
     lifecycle.wait_for_watchdog(WatchdogPhase::Linger).await;
     assert_eq!(lifecycle.critical_sections(), 0);
 
+    let signalled = Instant::now();
     lifecycle.request_immediate_exit();
     let resolved = tokio::task::spawn_blocking(move || watchdog.join().unwrap())
         .await
@@ -645,6 +652,11 @@ async fn a_second_signal_during_the_response_linger_ends_it() {
     assert_eq!(
         *lifecycle.exit.watchdog_phase.borrow(),
         WatchdogPhase::Hurried
+    );
+    assert!(
+        signalled.elapsed() < Duration::from_secs(10),
+        "second signal took {:?} to end the linger wait",
+        signalled.elapsed()
     );
     assert_eq!(verdict.critical_at_deadline, 1);
     assert_eq!(verdict.critical_abandoned, 0);

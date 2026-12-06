@@ -764,7 +764,7 @@ mod tests {
         let app = Router::new().route(
             "/compact",
             post(move |Json(_): Json<OrchestrationCompactRequest>| {
-                received.send(()).expect("first compaction request");
+                let _ = received.send(());
                 std::future::pending::<StatusCode>()
             }),
         );
@@ -774,8 +774,12 @@ mod tests {
 
         // A blocking task inhibits Tokio's automatic time advance during real
         // socket I/O. Bound the handshake separately so a missing POST fails too.
-        let request_received =
-            tokio::task::spawn_blocking(move || receipt.recv_timeout(Duration::from_secs(60)));
+        let request_received = tokio::task::spawn_blocking(move || {
+            receipt
+                .recv_timeout(Duration::from_secs(60))
+                .expect("compactor received the POST");
+            receipt
+        });
         let config = Config {
             debug: false,
             orchestration_compactor_url: Some(url.into()),
@@ -808,6 +812,11 @@ mod tests {
         .await;
 
         server.abort();
+        let receipt = request_received.await.unwrap();
+        assert!(
+            receipt.try_recv().is_err(),
+            "unexpected second POST /compact"
+        );
         let err = result
             .expect("the client timeout must fire within eight virtual seconds")
             .expect_err("timed out compaction must fail");
@@ -817,10 +826,6 @@ mod tests {
                 .contains("orchestration compaction request timed out"),
             "{err:?}"
         );
-        request_received
-            .await
-            .unwrap()
-            .expect("compactor received the POST");
     }
 
     #[tokio::test]

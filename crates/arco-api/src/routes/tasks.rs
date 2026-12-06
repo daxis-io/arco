@@ -1311,23 +1311,39 @@ impl AsRef<[u8]> for PermittedInput {
     }
 }
 
-fn task_input_error_response(error: TaskInputError) -> Result<axum::response::Response, ApiError> {
-    let (status, body) = match error {
-        TaskInputError::NotFound(error) => (StatusCode::NOT_FOUND, error),
-        TaskInputError::NotVisible(error) => (StatusCode::CONFLICT, error),
-        TaskInputError::TooLarge(error) => (StatusCode::PAYLOAD_TOO_LARGE, error),
-        TaskInputError::Unprocessable(error) => (StatusCode::UNPROCESSABLE_ENTITY, error),
-        TaskInputError::Unavailable(message) => return Err(ApiError::internal(message)),
-    };
-    let retryable = status == StatusCode::CONFLICT;
-    let mut response = (status, Json(callback_error_response(body))).into_response();
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct TaskInputRouteError {
+    #[serde(flatten)]
+    callback: CallbackErrorResponse,
+    /// Upstream task state when its output is not visible yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_state: Option<&'static str>,
+}
+
+fn task_input_error_response(error: TaskInputError) -> axum::response::Response {
+    let status =
+        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let (body, upstream_state) = error.into_response_parts();
+    let mut response = (
+        status,
+        Json(TaskInputRouteError {
+            callback: callback_error_response(body),
+            upstream_state,
+        }),
+    )
+        .into_response();
+    let retryable = matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+    );
     if retryable {
         response.headers_mut().insert(
             axum::http::header::RETRY_AFTER,
             HeaderValue::from_static("1"),
         );
     }
-    Ok(response)
+    response
 }
 
 /// Raw bytes of one verified upstream Parquet output.
@@ -1342,11 +1358,13 @@ pub struct TaskInputParquetBody(pub Vec<u8>);
 /// (404), the token must be for the current attempt (401), and that attempt
 /// must be dispatched or running (409 otherwise). The run's accepted plan
 /// binds `inputName`, the upstream asset's canonical key, to an upstream task
-/// in the same run. Arco serves that task's owner-verified publication only,
+/// in the same run. Arco serves only owner-verified publications at the
+/// upstream attempt's server-minted upload key,
 /// after checking the stored object's version, size and SHA-256 against the
 /// bound descriptor; the whole object is read and checked before the response
 /// starts, so a storage error or mismatch never yields partial bytes. Each
-/// API process serves a bounded number of reads and uploads at once.
+/// API process serves a bounded number of reads and uploads at once. The
+/// worker-pull pilot blocks this route with the legacy task callbacks.
 #[utoipa::path(
     get,
     path = "/api/v1/tasks/{task_id}/inputs/{input_name}",
@@ -1361,11 +1379,11 @@ pub struct TaskInputParquetBody(pub Vec<u8>);
         (status = 400, description = "Missing attempt identity", body = CallbackErrorResponse),
         (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found, or no input of this name is bound to it", body = CallbackErrorResponse),
-        (status = 409, description = "The attempt is not current or not executing, or the upstream output is not owner-verified yet (input_not_visible; retry after Retry-After)", body = CallbackErrorResponse),
+        (status = 409, description = "Attempt conflict, or input_not_visible with upstreamState and Retry-After", body = inline(TaskInputRouteError)),
         (status = 413, description = "The upstream output exceeds the input read limit", body = CallbackErrorResponse),
-        (status = 422, description = "The upstream is not in this run (input_not_in_run) or publishes no output (input_not_published)", body = CallbackErrorResponse),
-        (status = 500, description = "Storage failed or the object no longer matches its verified publication; no bytes are served", body = ApiErrorBody),
-        (status = 503, description = "Concurrent transfer limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
+        (status = 422, description = "Input not in this run, not published, or not at the server-minted upload key", body = CallbackErrorResponse),
+        (status = 500, description = "input_integrity_mismatch: the verified publication did not match storage; non-retryable", body = CallbackErrorResponse),
+        (status = 503, description = "input_capacity_exhausted or input_storage_unavailable; retry after Retry-After", body = CallbackErrorResponse),
     ),
     tag = "Worker Callbacks",
     security(("taskAuth" = []))
@@ -1408,7 +1426,17 @@ pub(crate) async fn read_task_input_route(
         }
     };
 
-    let (callback_ctx, lookup) = build_callback_dependencies(&ctx, &state, run_id_scope).await?;
+    let (callback_ctx, lookup) = match build_callback_dependencies(&ctx, &state, run_id_scope).await
+    {
+        Ok(dependencies) => dependencies,
+        Err(error) if error.status().is_server_error() => {
+            tracing::warn!("failed to load task input context");
+            let refusal = TaskInputError::StorageUnavailable;
+            refusal.record_refusal();
+            return Ok(task_input_error_response(refusal));
+        }
+        Err(error) => return Err(error),
+    };
     let authorized = match authorize_task_input_read(
         callback_ctx.token_validator.as_ref(),
         &task_id,
@@ -1438,29 +1466,21 @@ pub(crate) async fn read_task_input_route(
     .await
     {
         Ok(resolved) => resolved,
-        Err(error) => return task_input_error_response(error),
+        Err(error) => return Ok(task_input_error_response(error)),
     };
 
     let Ok(permit) = state.task_transfer_permits().try_acquire_owned() else {
-        let mut response = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(callback_error_response(
-                CallbackError::input_read_capacity_exhausted(
-                    state.config.task_output_max_concurrent_uploads(),
-                ),
-            )),
-        )
-            .into_response();
-        response.headers_mut().insert(
-            axum::http::header::RETRY_AFTER,
-            HeaderValue::from_static("1"),
-        );
-        return Ok(response);
+        let refusal =
+            TaskInputError::CapacityExhausted(CallbackError::input_read_capacity_exhausted(
+                state.config.task_output_max_concurrent_uploads(),
+            ));
+        refusal.record_refusal();
+        return Ok(task_input_error_response(refusal));
     };
 
     let bytes = match read_task_input(&storage, &resolved).await {
         Ok(bytes) => bytes,
-        Err(error) => return task_input_error_response(error),
+        Err(error) => return Ok(task_input_error_response(error)),
     };
 
     // Keep the permit while the HTTP transport still owns the buffered bytes.

@@ -60,17 +60,20 @@ parameter. `read()` returns the upstream's output as a `pyarrow.Table`:
 - The worker reads it from the API with the task's token
   (`GET /api/v1/tasks/{taskId}/inputs/{inputName}`). It needs no storage
   credentials.
-- Arco serves only the upstream task's verified output from the same run. It
-  checks that the stored file is still exactly the one it verified before it
-  sends any of it.
+- Arco serves only the upstream task's verified output uploaded through the
+  task output route in the same run. A verified publication at an external
+  path is not readable here. Arco rechecks the stored file before sending it.
 - The input is fetched on the first `read()` and reused after that. An input
   the asset never reads is never fetched.
 
 These make `read()` fail the task. The error names the input and the fix:
 
 - The upstream asset is not part of the run (the run did not include it, for
-  example without `--include-upstream`). Reading the latest verified output of
-  an upstream outside the run is not supported yet. Not retried.
+  example without `--include-upstream`). `arco-flow run --rerun <run-id> --from-failure` leaves
+  previously successful upstreams outside the new run, so reading them
+  returns `422 input_not_in_run`. Start a fresh run with
+  `arco-flow run <asset> --include-upstream`. Reading the latest verified
+  output outside the run is not supported yet. Not retried.
 - The upstream asset declares no verified output (`publishes_output=False`).
   Not retried.
 - The upstream output is larger than the API's input read limit
@@ -81,6 +84,10 @@ These make `read()` fail the task. The error names the input and the fix:
   downstream tasks as soon as upstream execution succeeds can hit this
   before verification is recorded.
 - The Parquet extra is not installed. Not retried.
+- The stored output no longer matches its verified descriptor. Not retried.
+  A temporary storage read failure is retryable instead.
+
+The worker-pull pilot blocks this route along with the legacy task callbacks.
 
 A parameter after `ctx` that is not an `AssetIn[...]` must have a default,
 because the worker cannot supply it. To test an asset without Arco, pass

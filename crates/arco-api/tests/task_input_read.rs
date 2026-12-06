@@ -51,7 +51,7 @@ use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventDat
 use arco_flow::orchestration::worker_contract::{
     DispatchEnvelopeSpec, dispatch_envelope_for_attempt,
 };
-use arco_worker_contract::{TaskInputBinding, callback_task_id};
+use arco_worker_contract::{PublicationDescriptor, TaskInputBinding, callback_task_id};
 
 const TENANT: &str = "tenant-a";
 const WORKSPACE: &str = "workspace-a";
@@ -657,7 +657,8 @@ async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> R
     let read = run.flow.read(&run.joined, CUSTOMERS).await?;
     assert_eq!(read.status, StatusCode::CONFLICT, "{:?}", read.json());
     assert_eq!(read.error(), "input_not_visible");
-    assert_eq!(read.json()["state"], "SUCCEEDED");
+    assert_eq!(read.json()["upstreamState"], "SUCCEEDED");
+    assert!(read.json().get("state").is_none());
     assert_eq!(read.headers["retry-after"], "1");
     assert!(!read.bytes.starts_with(b"PAR1"));
 
@@ -761,6 +762,63 @@ async fn inputs_over_the_configured_cap_get_413_before_any_read() -> Result<()> 
 }
 
 #[tokio::test]
+async fn verified_external_publications_are_not_servable_as_inputs() -> Result<()> {
+    let mut flow = Flow::new(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;
+    flow.trigger(&[JOINED], true).await?;
+    let ready = flow.dispatch_ready().await?;
+    for (key, upstream) in &ready {
+        flow.start(upstream).await?;
+        if key == ORDERS {
+            let path = "warehouse/externally-published.parquet";
+            let bytes = parquet_bytes(&[1, 2, 3]);
+            flow.storage
+                .put_raw(path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await?;
+            let meta = flow
+                .storage
+                .head_raw(path)
+                .await?
+                .context("external object")?;
+            let publication = PublicationDescriptor::parquet_v1(
+                path,
+                meta.version,
+                hex::encode(Sha256::digest(&bytes)),
+                bytes.len() as u64,
+            );
+            flow.complete(upstream, Some(serde_json::to_value(publication)?))
+                .await?;
+        } else if key == CUSTOMERS {
+            flow.publish(upstream, &parquet_bytes(&[7])).await?;
+        } else {
+            flow.complete(upstream, None).await?;
+        }
+    }
+    let (_, state) = MicroCompactor::new(flow.storage.clone())
+        .load_state()
+        .await?;
+    let upstream = state
+        .tasks
+        .get(&(flow.run_id.clone(), ORDERS.into()))
+        .context("orders")?;
+    assert_eq!(
+        upstream.output_visibility_state,
+        Some(arco_flow::orchestration::events::OutputVisibilityState::Visible)
+    );
+    let joined = flow
+        .dispatch_ready()
+        .await?
+        .remove(JOINED)
+        .context("join")?;
+    flow.start(&joined).await?;
+    let read = flow.read(&joined, ORDERS).await?;
+    assert_eq!(read.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(read.error(), "input_not_servable");
+    assert!(!read.bytes.starts_with(b"PAR1"));
+    assert_eq!(flow.read(&joined, CUSTOMERS).await?.status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_object_that_no_longer_matches_its_verified_descriptor_fails_closed() -> Result<()> {
     let run = JoinedRun::published(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;
     let path = run
@@ -780,6 +838,7 @@ async fn an_object_that_no_longer_matches_its_verified_descriptor_fails_closed()
 
     let read = run.flow.read(&run.joined, ORDERS).await?;
     assert_eq!(read.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(read.error(), "input_integrity_mismatch");
     assert!(
         !read.bytes.starts_with(b"PAR1"),
         "no input bytes are served"
@@ -791,6 +850,7 @@ async fn an_object_that_no_longer_matches_its_verified_descriptor_fails_closed()
     backend.corrupt_output_reads.store(true, Ordering::SeqCst);
     let read = run.flow.read(&run.joined, ORDERS).await?;
     assert_eq!(read.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(read.error(), "input_integrity_mismatch");
     assert!(
         !read.bytes.starts_with(b"PAR1"),
         "no input bytes are served"
@@ -804,12 +864,20 @@ async fn an_object_that_no_longer_matches_its_verified_descriptor_fails_closed()
 }
 
 #[tokio::test]
-async fn storage_read_errors_fail_closed_with_a_retryable_5xx() -> Result<()> {
+async fn storage_read_errors_are_retryable_and_do_not_expose_backend_diagnostics() -> Result<()> {
     let backend = Arc::new(FaultyBackend::default());
     let run = JoinedRun::published(backend.clone(), config(DEFAULT_CAP, 8)).await?;
     backend.fail_output_reads.store(true, Ordering::SeqCst);
     let read = run.flow.read(&run.joined, ORDERS).await?;
-    assert!(read.status.is_server_error(), "{}", read.status);
+    assert_eq!(read.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(read.error(), "input_storage_unavailable");
+    assert_eq!(read.headers["retry-after"], "1");
+    assert!(
+        !read
+            .json()
+            .to_string()
+            .contains("injected output read failure")
+    );
     assert!(
         !read.bytes.starts_with(b"PAR1"),
         "no input bytes are served"

@@ -347,9 +347,20 @@ def test_without_a_binding_the_asset_key_is_read_and_arco_decides(inputs: object
     assert sorted(read["input_name"] for read in client.reads) == ["raw.customers", "raw.orders"]
 
 
-def test_an_unsupported_binding_version_fails_without_reading() -> None:
+@pytest.mark.parametrize(
+    "future", [{"version": 2, "bindings": {"future": "format"}}, {"version": 2}]
+)
+def test_an_unsupported_binding_version_only_fails_if_the_asset_reads(future: object) -> None:
+    envelope = _envelope(inputs=future)
+    assert envelope.inputs is not None
+    assert envelope.inputs.opaque == future
+    client = _Client()
+    completed = _run(lambda _ctx: _orders(), envelope, client)
+    assert completed["outcome"] == "SUCCEEDED"
+    assert client.reads == []
+
     client = _Client({"raw.orders": _orders(), "raw.customers": _customers()})
-    completed = _run(joined, _envelope(inputs={"version": 2, "bindings": []}), client)
+    completed = _run(joined, envelope, client)
 
     assert completed["outcome"] == "FAILED"
     assert completed["error"]["retryable"] is False
@@ -426,7 +437,17 @@ def test_persistently_unverified_input_fails_the_attempt_as_retryable(
         (
             _api_error(422, "input_not_in_run", "Upstream asset raw.orders is not part"),
             "USER_CODE",
-            "--include-upstream",
+            "--from-failure",
+        ),
+        (
+            _api_error(500, "input_integrity_mismatch", "The stored output does not match"),
+            "INFRASTRUCTURE",
+            "does not match",
+        ),
+        (
+            _api_error(422, "input_not_servable", "Publish through the task output upload route"),
+            "USER_CODE",
+            "task output upload route",
         ),
         (
             _api_error(422, "input_not_published", "declares no verified output"),
@@ -475,6 +496,16 @@ def test_refusals_fail_the_task_without_retry(
     assert "mart.joined" in completed["error"]["message"]
     assert _no_sleep == []
     assert client.uploads == []
+
+
+def test_storage_unavailability_retries_the_read(_no_sleep: list[float]) -> None:
+    client = _Client(
+        {"raw.orders": _orders(), "raw.customers": _customers()},
+        errors={"raw.orders": [_api_error(503, "input_storage_unavailable")]},
+    )
+    completed = _run(joined, _envelope(), client)
+    assert completed["outcome"] == "SUCCEEDED"
+    assert len(_no_sleep) == 1
 
 
 @pytest.mark.parametrize("status", [500, 502, 401])

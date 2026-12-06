@@ -91,6 +91,28 @@ fn task_inputs_wire_types_use_camel_case_and_are_optional() {
 }
 
 #[test]
+fn future_input_versions_roundtrip_without_interpreting_their_bindings() {
+    for future in [
+        json!({"version": 2, "bindings": {"layout": "future"}, "newField": [1, 2]}),
+        json!({"version": 2}),
+    ] {
+        let mut envelope = fixture_value("worker_dispatch_envelope.json");
+        envelope["inputs"] = future;
+        let parsed: WorkerDispatchEnvelope =
+            serde_json::from_value(envelope.clone()).expect("opaque inputs");
+        assert!(
+            parsed
+                .inputs
+                .as_ref()
+                .expect("future inputs")
+                .binding("raw.events")
+                .is_none()
+        );
+        assert_eq!(serde_json::to_value(parsed).expect("roundtrip"), envelope);
+    }
+}
+
+#[test]
 fn worker_dispatch_envelope_accepts_legacy_snake_case_fixture() {
     let value = fixture_value("worker_dispatch_envelope_legacy_snake_case.json");
     let parsed: WorkerDispatchEnvelope =

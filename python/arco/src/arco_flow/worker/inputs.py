@@ -128,6 +128,8 @@ def _classify_refusal(
     subject: str, status_code: int, detail: str, error_code: str | None
 ) -> tuple[str, str, bool] | None:
     """Classify a 409 or 422 refusal, or return None for other statuses."""
+    if error_code == "input_integrity_mismatch":
+        return (f"{subject} failed verification ({detail}).", "INFRASTRUCTURE", False)
     if status_code == HTTP_CONFLICT and error_code == INPUT_NOT_VISIBLE:
         return (
             f"{subject} is not readable yet: the upstream output is not owner-verified "
@@ -146,8 +148,8 @@ def _classify_refusal(
         hint = ""
         if error_code == "input_not_in_run":
             hint = (
-                " Run the asset together with its upstream assets, for example "
-                "`arco-flow run <asset> --include-upstream`."
+                " A rerun with `--from-failure` leaves previously successful upstreams out of "
+                "the new run. Start a fresh run with `arco-flow run <asset> --include-upstream`."
             )
         return (f"{subject} cannot be read ({detail}).{hint}", "USER_CODE", False)
     return None
@@ -210,6 +212,7 @@ class TaskInputs:
 
     version: int
     bindings: tuple[TaskInputBinding, ...]
+    opaque: dict[str, object] | None = None
 
     @classmethod
     def from_dict(cls, value: object) -> TaskInputs:
@@ -231,6 +234,8 @@ class TaskInputs:
         if isinstance(version, bool) or not isinstance(version, int):
             msg = "dispatch payload inputs.version must be an integer"
             raise ValueError(msg)
+        if version != SUPPORTED_INPUTS_VERSION:
+            return cls(version=version, bindings=(), opaque=value)
         raw_bindings = value.get("bindings", [])
         if not isinstance(raw_bindings, list):
             msg = "dispatch payload inputs.bindings must be a list"

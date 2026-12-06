@@ -53,6 +53,7 @@ A worker that holds no storage credentials can let Arco store its output.
 of one Parquet file as the request body and is authenticated only by the
 task-scoped bearer token:
 
+- The worker-pull pilot blocks this route with the legacy task callbacks.
 - One rule decides every check. The task must exist in the token's tenant
   and workspace (otherwise 404), and the token must be for the current
   attempt (otherwise 401, which covers a superseded attempt). After that,
@@ -178,7 +179,8 @@ task-scoped bearer token:
   optional `inputs` field: `{"version": 1, "bindings": [{"name", "assetKey",
   "taskKey"}]}`. Runs with an accepted plan always carry it, even with no
   bindings; envelopes from older control planes omit it. Names are matched
-  exactly.
+  exactly. A worker accepts an unknown binding version as opaque and only
+  refuses it if the asset tries to read an input.
 - Arco serves only the bound upstream task's owner-verified publication. In
   order:
 
@@ -187,12 +189,17 @@ task-scoped bearer token:
   | not bound, but the task's accepted declaration names it (the run did not select it) | 422 `input_not_in_run` |
   | not bound, and not declared | 404 `input_not_found` |
   | publishes no output (`publishes_output=False`) | 422 `input_not_published` |
-  | not succeeded, or its publication is not `Visible` with owner evidence | 409 `input_not_visible`, with `Retry-After: 1`; retryable, and `state` names the upstream state |
+  | not succeeded, or its publication is not `Visible` with owner evidence | 409 `input_not_visible`, with `Retry-After: 1` and the upstream task's `upstreamState` |
+  | verified publication outside the server-minted key for the upstream attempt | 422 `input_not_servable`; publish via the task output upload route |
   | publication larger than `ARCO_FLOW_TASK_INPUT_MAX_BYTES` | 413 `payload_too_large` with `limitBytes`, before any byte is read |
   | otherwise | 200 with the bytes |
 
 - Inputs outside the run are not served in this version: a task can read an
-  upstream only if the same run includes it. Serving the latest verified
+  upstream only if the same run includes it. `arco-flow run --rerun <run-id> --from-failure`
+  omits previously successful upstreams. Assets that read them receive
+  `422 input_not_in_run`. Start a fresh run with
+  `arco-flow run <asset> --include-upstream` to read those inputs.
+  Serving the latest verified
   materialization of an upstream that the run did not select is a planned
   follow-up.
 - Before answering, Arco reads the object's metadata and requires the bound
@@ -202,9 +209,10 @@ task-scoped bearer token:
   response start, with `Content-Type: application/vnd.apache.parquet`,
   `Cache-Control: no-store`, and the checksum in
   `x-arco-input-checksum-sha256` so the worker can check the bytes end to
-  end. A storage error, or an object that no longer matches its verified
-  descriptor, is 500 with no bytes; it fails closed and never yields partial
-  or default data.
+  end. A temporary storage failure is 503 `input_storage_unavailable` with
+  `Retry-After: 1`. An object that no longer matches its verified descriptor
+  is non-retryable 500 `input_integrity_mismatch`. Neither sends data or
+  discloses backend diagnostics in the response.
 - A verified publication is immutable, so the attempt is authorized once,
   on the state that resolved the binding. A read leaves nothing behind, so a
   read that races the attempt's supersession needs no later check.
@@ -214,7 +222,10 @@ task-scoped bearer token:
   buffered, and they share the upload route's per-process permits
   (`ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS`): at capacity a read gets
   503 `input_capacity_exhausted` with `Retry-After: 1`. A successful read
-  holds its permit until the response bytes are released.
+  holds its permit until the response bytes are released. The API does not
+  enforce a per-response send deadline. A stalled client can retain a permit
+  until the transport closes. Set a response write timeout on the front door
+  that closes the stalled upstream connection or resets its stream.
 
 How often a worker sees `input_not_visible` depends on when the run starts a
 downstream task. Runs that start a task as soon as its upstream succeeded can

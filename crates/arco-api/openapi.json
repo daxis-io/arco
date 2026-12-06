@@ -2709,7 +2709,7 @@
           "Worker Callbacks"
         ],
         "summary": "Reads one upstream input of the task's current attempt.",
-        "description": "Authenticated only by the task token and fenced to the current attempt like\nthe callbacks: the task must exist in the token's tenant and workspace\n(404), the token must be for the current attempt (401), and that attempt\nmust be dispatched or running (409 otherwise). The run's accepted plan\nbinds `inputName`, the upstream asset's canonical key, to an upstream task\nin the same run. Arco serves that task's owner-verified publication only,\nafter checking the stored object's version, size and SHA-256 against the\nbound descriptor; the whole object is read and checked before the response\nstarts, so a storage error or mismatch never yields partial bytes. Each\nAPI process serves a bounded number of reads and uploads at once.",
+        "description": "Authenticated only by the task token and fenced to the current attempt like\nthe callbacks: the task must exist in the token's tenant and workspace\n(404), the token must be for the current attempt (401), and that attempt\nmust be dispatched or running (409 otherwise). The run's accepted plan\nbinds `inputName`, the upstream asset's canonical key, to an upstream task\nin the same run. Arco serves only owner-verified publications at the\nupstream attempt's server-minted upload key,\nafter checking the stored object's version, size and SHA-256 against the\nbound descriptor; the whole object is read and checked before the response\nstarts, so a storage error or mismatch never yields partial bytes. Each\nAPI process serves a bounded number of reads and uploads at once. The\nworker-pull pilot blocks this route with the legacy task callbacks.",
         "operationId": "read_task_input_route",
         "parameters": [
           {
@@ -2795,11 +2795,27 @@
             }
           },
           "409": {
-            "description": "The attempt is not current or not executing, or the upstream output is not owner-verified yet (input_not_visible; retry after Retry-After)",
+            "description": "Attempt conflict, or input_not_visible with upstreamState and Retry-After",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/CallbackErrorResponse"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "upstreamState": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Upstream task state when its output is not visible yet."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -2815,7 +2831,7 @@
             }
           },
           "422": {
-            "description": "The upstream is not in this run (input_not_in_run) or publishes no output (input_not_published)",
+            "description": "Input not in this run, not published, or not at the server-minted upload key",
             "content": {
               "application/json": {
                 "schema": {
@@ -2825,17 +2841,17 @@
             }
           },
           "500": {
-            "description": "Storage failed or the object no longer matches its verified publication; no bytes are served",
+            "description": "input_integrity_mismatch: the verified publication did not match storage; non-retryable",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiErrorBody"
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
                 }
               }
             }
           },
           "503": {
-            "description": "Concurrent transfer limit reached; retry after Retry-After seconds",
+            "description": "input_capacity_exhausted or input_storage_unavailable; retry after Retry-After",
             "content": {
               "application/json": {
                 "schema": {

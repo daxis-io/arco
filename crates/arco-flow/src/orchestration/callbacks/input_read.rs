@@ -18,8 +18,9 @@
 //!    task's accepted plan declares but whose upstream is not in the run is
 //!    422, any other name 404;
 //! 3. the upstream publishes an output (422 otherwise), it succeeded with an
-//!    owner-verified (`Visible`) publication (409, retryable, otherwise), and
-//!    that publication fits the read limit (413);
+//!    owner-verified (`Visible`) publication (409, retryable, otherwise), the
+//!    publication uses the upstream's server-minted attempt key (422 otherwise),
+//!    and it fits the read limit (413);
 //! 4. [`read_task_input`] re-checks the object's version, size and SHA-256
 //!    against the bound descriptor while reading it in bounded ranges, and
 //!    returns the bytes only when all of it matched. Any storage error or
@@ -33,13 +34,14 @@ use sha2::{Digest, Sha256};
 
 use arco_core::ScopedStorage;
 use arco_worker_contract::{
-    PublicationDescriptor, TASK_INPUTS_VERSION, TaskInputBinding, TaskInputReadQuery, TaskInputs,
+    PublicationDescriptor, TaskInputBinding, TaskInputReadQuery, TaskInputs,
 };
 
 use super::handlers::{
     TaskState, TaskStateLookup, TaskTokenValidator, finish_callback, lookup_error,
     validate_task_token_for_state,
 };
+use super::task_output_path;
 use super::types::{CallbackError, CallbackResult};
 use crate::metrics::{labels as metrics_labels, names as metrics_names};
 use crate::orchestration::accepted_plan::{ACCEPTED_PLAN_SHA256_LABEL, load_accepted_run_plan};
@@ -132,10 +134,7 @@ fn bindings<'a>(upstreams: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> 
             })
             .or_insert(Some(binding));
     }
-    TaskInputs {
-        version: TASK_INPUTS_VERSION,
-        bindings: by_name.into_values().flatten().collect(),
-    }
+    TaskInputs::v1(by_name.into_values().flatten().collect())
 }
 
 /// Returns the canonical upstream asset keys an accepted task payload declares.
@@ -290,14 +289,17 @@ pub enum TaskInputError {
     /// 404: no such input is bound to the task.
     NotFound(CallbackError),
     /// 409: the upstream output is not owner-verified yet; retryable.
-    NotVisible(CallbackError),
+    NotVisible(CallbackError, &'static str),
     /// 413: the upstream output exceeds the read limit.
     TooLarge(CallbackError),
     /// 422: the input cannot be served for this run or upstream.
     Unprocessable(CallbackError),
-    /// 500: storage failed or the object no longer matches its verified
-    /// descriptor. No bytes are served.
-    Unavailable(String),
+    /// 500: the object no longer matches its verified descriptor.
+    IntegrityMismatch,
+    /// 503: storage failed; retryable.
+    StorageUnavailable,
+    /// 503: the shared transfer pool is full; retryable.
+    CapacityExhausted(CallbackError),
 }
 
 impl TaskInputError {
@@ -306,11 +308,43 @@ impl TaskInputError {
     pub const fn status_code(&self) -> u16 {
         match self {
             Self::NotFound(_) => 404,
-            Self::NotVisible(_) => 409,
+            Self::NotVisible(..) => 409,
             Self::TooLarge(_) => 413,
             Self::Unprocessable(_) => 422,
-            Self::Unavailable(_) => 500,
+            Self::IntegrityMismatch => 500,
+            Self::StorageUnavailable | Self::CapacityExhausted(_) => 503,
         }
+    }
+
+    /// Records an input rejection generated outside resolution or object reading.
+    pub fn record_refusal(&self) {
+        record_status(self.status_code());
+        if matches!(self, Self::CapacityExhausted(_)) {
+            metrics::counter!(metrics_names::TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL).increment(1);
+        }
+    }
+
+    /// Returns the public error and, for visibility conflicts, the upstream task state.
+    #[must_use]
+    pub fn into_response_parts(self) -> (CallbackError, Option<&'static str>) {
+        let body = match self {
+            Self::NotVisible(error, upstream_state) => return (error, Some(upstream_state)),
+            Self::NotFound(error)
+            | Self::TooLarge(error)
+            | Self::Unprocessable(error)
+            | Self::CapacityExhausted(error) => error,
+            Self::IntegrityMismatch => error(
+                "input_integrity_mismatch",
+                "The upstream output does not match its verified descriptor. Run the upstream again."
+                    .to_string(),
+            ),
+            Self::StorageUnavailable => error(
+                "input_storage_unavailable",
+                "Task input storage is temporarily unavailable. Retry after the Retry-After interval."
+                    .to_string(),
+            ),
+        };
+        (body, None)
     }
 
     fn not_found(input_name: &str) -> Self {
@@ -320,7 +354,6 @@ impl TaskInputError {
                 "No input named {input_name} is bound to this task. Input names are the upstream \
                  asset keys this task depends on in the run's plan"
             ),
-            None,
         ))
     }
 
@@ -333,7 +366,6 @@ impl TaskInputError {
                  trigger the run with its upstream assets included. Reading the latest verified \
                  materialization of an upstream outside the run is not supported yet"
             ),
-            None,
         ))
     }
 
@@ -345,7 +377,17 @@ impl TaskInputError {
                  there is nothing to read. Publish its output, or do not read it as an input",
                 binding.asset_key
             ),
-            None,
+        ))
+    }
+
+    fn not_servable(binding: &TaskInputBinding) -> Self {
+        Self::Unprocessable(error(
+            "input_not_servable",
+            format!(
+                "Upstream asset {} published outside its attempt's server-minted output key. \
+                 Publish through the task output upload route to use it as an input.",
+                binding.asset_key
+            ),
         ))
     }
 
@@ -356,15 +398,17 @@ impl TaskInputError {
             Some(OutputVisibilityState::Pending) | None => "pending",
             Some(OutputVisibilityState::Failed) => "unverified",
         };
-        Self::NotVisible(error(
-            "input_not_visible",
-            format!(
-                "The output of upstream task {} is not owner-verified yet (task {state}, output \
-                 {visibility}); retry after Retry-After",
-                binding.task_key
+        Self::NotVisible(
+            error(
+                "input_not_visible",
+                format!(
+                    "The output of upstream task {} is not owner-verified yet (task {state}, \
+                     output {visibility}); retry after Retry-After",
+                    binding.task_key
+                ),
             ),
-            Some(state.to_string()),
-        ))
+            state,
+        )
     }
 
     fn too_large(binding: &TaskInputBinding, byte_size: u64, limit_bytes: u64) -> Self {
@@ -377,18 +421,17 @@ impl TaskInputError {
                  proxy in front of the API returns larger responses",
                 binding.asset_key
             ),
-            None,
         );
         refusal.limit_bytes = Some(limit_bytes);
         Self::TooLarge(refusal)
     }
 }
 
-fn error(code: &str, message: String, state: Option<String>) -> CallbackError {
+fn error(code: &str, message: String) -> CallbackError {
     CallbackError {
         error: code.to_string(),
         message,
-        state,
+        state: None,
         expected_attempt: None,
         received_attempt: None,
         expected_attempt_id: None,
@@ -432,7 +475,7 @@ pub struct ResolvedTaskInput {
 /// # Errors
 ///
 /// Returns the refusal to send. A storage error while reading the accepted
-/// plan is [`TaskInputError::Unavailable`].
+/// plan fails closed.
 pub async fn resolve_task_input(
     storage: &ScopedStorage,
     state: &FoldState,
@@ -442,8 +485,8 @@ pub async fn resolve_task_input(
 ) -> Result<ResolvedTaskInput, TaskInputError> {
     let result = resolve(storage, state, authorized, input_name, limit_bytes).await;
     // A resolved input is not an answer yet; the read records the outcome.
-    if result.is_err() {
-        record_metrics(&result);
+    if let Err(error) = &result {
+        error.record_refusal();
     }
     result
 }
@@ -485,6 +528,20 @@ async fn resolve(
         })
         .cloned()
         .ok_or_else(|| TaskInputError::not_visible(&binding, upstream))?;
+    // Completion can verify other workspace paths. Until A-2c binds them, do not delegate
+    // access to those objects to downstream workers.
+    let own_key = upstream.attempt_id.as_deref().is_some_and(|attempt_id| {
+        publication.object_path
+            == task_output_path(
+                &authorized.run_id,
+                &upstream.task_key,
+                upstream.attempt,
+                attempt_id,
+            )
+    });
+    if !own_key {
+        return Err(TaskInputError::not_servable(&binding));
+    }
     if publication.byte_size > limit_bytes {
         return Err(TaskInputError::too_large(
             &binding,
@@ -516,8 +573,9 @@ async fn declared_outside_run(
     };
     let plan = load_accepted_run_plan(storage, &run.run_id, &run.plan_id, sha256)
         .await
-        .map_err(|error| {
-            TaskInputError::Unavailable(format!("accepted plan is unavailable: {error}"))
+        .map_err(|error| match error {
+            crate::error::Error::Core(error) => storage_read_error(&error),
+            _ => TaskInputError::IntegrityMismatch,
         })?;
     Ok(plan
         .task_payloads
@@ -537,8 +595,7 @@ async fn declared_outside_run(
 ///
 /// # Errors
 ///
-/// Every storage error and every mismatch is [`TaskInputError::Unavailable`];
-/// no bytes are returned.
+/// Storage errors are retryable. Integrity mismatches are not. Neither returns bytes.
 #[tracing::instrument(
     skip(storage, input),
     fields(
@@ -550,28 +607,29 @@ pub async fn read_task_input(
     storage: &ScopedStorage,
     input: &ResolvedTaskInput,
 ) -> Result<Bytes, TaskInputError> {
-    let result = read(storage, &input.publication)
-        .await
-        .map_err(TaskInputError::Unavailable);
-    record_metrics(&result);
+    let result = read(storage, &input.publication).await;
+    record_status(
+        result
+            .as_ref()
+            .map_or_else(TaskInputError::status_code, |_| 200),
+    );
     result
 }
 
 async fn read(
     storage: &ScopedStorage,
     publication: &PublicationDescriptor,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, TaskInputError> {
     let path = publication.object_path.as_str();
     let byte_size = publication.byte_size;
-    let capacity = usize::try_from(byte_size)
-        .map_err(|_| "task input size is unsupported on this platform".to_string())?;
+    let capacity = usize::try_from(byte_size).map_err(|_| TaskInputError::IntegrityMismatch)?;
     let before = storage
         .head_raw(path)
         .await
-        .map_err(|error| format!("task input metadata read failed: {error}"))?
-        .ok_or_else(|| "task input object is missing".to_string())?;
+        .map_err(|error| storage_read_error(&error))?
+        .ok_or(TaskInputError::IntegrityMismatch)?;
     if before.version != publication.object_version || before.size != byte_size {
-        return Err("task input object no longer matches its verified publication".to_string());
+        return Err(TaskInputError::IntegrityMismatch);
     }
 
     let mut hasher = Sha256::new();
@@ -582,45 +640,54 @@ async fn read(
         let chunk = storage
             .get_range_with_ownership(path, offset..end)
             .await
-            .map_err(|error| format!("task input read failed: {error}"))?;
+            .map_err(|error| storage_read_error(&error))?;
         if chunk.bytes.len() as u64 != end - offset {
-            return Err("task input ranged read length mismatch".to_string());
+            return Err(TaskInputError::IntegrityMismatch);
         }
         hasher.update(&chunk.bytes);
         buffer.extend_from_slice(&chunk.bytes);
         offset = end;
     }
     if hex::encode(hasher.finalize()) != publication.checksum_sha256 {
-        return Err("task input bytes do not match their verified checksum".to_string());
+        return Err(TaskInputError::IntegrityMismatch);
     }
 
     let after = storage
         .head_raw(path)
         .await
-        .map_err(|error| format!("task input metadata read failed: {error}"))?
-        .ok_or_else(|| "task input object disappeared while it was read".to_string())?;
+        .map_err(|error| storage_read_error(&error))?
+        .ok_or(TaskInputError::IntegrityMismatch)?;
     if after.version != before.version || after.size != before.size {
-        return Err("task input object changed while it was read".to_string());
+        return Err(TaskInputError::IntegrityMismatch);
     }
     Ok(buffer.freeze())
 }
 
-fn record_metrics<T>(result: &Result<T, TaskInputError>) {
-    let status = result
-        .as_ref()
-        .map_or_else(TaskInputError::status_code, |_| 200)
-        .to_string();
+fn storage_read_error(error: &arco_core::Error) -> TaskInputError {
+    if matches!(
+        error,
+        arco_core::Error::NotFound(_) | arco_core::Error::ResourceNotFound { .. }
+    ) {
+        TaskInputError::IntegrityMismatch
+    } else {
+        tracing::warn!(error = %error, "task input storage read failed");
+        TaskInputError::StorageUnavailable
+    }
+}
+
+fn record_status(status: u16) {
+    let label = status.to_string();
     metrics::counter!(
         metrics_names::ORCH_CALLBACKS_TOTAL,
         metrics_labels::HANDLER => HANDLER.to_string(),
-        metrics_labels::RESULT => status.clone(),
+        metrics_labels::RESULT => label.clone(),
     )
     .increment(1);
-    if result.is_err() {
+    if status >= 400 {
         metrics::counter!(
             metrics_names::ORCH_CALLBACK_ERRORS_TOTAL,
             metrics_labels::HANDLER => HANDLER.to_string(),
-            metrics_labels::RESULT => status,
+            metrics_labels::RESULT => label,
         )
         .increment(1);
     }
@@ -632,6 +699,7 @@ mod tests {
     use std::sync::Arc;
 
     use arco_core::{MemoryBackend, StorageBackend, WritePrecondition};
+    use arco_worker_contract::TASK_INPUTS_VERSION;
     use chrono::Utc;
     use serde_json::json;
 
@@ -827,6 +895,21 @@ mod tests {
 
     const BODY: &[u8] = b"PAR1-twenty-bytes-PAR1";
 
+    #[test]
+    fn only_capacity_refusals_increment_the_capacity_counter() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            TaskInputError::StorageUnavailable.record_refusal();
+            TaskInputError::CapacityExhausted(CallbackError::input_read_capacity_exhausted(1))
+                .record_refusal();
+        });
+        assert!(handle.render().contains(&format!(
+            "{} 1",
+            metrics_names::TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL
+        )));
+    }
+
     #[tokio::test]
     async fn read_returns_exactly_the_verified_bytes() {
         let (storage, input) = stored_input(BODY).await;
@@ -856,7 +939,7 @@ mod tests {
         ] {
             let error = read_task_input(&storage, &candidate).await.expect_err(name);
             assert!(
-                matches!(error, TaskInputError::Unavailable(_)),
+                matches!(error, TaskInputError::IntegrityMismatch),
                 "{name}: {error:?}"
             );
             assert_eq!(error.status_code(), 500, "{name}");
@@ -873,7 +956,7 @@ mod tests {
             .expect("overwrite");
         assert!(matches!(
             read_task_input(&storage, &input).await,
-            Err(TaskInputError::Unavailable(_))
+            Err(TaskInputError::IntegrityMismatch)
         ));
     }
 }

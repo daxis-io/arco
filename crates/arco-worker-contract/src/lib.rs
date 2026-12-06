@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::de::{self, Deserializer};
+use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -175,17 +176,17 @@ pub const TASK_INPUTS_VERSION: u32 = 1;
 ///
 /// The bindings are a pure function of the run's accepted, frozen plan: one
 /// per planned dependency of the task on an asset task in the same run. A
-/// worker that does not understand `version` must not guess bindings from
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+/// worker that does not understand `version` keeps the input section opaque
+/// and must not use its bindings.
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
 pub struct TaskInputs {
     /// Binding format version; [`TASK_INPUTS_VERSION`] for this crate.
     pub version: u32,
     /// Bound inputs, sorted by name. Empty when the task reads no input in
     /// this run.
-    #[serde(default)]
     pub bindings: Vec<TaskInputBinding>,
+    #[schema(ignore)]
+    opaque: Option<Value>,
 }
 
 /// One upstream input of a task, bound to an upstream task in the same run.
@@ -204,10 +205,60 @@ pub struct TaskInputBinding {
 }
 
 impl TaskInputs {
+    /// Constructs version-1 bindings.
+    #[must_use]
+    pub const fn v1(bindings: Vec<TaskInputBinding>) -> Self {
+        Self {
+            version: TASK_INPUTS_VERSION,
+            bindings,
+            opaque: None,
+        }
+    }
+
     /// Returns the binding named `name`, if the plan binds one.
     #[must_use]
     pub fn binding(&self, name: &str) -> Option<&TaskInputBinding> {
+        if self.version != TASK_INPUTS_VERSION {
+            return None;
+        }
         self.bindings.iter().find(|binding| binding.name == name)
+    }
+}
+
+impl Serialize for TaskInputs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(opaque) = &self.opaque {
+            return opaque.serialize(serializer);
+        }
+        let mut wire = serializer.serialize_struct("TaskInputs", 2)?;
+        wire.serialize_field("version", &self.version)?;
+        wire.serialize_field("bindings", &self.bindings)?;
+        wire.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskInputs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = Value::deserialize(deserializer)?;
+        let version = wire
+            .get("version")
+            .and_then(Value::as_u64)
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| de::Error::custom("inputs.version must be a u32"))?;
+        if version != TASK_INPUTS_VERSION {
+            return Ok(Self {
+                version,
+                bindings: Vec::new(),
+                opaque: Some(wire),
+            });
+        }
+        let bindings = wire
+            .get("bindings")
+            .map(Vec::deserialize)
+            .transpose()
+            .map_err(de::Error::custom)?
+            .unwrap_or_default();
+        Ok(Self::v1(bindings))
     }
 }
 

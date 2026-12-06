@@ -8,7 +8,7 @@
 //! - `RunTriggered` idempotency is keyed by `run_key`
 //! - `PlanCreated` idempotency is keyed by `run_id`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use arco_core::ScopedStorage;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -248,39 +248,18 @@ impl RunRequestProcessor {
             None
         };
         let now = Utc::now();
-        let mut failed_backfills = HashSet::new();
-        if let Some(deployed) = snapshot {
-            let mut checked = HashSet::new();
-            for (_, _, resolved, _) in &pending {
-                let Some(row) = resolved.as_ref().and_then(|request| request.backfill) else {
-                    continue;
-                };
-                if matches!(row.partition_selector, PartitionSelector::Explicit { .. })
-                    || !checked.insert(row.backfill_id.as_str())
-                {
-                    continue;
-                }
-                let loaded;
-                let pin = if let Some(rows) = admissible {
-                    let Some(Some(pin)) = rows.get(row.backfill_id.as_str()) else {
-                        continue;
-                    };
-                    pin
-                } else {
-                    let manifest = load_backfill_manifest(storage, &row.backfill_id)
-                        .await?
-                        .ok_or_else(|| {
-                            Error::configuration("backfill manifest reference is missing")
-                        })?;
-                    loaded = manifest.backfill_partition_pin(row)?;
-                    &loaded
-                };
-                if let Err(error) = pin.check(deployed) {
-                    failed_backfills.insert(row.backfill_id.as_str());
-                    events.push(error.freeze_backfill_rejection(storage, row).await?);
-                }
-            }
-        }
+        let mut failed_backfills = if let Some(snapshot) = snapshot {
+            let parents = pending
+                .iter()
+                .filter_map(|(_, _, request, _)| {
+                    let row = request.as_ref()?.backfill?;
+                    Some((row.backfill_id.as_str(), row))
+                })
+                .collect();
+            reject_incompatible_pins(storage, snapshot, parents, admissible, &mut events).await?
+        } else {
+            HashSet::new()
+        };
         for (key, backfill, resolved, frozen) in pending {
             if backfill.is_some_and(|row| failed_backfills.contains(row.backfill_id.as_str()))
                 && !state.runs.contains_key(&key.run_id)
@@ -479,6 +458,39 @@ impl RunRequestProcessor {
         }
         Ok(events)
     }
+}
+
+async fn reject_incompatible_pins<'a>(
+    storage: &ScopedStorage,
+    deployed: &ManifestSnapshot,
+    parents: BTreeMap<&'a str, &'a BackfillRow>,
+    admissible: Option<&HashMap<&str, Option<BackfillPartitionPin>>>,
+    events: &mut Vec<OrchestrationEvent>,
+) -> Result<HashSet<&'a str>> {
+    let mut failed = HashSet::new();
+    for (id, row) in parents {
+        if matches!(row.partition_selector, PartitionSelector::Explicit { .. }) {
+            continue;
+        }
+        let loaded;
+        let pin = if let Some(rows) = admissible {
+            let Some(Some(pin)) = rows.get(id) else {
+                continue;
+            };
+            pin
+        } else {
+            let manifest = load_backfill_manifest(storage, id)
+                .await?
+                .ok_or_else(|| Error::configuration("backfill manifest reference is missing"))?;
+            loaded = manifest.backfill_partition_pin(row)?;
+            &loaded
+        };
+        if let Err(error) = pin.check(deployed) {
+            failed.insert(id);
+            events.push(error.freeze_backfill_rejection(storage, row).await?);
+        }
+    }
+    Ok(failed)
 }
 
 #[derive(Debug, Clone)]

@@ -4746,7 +4746,7 @@
         "tags": [
           "Orchestration"
         ],
-        "summary": "Upload task logs for a run.",
+        "summary": "Retired. Upload attempt logs to `POST /api/v1/tasks/{task_id}/logs` using a task token before completing the attempt.",
         "operationId": "upload_run_logs",
         "parameters": [
           {
@@ -4768,29 +4768,9 @@
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RunLogsRequest"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
-          "200": {
-            "description": "Logs stored",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RunLogsResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
+          "401": {
+            "description": "Invalid or missing bearer token",
             "content": {
               "application/json": {
                 "schema": {
@@ -4809,8 +4789,8 @@
               }
             }
           },
-          "409": {
-            "description": "Log already exists",
+          "410": {
+            "description": "Workspace log uploads are retired for all attempts",
             "content": {
               "application/json": {
                 "schema": {
@@ -4820,6 +4800,7 @@
             }
           }
         },
+        "deprecated": true,
         "security": [
           {
             "bearerAuth": []
@@ -8750,34 +8731,6 @@
               "null"
             ],
             "description": "Filter by task key."
-          }
-        }
-      },
-      "RunLogsRequest": {
-        "type": "object",
-        "description": "Request to upload logs for a task run.",
-        "required": [
-          "taskKey",
-          "attempt"
-        ],
-        "properties": {
-          "attempt": {
-            "type": "integer",
-            "format": "int32",
-            "description": "Attempt number (1-indexed).",
-            "minimum": 0
-          },
-          "stderr": {
-            "type": "string",
-            "description": "Captured stderr."
-          },
-          "stdout": {
-            "type": "string",
-            "description": "Captured stdout."
-          },
-          "taskKey": {
-            "type": "string",
-            "description": "Task key that produced the logs."
           }
         }
       },

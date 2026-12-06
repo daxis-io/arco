@@ -346,7 +346,7 @@ impl ControlPlaneTransactionGrpc for GrpcControlPlaneTransactionService {
         const RESOURCE: &str =
             "/arco.controlplane.v1.ControlPlaneTransactionService/CommitOrchestrationBatch";
         let start = Instant::now();
-        let result = async {
+        let result = Box::pin(async {
             let (ctx, rate_limit) = self
                 .request_context_and_rate_limit(request.metadata(), RESOURCE)
                 .await?;
@@ -367,7 +367,7 @@ impl ControlPlaneTransactionGrpc for GrpcControlPlaneTransactionService {
             let mut response = Response::new(response);
             apply_success_metadata(&mut response, &ctx.request_id, rate_limit);
             Ok(response)
-        }
+        })
         .await;
         finalize_rpc(RESOURCE, start, result)
     }

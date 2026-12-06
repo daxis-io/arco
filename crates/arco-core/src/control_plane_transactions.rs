@@ -1061,6 +1061,14 @@ pub struct ControlPlaneIdempotencyRecord {
     /// Cached visible transaction record for replay/repair after partial finalize failures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_record: Option<Value>,
+    /// Caller binding (ADR-045 section 7.1).
+    ///
+    /// Written only after the scope's format-capability marker. A claim
+    /// without a binding is a pre-marker claim and replays as before. A bound
+    /// claim replays only for the same scope, principal, operation family and
+    /// request hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<crate::ReplayBinding>,
 }
 
 /// Type alias for catalog transaction records.

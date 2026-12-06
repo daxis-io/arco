@@ -77,7 +77,13 @@ async fn migrate_root(
     catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
     let owner = super::owner_api(&state, &ctx, &storage, table_id).await?;
-    let authority = catalog_authority::resolve_read(&state, &ctx)?;
+    // The production activation check (ADR-045 section 14.3): an applying
+    // migration writes coordinator state, so it needs write capability before
+    // any durable effect; a dry run needs only read capability.
+    if request.apply {
+        catalog_authority::require_format_writes(&state, &ctx).await?;
+    }
+    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
     let table = super::resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;

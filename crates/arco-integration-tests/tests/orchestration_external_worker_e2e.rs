@@ -382,6 +382,7 @@ async fn run_dispatch_callback_path_advances_task_state() {
         partition_key: None,
         heartbeat_timeout_sec: Some(300),
         requires_visible_output: None,
+        inputs: None,
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://api.arco.dev".to_string(),
         task_token: minted.token.into_inner(),

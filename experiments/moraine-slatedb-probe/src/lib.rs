@@ -1,0 +1,65 @@
+//! Opt-in probe: a hot-cell read projection of one Arco catalog table-name
+//! lookup, held in a `BTreeMap` and in SlateDB 0.16.0, that answers only
+//! when its watermark proves it may and otherwise falls back to the exact
+//! Arco read at the requested `StateToken`.
+//!
+//! This is an experiment, not a product surface. See `README.md` for what it
+//! does and does not show.
+
+pub mod backend;
+pub mod keys;
+pub mod oracle;
+pub mod projection;
+
+use std::fmt;
+
+/// Probe error.
+#[derive(Debug)]
+pub enum ProbeError {
+    /// An Arco catalog or state-store error.
+    Arco(arco_catalog::CatalogError),
+    /// An Arco core (storage scope) error.
+    Core(arco_core::Error),
+    /// A SlateDB error.
+    SlateDb(slatedb::Error),
+    /// An advance was not contiguous with the watermark. The projection was
+    /// marked for rebuild before this was returned.
+    Gap(String),
+    /// The projection is marked for rebuild and refuses advances.
+    NeedsRebuild,
+    /// A validation or consistency failure.
+    Invariant(String),
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Arco(error) => write!(f, "arco: {error}"),
+            Self::Core(error) => write!(f, "arco-core: {error}"),
+            Self::SlateDb(error) => write!(f, "slatedb: {error}"),
+            Self::Gap(message) => write!(f, "revision gap: {message}"),
+            Self::NeedsRebuild => f.write_str("projection needs an atomic rebuild"),
+            Self::Invariant(message) => write!(f, "invariant: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+impl From<arco_catalog::CatalogError> for ProbeError {
+    fn from(error: arco_catalog::CatalogError) -> Self {
+        Self::Arco(error)
+    }
+}
+
+impl From<arco_core::Error> for ProbeError {
+    fn from(error: arco_core::Error) -> Self {
+        Self::Core(error)
+    }
+}
+
+impl From<slatedb::Error> for ProbeError {
+    fn from(error: slatedb::Error) -> Self {
+        Self::SlateDb(error)
+    }
+}

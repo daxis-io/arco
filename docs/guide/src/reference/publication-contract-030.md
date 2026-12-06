@@ -84,6 +84,12 @@ verification without rerunning computation. Once an attempt has a descriptor,
 the replay must present the same immutable descriptor identity. A changed path,
 version, checksum, size, format, or schema reference conflicts.
 
+For a run bound to the verified-output dependency-release rule, a definitive
+`Failed` verdict is final, even if the stored object is repaired afterwards. The
+verdict fails the task, so a replay of that attempt's completion returns 409
+`task_already_terminal`. To recover, use rerun-from-failure, which runs the task
+again and verifies the new attempt's output.
+
 ## Uploading an output through Arco
 
 A worker that holds no storage credentials can let Arco store its output.

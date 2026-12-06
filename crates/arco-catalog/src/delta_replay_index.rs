@@ -560,6 +560,16 @@ pub async fn complete_delta_replay_index(
 ) -> Result<()> {
     // Index entries are new-format state (ADR-045 section 14.3).
     permit.require_covers(storage.scope())?;
+    // The held entry completes only its own key, in its own scope: a
+    // reservation of one key never completes another.
+    if !reserved.entry.binding.scope.is(storage.scope())
+        || reserved.entry.idempotency_key_hash != key_hash(idempotency_key)
+    {
+        return Err(CatalogError::InvariantViolation {
+            message: "a Delta replay index reservation completes only its own key in its own scope"
+                .into(),
+        });
+    }
     let mut current = reserved.clone();
     for _ in 0..SETTLE_ATTEMPTS {
         if current.entry.binding != reserved.entry.binding {
@@ -865,6 +875,81 @@ mod tests {
                 .is_err(),
             "a completed version never changes"
         );
+    }
+
+    /// ADR-045 P2b review round 6 (non-blocking): a reservation completes
+    /// only its own key, in its own scope. The same principal's reservation
+    /// of key A never completes its pending reservation of key B, and a
+    /// reservation held here never completes the same key in another scope;
+    /// both stay pending. The reservation then completes its own key.
+    #[tokio::test]
+    async fn a_reservation_completes_only_its_own_key_in_its_own_scope() {
+        const OTHER_KEY: &str = "0190d2a0-0000-7000-8000-0000000000bb";
+        let storage = storage();
+        let held = reserved(&storage, "alice").await;
+        let other =
+            DeltaReplayIndexEntryV1::reserve(binding("alice"), TABLE, OTHER_KEY, 1).expect("entry");
+        reserve_delta_replay_index(&storage, &other, OTHER_KEY, &permit())
+            .await
+            .expect("reserve the other key");
+        let other_state = || async {
+            load_delta_replay_index(&storage, TABLE, OTHER_KEY)
+                .await
+                .expect("load")
+                .expect("entry")
+                .state()
+        };
+        assert!(
+            complete_delta_replay_index(&storage, &held, OTHER_KEY, 5, 3, &permit())
+                .await
+                .is_err()
+        );
+        assert_eq!(other_state().await, DeltaReplayEntryState::Pending);
+
+        let other_scope = AuthorityScope::workspace("acme", "other").expect("scope");
+        let foreign =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "other").expect("storage");
+        let foreign_permit = crate::authz::formats::test_permit(&other_scope);
+        let foreign_pending = DeltaReplayIndexEntryV1::reserve(
+            ReplayBinding::new(
+                &other_scope,
+                "alice",
+                DELTA_COMMIT_OPERATION_FAMILY,
+                "digest",
+            )
+            .expect("binding"),
+            TABLE,
+            KEY,
+            1,
+        )
+        .expect("entry");
+        reserve_delta_replay_index(&foreign, &foreign_pending, KEY, &foreign_permit)
+            .await
+            .expect("reserve in the other scope");
+        assert!(
+            complete_delta_replay_index(&foreign, &held, KEY, 5, 3, &foreign_permit)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            load_delta_replay_index(&foreign, TABLE, KEY)
+                .await
+                .expect("load")
+                .expect("entry")
+                .state(),
+            DeltaReplayEntryState::Pending
+        );
+
+        complete_delta_replay_index(&storage, &held, KEY, 5, 3, &permit())
+            .await
+            .expect("its own key");
+        assert_eq!(
+            state(&storage).await,
+            DeltaReplayEntryState::Completed {
+                committed_version: 5
+            }
+        );
+        assert_eq!(other_state().await, DeltaReplayEntryState::Pending);
     }
 
     #[tokio::test]

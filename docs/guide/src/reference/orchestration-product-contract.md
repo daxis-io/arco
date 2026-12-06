@@ -78,14 +78,36 @@ published projection evidence, OpenAPI/proto contracts, or a runnable test.
 ## Computation-only assets
 
 A workspace manifest deployer may declare an asset with
-`publishes_output=False`. Manual runs and reruns freeze this choice in their
-accepted plans and may complete it without a verified output. Dependencies are
-released on computation success for every upstream task, including tasks that
-publish output; downstream execution does not wait for publication verification.
-Computation-only partitions update `last_materialization_*` and appear
-materialized even though no verified data version is created.
-Scheduled, sensor, and backfill runs still require verified output until
-automation plans use the manifest. Assets publish output by default.
+`publishes_output=False`. Manual, scheduled, sensor, and backfill runs and
+reruns freeze this choice in their accepted plans and may complete it without
+a verified output. Dependencies are released on computation success for every
+upstream task, including tasks that publish output; downstream execution does not
+wait for publication verification. Computation-only partitions update
+`last_materialization_*` and appear materialized even though no verified data
+version is created. Assets publish output by default.
+
+Automation binds the currently deployed workspace manifest when a run is
+accepted. Its frozen plan contains the manifest checksum, task declarations,
+and dependency graph; recovery uses that plan rather than current definitions.
+Missing or unreadable manifest data prevents acceptance and can be retried.
+Backfill chunks group work for progress tracking; each partition key has a
+separate run. A partition key is applied to every selected task, matching the
+current manual-run planner. Range and filter backfills bind the manifest used
+to resolve their partition list when the backfill is accepted; each resulting
+run separately binds the deployed manifest when that run is accepted. Range
+selection supports a single static or time dimension. Multi-asset backfills
+and other range selectors are rejected. Static ranges compare values in string
+order. Schedules and backfills use the manual default: unselected upstream
+assets are not added. Select every desired asset in a schedule. Automation is
+unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
+new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
+Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+
+Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
+in-flight runs, then fail once with a reason and must be recreated. The API
+provides create, list, get, resume and chunks routes; it has no pause or cancel
+routes. Terminal states remain terminal. Projection merges select the greatest
+state version and then row version.
 
 ## Run Code Version
 
@@ -95,11 +117,8 @@ identify the manifest `codeVersionId` used to plan the run. This is the
 pipeline definition or user-code revision, not the API service build identifier
 from `ARCO_CODE_VERSION`.
 
-Automation-created runs preserve source metadata when schedule, backfill, or
-sensor requests carry a manifest code version. Schedule definitions and
-backfills created through the API seed that metadata from the latest deployed
-manifest; sensor evaluators must provide the code version in the emitted run
-request before the resulting run can make the same code-version claim.
+Automation-created runs record the code version of the manifest bound at
+acceptance, even if their request was created under an earlier deployment.
 
 ## Callback Responses
 

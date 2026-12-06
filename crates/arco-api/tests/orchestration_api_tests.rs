@@ -13,6 +13,24 @@ fn test_router() -> axum::Router {
     ServerBuilder::new().debug(true).build().test_router()
 }
 
+async fn deploy_partitioned_manifest(router: axum::Router) -> Result<()> {
+    let body = serde_json::json!({
+        "manifestVersion": "1.0", "codeVersionId": "test-v1",
+        "assets": [{ "key": {"namespace": "analytics", "name": "daily_sales"},
+            "id": "daily_sales", "partitioning": {"is_partitioned": true,
+            "dimensions": [{"name": "date", "kind": "time", "granularity": "day"}]} }]
+    });
+    let (status, _): (_, serde_json::Value) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/manifests",
+        body,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateBackfillResponse {
@@ -94,8 +112,150 @@ mod helpers {
 }
 
 #[tokio::test]
+async fn manual_and_backfill_partition_keys_share_window_rules() -> Result<()> {
+    use arco_core::{ScopedStorage, storage::MemoryBackend};
+    use arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest;
+    use std::sync::Arc;
+    let backend = Arc::new(MemoryBackend::new());
+    let router = ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+    let manifest = serde_json::json!({"manifestVersion":"1.0", "codeVersionId":"v1", "assets":[{"key":{"namespace":"analytics","name":"monthly"},"id":"monthly", "partitioning":{"dimensions":[{"name":"date","kind":"time","granularity":"month"}]}}]});
+    let (status, _): (_, serde_json::Value) = helpers::post_json_with_headers(
+        router.clone(),
+        "/api/v1/workspaces/test-workspace/manifests",
+        manifest,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let snapshot = load_deployed_manifest(&storage).await?;
+    for (index, raw, valid) in [
+        (0, "date=d:2025-01-01", true),
+        (1, "date=d:2025-01-02", false),
+        (2, "date=s:MjAyNS0wMQ", false),
+    ] {
+        let trigger = serde_json::json!({"selection":["analytics.monthly"], "partitionKey":raw, "runKey":format!("parity-{index}")});
+        let (run_status, _): (_, serde_json::Value) = helpers::post_json_with_headers(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/runs",
+            trigger,
+            &[],
+        )
+        .await?;
+        let backfill = serde_json::json!({"assetSelection":["analytics.monthly"], "partitionSelector":{"type":"explicit", "partitions":[raw]}, "clientRequestId":format!("parity-{index}")});
+        let (backfill_status, _): (_, serde_json::Value) = helpers::post_json_with_headers(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/backfills",
+            backfill,
+            &[],
+        )
+        .await?;
+        assert_eq!(run_status == StatusCode::CREATED, valid, "run {raw}");
+        assert_eq!(
+            snapshot
+                .validate_partition_key(
+                    &["analytics.monthly".into()],
+                    raw,
+                    None,
+                    chrono::Utc::now()
+                )
+                .is_ok(),
+            valid,
+            "automation {raw}"
+        );
+        assert_eq!(
+            backfill_status == StatusCode::ACCEPTED,
+            valid,
+            "backfill {raw}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
+    use arco_core::{ScopedStorage, storage::MemoryBackend};
+    use arco_flow::orchestration::{
+        LedgerWriter,
+        events::{BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector},
+        flow_service::append_events_and_compact,
+    };
+    use std::sync::Arc;
+    let backend = Arc::new(MemoryBackend::new());
+    let router = ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+    let created = OrchestrationEvent::new(
+        "test-tenant",
+        "test-workspace",
+        OrchestrationEventData::BackfillCreated {
+            backfill_id: "legacy".into(),
+            client_request_id: "legacy-request".into(),
+            asset_selection: vec!["analytics.daily_sales".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Range {
+                start: "2025-01-01".into(),
+                end: "2025-01-02".into(),
+            },
+            total_partitions: 2,
+            chunk_size: 2,
+            max_concurrent_runs: 1,
+            parent_backfill_id: None,
+        },
+    );
+    let pause = OrchestrationEvent::new(
+        "test-tenant",
+        "test-workspace",
+        OrchestrationEventData::BackfillStateChanged {
+            backfill_id: "legacy".into(),
+            from_state: BackfillState::Running,
+            to_state: BackfillState::Paused,
+            state_version: 2,
+            changed_by: Some("operator".into()),
+        },
+    );
+    append_events_and_compact(&LedgerWriter::new(storage), None, vec![created, pause]).await?;
+    let (status, body): (_, ApiErrorResponse) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/backfills/legacy/resume",
+        serde_json::json!({}),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body.message, "legacy_shape_unsupported/unpinned_range");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_backfill_requires_deployed_manifest() -> Result<()> {
+    let body = serde_json::json!({"assetSelection": ["analytics.daily_sales"], "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-01-02"}, "clientRequestId": "missing_manifest"});
+    let (status, response): (_, ApiErrorResponse) = helpers::post_json_with_headers(
+        test_router(),
+        "/api/v1/workspaces/test-workspace/backfills",
+        body,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.message,
+        "no manifest deployed for workspace; deploy a manifest before triggering a run"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_create_backfill_accepts_range_selector() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
@@ -193,6 +353,7 @@ async fn test_create_backfill_rejects_filter_with_unsupported_keys() -> Result<(
 #[tokio::test]
 async fn test_create_backfill_rejects_range_with_invalid_date_format() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
@@ -214,10 +375,7 @@ async fn test_create_backfill_rejects_range_with_invalid_date_format() -> Result
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "BAD_REQUEST");
-    assert_eq!(
-        error.message,
-        "partition selector bounds must use YYYY-MM-DD"
-    );
+    assert_eq!(error.message, "invalid day partition bound");
     assert!(error.error.is_none() || error.error.as_deref() == Some("bad_request"));
 
     Ok(())
@@ -259,12 +417,13 @@ async fn test_create_backfill_rejects_range_with_start_after_end() -> Result<()>
 #[tokio::test]
 async fn test_create_backfill_idempotent_on_key() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-01", "2025-01-02"]
+            "partitions": ["date=d:2025-01-01", "date=d:2025-01-02"]
         },
         "chunkSize": 5,
         "maxConcurrentRuns": 2
@@ -298,12 +457,13 @@ async fn test_create_backfill_idempotent_on_key() -> Result<()> {
 #[tokio::test]
 async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
     let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
 
     let body = serde_json::json!({
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-01", "2025-01-02"]
+            "partitions": ["date=d:2025-01-01", "date=d:2025-01-02"]
         }
     });
 
@@ -320,7 +480,7 @@ async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
         "assetSelection": ["analytics.daily_sales"],
         "partitionSelector": {
             "type": "explicit",
-            "partitions": ["2025-01-03"]
+            "partitions": ["date=d:2025-01-03"]
         }
     });
 

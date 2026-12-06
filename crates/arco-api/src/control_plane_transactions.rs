@@ -106,6 +106,9 @@ mod admission_tests {
             Event::SensorEvaluated(proto::SensorEvaluated::default()),
             Event::BackfillCreated(proto::BackfillCreated::default()),
             Event::BackfillChunkPlanned(proto::BackfillChunkPlanned::default()),
+            Event::RunRequestRejected(proto::RunRequestRejected::default()),
+            Event::BackfillLegacyRejected(proto::BackfillLegacyRejected::default()),
+            Event::BackfillPlanningFailed(proto::BackfillPlanningFailed::default()),
             Event::BackfillStateChanged(proto::BackfillStateChanged::default()),
         ];
         for event in forbidden {
@@ -4109,6 +4112,9 @@ fn transaction_event_from_envelope(
         ProtoEvent::SensorEvaluated(_) => Some("SensorEvaluated"),
         ProtoEvent::BackfillCreated(_) => Some("BackfillCreated"),
         ProtoEvent::BackfillChunkPlanned(_) => Some("BackfillChunkPlanned"),
+        ProtoEvent::RunRequestRejected(_) => Some("RunRequestRejected"),
+        ProtoEvent::BackfillLegacyRejected(_) => Some("BackfillLegacyRejected"),
+        ProtoEvent::BackfillPlanningFailed(_) => Some("BackfillPlanningFailed"),
         ProtoEvent::BackfillStateChanged(_) => Some("BackfillStateChanged"),
     };
     if let Some(name) = name {

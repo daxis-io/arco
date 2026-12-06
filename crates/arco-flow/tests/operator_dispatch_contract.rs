@@ -184,6 +184,7 @@ async fn operator_queue_receives_the_canonical_worker_envelope() {
         partition_key: Some("date=2026-09-29".into()),
         heartbeat_timeout_sec: Some(300),
         requires_visible_output: None,
+        inputs: None,
         worker_queue: "priority".into(),
         callback_base_url: "https://api.example/callback".into(),
         task_token: "scoped-token".into(),

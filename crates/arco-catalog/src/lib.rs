@@ -82,6 +82,7 @@ pub mod authz;
 pub mod catalog_authority;
 pub mod compactor;
 pub mod credential_vending;
+pub mod delta_replay_index;
 pub mod error;
 pub mod event_writer;
 pub mod gc;

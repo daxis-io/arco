@@ -2195,6 +2195,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
             } else {
                 None
             };
+        // The production activation check (ADR-045 section 14.3): a scope whose
+        // format-capability marker this binary cannot write refuses the claim
+        // before anything is written.
+        arco_catalog::authz::formats::load_format_gate(
+            &self.storage,
+            arco_catalog::authz::formats::FormatAccess::Write,
+        )
+        .await
+        .map_err(ApiError::from)?;
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {
@@ -2206,6 +2215,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 created_at: Utc::now(),
                 visible_at: None,
                 tx_record: None,
+                binding: None,
             };
 
             let claim_write = if policy.expected_tx_id().is_some() {
@@ -2249,6 +2259,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "Idempotency-Key already used with different request body",
                         ));
                     }
+                    admit_bound_claim(&existing.value, None)?;
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?
@@ -2277,6 +2288,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                                 created_at: Utc::now(),
                                 visible_at: None,
                                 tx_record: None,
+                                binding: None,
                             };
                             match self
                                 .write_json(
@@ -3189,6 +3201,26 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 Ok(WriteOutcome::PreconditionFailed)
             }
         }
+    }
+}
+
+/// Replay admission for a bound transaction claim (ADR-045 section 7.1).
+///
+/// A claim without a binding was written before the scope's format-capability
+/// marker and replays as before. A bound claim answers only a request with the
+/// same scope, principal, operation family and request hash; `request` is the
+/// binding the replaying request would write, or `None` when it has no
+/// principal. Every mismatch gets the same conflict as a reused key with a
+/// different body, so a mismatch never discloses the claim's status.
+fn admit_bound_claim(
+    existing: &ControlPlaneIdempotencyRecord,
+    request: Option<&arco_core::ReplayBinding>,
+) -> Result<(), ApiError> {
+    match &existing.binding {
+        Some(binding) if binding.admits(request).is_err() => Err(ApiError::conflict(
+            "Idempotency-Key already used with different request body",
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -4131,5 +4163,54 @@ fn proto_status(status: ControlPlaneTxStatus) -> TransactionStatus {
         ControlPlaneTxStatus::Prepared => TransactionStatus::Prepared,
         ControlPlaneTxStatus::Visible => TransactionStatus::Visible,
         ControlPlaneTxStatus::Aborted => TransactionStatus::Aborted,
+    }
+}
+
+#[cfg(test)]
+mod adr045_claim_binding_tests {
+    use super::*;
+
+    fn claim(binding: Option<arco_core::ReplayBinding>) -> ControlPlaneIdempotencyRecord {
+        ControlPlaneIdempotencyRecord {
+            tx_id: "01HX".into(),
+            kind: ControlPlaneTxKind::CatalogDdl,
+            request_id: "r".into(),
+            idempotency_key: "k".into(),
+            request_hash: "h".into(),
+            created_at: Utc::now(),
+            visible_at: None,
+            tx_record: None,
+            binding,
+        }
+    }
+
+    fn binding(principal: &str) -> arco_core::ReplayBinding {
+        arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            principal,
+            "catalog_ddl",
+            "h",
+        )
+        .expect("binding")
+    }
+
+    #[test]
+    fn unbound_claims_replay_as_before() {
+        assert!(admit_bound_claim(&claim(None), None).is_ok());
+        assert!(admit_bound_claim(&claim(None), Some(&binding("bob"))).is_ok());
+    }
+
+    #[test]
+    fn bound_claims_replay_only_for_their_binding_with_the_body_conflict() {
+        let bound = claim(Some(binding("alice")));
+        assert!(admit_bound_claim(&bound, Some(&binding("alice"))).is_ok());
+        for request in [None, Some(binding("bob"))] {
+            let error = admit_bound_claim(&bound, request.as_ref()).expect_err("mismatch");
+            let body_conflict =
+                ApiError::conflict("Idempotency-Key already used with different request body");
+            assert_eq!(error.status(), body_conflict.status());
+            assert_eq!(error.code(), body_conflict.code());
+            assert_eq!(error.message(), body_conflict.message());
+        }
     }
 }

@@ -2763,7 +2763,7 @@
       "root": "workspace",
       "prefix": "logs/",
       "key_template": "logs/{run_id}/{task_key}/attempt-{attempt}.log",
-      "description": "task log upload stores each attempt's log create-only; log reads page through a run's logs by listing",
+      "description": "the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing",
       "conditions": {
         "create": [
           "if-absent"
@@ -2786,9 +2786,22 @@
       "code": [
         {
           "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn prepare_run_log",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
           "item": "fn upload_run_logs",
           "shows": [
-            "key",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/tasks.rs",
+          "item": "fn upload_task_logs",
+          "shows": [
             "create"
           ]
         },

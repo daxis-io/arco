@@ -54,6 +54,36 @@ When changing public API behavior:
 3. Update relevant mdBook docs under `docs/guide/src/`.
 4. Include migration notes in PR/release notes for breaking or behavior-sensitive changes.
 
+## Preview a manual run selection
+
+`POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` uses the
+authenticated workspace's currently deployed manifest. Send the same asset
+keys and expansion flags you would use for a fresh manual run. Both
+`includeUpstream` and `includeDownstream` default to `false`.
+
+```json
+{"selection": ["mart.joined"]}
+```
+
+The response identifies the manifest by `manifestId`, `manifestSha256` (the
+SHA-256 of its stored bytes), and `codeVersionId`. Each entry in
+`omittedUpstreams` names a selected task and one of its direct upstream
+assets outside the expanded selection. For example, if `mart.joined` depends
+on `raw.orders`, the list contains
+`{"taskKey":"mart.joined","upstreamAssetKey":"raw.orders"}`. Pairs are unique,
+sorted by task then upstream, and use canonical dotted keys. The list is empty
+when every selected task's direct upstreams are included.
+
+Only `selection`, `includeUpstream`, and `includeDownstream` are accepted
+in the JSON body. Unsupported fields, including partition selectors, rerun
+modes, and run keys, return HTTP 422. Query parameters, an `Idempotency-Key`
+header, or an empty or unknown selection return HTTP 400.
+
+Preview is advisory. It reads manifest metadata without inspecting published
+inputs, reserving a run key, saving a plan, appending events, or dispatching
+work. A later trigger resolves its own manifest and may admit a partial
+selection. Workers resolve input data when user code reads it.
+
 ## Run Log Pagination
 
 `GET /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` keeps its

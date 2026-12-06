@@ -5,6 +5,7 @@
 //! ## Routes
 //!
 //! - `POST   /workspaces/{workspace_id}/runs` - Trigger a new run
+//! - `POST   /workspaces/{workspace_id}/runs/preview-selection` - Preview omitted upstreams
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}` - Get run by ID
 //! - `GET    /workspaces/{workspace_id}/runs` - List runs
 //! - `POST   /workspaces/{workspace_id}/runs/{run_id}/cancel` - Cancel a run
@@ -24,7 +25,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::Query as AxumQuery;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -103,6 +104,46 @@ pub struct TriggerRunRequest {
     /// Additional labels for the run.
     #[serde(default)]
     pub labels: HashMap<String, String>,
+}
+
+/// Asset selection for a fresh manual run.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PreviewSelectionRequest {
+    /// Root asset keys, in dotted or slash form.
+    #[serde(default)]
+    #[schema(required = true, min_items = 1, max_items = 10000)]
+    selection: Vec<String>,
+    /// Include upstream dependencies of the selection.
+    #[serde(default)]
+    include_upstream: bool,
+    /// Include downstream dependents of the selection.
+    #[serde(default)]
+    include_downstream: bool,
+}
+
+/// Direct dependency outside the expanded selection, in canonical dotted keys.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OmittedUpstream {
+    /// Selected task.
+    task_key: String,
+    /// Direct upstream asset omitted from the selection.
+    upstream_asset_key: String,
+}
+
+/// Advisory result for the currently deployed workspace manifest.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreviewSelectionResponse {
+    /// Deployed manifest identifier.
+    manifest_id: String,
+    /// SHA-256 of the exact stored manifest bytes.
+    manifest_sha256: String,
+    /// Code version of the deployed manifest.
+    code_version_id: String,
+    /// Unique pairs sorted by task key, then upstream asset key.
+    omitted_upstreams: BTreeSet<OmittedUpstream>,
 }
 
 #[allow(dead_code)]
@@ -3019,6 +3060,9 @@ fn validate_partitions_limits(partitions: &[PartitionValue]) -> Result<(), ApiEr
 }
 
 fn validate_trigger_run_request_limits(request: &TriggerRunRequest) -> Result<(), ApiError> {
+    if request.selection.is_empty() {
+        return Err(ApiError::bad_request("selection cannot be empty"));
+    }
     validate_selection_limits(&request.selection)?;
     validate_labels_limits(&request.labels)?;
     validate_partitions_limits(&request.partitions)?;
@@ -4173,6 +4217,77 @@ async fn reconcile_reserved_plan(
     Ok(RunStateResponse::Pending)
 }
 
+/// Preview the direct upstreams omitted by a fresh manual selection.
+///
+/// Reads the deployed manifest without creating a run or checking input availability.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/runs/preview-selection",
+    params(("workspace_id" = String, Path, description = "Workspace ID")),
+    request_body = PreviewSelectionRequest,
+    responses(
+        (status = 200, description = "Selection preview", body = PreviewSelectionResponse),
+        (status = 400, description = "Invalid selection, missing manifest, query parameters, or Idempotency-Key", body = ApiErrorBody),
+        (status = 401, description = "Authentication required", body = ApiErrorBody),
+        (status = 404, description = "Workspace not found", body = ApiErrorBody),
+        (status = 422, description = "Unsupported or invalid request field")
+    ),
+    tag = "Orchestration",
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn preview_selection(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path(workspace_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    Json(preview): Json<PreviewSelectionRequest>,
+) -> Result<Json<PreviewSelectionResponse>, ApiError> {
+    ensure_workspace(&ctx, &workspace_id)?;
+    if query.is_some_and(|value| !value.is_empty()) || headers.contains_key("Idempotency-Key") {
+        return Err(ApiError::bad_request(
+            "selection preview does not accept query parameters or Idempotency-Key",
+        ));
+    }
+
+    let request = TriggerRunRequest {
+        selection: preview.selection,
+        include_upstream: preview.include_upstream,
+        include_downstream: preview.include_downstream,
+        partitions: Vec::new(),
+        partition_key: None,
+        run_key: None,
+        labels: HashMap::new(),
+    };
+    validate_trigger_run_request_limits(&request)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let context = load_run_plan_context(&storage, &request).await?;
+    let tasks = build_task_defs_for_request(
+        &context,
+        &request,
+        None,
+        state.config.partition_time_string_cutoff,
+    )?;
+    let selected: HashSet<&str> = tasks.iter().map(|task| task.key.as_str()).collect();
+    let mut omitted_upstreams = BTreeSet::new();
+    for task in &tasks {
+        for upstream in context.graph.upstream_of(&task.key) {
+            if !selected.contains(upstream.as_str()) {
+                omitted_upstreams.insert(OmittedUpstream {
+                    task_key: task.key.clone(),
+                    upstream_asset_key: upstream.clone(),
+                });
+            }
+        }
+    }
+    Ok(Json(PreviewSelectionResponse {
+        manifest_id: context.accepted_manifest.manifest_id,
+        manifest_sha256: context.accepted_manifest.sha256,
+        code_version_id: context.code_version_id,
+        omitted_upstreams,
+    }))
+}
+
 /// Trigger a new run.
 ///
 /// Creates an execution plan and starts a new run for the selected assets.
@@ -4212,11 +4327,6 @@ pub(crate) async fn trigger_run(
 
     ensure_workspace(&ctx, &workspace_id)?;
     let user_id = user_id_for_events(&ctx);
-
-    // Validate selection
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
 
     let mut request = request;
     if request.run_key.is_none() {
@@ -5053,10 +5163,6 @@ pub(crate) async fn backfill_run_key(
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
-
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
 
     let fingerprint_request = TriggerRunRequest {
         selection: request.selection.clone(),
@@ -6785,6 +6891,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
+        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(

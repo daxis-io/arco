@@ -4,8 +4,8 @@
 
 Proposed
 
-Records the owner's decision of 2026-12-05. This ADR does not authorize a
-cutover before the gates below pass.
+Records the owner's decisions of 2026-12-05 and 2026-12-06. This ADR does not
+authorize a cutover before the gates below pass.
 
 ### Related ADRs
 
@@ -76,11 +76,22 @@ Missing update actions, `assert-create`, staged create, field-ID reassignment
 and other gaps keep today's behavior until iceberg-rust replaces the relevant
 code. Unsupported requests keep their current rejection.
 
-Adopt the iceberg-rust metadata layer as soon as a crates.io release builds
-on Arco's toolchain and passes `deny.toml`. In practice that follows the Rust
-1.95 upgrade already under way. Do not wait for Lakekeeper. ADR-045
-authorization enforcement on the Iceberg surface is security work and proceeds
-through the freeze. Hold the ETag work in [#510][pr-510].
+ADR-045 authorization enforcement on the Iceberg surface is security work
+and proceeds through the freeze. Hold the ETag work in [#510][pr-510].
+
+On 2026-12-06, after the Rust 1.88 probes, the owner made two further decisions.
+
+1. **Adopt the iceberg-rust metadata layer now.** Pin the published crates.io
+   versions of `iceberg`, `iceberg-property-macro` and `iceberg-catalog-rest`
+   to `0.11.0`. Vendor those releases through `[patch.crates-io]` with only
+   `rust-version` lowered from `1.95` to `1.88` in their manifests. Keep all
+   source unchanged. Remove the overrides and vendored copies when Arco's
+   Rust 1.95 upgrade lands, and use the registry releases directly. Start
+   I1–I3 now, without waiting for Phase 0 or Lakekeeper. The resolved Arco
+   graph must build on the pinned toolchain and pass `deny.toml` before merge.
+2. **Ship both interim fixes anyway.** Preserve unmodeled metadata fields on
+   commit and accept `add-spec` in the separate throwaway PR. Keep that
+   protection until I2 lands and replaces both paths.
 
 ## Target architecture
 
@@ -95,6 +106,12 @@ visibility and credential rules. In a no-go, retain Arco's REST layer with
 iceberg-rust underneath it. [iceberg-rust catalog APIs][upstream-updates],
 [Lakekeeper extension points][lakekeeper-extension].
 
+The metadata adapter does not pass Arrow or Parquet types across the
+boundary. Iceberg's Arrow and Parquet 58 can temporarily coexist with
+Arco's 54. Retire the 54/58 split with the Arrow upgrade by aligning Arco
+and the upstream Iceberg dependency on a compatible Arrow/Parquet line.
+That is separate from retiring the manifest overrides at Rust 1.95.
+
 **Delta.** Give Kernel a root- and version-bound view of coordinator-finalized
 log objects verified against their recorded digests. A version pin alone does
 not prevent Kernel from listing. The adapter must constrain discovery to the
@@ -108,17 +125,23 @@ attempted version on its own.
 
 ## Known blockers
 
-- Phase 0 moves Rust from 1.88 to 1.95 for the target stack. Iceberg 0.8.0
-  builds on 1.88, but `deny.toml` confines its `opendal` and `reqsign` chain
-  to tests because it resolves `quick-xml` below 0.41 (RUSTSEC-2026-0194
-  and RUSTSEC-2026-0195). In iceberg-rust 0.9, OpenDAL moved to a separate
-  storage crate. Upgrading both the core and REST client to 0.9 or later
-  drops that `opendal`, `reqsign` and `quick-xml` below 0.41 chain from
-  Arco's lockfile.
+- The published iceberg-rust 0.11.0 manifests declare Rust 1.95. The probes
+  below show the metadata and REST client crates compiling on 1.88 with the
+  manifest-only override and compatible dependency resolution. That removes
+  the Rust and Arrow uplift as prerequisites for I1–I3. The integration still
+  needs an Arco build and dependency-policy checks.
+  [Iceberg 0.11 manifest][iceberg-011].
+- Iceberg 0.8.0 builds on 1.88, but `deny.toml` confines its `opendal` and
+  `reqsign` chain to tests. It resolves `quick-xml` below 0.41, affected by
+  RUSTSEC-2026-0194 and RUSTSEC-2026-0195. Iceberg-rust 0.9 moved OpenDAL to
+  a separate storage crate. Upgrading the core and REST client to 0.9 or
+  later drops that `opendal`, `reqsign` and `quick-xml` below 0.41 chain
+  from Arco's lockfile.
   Verify the resolved lockfile before retiring the test-only exceptions.
   [Arco toolchain][arco-rust], [Iceberg 0.8 manifest][iceberg-08],
   [Iceberg 0.9 core manifest][iceberg-09], [Arco test-only bans][arco-bans].
-- Move Arrow and Parquet from 54 to 59 or 60 and `object_store` from 0.11.2
+- Phase 0 still gates Delta Kernel and Lakekeeper. Move Rust from 1.88 to
+  1.95, Arrow and Parquet from 54 to 59 or 60, and `object_store` from 0.11.2
   to 0.13 or 0.14, using a compatible set. Re-check the vendored
   `arrow-data` and `object_store` security patches, and the `thrift-0.17.1`
   backport for GHSA-2f9f-gq7v-9h6m with the Parquet upgrade. A newer version
@@ -161,11 +184,18 @@ interop fixture and the `delta_engine_smoke` API harness. These are a
 regression floor alongside the format and authority checks in each phase.
 [Python Delta fixture][delta-python-check], [Delta smoke harness][delta-smoke-check].
 
+Start I1–I3 in order without waiting for Phase 0. Phase 0 remains a
+prerequisite for the Delta track (D1–D3) and the Lakekeeper spike and
+cutover (I4–I5).
+
 - **Phase 0 — Platform uplift.** Adopt Rust 1.95 and the compatible
   Arrow/Parquet and `object_store` versions above. Re-review the security
   patches and qualify provider behavior. Move to axum 0.8 if Lakekeeper
   remains the REST target.
-- **I1 — Metadata compatibility.** Prove that iceberg-rust parses every
+- **I1 — Metadata compatibility.** Adopt the 0.11.0 pin with the manifest-only
+  override while Arco is on Rust 1.88, and move the Rust REST integration-test
+  client to the same pin. Qualify the dependency resolution on Arco's pinned
+  toolchain and run its dependency-policy checks. Prove that iceberg-rust parses every
   metadata shape Arco has written, covering create, register, commit,
   takeover and multi-table histories. Include old empty spec/order arrays
   and partition-ID cases. Round-trip metadata with field docs, identifier
@@ -253,9 +283,13 @@ throwaway. Preserve unmodeled table-metadata fields on commit and accept
 hand-written Iceberg protocol code. Leave missing actions, `assert-create`,
 staged create, field-ID reassignment and other gaps at today's behavior and
 keep existing rejections until the library replaces the relevant code.
-Start using iceberg-rust as soon as a crates.io release builds on Arco's
-toolchain and passes `deny.toml`. The freeze does not block ADR-045
-authorization enforcement.
+Both fixes still ship and stay in place until I2 lands. The freeze does not
+block ADR-045 authorization enforcement.
+
+Temporarily vendoring the published iceberg-rust 0.11.0 crates is allowed
+with the `rust-version`-only manifest change above. A git dependency or
+source fork is not allowed. Remove the override at Rust 1.95. The
+vendored pin must pass Arco's dependency policy before it ships.
 
 Keep the four existing [#540][pr-540] fixes as engine-CI enablers. They
 are not additions to the final interim fix PR.
@@ -280,6 +314,11 @@ behavior for delegated loads.
 - **iceberg-rust without Lakekeeper.** Smallest safe first step and the
   fallback if I4 fails. It leaves Arco maintaining its own REST handlers,
   wire types and compatibility behavior.
+- **Full or metadata-only iceberg-rust fork.** Neither is chosen. The
+  probe report estimates 8–15 engineering days for a full Arrow 54
+  backport and another 2–4 days per upstream release. A metadata-only fork
+  is estimated at 5–10 days plus substantial ongoing synchronization.
+  Neither cost is needed for the manifest-only pin.
 - **Stock Lakekeeper as a separate Postgres service.** Rejected. It adds a
   database and creates a second catalog authority for Iceberg state and
   authorization.
@@ -320,6 +359,17 @@ atomicity, or allowing a second writer.
   The current failure modes and the upstream seams can be checked in the
   pinned code. [Arco commit path][metadata-write],
   [iceberg-rust source][iceberg-source], [Lakekeeper source][lakekeeper-source].
+- **Rust 1.88 compile probes**, available for the 2026-12-06 decision.
+  Isolated `cargo +1.88 check -p iceberg` and
+  `cargo +1.88 check -p iceberg-catalog-rest` passed on upstream `v0.11.0`
+  and main at `ea17ba2d`, with no source changes. The probes lowered only
+  `rust-version` and resolved 1.88-compatible `uuid`, `fastnum`, `roaring`
+  and `aes` releases. The tested 0.11.0 dependency trees had no `opendal`,
+  `reqsign` or `quick-xml`, and resolved Arrow/Parquet 58.4.2 and Thrift
+  0.23.0, versions patched for the advisories behind Arco's older backports.
+  These were upstream crate checks, not an Arco workspace build, policy
+  pass or runtime test. [Iceberg 0.11 manifest][iceberg-011],
+  [Probed upstream main][iceberg-source], [Arco backports][arco-patches].
 - **Arco Delta library adoption**, 2026-12-05. The source review recommends
   Kernel snapshots and action construction with Arco publication, reserving
   full delta-rs transactions for workloads that need them. Arco's finalized
@@ -327,8 +377,8 @@ atomicity, or allowing a second writer.
   [Arco finalized log digests][delta-digests], [delta-rs source][delta-source],
   [Delta Kernel source][kernel-source].
 
-These are source assessments, not compatibility builds or runtime
-qualification.
+The source reviews do not establish runtime qualification. The compile
+probes establish only the tested crate and resolver compatibility above.
 
 [adr-029]: adr-029-iceberg-multi-table-transactions.md
 [adr-030]: adr-030-delta-uc-metastore.md
@@ -357,6 +407,7 @@ qualification.
 [engine-limits]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/docs/iceberg-engine-compatibility.md#L129-L142
 [iceberg-08]: https://github.com/apache/iceberg-rust/blob/v0.8.0/Cargo.toml#L36-L42
 [iceberg-09]: https://github.com/apache/iceberg-rust/blob/v0.9.0/crates/iceberg/Cargo.toml
+[iceberg-011]: https://github.com/apache/iceberg-rust/blob/v0.11.0/Cargo.toml
 [iceberg-source]: https://github.com/apache/iceberg-rust/tree/ea17ba2d5e45b744b7ab9726bd5f6655ad285161
 [iceberg-test]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-integration-tests/Cargo.toml#L43-L46
 [iceberg-wire]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-iceberg/tests/fixtures/iceberg-rest-openapi.yaml#L2867-L2878

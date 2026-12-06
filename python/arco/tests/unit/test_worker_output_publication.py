@@ -89,7 +89,7 @@ class _RecordingClient:
         with self.lock:
             self.completed.append(kwargs)
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:

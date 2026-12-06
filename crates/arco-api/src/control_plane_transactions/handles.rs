@@ -876,6 +876,11 @@ fn validate_events(
     let mut event_paths = BTreeSet::new();
     for event in events {
         canonical_event_id_time(&event.event_id)?;
+        if event.server_heartbeat_version.is_some() {
+            return Err(ApiError::bad_request(
+                "heartbeat fold version is server-authored",
+            ));
+        }
         if event.tenant_id != scope.tenant_id || event.workspace_id != scope.workspace_id {
             return Err(ApiError::bad_request(
                 "orchestration event scope does not match its handle",
@@ -4255,4 +4260,31 @@ fn ensure_revision_capacity(
         .checked_add(required)
         .ok_or_else(|| ApiError::conflict("insufficient handle revisions for safe recovery"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod heartbeat_version_tests {
+    use super::*;
+
+    #[test]
+    fn client_handle_cannot_author_heartbeat_fold_version() {
+        let scope = ControlPlaneHandleScope::new("tenant", "workspace").unwrap();
+        let mut event = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: "run".into(),
+                task_key: "task".into(),
+                attempt: 1,
+                attempt_id: "attempt".into(),
+                worker_id: "worker".into(),
+                heartbeat_at: None,
+                progress_pct: None,
+                message: None,
+            },
+        );
+        assert!(validate_events(&[event.clone()], &scope).is_ok());
+        event.server_heartbeat_version = Some(2);
+        assert!(validate_events(&[event], &scope).is_err());
+    }
 }

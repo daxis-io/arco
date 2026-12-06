@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
+  starts an emulator, the packaged API and Flow controllers, and the SDK
+  worker, then deploys and runs a two-step DAG. A resident driver calls the
+  existing controller endpoints with bounded retries. The driver is local
+  only, not zero-idle, and not a durable wake. The stack opts in to the new
+  `ARCO_FLOW_BIND_IP` listener setting to keep the Flow endpoints on loopback.
+  Ctrl-C cancels startup and lets the launcher finish stopping its children.
+  Existing deployments keep their current bind address and need no migration.
 
 - `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume` resumes supported paused backfills and rejects unsupported legacy shapes.
 
@@ -17,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default now retains the verified-output requirement instead of inferring an opt-out.
   Task responses expose `requiresVisibleOutput`.
 - Automation runs freeze the deployed manifest and its task graph at acceptance.
+- `POST /api/v1/tasks/{taskId}/logs` stores one active attempt's logs using its task token. The callback accepts 2 MiB of UTF-8 log content plus four framing bytes and returns 413 above that limit. Its concurrency limit is independent of output uploads (`ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS`, default 2).
 - Attempt-bound task output upload: `PUT /api/v1/tasks/{taskId}/output?attempt=<n>&attemptId=<id>` takes one Parquet file and is authenticated only by the task token. An upload is allowed when the completion callback would accept the resulting descriptor for the attempt: it is dispatched or running, it already succeeded with no publication bound (late publication), or it succeeded with that same publication bound (an identical re-upload returns the same immutable claim; owner evidence is not echoed). An attempt in `RETRY_WAIT` or with no executing attempt is refused, a documented subset of what completion records. Every refusal gets the callbacks' answer (401, 404 or 409). The rule is checked before the body is read, on fresh state immediately before the write, and after the write before the descriptor is returned. When the last check fails the descriptor is withheld, and the stored object is an orphan for collection (issue #532). Keys of the shape `outputs/{run}/{task}/attempt-*/part-*.parquet` (any ASCII case) are reserved for this route. Arco chooses the key `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the workspace root and writes it create-only through its own storage adapter. It returns the version-1 publication descriptor with the adapter's `objectVersion`, which the worker sends in its completion callback. The owner verifier is unchanged, and so is the completion callback except for publication paths that resolve into the reserved upload family (see the completion-callback entry under Changed). Identical re-uploads return the same descriptor, different bytes return 409, and storage errors return 500 without a descriptor. Bodies over `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` get 413 with the limit in the error body (`limitBytes`). The default is 4 MiB, chosen to fit behind the narrowest common serverless front door. Each API process serves at most `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` uploads at once (default 8, 1 to 1024); further uploads get 503 with `Retry-After`. Plan for roughly `(cap + 8 MiB) x` that bound of memory per API process (96 MiB at the defaults). The maximum is 256 MiB, the verification limit, and values outside 1 byte to 256 MiB are rejected at startup. Raise the cap only as far as every proxy in front of the API accepts (`docs/guide/src/operations/deploying.md`). The storage access contract registers the new `flow-task-outputs` family, with read and create for the API.
 - The dispatch envelope carries the optional `requiresVisibleOutput` (proto field 18, `requires_visible_output`), copied from the planned task. It tells workers whether success must carry a verified publication. Envelopes from older control planes omit it.
 - The Python SDK worker publishes asset output. With the new `arco-flow[parquet]` extra (pyarrow), an asset that returns a `pyarrow.Table` or `pyarrow.RecordBatch`, directly or through `ctx.output(...)`, has its output written as Parquet, uploaded through the new route and reported with the returned descriptor. Runs of such assets now reach `SUCCEEDED`, and `arco-flow run --wait` exits 0. The worker holds no storage credentials. `crates/arco-flow/tests/sdk_worker_process_proof.py` covers this against the packaged API and dispatcher on a loopback S3 emulator, in the `Independent Integration Profile` workflow.
@@ -65,6 +74,36 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 ### Changed
 
 - **BREAKING for orchestration transaction clients:** Standalone orchestration batches and root orchestration participants accept only `RunCancelRequested`. Use `POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs instead of submitting `RunTriggered` or `RunRequested`. Submit task lifecycle facts through the task-token callback routes. The event key must be `cancel_req:{run_id}`. The API sets `requested_by` from the authenticated principal and derives ledger time from the canonical ULID. At first admission the ULID may be up to 300 seconds old and up to 10 seconds ahead by default. These limits are configurable with `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1–300) and `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29). Matching retries and newly validated staged handles do not recheck the clock window. Restage pending orchestration handles created under older admission rules in a new handle. Previously published histories fold as before.
+
+- Flow lease expiry is checked against the observed running attempt and row
+  version when folded. A heartbeat or completion accepted first wins; a retry
+  can overlap an expired attempt, so execution is at least once.
+  Callbacks from an expired attempt are acknowledged but ignored by the fold
+  until Stage 1b; a late success after an accepted expiry no longer wins and
+  the task re-runs. Use stable run + task + operation idempotency keys for
+  side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
+  it limits how far the reaper clock may be ahead of the heartbeat receiver.
+  Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
+  on the compactors. For an idle workspace with a remote compactor, call its
+  authenticated `POST /internal/refresh-fold-capability` route, then verify
+  `lease_expiry.v1` on the selected manifest before enabling the flag on the
+  sweeper and reconciler. With in-process compaction, the sweeper can publish
+  the marker itself after readers are upgraded. See the
+  [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
+  Once the marker is visible, heartbeat writers emit server heartbeat version 2,
+  which folds timestamps monotonically. Events without the version retain their
+  original overwrite behavior on replay. Dispatch creations and expiry proposals
+  default to at most 100 per activation, configurable through
+  `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
+  New task-related deltas merge in selected-chain order, while older deltas
+  retain row-version ordering. The marker is sticky, so an older compactor
+  fails closed until a capable version is restored. The new counters are
+  `arco_flow_lease_expiry_refresh_failed_total`,
+  `arco_flow_lease_expiry_precondition_failed_total`,
+  `arco_flow_lease_expiry_limit_total`, and
+  `arco_flow_unknown_event_folds_total`.
+- Retry timers wait until the task's persisted retry deadline before emitting
+  a dispatch request. Late timer requests cannot shorten an expiry retry.
 
 - **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
@@ -118,6 +157,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - `Dockerfile.local-uat` runs the local pipeline UAT as the unprivileged user 10001 instead of root, and the `Container Image` workflow runs that UAT in it. `release-sbom.yml` declares permissions per job instead of for the whole workflow.
 
 ### Fixed
+- The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.
 - A Delta coordinator without a root binding no longer binds its root over a log it never reserved. Stage, commit and owner appends return 409 `delta_coordinator_root_migration_required` before writing anything when the log version the coordinator would reserve next already exists. For a table with no committed history at a registered location other than `tables/{table_id}`, any object under that location's `_delta_log/` counts; at the default root, version 0 and the `_last_checkpoint` pointer, which a checkpointed log keeps after its cleanup removed version 0, are checked by exact key. A request that loses the first bind to a concurrent writer, which binds the root and then commits, is not refused: it reads the new state and goes ahead. Previously the coordinator bound such a root, and the first commit left a reservation that no later commit could recover. A log under `tables/{table_id}` that has no coordinator state is refused even when the new payload's bytes match it, for example an event-stream bootstrap log at version 0.
 - The replay step of `docs/runbooks/disaster-recovery-coordinator-orchestration.md` sends the bearer token and the original `Idempotency-Key` header and takes `read_version` from the reservation. As written it returned 400 for the missing header, and with the header it returned 409 for any reservation after version 0.
 - Dependency advisories: zstd 0.13.4, zstd-safe 7.4.0 and zstd-sys 2.1.2 (RUSTSEC-2026-0391, RUSTSEC-2026-0395 through RUSTSEC-2026-0406 and RUSTSEC-2026-0410) and pulldown-cmark 0.13.6 (RUSTSEC-2026-0414 and RUSTSEC-2026-0433), plus a vendored backport of the upstream Arrow run-end validation fix into arrow-data 54.3.1 (RUSTSEC-2026-0442), whose unit suite runs in CI. cargo-deny allows CC0-1.0 only for tiny-keccak 2.0.2, an existing Iceberg credential dependency (#463).
@@ -142,6 +182,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Breaking (Rust API)
 
+- `OrchestrationManifest` adds `fold_capabilities` and
+  `fold_capability_base_schema_version`; `OrchestrationEvent` adds
+  `server_heartbeat_version`; `MANIFEST_SCHEMA_VERSION_MAX` increases from 3 to 4;
+  `L0Delta` adds `task_acceptance_ordered`, and
+  `Repair::FailStaleRunningTask` adds the observed row version, heartbeat, and
+  timeout. Dispatch controller lag constructor arguments remain accepted but
+  no longer suppress dispatch; configure the burst cap instead.
 - `Config` wraps `metrics_secret`, `compactor_url`, and `orchestration_compactor_url`. `JwtConfig` wraps `hs256_secret` and `rs256_public_key_pem`. `CompactorAuthConfig` wraps `static_bearer_token` and `metadata_url`. `AuditConfig` wraps `actor_hmac_key`. `ControlV1CursorKeyConfig` no longer implements `Serialize`.
 - `TaskTokenConfig.hs256_secret`, `MintedTaskToken.token`, and `InternalOidcConfig.{hs256_secret,jwks_url}` now use `Redacted<String>`, within `Option` where applicable.
 - `DispatcherServiceConfig` and `SweeperServiceConfig` wrap `worker_dispatch_headers` and `orch_compactor_url`. `OrchestrationStateServiceOptions` wraps `orchestration_compactor_url`. `FoldState` wraps `tenant_secret`.

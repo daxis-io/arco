@@ -84,6 +84,7 @@ scoped to the task being executed.
 | `/api/v1/tasks/{taskId}/started` | POST | Worker began execution |
 | `/api/v1/tasks/{taskId}/heartbeat` | POST | Worker is still alive |
 | `/api/v1/tasks/{taskId}/completed` | POST | Task finished (success or failure) |
+| `/api/v1/tasks/{taskId}/logs` | POST | Store captured logs before completion (2 MiB plus framing) |
 
 **Base URL**: Provided in `WorkerDispatchEnvelope` as `callbackBaseUrl`. This is the API
 root; bundled clients append `/api/v1/tasks/{taskId}/...`.

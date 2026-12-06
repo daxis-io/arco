@@ -51,9 +51,11 @@ pub trait LedgerPayloadFormat: sealed::Sealed {
 /// payload: the event is decoded by its event type and version into the
 /// payload type that classifies it (ADR-045 section 14.3).
 ///
-/// Used where an event is published from its stored JSON (recovering a
-/// catalog transaction's event intent), so recovery goes through the same
-/// typed admission as an append. An event type or version this binary does
+/// Used where an event is published from its JSON rather than from its
+/// typed payload (recovering a catalog transaction's event intent, and every
+/// [`crate::EventWriter`] append of a Tier-1 event type), so those go
+/// through the same typed admission as an append. An event type or version
+/// this binary does
 /// not classify, a payload that does not decode, and a payload carrying a
 /// field its typed form does not (which would otherwise be published
 /// unclassified) are refused.
@@ -66,25 +68,37 @@ pub(crate) fn stored_payload_format_level(
     event_version: u32,
     payload: &serde_json::Value,
 ) -> crate::error::Result<u32> {
+    let classify = typed_classifier(event_type, event_version).ok_or_else(|| {
+        unclassified(format!(
+            "ledger event {event_type} version {event_version} is not classified by this binary"
+        ))
+    })?;
+    classify(payload)
+}
+
+/// The typed classification of a ledger event type and version, if this
+/// binary classifies it: the Tier-1 DDL payloads.
+pub(crate) fn typed_classifier(
+    event_type: &str,
+    event_version: u32,
+) -> Option<fn(&serde_json::Value) -> crate::error::Result<u32>> {
     match (event_type, event_version) {
         (CatalogDdlEvent::EVENT_TYPE, CatalogDdlEvent::EVENT_VERSION) => {
-            typed_level::<CatalogDdlEvent>(payload)
+            Some(typed_level::<CatalogDdlEvent>)
         }
         (CatalogDdlEventV2::EVENT_TYPE, CatalogDdlEventV2::EVENT_VERSION) => {
-            typed_level::<CatalogDdlEventV2>(payload)
+            Some(typed_level::<CatalogDdlEventV2>)
         }
         (CatalogDdlEventV3::EVENT_TYPE, CatalogDdlEventV3::EVENT_VERSION) => {
-            typed_level::<CatalogDdlEventV3>(payload)
+            Some(typed_level::<CatalogDdlEventV3>)
         }
         (CatalogDdlEventV4::EVENT_TYPE, CatalogDdlEventV4::EVENT_VERSION) => {
-            typed_level::<CatalogDdlEventV4>(payload)
+            Some(typed_level::<CatalogDdlEventV4>)
         }
         (LineageDdlEvent::EVENT_TYPE, LineageDdlEvent::EVENT_VERSION) => {
-            typed_level::<LineageDdlEvent>(payload)
+            Some(typed_level::<LineageDdlEvent>)
         }
-        _ => Err(unclassified(format!(
-            "ledger event {event_type} version {event_version} is not classified by this binary"
-        ))),
+        _ => None,
     }
 }
 

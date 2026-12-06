@@ -31,7 +31,9 @@ use arco_flow::orchestration::controllers::{
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
-use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::orchestration::flow_service::{
+    append_events_and_compact, refresh_lease_expiry_support,
+};
 use arco_flow::orchestration::interim_manifest_planning::partition_resolver;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
@@ -45,6 +47,7 @@ struct AppState {
     compactor: MicroCompactor,
     ledger: LedgerWriter,
     orch_compactor_url: Option<arco_core::Redacted<String>>,
+    max_reaps: usize,
     partition_time_string_cutoff: Option<DateTime<Utc>>,
 }
 
@@ -103,7 +106,20 @@ async fn health_handler() -> StatusCode {
 async fn run_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
+    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
+    if let Some(updated) = refresh_lease_expiry_support(
+        &state.ledger.storage(),
+        &state.compactor,
+        state
+            .orch_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
+        &manifest,
+    )
+    .await
+    {
+        (manifest, fold_state) = updated;
+    }
     let now = Utc::now();
 
     let mut summary = RunSummary::default();
@@ -137,6 +153,11 @@ async fn run_handler(
     let timer_events = process_fired_timers(
         &fold_state,
         &manifest.watermarks,
+        arco_flow::orchestration::compactor::manifest_supports(
+            &manifest,
+            arco_flow::orchestration::compactor::LEASE_EXPIRY_V1,
+        ),
+        state.max_reaps,
         &state.tenant_id,
         &state.workspace_id,
         now,
@@ -374,6 +395,8 @@ async fn run_handler(
 fn process_fired_timers(
     fold_state: &FoldState,
     watermarks: &Watermarks,
+    lease_expiry_supported: bool,
+    max_reaps: usize,
     tenant_id: &str,
     workspace_id: &str,
     now: DateTime<Utc>,
@@ -382,12 +405,16 @@ fn process_fired_timers(
     let retry_handler = RetryHandler::with_defaults();
     let mut emitted = 0usize;
     let mut events = Vec::new();
+    let mut reaps = 0;
+    let mut reaped_tasks = std::collections::HashSet::new();
 
-    for timer in fold_state
+    let mut timers: Vec<_> = fold_state
         .timers
         .values()
         .filter(|timer| timer.state == TimerState::Fired)
-    {
+        .collect();
+    timers.sort_by(|left, right| left.timer_id.cmp(&right.timer_id));
+    for timer in timers {
         match timer.timer_type {
             TimerType::HeartbeatCheck => {
                 let (Some(run_id), Some(task_key)) =
@@ -399,7 +426,12 @@ fn process_fired_timers(
                     continue;
                 };
 
-                match heartbeat_handler.check(watermarks, task, now) {
+                match heartbeat_handler.check_with_lease_expiry(
+                    watermarks,
+                    task,
+                    now,
+                    lease_expiry_supported,
+                ) {
                     HeartbeatAction::Reschedule { delay, .. } => {
                         if let Some(event) = reschedule_timer_event(
                             tenant_id,
@@ -419,6 +451,15 @@ fn process_fired_timers(
                         attempt_id,
                         reason,
                     } => {
+                        if !reaped_tasks.insert((run_id.clone(), task_key.clone())) {
+                            continue;
+                        }
+                        if reaps >= max_reaps {
+                            metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_LIMIT_TOTAL)
+                                .increment(1);
+                            continue;
+                        }
+                        reaps += 1;
                         let task_row = fold_state.tasks.get(&(run_id.clone(), task_key.clone()));
                         let code_version = fold_state
                             .runs
@@ -428,23 +469,36 @@ fn process_fired_timers(
                         let task_finished = OrchestrationEvent::new(
                             tenant_id,
                             workspace_id,
-                            OrchestrationEventData::TaskFinished {
-                                run_id,
-                                task_key,
-                                attempt,
-                                attempt_id,
-                                worker_id: "arco_flow_automation_reconciler".to_string(),
-                                outcome: TaskOutcome::Failed,
-                                materialization_id: None,
-                                error_message: Some(reason),
-                                output: None,
-                                error: None,
-                                metrics: None,
-                                cancelled_during_phase: None,
-                                partial_progress_json: None,
-                                asset_key: task_row.and_then(|row| row.asset_key.clone()),
-                                partition_key: task_row.and_then(|row| row.partition_key.clone()),
-                                code_version,
+                            if lease_expiry_supported {
+                                OrchestrationEventData::TaskLeaseExpired {
+                                    run_id,
+                                    task_key,
+                                    attempt,
+                                    attempt_id,
+                                    observed_row_version: task.row_version.clone(),
+                                    observed_last_heartbeat_at: task.last_heartbeat_at,
+                                    heartbeat_timeout_sec: task.heartbeat_timeout_sec,
+                                }
+                            } else {
+                                OrchestrationEventData::TaskFinished {
+                                    run_id,
+                                    task_key,
+                                    attempt,
+                                    attempt_id,
+                                    worker_id: "arco_flow_automation_reconciler".to_string(),
+                                    outcome: TaskOutcome::Failed,
+                                    materialization_id: None,
+                                    error_message: Some(reason),
+                                    output: None,
+                                    error: None,
+                                    metrics: None,
+                                    cancelled_during_phase: None,
+                                    partial_progress_json: None,
+                                    asset_key: task_row.and_then(|row| row.asset_key.clone()),
+                                    partition_key: task_row
+                                        .and_then(|row| row.partition_key.clone()),
+                                    code_version,
+                                }
                             },
                         );
                         emitted += 1;
@@ -585,6 +639,19 @@ fn start() -> Result<FlowService> {
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let port = resolve_port()?;
     let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
+    let max_reaps = match std::env::var("ARCO_FLOW_MAX_REAPS_PER_ACTIVATION") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|cap| *cap > 0)
+            .ok_or_else(|| Error::configuration("invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION"))?,
+        Err(std::env::VarError::NotPresent) => 100,
+        Err(_) => {
+            return Err(Error::configuration(
+                "invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION",
+            ));
+        }
+    };
     let partition_time_string_cutoff =
         arco_flow::orchestration::interim_manifest_planning::parse_partition_time_string_cutoff()?;
 
@@ -597,6 +664,7 @@ fn start() -> Result<FlowService> {
         compactor: MicroCompactor::new(storage.clone()),
         ledger: LedgerWriter::new(storage),
         orch_compactor_url,
+        max_reaps,
         partition_time_string_cutoff,
     };
 
@@ -703,6 +771,7 @@ mod tests {
             compactor: MicroCompactor::new(storage),
             ledger: ledger.clone(),
             orch_compactor_url: None,
+            max_reaps: 100,
             partition_time_string_cutoff: None,
         };
         append_events_and_compact(
@@ -806,6 +875,7 @@ mod tests {
             compactor: MicroCompactor::new(storage),
             ledger: ledger.clone(),
             orch_compactor_url: None,
+            max_reaps: 100,
             partition_time_string_cutoff: None,
         };
         append_events_and_compact(
@@ -956,6 +1026,7 @@ mod tests {
             compactor: MicroCompactor::new(storage),
             ledger,
             orch_compactor_url: None,
+            max_reaps: 100,
             partition_time_string_cutoff: None,
         };
         assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());
@@ -986,6 +1057,7 @@ mod tests {
             compactor: MicroCompactor::new(storage),
             ledger: ledger.clone(),
             orch_compactor_url: None,
+            max_reaps: 100,
             partition_time_string_cutoff: None,
         };
         let make = |id: &str| {
@@ -1134,6 +1206,7 @@ mod tests {
             compactor: MicroCompactor::new(storage.clone()),
             ledger: LedgerWriter::new(storage.clone()),
             orch_compactor_url: None,
+            max_reaps: 100,
             partition_time_string_cutoff: None,
         };
         let row = BackfillRow {
@@ -1192,6 +1265,98 @@ mod tests {
         assert_eq!(
             replay.list_range_chunk("a.x", "a", "c", 0, 3),
             vec!["region=s:YQ", "region=s:Yg", "region=s:Yw"]
+        );
+    }
+
+    #[test]
+    fn heartbeat_timer_uses_rollout_gate_and_reap_limit() {
+        use arco_flow::orchestration::events::{TaskDef, TriggerInfo};
+
+        let now = Utc::now();
+        let mut state = FoldState::new();
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        state.fold_event(&event(OrchestrationEventData::RunTriggered {
+            run_id: "run".into(),
+            plan_id: "plan".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "user".into(),
+            },
+            root_assets: vec![],
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        }));
+        state.fold_event(&event(OrchestrationEventData::PlanCreated {
+            run_id: "run".into(),
+            plan_id: "plan".into(),
+            tasks: vec![TaskDef {
+                key: "task".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 60,
+                requires_visible_output: false,
+            }],
+        }));
+        state.fold_event(&OrchestrationEvent::new_with_timestamp(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskStarted {
+                run_id: "run".into(),
+                task_key: "task".into(),
+                attempt: 1,
+                attempt_id: "attempt".into(),
+                worker_id: "worker".into(),
+            },
+            now - chrono::Duration::minutes(5),
+        ));
+        for index in 0..3 {
+            let timer_id = format!("timer{index}");
+            state.timers.insert(
+                timer_id.clone(),
+                TimerRow {
+                    timer_id,
+                    cloud_task_id: None,
+                    timer_type: TimerType::HeartbeatCheck,
+                    run_id: Some("run".into()),
+                    task_key: Some("task".into()),
+                    attempt: Some(1),
+                    fire_at: now,
+                    state: TimerState::Fired,
+                    payload: None,
+                    row_version: "version".into(),
+                },
+            );
+        }
+        let mut watermarks = Watermarks {
+            last_processed_at: now - chrono::Duration::hours(1),
+            ..Watermarks::default()
+        };
+        let gated = process_fired_timers(&state, &watermarks, false, 2, "tenant", "workspace", now);
+        assert!(!gated.events.iter().any(|event| matches!(
+            event.data,
+            OrchestrationEventData::TaskLeaseExpired { .. }
+                | OrchestrationEventData::TaskFinished { .. }
+        )));
+        let enabled =
+            process_fired_timers(&state, &watermarks, true, 2, "tenant", "workspace", now);
+        assert_eq!(enabled.events.len(), 1);
+        assert!(
+            enabled
+                .events
+                .iter()
+                .all(|event| matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }))
+        );
+        watermarks.last_processed_at = now;
+        let legacy =
+            process_fired_timers(&state, &watermarks, false, 2, "tenant", "workspace", now);
+        assert_eq!(legacy.events.len(), 1);
+        assert!(
+            legacy
+                .events
+                .iter()
+                .all(|event| matches!(event.data, OrchestrationEventData::TaskFinished { .. }))
         );
     }
 }

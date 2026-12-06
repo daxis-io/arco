@@ -98,6 +98,13 @@ To confirm that no quick-xml below 0.41 has come back, list every locked copy
 with `grep -A1 'name = "quick-xml"' Cargo.lock`. Do not rely on cargo-deny
 0.18.9, which does not see every copy.
 
+While the exception was active, the lockfile-only probes of 2026-11-29
+(`cargo update -p quick-xml@0.37.5 --precise 0.41.0 --dry-run`, and the same
+for 0.38.4) were blocked by quick-xml `^0.37` in reqsign 0.16.5 and `^0.38` in
+opendal 0.55.0, both through iceberg 0.8.0, the latest releases of their lines.
+The next Iceberg client line, 0.9, required Rust 1.92, above the workspace's
+toolchain at the time of those probes.
+
 ## Current Chrono maintenance exceptions
 
 RustSec lists `chrono` and `chrono-tz` as unmaintained, with every version

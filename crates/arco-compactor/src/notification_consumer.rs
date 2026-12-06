@@ -387,10 +387,10 @@ impl NotificationConsumer {
         }
 
         // Flush if batch is old enough
-        if let Some(age) = self.current_batch.age() {
-            if age >= self.config.batch_timeout {
-                return true;
-            }
+        if let Some(age) = self.current_batch.age()
+            && age >= self.config.batch_timeout
+        {
+            return true;
         }
 
         false

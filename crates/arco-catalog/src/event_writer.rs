@@ -12,6 +12,16 @@
 //!
 //! Ledger payloads are wrapped in the [`arco_core::CatalogEvent`] envelope (ADR-004) to
 //! support schema evolution and deduplication during compaction.
+//!
+//! Every append goes through the same ADR-045 format admission as the Tier-1
+//! writer (section 14.3), before anything is written or a sequence position
+//! is allocated. The payload is serialized once, and that one value is
+//! classified, hashed into the idempotency key and published. It must be a
+//! type and version this binary classifies (the Tier-1 DDL payloads and the
+//! Tier-2 materialization record), decoded from that value into its typed
+//! form with no field left over, and it is admitted at its format level, so
+//! an owned payload needs a `NewFormatPermit` for the storage's scope. Any
+//! other type or version is refused in every domain.
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -117,6 +127,15 @@ impl EventWriter {
         event: &T,
         event_id: &EventId,
     ) -> Result<()> {
+        let event_type = T::EVENT_TYPE;
+        let event_version = T::EVENT_VERSION;
+        // Serialized once: this value is what is admitted, hashed and
+        // published, so the stored event is the admitted one.
+        let payload = serde_json::to_value(event).map_err(|e| CatalogError::Serialization {
+            message: format!("failed to serialize event: {e}"),
+        })?;
+        self.admit(event_type, event_version, &payload).await?;
+
         // CRITICAL: Use event_id ONLY (no timestamp prefix) for idempotent writes
         // ULID's embedded timestamp ensures lexicographic = chronological ordering
         let path = CatalogPaths::ledger_event(domain, &event_id.to_string());
@@ -136,10 +155,8 @@ impl EventWriter {
             return Ok(());
         }
 
-        let event_type = T::EVENT_TYPE;
-        let event_version = T::EVENT_VERSION;
         let idempotency_key =
-            CatalogEvent::<()>::generate_idempotency_key(event_type, event_version, event)
+            CatalogEvent::<()>::generate_idempotency_key(event_type, event_version, &payload)
                 .map_err(|e| CatalogError::Serialization {
                     message: format!("failed to generate idempotency key: {e}"),
                 })?;
@@ -154,7 +171,7 @@ impl EventWriter {
             source: self.source.clone(),
             trace_id: None,
             sequence_position: Some(sequence_position),
-            payload: event,
+            payload: &payload,
         };
 
         envelope
@@ -193,6 +210,30 @@ impl EventWriter {
                 Ok(())
             }
         }
+    }
+
+    /// The ADR-045 format admission of an append (section 14.3), the Tier-1
+    /// writer's own, on the serialized `payload` that is then published: the
+    /// event type and version must be one this binary classifies
+    /// ([`crate::tier1_events::ledger_classifier`]), the payload is decoded
+    /// into that typed form with no field left over, and it is admitted at
+    /// its level by [`crate::authz::formats::admit_write_level`], so a level
+    /// 1 payload (an owner) needs a `NewFormatPermit` for this storage's
+    /// scope. An unclassified type or version is refused in every domain.
+    async fn admit(
+        &self,
+        event_type: &str,
+        event_version: u32,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        let classify = crate::tier1_events::ledger_classifier(event_type, event_version)
+            .ok_or_else(|| CatalogError::UnsupportedAuthorityFormat {
+                message: format!(
+                    "ledger event {event_type} version {event_version} is not classified by this binary, so it is not appended"
+                ),
+            })?;
+        let level = classify(payload)?;
+        crate::authz::formats::admit_write_level(&self.storage, level).await
     }
 
     /// Lists all event files in a domain.
@@ -348,14 +389,317 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
+    /// The Tier-2 executions payload these tests append.
+    type TestEvent = crate::compactor::MaterializationRecord;
+
+    fn test_event(value: i32) -> TestEvent {
+        TestEvent {
+            materialization_id: format!("mat-{value}"),
+            asset_id: "asset".into(),
+            row_count: value.into(),
+            byte_size: 0,
+        }
+    }
+
+    /// An event type and version this binary does not classify.
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct TestEvent {
+    struct UnclassifiedEvent {
         value: i32,
     }
 
-    impl CatalogEventPayload for TestEvent {
+    impl CatalogEventPayload for UnclassifiedEvent {
         const EVENT_TYPE: &'static str = "test.event";
         const EVENT_VERSION: u32 = 1;
+    }
+
+    fn catalog_created(owner: Option<&str>) -> crate::tier1_events::CatalogDdlEventV2 {
+        crate::tier1_events::CatalogDdlEventV2::CatalogCreated {
+            catalog: crate::parquet_util::CatalogRecord {
+                id: "cat-1".into(),
+                name: "sales".into(),
+                description: None,
+                created_at: 1,
+                updated_at: 1,
+                properties_json: None,
+                storage_root: None,
+                owner_principal_id: owner.map(Into::into),
+            },
+        }
+    }
+
+    /// A payload with the event type and version of `CatalogDdlEventV2` and
+    /// a field the typed payload does not have.
+    #[derive(Serialize)]
+    struct BoundCatalogCreated {
+        kind: &'static str,
+        catalog: crate::parquet_util::CatalogRecord,
+        binding: &'static str,
+    }
+
+    impl CatalogEventPayload for BoundCatalogCreated {
+        const EVENT_TYPE: &'static str = "catalog.ddl";
+        const EVENT_VERSION: u32 = 2;
+    }
+
+    /// ADR-045 P2a review round 6 (blocker 3): `EventWriter` appends go
+    /// through the Tier-1 writer's typed format admission. On this
+    /// writer-level-0 binary, an owner-bearing `CatalogDdlEventV2` has no
+    /// permit and is refused, before the scope's marker and under it, as are
+    /// a look-alike carrying a field the typed payload does not have and an
+    /// unclassified event type in a Tier-1 domain; nothing is written and no
+    /// sequence position is allocated. The unowned event is appended.
+    #[tokio::test]
+    async fn an_owned_ledger_payload_is_never_appended_without_a_permit() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), "acme", "production").expect("valid storage");
+        let writer = EventWriter::new(storage.clone());
+        assert_eq!(crate::authz::formats::BINARY_FORMAT_CAPABILITIES.writer, 0);
+
+        let refused = [
+            writer
+                .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
+                .await,
+            writer
+                .append(CatalogDomain::Executions, &catalog_created(Some("alice")))
+                .await,
+            writer
+                .append(
+                    CatalogDomain::Catalog,
+                    &BoundCatalogCreated {
+                        kind: "catalog_created",
+                        catalog: match catalog_created(None) {
+                            crate::tier1_events::CatalogDdlEventV2::CatalogCreated { catalog } => {
+                                catalog
+                            }
+                        },
+                        binding: "alice",
+                    },
+                )
+                .await,
+            writer
+                .append(CatalogDomain::Catalog, &UnclassifiedEvent { value: 1 })
+                .await,
+        ];
+        for result in refused {
+            assert!(
+                matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(
+            storage.list("").await.expect("list").is_empty(),
+            "nothing is written and no sequence position is allocated"
+        );
+
+        // A marker is never a permit on its own: this binary writes level 0.
+        let mut marker = crate::authz::formats::FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            crate::authz::formats::MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = crate::authz::formats::FormatCapabilities::new(1, 0);
+        crate::authz::formats::publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+        let before = storage.list("").await.expect("list");
+        let result = writer
+            .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
+            .await;
+        assert!(
+            matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { .. })),
+            "{result:?}"
+        );
+        assert_eq!(storage.list("").await.expect("list"), before);
+
+        writer
+            .append(CatalogDomain::Catalog, &catalog_created(None))
+            .await
+            .expect("an unowned event needs no permit");
+        assert_eq!(
+            writer
+                .list_events(CatalogDomain::Catalog)
+                .await
+                .expect("list")
+                .len(),
+            1
+        );
+    }
+
+    /// An executions payload of an event type this binary does not
+    /// classify, carrying a binding or an owner.
+    #[derive(Serialize)]
+    struct UnclassifiedExecution {
+        run_id: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        binding: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_principal_id: Option<&'static str>,
+    }
+
+    impl CatalogEventPayload for UnclassifiedExecution {
+        const EVENT_TYPE: &'static str = "execution.unclassified";
+        const EVENT_VERSION: u32 = 1;
+    }
+
+    /// A materialization record carrying a field its typed form lacks.
+    #[derive(Serialize)]
+    struct MaterializationWith {
+        #[serde(flatten)]
+        record: TestEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        binding: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_principal_id: Option<&'static str>,
+    }
+
+    impl CatalogEventPayload for MaterializationWith {
+        const EVENT_TYPE: &'static str = "materialization.completed";
+        const EVENT_VERSION: u32 = 1;
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 2): the executions domain has no
+    /// exception. An executions payload of an unclassified type, carrying a
+    /// binding or an owner, is refused, and so is a materialization record
+    /// carrying either field; nothing is written and no sequence position is
+    /// allocated. A materialization record, the executions payload Arco
+    /// writes, is appended.
+    #[tokio::test]
+    async fn an_unclassified_executions_payload_is_never_appended() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")
+            .expect("valid storage");
+        let writer = EventWriter::new(storage.clone());
+        let unclassified = |binding, owner_principal_id| UnclassifiedExecution {
+            run_id: "run-1",
+            binding,
+            owner_principal_id,
+        };
+        let materialization = |binding, owner_principal_id| MaterializationWith {
+            record: test_event(1),
+            binding,
+            owner_principal_id,
+        };
+        let refused = [
+            writer
+                .append(
+                    CatalogDomain::Executions,
+                    &unclassified(Some("alice"), None),
+                )
+                .await,
+            writer
+                .append(
+                    CatalogDomain::Executions,
+                    &unclassified(None, Some("alice")),
+                )
+                .await,
+            writer
+                .append(CatalogDomain::Executions, &unclassified(None, None))
+                .await,
+            writer
+                .append(
+                    CatalogDomain::Executions,
+                    &materialization(Some("alice"), None),
+                )
+                .await,
+            writer
+                .append(
+                    CatalogDomain::Executions,
+                    &materialization(None, Some("alice")),
+                )
+                .await,
+        ];
+        for result in refused {
+            assert!(
+                matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(
+            storage.list("").await.expect("list").is_empty(),
+            "nothing is written and no sequence position is allocated"
+        );
+
+        writer
+            .append(CatalogDomain::Executions, &materialization(None, None))
+            .await
+            .expect("a materialization record is appended");
+        assert_eq!(
+            writer
+                .list_events(CatalogDomain::Executions)
+                .await
+                .expect("list")
+                .len(),
+            1
+        );
+    }
+
+    /// A payload whose serialized form changes after its first
+    /// serialization: unowned at first, owned afterwards.
+    struct ShiftingCatalogCreated {
+        serializations: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Serialize for ShiftingCatalogCreated {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            let first = self
+                .serializations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0;
+            catalog_created(if first { None } else { Some("alice") }).serialize(serializer)
+        }
+    }
+
+    impl CatalogEventPayload for ShiftingCatalogCreated {
+        const EVENT_TYPE: &'static str = "catalog.ddl";
+        const EVENT_VERSION: u32 = 2;
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 3): the payload is serialized
+    /// once, and the event published is exactly the payload admitted. A
+    /// payload that serializes unowned the first time and owned afterwards
+    /// is admitted unowned, and the stored envelope carries that unowned
+    /// payload, not a later serialization.
+    #[tokio::test]
+    async fn the_published_event_is_the_admitted_payload() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")
+            .expect("valid storage");
+        let writer = EventWriter::new(storage.clone());
+        let event = ShiftingCatalogCreated {
+            serializations: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let event_id = writer
+            .append(CatalogDomain::Catalog, &event)
+            .await
+            .expect("the unowned payload is admitted");
+        let stored: serde_json::Value = serde_json::from_slice(
+            &storage
+                .get_raw(&CatalogPaths::ledger_event(
+                    CatalogDomain::Catalog,
+                    &event_id.to_string(),
+                ))
+                .await
+                .expect("event"),
+        )
+        .expect("json");
+        assert_eq!(
+            stored["payload"],
+            serde_json::to_value(catalog_created(None)).expect("encode"),
+            "the stored event is the admitted, unowned payload"
+        );
+        assert_eq!(
+            event
+                .serializations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "serialized once"
+        );
     }
 
     #[tokio::test]
@@ -365,7 +709,7 @@ mod tests {
             ScopedStorage::new(backend.clone(), "acme", "production").expect("valid storage");
 
         let writer = EventWriter::new(storage.clone());
-        let event = TestEvent { value: 42 };
+        let event = test_event(42);
 
         let event_id = writer
             .append(CatalogDomain::Executions, &event)
@@ -387,7 +731,7 @@ mod tests {
         let data = storage.get_raw(file).await.expect("read event");
         let stored: CatalogEvent<TestEvent> = serde_json::from_slice(&data).expect("parse");
         stored.validate().expect("valid envelope");
-        assert_eq!(stored.event_type, "test.event");
+        assert_eq!(stored.event_type, "materialization.completed");
         assert_eq!(stored.event_version, 1);
         assert!(!stored.idempotency_key.is_empty());
         assert_eq!(stored.source, "arco-catalog");
@@ -395,7 +739,7 @@ mod tests {
             stored.sequence_position.is_some(),
             "writer should assign sequence_position at ingest"
         );
-        assert_eq!(stored.payload.value, 42);
+        assert_eq!(stored.payload.row_count, 42);
     }
 
     #[tokio::test]
@@ -405,8 +749,8 @@ mod tests {
             ScopedStorage::new(backend.clone(), "acme", "production").expect("valid storage");
 
         let writer = EventWriter::new(storage.clone());
-        let event1 = TestEvent { value: 42 };
-        let event2 = TestEvent { value: 99 };
+        let event1 = test_event(42);
+        let event2 = test_event(99);
         let fixed_id: EventId = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
             .parse()
             .expect("valid event id");
@@ -436,7 +780,7 @@ mod tests {
         let data = storage.get_raw(file.as_str()).await.expect("read");
         let stored: CatalogEvent<TestEvent> = serde_json::from_slice(&data).expect("parse");
         assert_eq!(
-            stored.payload.value, 42,
+            stored.payload.row_count, 42,
             "original event preserved, not overwritten"
         );
     }
@@ -451,7 +795,7 @@ mod tests {
 
         // Write 5 events
         for i in 0..5 {
-            let event = TestEvent { value: i };
+            let event = test_event(i);
             let _id = writer
                 .append(CatalogDomain::Executions, &event)
                 .await
@@ -484,7 +828,7 @@ mod tests {
         let writer = EventWriter::new(storage.clone());
 
         for i in 0..5 {
-            let event = TestEvent { value: i };
+            let event = test_event(i);
             writer
                 .append(CatalogDomain::Executions, &event)
                 .await
@@ -525,7 +869,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
                 let value = i32::try_from(i).expect("i fits in i32");
-                let event = TestEvent { value };
+                let event = test_event(value);
                 writer
                     .append(CatalogDomain::Executions, &event)
                     .await

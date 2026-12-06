@@ -48,6 +48,16 @@ pub(crate) mod projection_measurement;
 #[doc(hidden)]
 pub mod projection_measurement;
 
+#[cfg(feature = "test-utils")]
+tokio::task_local! {
+    /// Pauses a mounted request after the table object matches its name index.
+    #[doc(hidden)]
+    pub static AFTER_TABLE_RESOLVED: std::cell::Cell<Option<(
+        tokio::sync::oneshot::Sender<String>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>>;
+}
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -2668,7 +2678,7 @@ impl ControlCatalogAuthority {
         Ok(schemas)
     }
 
-    /// Gets a table by exact catalog, schema, and table names.
+    /// Gets a table by exact catalog, schema, and table names at one authority revision.
     ///
     /// # Errors
     ///
@@ -2679,18 +2689,49 @@ impl ControlCatalogAuthority {
         schema: &str,
         table: &str,
     ) -> Result<Option<Table>> {
-        let Some(schema) = self.get_schema(catalog, schema).await? else {
+        Ok(self
+            .get_table_with_reader(catalog, schema, table)
+            .await?
+            .map(|(table, _)| table))
+    }
+
+    async fn get_table_with_reader(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<(Table, impl ArcoStateReader)>> {
+        let Some(reader) = self.store.read_current().await? else {
             return Ok(None);
         };
-        let Some(id) = self
-            .lookup_name(TABLE_KIND, Some(&schema.id), table)
-            .await?
+        let Some(schema) = get_schema_from_reader(&reader, catalog, schema).await? else {
+            return Ok(None);
+        };
+        let Some(id) =
+            lookup_name_from_reader(&reader, TABLE_KIND, Some(&schema.id), table).await?
         else {
             return Ok(None);
         };
-        self.load_table(&id)
-            .await
-            .map(|value| value.map(Table::from))
+        #[cfg(test)]
+        table_lookup_tests::after_index_read().await;
+        let bytes = reader
+            .get(&object_key(TABLE_KIND, &id))
+            .await?
+            .ok_or_else(|| CatalogError::InvariantViolation {
+                message: format!("table name index points to missing object {id}"),
+            })?;
+        let record = decode_table(&bytes)?;
+        if record.id != id || record.schema_id != schema.id || record.name != table {
+            return Err(CatalogError::InvariantViolation {
+                message: format!("table name index does not match its object {id}"),
+            });
+        }
+        #[cfg(feature = "test-utils")]
+        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
+            let _ = resolved.send(id);
+            let _ = resume.await;
+        }
+        Ok(Some((Table::from(record), reader)))
     }
 
     /// Lists tables under one exact catalog/schema pair.
@@ -2737,15 +2778,7 @@ impl ControlCatalogAuthority {
     ///
     /// Returns an error for corrupt, unavailable, or over-budget authority state.
     pub async fn get_columns(&self, table_id: &str) -> Result<Vec<Column>> {
-        let prefix = column_prefix(table_id);
-        let mut columns = self
-            .scan_prefix(&prefix)
-            .await?
-            .into_iter()
-            .map(|bytes| decode_column(&bytes).map(Column::from))
-            .collect::<Result<Vec<_>>>()?;
-        columns.sort_by_key(|column| column.ordinal);
-        Ok(columns)
+        get_columns_from_reader(&self.store, table_id).await
     }
 
     async fn lookup_name(
@@ -3037,6 +3070,39 @@ impl CatalogAuthority {
             Self::Legacy { reader, .. } => reader.get_table_in_schema(catalog, schema, table).await,
             Self::ControlV1(authority) => authority.get_table(catalog, schema, table).await,
         }
+    }
+
+    /// Gets a named table and its ordered columns. `ControlV1` reads both at one revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority read errors.
+    pub async fn get_table_with_columns(
+        &self,
+        catalog: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        let result = match self {
+            Self::Legacy { reader, .. } => {
+                let Some(table) = reader.get_table_in_schema(catalog, schema, name).await? else {
+                    return Ok(None);
+                };
+                let columns = reader.get_columns(&table.id).await?;
+                (table, columns)
+            }
+            Self::ControlV1(authority) => {
+                let Some((table, reader)) = authority
+                    .get_table_with_reader(catalog, schema, name)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let columns = get_columns_from_reader(&reader, &table.id).await?;
+                (table, columns)
+            }
+        };
+        Ok(Some(result))
     }
 
     /// Gets one table by stable ID.
@@ -4801,6 +4867,19 @@ async fn catalog_state_from_reader(reader: &dyn ArcoStateReader) -> Result<Catal
         columns,
         commits: Vec::new(),
     })
+}
+
+async fn get_columns_from_reader(
+    reader: &dyn ArcoStateReader,
+    table_id: &str,
+) -> Result<Vec<Column>> {
+    let mut columns = scan_reader_values(reader, &column_prefix(table_id))
+        .await?
+        .into_iter()
+        .map(|bytes| decode_column(&bytes).map(Column::from))
+        .collect::<Result<Vec<_>>>()?;
+    columns.sort_by_key(|column| column.ordinal);
+    Ok(columns)
 }
 
 async fn scan_reader_values(reader: &dyn ArcoStateReader, prefix: &[u8]) -> Result<Vec<Bytes>> {
@@ -6758,6 +6837,9 @@ mod bounded_catalog_tests {
         assert_eq!(catalog.updated_at, 42);
     }
 }
+
+#[cfg(test)]
+mod table_lookup_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

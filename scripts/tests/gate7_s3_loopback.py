@@ -399,7 +399,7 @@ def provider_command(executable, evidence, source, tenant, listing_proxy, gc_sta
         shutil.copy2(source / name, target)
     source = snapshot.resolve()
     build = evidence / 'build-inputs.json'
-    build.write_text(json.dumps(dict(rust='1.88.0', target='credential-free-rehearsal', cargo_lock_sha256=sha(source / 'Cargo.lock'))))
+    build.write_text(json.dumps(dict(rust='1.95.0', target='credential-free-rehearsal', cargo_lock_sha256=sha(source / 'Cargo.lock'))))
     inventories = json.loads(subprocess.check_output([str(executable), 'inventory']))
     inventory = inventories['gc'] if gc_stage else inventories['provider']
     config = dict(schema=1, phase='provider', run_id=tenant, base_sha='92fd19f11a547ece5004ac94cad83a3527471812',

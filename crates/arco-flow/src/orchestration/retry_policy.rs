@@ -21,7 +21,7 @@ pub(super) fn retry_delay(
             Duration::from_secs(30),
             2.0,
             0.0,
-            Some(Duration::from_secs(900)),
+            Some(Duration::from_mins(15)),
         )),
         retry_on: if retryable {
             RetryOn::All

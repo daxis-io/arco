@@ -98,6 +98,11 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
     }
 
+    /// Returns an error response for a retired resource.
+    pub(crate) fn gone(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::GONE, "GONE", message)
+    }
+
     /// Returns an error response for conflict (already exists / CAS).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
@@ -323,20 +328,20 @@ impl IntoResponse for ApiError {
         )
             .into_response();
 
-        if let Some(request_id) = request_id {
-            if let Ok(value) = HeaderValue::from_str(&request_id) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static("x-request-id"), value);
-            }
+        if let Some(request_id) = request_id
+            && let Ok(value) = HeaderValue::from_str(&request_id)
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), value);
         }
 
-        if let Some(secs) = retry_after_secs {
-            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static("retry-after"), value);
-            }
+        if let Some(secs) = retry_after_secs
+            && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("retry-after"), value);
         }
 
         response

@@ -1670,8 +1670,7 @@ impl CatalogWriter {
     }
 
     fn idempotency_store(&self) -> IdempotencyStoreImpl<ScopedStorage> {
-        IdempotencyStoreImpl::new(Arc::new(self.storage.clone()))
-            .with_scope(self.storage.scope().clone())
+        IdempotencyStoreImpl::scoped(self.storage.clone())
     }
 
     fn idempotency_request_hash(value: &serde_json::Value) -> Result<String> {
@@ -1818,10 +1817,15 @@ impl CatalogWriter {
     ) -> Result<(CatalogIdempotencyMarker, ObjectVersion)> {
         Self::reserved_idempotency_entity(&marker)?;
         let request_hash = marker.request_hash.clone();
-        match self.idempotency_store().takeover(&marker, &version).await? {
+        match self
+            .idempotency_store()
+            .takeover(&marker, &version, DEFAULT_STALE_TIMEOUT)
+            .await?
+        {
             crate::idempotency::TakeoverResult::Success { marker, version } => {
                 Ok((marker, version))
             }
+            crate::idempotency::TakeoverResult::Conflict => Err(Self::idempotency_conflict_error()),
             crate::idempotency::TakeoverResult::RaceDetected { current_marker, .. } => {
                 // The race winner may be another request: nothing about it
                 // is disclosed unless it admits this request (ADR-045
@@ -3418,17 +3422,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -3548,17 +3552,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -3649,17 +3653,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -3800,17 +3804,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4056,17 +4060,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -4203,17 +4207,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4322,17 +4326,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4429,17 +4433,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4564,17 +4568,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4747,17 +4751,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4909,17 +4913,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5019,17 +5023,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5136,17 +5140,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5294,17 +5298,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5608,17 +5612,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -5836,17 +5840,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6036,17 +6040,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6207,17 +6211,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6380,17 +6384,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6572,17 +6576,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6698,17 +6702,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6829,17 +6833,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -7011,17 +7015,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
 
             let state =
@@ -7090,17 +7094,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -7257,17 +7261,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;

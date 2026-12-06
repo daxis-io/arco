@@ -39,8 +39,8 @@ use arco_proto::arco::common::v1::{PartitionDimension, PartitionKey};
 use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
 use arco_proto::arco::controlplane::v1::{DomainMutation, OrchestrationBatchSpec, domain_mutation};
 use arco_proto::arco::orchestration::v1::{
-    ManualTrigger, OrchestrationEventEnvelope, RunTriggered, TaskCallbackOutput, TaskFinished,
-    TaskOutcome, TriggerInfo, orchestration_event_envelope, trigger_info,
+    OrchestrationEventEnvelope, RunCancelRequested, TaskCallbackOutput, TaskFinished, TaskOutcome,
+    orchestration_event_envelope,
 };
 
 use super::ControlPlaneTransactionService;
@@ -435,32 +435,41 @@ fn catalog_domain_mutation(name: &str) -> DomainMutation {
 }
 
 fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let current = ulid::Ulid::from_string(event_id).ok().is_some_and(|id| {
+        id.to_string() == event_id
+            && (i128::from(id.timestamp_ms()) - i128::from(Utc::now().timestamp_millis())).abs()
+                < 300_000
+    });
+    let event_id = if current {
+        event_id.to_string()
+    } else {
+        IDS.get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("fixture event IDs")
+            .entry(event_id.to_string())
+            .or_insert_with(|| ulid::Ulid::new().to_string())
+            .clone()
+    };
     OrchestrationBatchSpec {
         events: vec![OrchestrationEventEnvelope {
-            event_id: event_id.to_string(),
+            event_id,
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_784_000_000,
                 nanos: 0,
             }),
             source: format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            idempotency_key: format!("event:{run_id}"),
+            idempotency_key: format!("cancel_req:{run_id}"),
             correlation_id: Some(run_id.to_string()),
             causation_id: None,
-            event: Some(orchestration_event_envelope::Event::RunTriggered(
-                RunTriggered {
+            event: Some(orchestration_event_envelope::Event::RunCancelRequested(
+                RunCancelRequested {
                     run_id: run_id.to_string(),
-                    plan_id: format!("plan-{run_id}"),
-                    trigger: Some(TriggerInfo {
-                        trigger: Some(trigger_info::Trigger::Manual(ManualTrigger {
-                            user_id: "handle-reviewer".to_string(),
-                            request_id: None,
-                        })),
-                    }),
-                    root_assets: Vec::new(),
-                    run_key: Some(format!("manual:{run_id}")),
-                    labels: Default::default(),
-                    code_version: None,
+                    reason: None,
+                    requested_by: "client-placeholder".into(),
                 },
             )),
         }],
@@ -927,7 +936,7 @@ async fn create_returns_review_token_once_and_persists_only_its_verifier() {
     let now = instant(1_784_000_000);
 
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
 
@@ -977,7 +986,7 @@ async fn create_adopts_a_byte_identical_handle_after_an_ambiguous_write_without_
     let now = instant(1_784_000_050);
 
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("adopt the exact persisted handle after an ambiguous create write");
 
@@ -1011,7 +1020,7 @@ async fn typed_staging_is_immutable_retryable_and_prepare_freezes_participants()
         .expect("construct handle service");
     let now = instant(1_784_000_100);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
 
@@ -1086,7 +1095,7 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
         .expect("construct handle service");
     let now = instant(1_784_000_200);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
 
@@ -1139,28 +1148,19 @@ async fn staging_rejects_credentials_opaque_root_mutations_and_secret_bearing_lo
         assert!(error.message().contains("credential"));
     }
 
-    for batch in [
-        task_finished_batch(
-            "https://user:secret@events.example/source?token=plaintext",
-            None,
-        ),
-        task_finished_batch(
-            &format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            Some("s3://access:secret@bucket/output?token=plaintext"),
-        ),
-    ] {
-        let error = handles
-            .stage_orchestration(
-                &created.handle.handle_id,
-                created.review_token.expose(),
-                1,
-                batch,
-                now + chrono::Duration::seconds(1),
-            )
-            .await
-            .expect_err("secret-bearing orchestration locations must fail before staging");
-        assert!(error.message().contains("credential"));
-    }
+    let mut batch = orchestration_batch("secret-source", &ulid::Ulid::new().to_string());
+    batch.events[0].source = "https://user:secret@events.example/source?token=plaintext".into();
+    let error = handles
+        .stage_orchestration(
+            &created.handle.handle_id,
+            created.review_token.expose(),
+            1,
+            batch,
+            now + chrono::Duration::seconds(1),
+        )
+        .await
+        .expect_err("secret-bearing orchestration sources must fail before staging");
+    assert!(error.message().contains("credential"));
 
     let invalid_contract = handles
         .stage_catalog(
@@ -1287,7 +1287,7 @@ async fn durable_handle_ownership_fences_claim_creation_racing_abort() {
         .expect("construct fenced handle service");
     let now = instant(1_784_000_275);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create fenced handle");
     let operation = create_catalog("abort_claim_fence");
@@ -1389,7 +1389,7 @@ async fn ttl_abort_and_terminal_transitions_fail_closed() {
     assert!(stage_error.message().contains("terminal"));
 
     let abortable = handles
-        .create_handle(Duration::from_secs(60), now)
+        .create_handle(Duration::from_mins(1), now)
         .await
         .expect("create abortable handle");
     let aborted = handles
@@ -1506,7 +1506,7 @@ async fn legacy_different_request_cannot_preclaim_real_handle_identity() {
         .expect("construct handle service");
     let now = instant(1_784_000_350);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     let reviewed = create_catalog("reviewed_catalog");
@@ -1566,7 +1566,7 @@ async fn mismatched_marker_record_and_receipt_identity_fail_closed() {
         ("receipt", false, false, true),
     ] {
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create identity-corruption handle");
         let operation = create_catalog(&format!("identity_{case}"));
@@ -1642,7 +1642,7 @@ async fn cached_visible_and_exact_record_results_must_match_before_adoption() {
         .expect("construct handle service");
     let now = instant(1_784_000_356);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-record mismatch handle");
     let operation = create_catalog("cached_record_mismatch");
@@ -1756,7 +1756,7 @@ async fn cached_visible_marker_is_materialized_at_the_exact_record_before_adopti
         .expect("construct handle service");
     let now = instant(1_784_000_357);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create cached-only handle");
     let operation = create_catalog("cached_only_visible");
@@ -1855,7 +1855,7 @@ async fn corrupt_catalog_audit_artifact_never_becomes_handle_evidence() {
         .expect("construct handle service");
     let now = instant(1_784_000_358);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-audit handle");
     let operation = create_catalog("corrupt_audit");
@@ -1921,7 +1921,7 @@ async fn marker_without_a_transaction_record_requires_repair_without_ambiguous_i
         .expect("construct handle service");
     let now = instant(1_784_000_357);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-record handle");
     let operation = create_catalog("marker_without_record");
@@ -1995,7 +1995,7 @@ async fn forged_cached_visible_evidence_is_reinspected_before_final_visibility()
         .expect("construct handle service");
     let now = instant(1_784_000_360);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2086,7 +2086,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
     let now = instant(1_784_000_370);
 
     let exhausted = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create exhausted handle");
     handles
@@ -2135,7 +2135,7 @@ async fn revision_capacity_is_reserved_before_low_level_execution_and_repair_ret
     );
 
     let boundary = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create boundary handle");
     let boundary_token = boundary.review_token.expose().to_string();
@@ -2220,7 +2220,7 @@ async fn commit_reuses_existing_transaction_executor_and_is_idempotent() {
         .expect("construct handle service");
     let now = instant(1_784_000_400);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2274,7 +2274,7 @@ async fn committing_before_low_level_claim_recovers_after_service_reconstruction
         .expect("construct handle service");
     let now = instant(1_784_000_500);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2328,7 +2328,7 @@ async fn partial_multi_mutation_visibility_requires_recovery_and_never_replays_v
         .expect("construct handle service");
     let now = instant(1_784_000_600);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2416,7 +2416,7 @@ async fn visible_low_level_before_handle_receipt_cas_is_adopted_by_recovery() {
         .expect("construct handle service");
     let now = instant(1_784_000_700);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2487,7 +2487,7 @@ async fn root_aborted_never_proves_abortable_when_its_catalog_child_is_visible()
         .expect("construct handle service");
     let now = instant(1_784_000_800);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -2617,7 +2617,7 @@ async fn legacy_callers_cannot_claim_real_handle_owned_root_child_identities() {
         .expect("construct root-child ownership service");
     let now = instant(1_784_000_825);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root-child ownership handle");
     let operation = create_catalog("root_child_reserved_identity");
@@ -2677,7 +2677,7 @@ async fn aborted_handle_owned_root_child_is_never_replaced_during_recovery() {
         .expect("construct aborted root-child service");
     let now = instant(1_784_000_850);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create aborted root-child handle");
     handles
@@ -2793,7 +2793,7 @@ async fn aborted_handle_owned_orchestration_root_child_is_never_replaced() {
         .expect("construct aborted orchestration-child service");
     let now = instant(1_784_000_860);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create aborted orchestration-child handle");
     handles
@@ -2914,7 +2914,7 @@ async fn visible_root_handle_requires_exact_super_manifest_and_child_authority()
         .expect("construct exact root-authority service");
     let now = instant(1_784_000_875);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create exact root-authority handle");
     handles
@@ -3065,7 +3065,7 @@ async fn root_recovery_adopts_an_exact_manifest_after_a_lost_write_response() {
         .expect("construct handle service");
     let now = instant(1_784_000_850);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root manifest-loss handle");
     handles
@@ -3138,7 +3138,7 @@ async fn concurrent_root_recovery_keeps_one_immutable_receipt_for_the_frozen_tx_
         .expect("construct handle service");
     let now = instant(1_784_000_875);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create concurrent root recovery handle");
     handles
@@ -3268,7 +3268,7 @@ async fn existing_low_level_prepared_status_maps_to_repair_required() {
         .expect("construct handle service");
     let now = instant(1_784_000_900);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -3379,7 +3379,7 @@ async fn clean_prepared_claim_recovery_resumes_the_frozen_transaction_id() {
             .expect("construct clean-prepared recovery service");
         let now = instant(1_784_000_925);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create clean-prepared handle");
         match domain {
@@ -3545,7 +3545,7 @@ async fn catalog_publication_before_low_level_finalize_recovers_without_reapplyi
         .expect("construct catalog publication recovery service");
     let now = instant(1_784_000_930);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog publication recovery handle");
     handles
@@ -3647,7 +3647,7 @@ async fn frozen_catalog_identity_rejects_a_different_prepublished_payload() {
     let now = instant(1_784_000_935);
     let reviewed_operation = create_catalog("reviewed_catalog_payload");
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog payload-binding handle");
     handles
@@ -3781,7 +3781,7 @@ async fn frozen_catalog_authorizer_rejects_a_record_corrupted_at_its_first_exact
         .expect("construct catalog authority-race service");
     let now = instant(1_784_000_936);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog authority-race handle");
     handles
@@ -3876,7 +3876,7 @@ async fn frozen_catalog_authorizer_rejects_claims_not_owned_by_the_exact_staged_
         .expect("construct catalog claim-set service");
     let now = instant(1_784_000_937);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog claim-set handle");
     handles
@@ -4011,7 +4011,7 @@ async fn exact_visible_catalog_authority_issues_only_a_read_only_capability() {
         .expect("construct exact-visible capability service");
     let now = instant(1_784_000_938);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create exact-visible capability handle");
     handles
@@ -4084,7 +4084,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
     let now = instant(1_784_000_940);
 
     let initializer = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog initializer");
     handles
@@ -4115,7 +4115,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
         .expect("publish catalog initializer");
 
     let target = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create catalog orphan target");
     handles
@@ -4175,7 +4175,7 @@ async fn catalog_orphan_event_reissues_after_a_later_watermark_without_listing()
 
     tokio::time::sleep(Duration::from_millis(2)).await;
     let later = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create later catalog handle");
     handles
@@ -4245,7 +4245,7 @@ async fn aborted_catalog_claim_never_replaces_the_frozen_transaction_id() {
         .expect("construct handle service");
     let now = instant(1_784_000_950);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create aborted-claim handle");
     handles
@@ -4352,7 +4352,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
     let now = instant(1_784_001_000);
 
     let orphaned = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create orphan test handle");
     let orphan_handle_path =
@@ -4399,7 +4399,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
     assert_eq!(attached.mutation_refs.len(), 1);
 
     let missing = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing stage handle");
     handles
@@ -4460,7 +4460,7 @@ async fn staged_object_orphan_and_both_preparing_crash_points_resume_exactly() {
     );
 
     let cas = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create prepare CAS handle");
     handles
@@ -4517,7 +4517,7 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
         .expect("construct handle service");
     let now = instant(1_784_001_100);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -4573,6 +4573,226 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
 }
 
 #[tokio::test]
+async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() {
+    for root in [false, true] {
+        for (case, expected) in [
+            ("legacy", "restage"),
+            ("type", "TaskFinished"),
+            ("key", "derived key"),
+            ("format", "canonical ULID"),
+            ("format-abort", "canonical ULID"),
+            ("timestamp", "timestamp must match"),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let (state, ctx) = service(backend.clone());
+            let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
+                .expect("handle service");
+            let now = Utc::now();
+            let created = handles
+                .create_handle(Duration::from_mins(10), now)
+                .await
+                .expect("create handle");
+            let id = &created.handle.handle_id;
+            let token = created.review_token.expose();
+            let batch = orchestration_batch("run-upgrade", &ulid::Ulid::new().to_string());
+            if root {
+                handles
+                    .stage_root(
+                        id,
+                        token,
+                        1,
+                        vec![DomainMutation {
+                            kind: Some(domain_mutation::Kind::Orchestration(batch)),
+                        }],
+                        now,
+                    )
+                    .await
+                    .expect("stage root");
+            } else {
+                handles
+                    .stage_orchestration(id, token, 1, batch, now)
+                    .await
+                    .expect("stage orchestration");
+            }
+            rewrite_staged_and_rebind(backend.clone(), id, 1, |wire| {
+                wire.as_object_mut()
+                    .expect("staged object")
+                    .remove("orchestration_admitted");
+                let events = if root {
+                    &mut wire["mutation"]["mutations"][0]["events"]
+                } else {
+                    &mut wire["mutation"]["events"]
+                };
+                let event = &mut events[0];
+                match case {
+                    "type" => {
+                        let fixture =
+                            task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None);
+                        let historical =
+                            arco_flow::orchestration::proto::event_from_proto_envelope(
+                                TENANT,
+                                WORKSPACE,
+                                &fixture.events[0],
+                            )
+                            .expect("legacy task event");
+                        event["event_type"] = serde_json::json!(historical.event_type);
+                        event["idempotency_key"] =
+                            serde_json::json!(historical.data.idempotency_key());
+                        event["data"] = serde_json::to_value(historical.data)
+                            .expect("encode legacy task event");
+                    }
+                    "key" => event["idempotency_key"] = serde_json::json!("finished:R:T:1"),
+                    "format" | "format-abort" => {
+                        event["event_id"] = serde_json::json!("legacy-non-ulid");
+                    }
+                    "timestamp" => event["timestamp"] = serde_json::json!("2100-01-01T00:00:00Z"),
+                    _ => {}
+                }
+            })
+            .await;
+            let prepared = handles
+                .prepare_handle(id, token, now)
+                .await
+                .expect("prepare");
+            let error = handles
+                .commit_handle(id, token, now)
+                .await
+                .expect_err("fail closed");
+            assert!(
+                error.message().contains(expected),
+                "root={root} case={case}: {error:?}"
+            );
+            let refused = handles.get_handle(id).await.expect("read refused handle");
+            assert_eq!(refused.status, ControlPlaneHandleStatus::Prepared);
+            assert_eq!(refused.revision, prepared.revision);
+            let participant = &prepared.participants[0];
+            let storage = ctx.scoped_storage(backend).expect("scoped storage");
+            assert!(
+                storage
+                    .head_raw(&ControlPlaneTxPaths::idempotency(
+                        participant.domain,
+                        &participant.idempotency_key,
+                    ))
+                    .await
+                    .expect("head participant claim")
+                    .is_none()
+            );
+            let terminal = if case == "format" {
+                handles
+                    .expire_handle(id, token, prepared.expires_at)
+                    .await
+                    .expect("non-ULID legacy handle can expire")
+            } else {
+                handles
+                    .abort_handle(id, token, now)
+                    .await
+                    .expect("legacy handle can abort")
+            };
+            assert_eq!(
+                terminal.status,
+                if case == "format" {
+                    ControlPlaneHandleStatus::Expired
+                } else {
+                    ControlPlaneHandleStatus::Aborted
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn staged_orchestration_replays_and_commits_after_event_id_skew_window() {
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let (state, ctx) = service(backend.clone());
+        let handles =
+            ControlPlaneTransactionHandleService::new(&state, ctx.clone()).expect("handle service");
+        let now = Utc::now();
+        let created = handles
+            .create_handle(Duration::from_hours(1), now)
+            .await
+            .expect("create handle");
+        let timestamp = u64::try_from(now.timestamp_millis() - 10_000).expect("positive time");
+        let batch = orchestration_batch(
+            "run-window",
+            &ulid::Ulid::from_parts(timestamp, 42).to_string(),
+        );
+        let strict = AppState::new(
+            Config {
+                orchestration_event_id_max_skew_secs: 1,
+                ..Config::default()
+            },
+            backend,
+        );
+        let later =
+            ControlPlaneTransactionHandleService::new(&strict, ctx).expect("strict handle service");
+        if root {
+            let mutations = vec![DomainMutation {
+                kind: Some(domain_mutation::Kind::Orchestration(batch.clone())),
+            }];
+            handles
+                .stage_root(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    mutations.clone(),
+                    now,
+                )
+                .await
+                .expect("stage root");
+            later
+                .stage_root(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    mutations,
+                    now + chrono::Duration::minutes(10),
+                )
+                .await
+                .expect("replay staged root");
+        } else {
+            handles
+                .stage_orchestration(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    batch.clone(),
+                    now,
+                )
+                .await
+                .expect("stage batch");
+            later
+                .stage_orchestration(
+                    &created.handle.handle_id,
+                    created.review_token.expose(),
+                    1,
+                    batch,
+                    now + chrono::Duration::minutes(10),
+                )
+                .await
+                .expect("replay staged batch");
+        }
+        later
+            .prepare_handle(
+                &created.handle.handle_id,
+                created.review_token.expose(),
+                now + chrono::Duration::minutes(11),
+            )
+            .await
+            .expect("prepare staged transaction");
+        let visible = later
+            .commit_handle(
+                &created.handle.handle_id,
+                created.review_token.expose(),
+                now + chrono::Duration::minutes(12),
+            )
+            .await
+            .expect("commit staged transaction");
+        assert_eq!(visible.status, ControlPlaneHandleStatus::Visible);
+    }
+}
+
+#[tokio::test]
 async fn orchestration_staging_persists_runtime_events_and_uses_existing_executor() {
     let backend = Arc::new(NoListFaultBackend::new());
     let erased: Arc<dyn StorageBackend> = backend.clone();
@@ -4581,7 +4801,7 @@ async fn orchestration_staging_persists_runtime_events_and_uses_existing_executo
         .expect("construct handle service");
     let now = instant(1_784_001_200);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     handles
@@ -4605,7 +4825,7 @@ async fn orchestration_staging_persists_runtime_events_and_uses_existing_executo
         .expect("staged orchestration bytes");
     let wire = String::from_utf8_lossy(&staged);
     assert!(wire.contains("orchestration"));
-    assert!(wire.contains("run_triggered"));
+    assert!(wire.contains("run_cancel_requested"));
     assert!(!wire.contains("protoHex"));
     handles
         .prepare_handle(
@@ -4640,20 +4860,10 @@ async fn orchestration_durable_append_recovery_finishes_the_same_transaction() {
         .expect("construct handle service");
     let now = instant(1_784_001_350);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create orchestration recovery handle");
-    let mut reviewed_batch = orchestration_batch("run-handle-repair", "01KXHANDLEREPAIR0000000001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(run)) =
-        reviewed_batch.events[0].event.as_mut()
-    else {
-        panic!("run-triggered recovery fixture");
-    };
-    run.labels = BTreeMap::from([
-        ("zeta".to_string(), "last".to_string()),
-        ("alpha".to_string(), "first".to_string()),
-        ("middle".to_string(), "between".to_string()),
-    ]);
+    let reviewed_batch = orchestration_batch("run-handle-repair", "01KXHANDLEREPAIR0000000001");
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -4766,7 +4976,7 @@ async fn orchestration_durable_append_repair_rejects_unreviewed_event_paths() {
 
         let unrelated_event_id = ulid::Ulid::new().to_string();
         let unrelated = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create unrelated orchestration handle");
         handles
@@ -4798,7 +5008,7 @@ async fn orchestration_durable_append_repair_rejects_unreviewed_event_paths() {
 
         let reviewed_event_id = ulid::Ulid::new().to_string();
         let target = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create durable-append binding target");
         if nested_root {
@@ -4945,7 +5155,7 @@ async fn malformed_prepared_visibility_evidence_blocks_orchestration_repair_befo
         .expect("construct malformed repair service");
     let now = instant(1_784_001_375);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create malformed repair handle");
     handles
@@ -5058,7 +5268,7 @@ async fn concurrent_orchestration_repair_adopts_one_immutable_visible_receipt() 
         .expect("construct concurrent repair service");
     let now = instant(1_784_001_400);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create concurrent repair handle");
     handles
@@ -5176,7 +5386,7 @@ async fn orchestration_receipt_conflict_must_match_the_reviewed_manifest_authori
     let now = instant(1_784_001_410);
 
     let unrelated = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create unrelated receipt handle");
     handles
@@ -5227,7 +5437,7 @@ async fn orchestration_receipt_conflict_must_match_the_reviewed_manifest_authori
     let unrelated_receipt = unrelated_record.result.expect("unrelated receipt");
 
     let target = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create target receipt handle");
     handles
@@ -5331,27 +5541,18 @@ async fn orchestration_receipt_conflict_must_match_the_reviewed_manifest_authori
 }
 
 #[tokio::test]
-async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() {
+async fn orchestration_staging_uses_canonical_bytes_and_server_actor() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct handle service");
     let now = instant(1_784_001_250);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create canonical handle");
 
-    let mut first = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(first_run)) =
-        first.events[0].event.as_mut()
-    else {
-        panic!("run-triggered fixture");
-    };
-    first_run.labels = BTreeMap::from([
-        ("zeta".to_string(), "last".to_string()),
-        ("alpha".to_string(), "first".to_string()),
-    ]);
+    let first = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -5361,7 +5562,7 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage first map order");
+        .expect("stage first cancellation");
 
     let path = ControlPlaneTxPaths::handle_mutation(&created.handle.handle_id, 1)
         .expect("canonical staged path");
@@ -5377,16 +5578,17 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
         "immutable staged bytes must use canonical JSON"
     );
 
+    assert_eq!(
+        value["mutation"]["events"][0]["data"]["requested_by"],
+        "user-handle-tests"
+    );
     let mut second = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(second_run)) =
+    let Some(orchestration_event_envelope::Event::RunCancelRequested(cancel)) =
         second.events[0].event.as_mut()
     else {
-        panic!("run-triggered fixture");
+        panic!("run cancellation fixture");
     };
-    second_run.labels = BTreeMap::from([
-        ("alpha".to_string(), "first".to_string()),
-        ("zeta".to_string(), "last".to_string()),
-    ]);
+    cancel.requested_by = "different-untrusted-actor".to_string();
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -5396,7 +5598,7 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("equivalent map order is a byte-identical retry");
+        .expect("the authoritative actor makes this a byte-identical retry");
     assert_eq!(
         storage.get_raw(&path).await.expect("retried staged bytes"),
         first_bytes
@@ -5411,7 +5613,7 @@ async fn wrong_review_token_gates_every_mutating_lifecycle_operation_without_ech
         .expect("construct handle service");
     let now = instant(1_784_001_300);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create handle");
     let wrong = "review_plaintext_wrong_secret";
@@ -5485,7 +5687,7 @@ async fn corrupt_handle_decode_never_echoes_a_review_token_value() {
         .expect("construct corrupt handle decode service");
     let now = instant(1_784_001_325);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt handle decode fixture");
     let token = created.review_token.expose().to_string();
@@ -5519,7 +5721,7 @@ async fn malformed_review_token_cannot_match_a_forged_empty_candidate_verifier()
         .expect("construct malformed-token handle service");
     let now = instant(1_784_001_350);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create malformed-token handle");
     rewrite_handle(backend.clone(), &created.handle.handle_id, |record| {
@@ -5568,7 +5770,7 @@ async fn invalid_persisted_orchestration_partition_key_never_reflects_review_tok
         .expect("construct partition-redaction handle service");
     let now = instant(1_784_001_375);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create partition-redaction handle");
     handles
@@ -5576,12 +5778,21 @@ async fn invalid_persisted_orchestration_partition_key_never_reflects_review_tok
             &created.handle.handle_id,
             created.review_token.expose(),
             1,
-            task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None),
+            orchestration_batch("run-redaction", &ulid::Ulid::new().to_string()),
             now + chrono::Duration::seconds(1),
         )
         .await
         .expect("stage valid orchestration event");
+    let fixture = task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None);
+    let historical = arco_flow::orchestration::proto::event_from_proto_envelope(
+        TENANT,
+        WORKSPACE,
+        &fixture.events[0],
+    )
+    .expect("historical task event");
     rewrite_staged_and_rebind(erased, &created.handle.handle_id, 1, |wire| {
+        wire["mutation"]["events"][0]["data"] =
+            serde_json::to_value(&historical.data).expect("historical data");
         wire["mutation"]["events"][0]["data"]["partition_key"] =
             serde_json::json!(created.review_token.expose());
     })
@@ -5609,7 +5820,7 @@ async fn incoming_malformed_orchestration_partition_never_reflects_or_writes_rev
         .expect("construct incoming partition-redaction service");
     let now = instant(1_784_001_380);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create incoming partition-redaction handle");
     let mut batch = task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None);
@@ -5636,7 +5847,7 @@ async fn incoming_malformed_orchestration_partition_never_reflects_or_writes_rev
         .await
         .expect_err("malformed incoming partition must fail before staging");
 
-    assert_eq!(error.message(), "orchestration handle mutation is invalid");
+    assert!(error.message().contains("TaskFinished"));
     assert!(!error.message().contains(created.review_token.expose()));
     let storage = ctx.scoped_storage(erased).expect("scoped storage");
     let mutation_path =
@@ -5679,7 +5890,7 @@ async fn direct_handle_rejects_duplicate_orchestration_event_paths_before_stagin
         .expect("construct duplicate-event handle service");
     let now = instant(1_784_001_385);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create duplicate-event handle");
     let mut batch = orchestration_batch(
@@ -5733,7 +5944,7 @@ async fn root_handle_rejects_duplicate_orchestration_event_paths_before_staging(
         .expect("construct duplicate-event root handle service");
     let now = instant(1_784_001_390);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create duplicate-event root handle");
     let mut batch = orchestration_batch(
@@ -5741,12 +5952,12 @@ async fn root_handle_rejects_duplicate_orchestration_event_paths_before_staging(
         &ulid::Ulid::new().to_string(),
     );
     batch.events.push(batch.events[0].clone());
-    let Some(orchestration_event_envelope::Event::RunTriggered(event)) =
+    let Some(orchestration_event_envelope::Event::RunCancelRequested(event)) =
         batch.events[1].event.as_mut()
     else {
-        panic!("run-triggered fixture");
+        panic!("run cancellation fixture");
     };
-    event.plan_id = "divergent-duplicate-plan".to_string();
+    event.reason = Some("divergent duplicate reason".to_string());
 
     let error = handles
         .stage_root(
@@ -5796,7 +6007,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
     let now = instant(1_784_001_400);
 
     let additive = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create additive handle");
     handles
@@ -5861,7 +6072,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
     );
 
     let version = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create version handle");
     handles
@@ -5897,7 +6108,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
     );
 
     let invalid_contract = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create persisted-contract handle");
     handles
@@ -5929,7 +6140,7 @@ async fn staged_v1_wire_accepts_additive_fields_and_rejects_versions_and_opaque_
         .expect_err("persisted invalid DDL must fail revalidation before prepare");
 
     let opaque = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create opaque handle");
     handles
@@ -5968,7 +6179,7 @@ async fn staged_v1_nested_additive_column_fields_remain_executable_and_recoverab
         .expect("construct additive-column handle service");
     let now = instant(1_784_001_405);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create additive-column handle");
     handles
@@ -6065,7 +6276,7 @@ async fn visible_repair_pending_divergence_converges_true_in_both_write_orders()
             .expect("construct repair-join handle service");
         let now = instant(1_784_001_500);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create repair-join handle");
         handles
@@ -6204,7 +6415,7 @@ async fn frozen_participant_with_missing_marker_never_allocates_a_replacement_id
         .expect("construct missing-marker handle service");
     let now = instant(1_784_001_510);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-marker handle");
     let operation = create_catalog("missing_frozen_marker");
@@ -6316,7 +6527,7 @@ async fn exact_aborted_root_without_child_claim_recovers_in_place() {
         .expect("construct aborted-root handle service");
     let now = instant(1_784_001_520);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create aborted-root handle");
     handles
@@ -6642,7 +6853,7 @@ async fn executor_response_is_reinspected_before_corrupt_audit_can_publish_handl
         .expect("construct corrupt-response handle service");
     let now = instant(1_784_001_550);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-response handle");
     handles
@@ -6692,7 +6903,7 @@ async fn real_handle_does_not_reserve_an_unstaged_legacy_ordinal() {
         .expect("construct exact ownership service");
     let now = instant(1_784_001_600);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create exact ownership handle");
     handles
@@ -6733,7 +6944,7 @@ async fn legacy_callers_cannot_use_root_child_keys_for_unstaged_handle_domains()
         .expect("construct root ownership service");
     let now = instant(1_784_001_610);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root ownership handle");
     handles
@@ -6794,7 +7005,7 @@ async fn staging_refuses_an_ordinal_already_claimed_by_legacy_execution() {
         .expect("construct stage-claim serialization service");
     let now = instant(1_784_001_615);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create stage-claim handle");
     let identity = format!("handle:{}:mutation:{:020}", created.handle.handle_id, 1);
@@ -6830,7 +7041,7 @@ async fn persisted_handle_intent_survives_stage_crash_and_service_reconstruction
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct durable-intent service");
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create durable-intent handle");
     let handle_id = created.handle.handle_id.clone();
@@ -6930,7 +7141,7 @@ async fn persisted_handle_intent_never_recreates_missing_staged_bytes() {
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
         .expect("construct missing-crash-stage service");
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-crash-stage handle");
     let handle_id = created.handle.handle_id.clone();
@@ -7087,7 +7298,7 @@ async fn staging_and_legacy_claim_serialize_one_unused_handle_ordinal() {
         .expect("construct stage-claim race service");
     let now = instant(1_784_001_617);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create stage-claim race handle");
     let handle_id = created.handle.handle_id.clone();
@@ -7177,7 +7388,7 @@ async fn referenced_handle_identity_with_missing_authority_fails_closed() {
         .expect("construct missing-authority service");
     let now = instant(1_784_001_618);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-authority handle");
     let operation = create_catalog("missing_identity_authority");
@@ -7249,7 +7460,7 @@ async fn referenced_handle_identity_with_overlapping_authority_fails_before_prep
         .expect("construct overlapping-authority service");
     let now = instant(1_784_001_619);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create overlapping-authority handle");
     handles
@@ -7328,7 +7539,7 @@ async fn referenced_missing_staged_identity_fails_closed_before_legacy_claim() {
         .expect("construct missing-stage ownership service");
     let now = instant(1_784_001_620);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create missing-stage handle");
     let operation = create_catalog("missing_owned_stage");
@@ -7386,7 +7597,7 @@ async fn referenced_corrupt_staged_identity_fails_closed_before_legacy_claim() {
         .expect("construct corrupt-stage ownership service");
     let now = instant(1_784_001_630);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create corrupt-stage handle");
     let operation = create_catalog("corrupt_owned_stage");
@@ -7447,11 +7658,11 @@ async fn exact_handle_get_rejects_a_record_copied_beneath_another_handle_path() 
         .expect("construct path-bound handle service");
     let now = instant(1_784_001_640);
     let first = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create addressed handle");
     let second = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create copied handle");
     let storage = ctx.scoped_storage(backend).expect("scoped storage");
@@ -7482,11 +7693,11 @@ async fn wrong_path_handle_record_cannot_redirect_a_lifecycle_cas() {
         .expect("construct path-bound CAS service");
     let now = instant(1_784_001_650);
     let first = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create addressed CAS handle");
     let second = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create CAS target handle");
     let storage = ctx.scoped_storage(backend).expect("scoped storage");
@@ -7535,7 +7746,7 @@ async fn typed_invalid_cached_catalog_visibility_never_mutates_exact_or_marker()
             .expect("construct catalog prevalidation service");
         let now = instant(1_784_001_655);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create catalog prevalidation handle");
         handles
@@ -7664,7 +7875,7 @@ async fn typed_invalid_cached_orchestration_visibility_never_mutates_exact_or_ma
             .expect("construct orchestration prevalidation service");
         let now = instant(1_784_001_656);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create orchestration prevalidation handle");
         handles
@@ -7799,7 +8010,7 @@ async fn typed_invalid_cached_root_visibility_never_mutates_exact_or_marker() {
             .expect("construct root prevalidation service");
         let now = instant(1_784_001_657);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create root prevalidation handle");
         handles
@@ -7931,7 +8142,7 @@ async fn direct_catalog_visible_authority_rejects_overflow_and_wrong_read_tokens
             .expect("construct direct catalog authority service");
         let now = instant(1_784_001_660);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create direct catalog authority handle");
         handles
@@ -8031,7 +8242,7 @@ async fn direct_catalog_visible_authority_requires_its_immutable_manifest() {
         .expect("construct direct catalog manifest service");
     let now = instant(1_784_001_665);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create direct catalog manifest handle");
     handles
@@ -8114,7 +8325,7 @@ async fn direct_catalog_visible_authority_binds_manifest_to_its_transaction_inte
     .enumerate()
     {
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create catalog intent-binding handle");
         handles
@@ -8236,7 +8447,7 @@ async fn direct_orchestration_visible_authority_requires_its_audit_receipt() {
         .expect("construct direct orchestration authority service");
     let now = instant(1_784_001_670);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create direct orchestration authority handle");
     handles
@@ -8456,7 +8667,7 @@ async fn stage_wrappers_authenticate_before_parsing_malformed_payloads() {
         .expect("construct stage authentication service");
     let now = instant(1_784_001_690);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create stage authentication handle");
     let wrong = format!("review_{}", "0".repeat(64));
@@ -8538,7 +8749,7 @@ async fn staged_locations_reject_blank_and_absolute_filesystem_paths() {
             .expect("construct location validation service");
         let now = instant(1_784_001_691);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create location validation handle");
 
@@ -8552,12 +8763,15 @@ async fn staged_locations_reject_blank_and_absolute_filesystem_paths() {
             )
             .await
             .expect_err("catalog absolute filesystem location must fail");
+        let mut invalid_source =
+            orchestration_batch("invalid-source", &ulid::Ulid::new().to_string());
+        invalid_source.events[0].source = location.to_string();
         handles
             .stage_orchestration(
                 &created.handle.handle_id,
                 created.review_token.expose(),
                 1,
-                task_finished_batch(location, None),
+                invalid_source,
                 now + chrono::Duration::seconds(1),
             )
             .await
@@ -8593,7 +8807,7 @@ async fn only_recovery_may_drive_a_repair_required_handle() {
         .expect("construct repair mode service");
     let now = instant(1_784_001_692);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create repair mode handle");
     handles
@@ -8662,7 +8876,7 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
         ControlPlaneTransactionHandleService::new(&additive_state, additive_ctx.clone())
             .expect("construct additive canonical service");
     let additive = additive_handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create additive canonical handle");
     additive_handles
@@ -8726,7 +8940,7 @@ async fn staged_mutation_and_identity_authority_reads_require_canonical_bytes() 
         let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
             .expect("construct noncanonical authority service");
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create noncanonical authority handle");
         handles
@@ -8802,7 +9016,7 @@ async fn fresh_finalize_typed_invalid_exact_winner_never_repairs_a_handle_marker
             .expect("construct fresh-finalize race service");
         let now = instant(1_784_001_693);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create fresh-finalize race handle");
         match case {
@@ -9007,7 +9221,7 @@ async fn root_preflight_rejects_orchestration_child_without_immutable_manifest_b
         .expect("construct root orchestration preflight service");
     let now = instant(1_784_001_693);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root orchestration preflight handle");
     handles
@@ -9180,7 +9394,7 @@ async fn concurrent_typed_invalid_exact_winner_never_repairs_a_handle_marker() {
             .expect("construct exact-winner race service");
         let now = instant(1_784_001_694);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create exact-winner race handle");
         match domain {
@@ -9461,7 +9675,7 @@ async fn missing_audit_repair_pending_divergence_joins_before_typed_validation()
                 .expect("construct joined repair authority service");
             let now = instant(1_784_001_695);
             let created = handles
-                .create_handle(Duration::from_secs(600), now)
+                .create_handle(Duration::from_mins(10), now)
                 .await
                 .expect("create joined repair handle");
             match domain {
@@ -9659,7 +9873,7 @@ async fn participant_evidence_cas_adopts_terminal_winners_without_redriving_them
             .expect("construct participant evidence race service");
         let now = instant(1_784_001_696);
         let created = handles
-            .create_handle(Duration::from_secs(600), now)
+            .create_handle(Duration::from_mins(10), now)
             .await
             .expect("create participant evidence race handle");
         handles
@@ -9783,7 +9997,7 @@ async fn root_recovery_resumes_a_repair_pending_orchestration_child_with_frozen_
         .expect("construct nested orchestration recovery service");
     let now = instant(1_784_001_697);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create nested orchestration recovery handle");
     handles
@@ -9913,7 +10127,7 @@ async fn root_recovery_rejects_invalid_existing_manifest_before_claim_mutation()
         .expect("construct invalid manifest recovery service");
     let now = instant(1_784_001_698);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create invalid manifest handle");
     handles
@@ -10082,7 +10296,7 @@ async fn visible_root_chronology_regression_fails_closed_without_repair() {
         .expect("construct root chronology service");
     let now = instant(1_784_001_699);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root chronology handle");
     handles
@@ -10197,7 +10411,7 @@ async fn concurrent_typed_invalid_root_child_blocks_root_marker_repair() {
         .expect("construct root-child race service");
     let now = instant(1_784_001_699);
     let created = handles
-        .create_handle(Duration::from_secs(600), now)
+        .create_handle(Duration::from_mins(10), now)
         .await
         .expect("create root-child race handle");
     handles

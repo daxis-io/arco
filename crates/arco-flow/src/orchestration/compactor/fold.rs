@@ -1993,10 +1993,10 @@ impl FoldState {
 
         if applied {
             self.record_idempotency_key(event);
-            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data {
-                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
-                    row.event_type = format!("RunRequestRejected:{reason}");
-                }
+            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data
+                && let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key)
+            {
+                row.event_type = format!("RunRequestRejected:{reason}");
             }
             let chunk_id = match &event.data {
                 OrchestrationEventData::RunRequestRejected { run_key, .. } => {
@@ -2146,14 +2146,14 @@ impl FoldState {
             return false;
         }
 
-        let mut changed = false;
-
         // Set cancel_requested flag on run
-        if let Some(run) = self.runs.get_mut(run_id) {
+        let mut changed = if let Some(run) = self.runs.get_mut(run_id) {
             run.cancel_requested = true;
             run.row_version = event_id.to_string();
-            changed = true;
-        }
+            true
+        } else {
+            false
+        };
 
         // Collect task keys to cancel (non-terminal, non-running)
         // Running tasks will check cancel_requested on heartbeat and be signaled by workers
@@ -2182,13 +2182,13 @@ impl FoldState {
         }
 
         // Check if run is now complete (all tasks terminal)
-        if let Some(run) = self.runs.get_mut(run_id) {
-            if run.tasks_completed == run.tasks_total {
-                run.state = RunState::Cancelled;
-                run.completed_at = Some(timestamp);
-                run.row_version = event_id.to_string();
-                changed = true;
-            }
+        if let Some(run) = self.runs.get_mut(run_id)
+            && run.tasks_completed == run.tasks_total
+        {
+            run.state = RunState::Cancelled;
+            run.completed_at = Some(timestamp);
+            run.row_version = event_id.to_string();
+            changed = true;
         }
 
         changed
@@ -2283,14 +2283,15 @@ impl FoldState {
         if self.tasks.keys().any(|(r, _)| r == run_id) {
             return false;
         }
-        let mut changed = false;
         // Update run with task count
-        if let Some(run) = self.runs.get_mut(run_id) {
+        let mut changed = if let Some(run) = self.runs.get_mut(run_id) {
             run.tasks_total = u32::try_from(task_defs.len()).unwrap_or(u32::MAX);
             run.state = RunState::Running;
             run.row_version = event_id.to_string();
-            changed = true;
-        }
+            true
+        } else {
+            false
+        };
 
         // Build dependency graph
         for task_def in task_defs {
@@ -2486,12 +2487,11 @@ impl FoldState {
             // Update if this is a newer or equal attempt (handles retries).
             // A TaskStarted for attempt N should always override attempt < N.
             if attempt >= task.attempt {
-                if attempt == task.attempt {
-                    if let Some(current_attempt_id) = task.attempt_id.as_deref() {
-                        if current_attempt_id != attempt_id {
-                            return false;
-                        }
-                    }
+                if attempt == task.attempt
+                    && let Some(current_attempt_id) = task.attempt_id.as_deref()
+                    && current_attempt_id != attempt_id
+                {
+                    return false;
                 }
                 task.state = TaskState::Running;
                 task.attempt = attempt;
@@ -2567,10 +2567,9 @@ impl FoldState {
     ///
     /// Returns `None` for ids that are not ULIDs (deterministic test ids,
     /// legacy events) or whose millisecond falls outside the representable
-    /// range; callers fall back to the event timestamp, which is what those
-    /// events have always used. No wall clock is consulted, so replay stays
-    /// byte-stable.
-    fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
+    /// range. Retry scheduling falls back to the event timestamp in that case.
+    /// No wall clock is consulted, so replay stays byte-stable.
+    pub(crate) fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
         let ulid = Ulid::from_string(event_id).ok()?;
         let millis = i64::try_from(ulid.timestamp_ms()).ok()?;
         DateTime::<Utc>::from_timestamp_millis(millis)
@@ -2620,13 +2619,12 @@ impl FoldState {
         }
         let key = (run_id.to_string(), task_key.to_string());
 
-        if let Some(task) = self.tasks.get(&key) {
-            if (task.state.is_terminal() || (rivers_retry && task.state == TaskState::RetryWait))
-                && task.attempt == attempt
-                && task.attempt_id.as_deref() == Some(attempt_id)
-            {
-                return false;
-            }
+        if let Some(task) = self.tasks.get(&key)
+            && (task.state.is_terminal() || (rivers_retry && task.state == TaskState::RetryWait))
+            && task.attempt == attempt
+            && task.attempt_id.as_deref() == Some(attempt_id)
+        {
+            return false;
         }
 
         // Check if this is a stale attempt event (INV-8)
@@ -2742,29 +2740,29 @@ impl FoldState {
             }
 
             // Update run counters
-            if new_state.is_terminal() {
-                if let Some(run) = self.runs.get_mut(run_id) {
-                    run.tasks_completed += 1;
-                    match new_state {
-                        TaskState::Succeeded => run.tasks_succeeded += 1,
-                        TaskState::Failed => run.tasks_failed += 1,
-                        TaskState::Skipped => run.tasks_skipped += 1,
-                        TaskState::Cancelled => run.tasks_cancelled += 1,
-                        _ => {}
-                    }
-                    run.row_version = event_id.to_string();
+            if new_state.is_terminal()
+                && let Some(run) = self.runs.get_mut(run_id)
+            {
+                run.tasks_completed += 1;
+                match new_state {
+                    TaskState::Succeeded => run.tasks_succeeded += 1,
+                    TaskState::Failed => run.tasks_failed += 1,
+                    TaskState::Skipped => run.tasks_skipped += 1,
+                    TaskState::Cancelled => run.tasks_cancelled += 1,
+                    _ => {}
+                }
+                run.row_version = event_id.to_string();
 
-                    // Check if run is complete
-                    if run.tasks_completed == run.tasks_total {
-                        run.state = if run.tasks_cancelled > 0 {
-                            RunState::Cancelled
-                        } else if run.tasks_failed > 0 {
-                            RunState::Failed
-                        } else {
-                            RunState::Succeeded
-                        };
-                        run.completed_at = Some(timestamp);
-                    }
+                // Check if run is complete
+                if run.tasks_completed == run.tasks_total {
+                    run.state = if run.tasks_cancelled > 0 {
+                        RunState::Cancelled
+                    } else if run.tasks_failed > 0 {
+                        RunState::Failed
+                    } else {
+                        RunState::Succeeded
+                    };
+                    run.completed_at = Some(timestamp);
                 }
             }
 
@@ -2949,27 +2947,26 @@ impl FoldState {
             outbox_attempt_id = Some(existing.attempt_id.clone());
         }
 
-        if let Some(task) = self.tasks.get_mut(&task_lookup_key) {
-            if !task.state.is_terminal()
-                && matches!(
-                    task.state,
-                    TaskState::Ready | TaskState::RetryWait | TaskState::Dispatched
-                )
-                && attempt >= task.attempt
-            {
-                let desired_attempt_id = outbox_attempt_id.as_deref().unwrap_or(attempt_id);
-                let should_update = task.state != TaskState::Dispatched
-                    || task.attempt != attempt
-                    || task.attempt_id.as_deref() != Some(desired_attempt_id);
+        if let Some(task) = self.tasks.get_mut(&task_lookup_key)
+            && !task.state.is_terminal()
+            && matches!(
+                task.state,
+                TaskState::Ready | TaskState::RetryWait | TaskState::Dispatched
+            )
+            && attempt >= task.attempt
+        {
+            let desired_attempt_id = outbox_attempt_id.as_deref().unwrap_or(attempt_id);
+            let should_update = task.state != TaskState::Dispatched
+                || task.attempt != attempt
+                || task.attempt_id.as_deref() != Some(desired_attempt_id);
 
-                if should_update {
-                    task.state = TaskState::Dispatched;
-                    task.attempt = attempt;
-                    task.attempt_id = Some(desired_attempt_id.to_string());
-                    task.retry_not_before = None;
-                    task.row_version = event_id.to_string();
-                    task_changed = true;
-                }
+            if should_update {
+                task.state = TaskState::Dispatched;
+                task.attempt = attempt;
+                task.attempt_id = Some(desired_attempt_id.to_string());
+                task.retry_not_before = None;
+                task.row_version = event_id.to_string();
+                task_changed = true;
             }
         }
 
@@ -3009,11 +3006,11 @@ impl FoldState {
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) -> bool {
-        if let (Some(run_id), Some(task_key), Some(attempt)) = (run_id, task_key, attempt) {
-            if self.dispatch_attempt_consumed(run_id, task_key, attempt) {
-                self.prune_dispatch_outbox_row(run_id, task_key, attempt);
-                return false;
-            }
+        if let (Some(run_id), Some(task_key), Some(attempt)) = (run_id, task_key, attempt)
+            && self.dispatch_attempt_consumed(run_id, task_key, attempt)
+        {
+            self.prune_dispatch_outbox_row(run_id, task_key, attempt);
+            return false;
         }
 
         if let Some(existing) = self.dispatch_outbox.get_mut(dispatch_id) {
@@ -3286,10 +3283,10 @@ impl FoldState {
             .get(schedule_id)
             .map_or(timestamp, |row| row.created_at);
 
-        if let Some(existing) = self.schedule_definitions.get(schedule_id) {
-            if event_id <= existing.row_version.as_str() {
-                return false;
-            }
+        if let Some(existing) = self.schedule_definitions.get(schedule_id)
+            && event_id <= existing.row_version.as_str()
+        {
+            return false;
         }
 
         self.schedule_definitions.insert(
@@ -3509,10 +3506,10 @@ impl FoldState {
     }
 
     fn upsert_sensor_eval(&mut self, row: SensorEvalRow) -> bool {
-        if let Some(existing) = self.sensor_evals.get(row.eval_id.as_str()) {
-            if row.row_version <= existing.row_version {
-                return false;
-            }
+        if let Some(existing) = self.sensor_evals.get(row.eval_id.as_str())
+            && row.row_version <= existing.row_version
+        {
+            return false;
         }
         self.sensor_evals.insert(row.eval_id.clone(), row);
         true
@@ -3607,10 +3604,10 @@ impl FoldState {
                 }
             }
             SourceRef::Backfill { chunk_id, .. } => {
-                if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
-                    if !chunk.is_partitioned_run_format() {
-                        chunk.run_id = Some(run_id.to_string());
-                    }
+                if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id)
+                    && !chunk.is_partitioned_run_format()
+                {
+                    chunk.run_id = Some(run_id.to_string());
                 }
             }
             SourceRef::Sensor { eval_id, .. } => {
@@ -3726,10 +3723,10 @@ impl FoldState {
             .get(chunk_id)
             .and_then(|row| row.run_id.clone());
 
-        if let Some(existing) = self.backfill_chunks.get(chunk_id) {
-            if event_id <= existing.row_version.as_str() {
-                return false;
-            }
+        if let Some(existing) = self.backfill_chunks.get(chunk_id)
+            && event_id <= existing.row_version.as_str()
+        {
+            return false;
         }
 
         self.backfill_chunks.insert(
@@ -4227,40 +4224,40 @@ impl FoldState {
 
                 // Skip/cancel downstream if not already terminal
                 let task_key = (run_id.to_string(), downstream_key.clone());
-                if let Some(downstream_task) = self.tasks.get_mut(&task_key) {
-                    if !downstream_task.state.is_terminal() {
-                        let (new_state, next_resolution) = match edge_resolution {
-                            DepResolution::Cancelled => {
-                                (TaskState::Cancelled, DepResolution::Cancelled)
-                            }
-                            _ => (TaskState::Skipped, DepResolution::Skipped),
-                        };
+                if let Some(downstream_task) = self.tasks.get_mut(&task_key)
+                    && !downstream_task.state.is_terminal()
+                {
+                    let (new_state, next_resolution) = match edge_resolution {
+                        DepResolution::Cancelled => {
+                            (TaskState::Cancelled, DepResolution::Cancelled)
+                        }
+                        _ => (TaskState::Skipped, DepResolution::Skipped),
+                    };
 
-                        downstream_task.state = new_state;
-                        downstream_task.row_version = event_id.to_string();
-                        to_propagate.push_back((downstream_key, next_resolution));
+                    downstream_task.state = new_state;
+                    downstream_task.row_version = event_id.to_string();
+                    to_propagate.push_back((downstream_key, next_resolution));
 
-                        // Update run counters
-                        if let Some(run) = self.runs.get_mut(run_id) {
-                            run.tasks_completed += 1;
-                            match new_state {
-                                TaskState::Skipped => run.tasks_skipped += 1,
-                                TaskState::Cancelled => run.tasks_cancelled += 1,
-                                _ => {}
-                            }
-                            run.row_version = event_id.to_string();
+                    // Update run counters
+                    if let Some(run) = self.runs.get_mut(run_id) {
+                        run.tasks_completed += 1;
+                        match new_state {
+                            TaskState::Skipped => run.tasks_skipped += 1,
+                            TaskState::Cancelled => run.tasks_cancelled += 1,
+                            _ => {}
+                        }
+                        run.row_version = event_id.to_string();
 
-                            // Check if run is complete
-                            if run.tasks_completed == run.tasks_total {
-                                run.state = if run.tasks_cancelled > 0 {
-                                    RunState::Cancelled
-                                } else if run.tasks_failed > 0 {
-                                    RunState::Failed
-                                } else {
-                                    RunState::Succeeded
-                                };
-                                run.completed_at = Some(timestamp);
-                            }
+                        // Check if run is complete
+                        if run.tasks_completed == run.tasks_total {
+                            run.state = if run.tasks_cancelled > 0 {
+                                RunState::Cancelled
+                            } else if run.tasks_failed > 0 {
+                                RunState::Failed
+                            } else {
+                                RunState::Succeeded
+                            };
+                            run.completed_at = Some(timestamp);
                         }
                     }
                 }
@@ -4933,20 +4930,54 @@ mod tests {
 
     #[test]
     fn base_fold_golden_history_replays_identically() {
+        // Expected rows were captured by replaying these same events on 7185fa02.
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/lease_expiry_base_replay.json"
         ))
         .unwrap();
         let events: Vec<OrchestrationEvent> =
             serde_json::from_value(fixture["events"].clone()).unwrap();
-        let expected: TaskRow = serde_json::from_value(fixture["task"].clone()).unwrap();
+        let (failure, before_failure) = events.split_last().unwrap();
         let mut state = FoldState::new();
-        for event in events {
-            state.fold_event(&event);
+        for event in before_failure {
+            state.fold_event(event);
+        }
+        let key = ("run1".into(), "extract".into());
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task_before_failure"]
+        );
+
+        state.fold_event(failure);
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.runs["run1"]).unwrap(),
+            fixture["run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["idempotency_keys"]
+        );
+
+        let terminal_events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["terminal_events"].clone()).unwrap();
+        for event in &terminal_events {
+            state.fold_event(event);
         }
         assert_eq!(
-            state.tasks.get(&("run1".into(), "extract".into())),
-            Some(&expected)
+            serde_json::to_value(&state.runs["run-terminal"]).unwrap(),
+            fixture["terminal_run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&("run-terminal".into(), "extract".into())]).unwrap(),
+            fixture["terminal_task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["terminal_idempotency_keys"]
         );
     }
 

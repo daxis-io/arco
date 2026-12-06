@@ -74,7 +74,7 @@ pub struct CloudTasksConfig {
 }
 
 fn default_task_timeout() -> Duration {
-    Duration::from_secs(30 * 60)
+    Duration::from_mins(30)
 }
 
 fn default_apply_queue_retry_config() -> bool {
@@ -99,8 +99,8 @@ impl Default for RetryConfig {
         Self {
             max_attempts: 5,
             min_backoff: Duration::from_secs(10),
-            max_backoff: Duration::from_secs(300),
-            max_retry_duration: Duration::from_secs(3600),
+            max_backoff: Duration::from_mins(5),
+            max_retry_duration: Duration::from_hours(1),
         }
     }
 }
@@ -927,7 +927,7 @@ mod tests {
             "https://example.run.app",
         )
         .with_service_account("sa@my-project.iam.gserviceaccount.com")
-        .with_task_timeout(Duration::from_secs(60 * 60))
+        .with_task_timeout(Duration::from_hours(1))
         .with_retry_config(RetryConfig {
             max_attempts: 10,
             ..Default::default()
@@ -937,7 +937,7 @@ mod tests {
             config.service_account_email,
             Some("sa@my-project.iam.gserviceaccount.com".to_string())
         );
-        assert_eq!(config.task_timeout, Duration::from_secs(3600));
+        assert_eq!(config.task_timeout, Duration::from_hours(1));
         assert_eq!(config.retry_config.max_attempts, 10);
         assert!(config.apply_queue_retry_config);
     }
@@ -948,8 +948,8 @@ mod tests {
 
         assert_eq!(config.max_attempts, 5);
         assert_eq!(config.min_backoff, Duration::from_secs(10));
-        assert_eq!(config.max_backoff, Duration::from_secs(300));
-        assert_eq!(config.max_retry_duration, Duration::from_secs(3600));
+        assert_eq!(config.max_backoff, Duration::from_mins(5));
+        assert_eq!(config.max_retry_duration, Duration::from_hours(1));
     }
 
     #[test]

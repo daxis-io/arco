@@ -490,10 +490,10 @@ impl OrchestrationReconciler {
 
         for meta in metas {
             let path = meta.path.to_string();
-            if let Some(rest) = path.strip_prefix(&scoped_prefix) {
-                if let Some((dir, _)) = rest.split_once('/') {
-                    dirs.insert(format!("{prefix}/{dir}"));
-                }
+            if let Some(rest) = path.strip_prefix(&scoped_prefix)
+                && let Some((dir, _)) = rest.split_once('/')
+            {
+                dirs.insert(format!("{prefix}/{dir}"));
             }
         }
 

@@ -2359,7 +2359,7 @@ async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writ
         )
         .await?;
         assert!(response.receipt.is_some());
-        let (_, state) = MicroCompactor::new(storage).load_state().await?;
+        let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
         assert!(state.runs["terminal-run"].state.is_terminal());
 
         let snapshot = |objects: Vec<ObjectMeta>| {
@@ -2368,11 +2368,21 @@ async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writ
                 .map(|object| (object.path, object.version))
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
-        let before = snapshot(backend.list("").await?);
         for (run_id, expected) in [
             ("unknown-run", StatusCode::NOT_FOUND),
             ("terminal-run", StatusCode::CONFLICT),
+            ("unreadable-state", StatusCode::INTERNAL_SERVER_ERROR),
         ] {
+            if expected == StatusCode::INTERNAL_SERVER_ERROR {
+                storage
+                    .put_raw(
+                        arco_flow::orchestration_manifest_pointer_path(),
+                        Bytes::from_static(b"invalid manifest pointer"),
+                        WritePrecondition::None,
+                    )
+                    .await?;
+            }
+            let before = snapshot(backend.list("").await?);
             let key = format!("reject-{run_id}");
             let (status, body) = if root {
                 // Include a catalog participant so a late check would write it.

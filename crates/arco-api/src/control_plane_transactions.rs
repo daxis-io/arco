@@ -39,7 +39,6 @@ use arco_core::control_plane_transactions::{
 };
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::WritePrecondition;
-use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, SourceRef};
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration::proto::event_from_proto_envelope;
@@ -71,7 +70,7 @@ use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::orchestration_compaction::{
     OrchestrationCommitError, OrchestrationCommitOutcome, append_events_and_compact_with_result,
-    compact_event_paths_with_result,
+    compact_event_paths_with_result, validate_cancellable_runs,
 };
 use crate::server::AppState;
 
@@ -2302,37 +2301,6 @@ impl<'a> ControlPlaneTransactionService<'a> {
         })
     }
 
-    async fn validate_cancellable_runs(
-        &self,
-        batch: &OrchestrationBatchMutation,
-    ) -> Result<(), ApiError> {
-        let (_, state) = MicroCompactor::new(self.storage.clone())
-            .load_state()
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "failed to load orchestration state for transaction admission");
-                ApiError::internal("could not load orchestration state")
-            })?;
-        for envelope in &batch.events {
-            let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
-                return Err(ApiError::internal(
-                    "expected a cancellation event at admission",
-                ));
-            };
-            let run_id = &cancel.run_id;
-            let run = state
-                .runs
-                .get(run_id)
-                .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
-            if run.state.is_terminal() {
-                return Err(ApiError::conflict(format!(
-                    "run is already terminal: {run_id}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
     async fn claim_idempotency(
         &self,
         domain: ControlPlaneTxDomain,
@@ -2362,7 +2330,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 .is_some();
             if !existing_claim {
                 batch.validate_event_ids(Utc::now(), &self.state.config)?;
-                self.validate_cancellable_runs(batch).await?;
+                validate_cancellable_runs(self.storage.clone(), &batch.events).await?;
             }
         }
 

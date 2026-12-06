@@ -10,9 +10,48 @@ use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration_compaction_lock_path;
+use arco_proto::arco::orchestration::v1::{
+    OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
+};
 
 use crate::config::Config;
 use crate::error::ApiError;
+
+/// Checks cancellation targets against one committed snapshot before transaction admission.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot cannot be read or a cancellation target is missing or terminal.
+pub async fn validate_cancellable_runs(
+    storage: ScopedStorage,
+    events: &[OrchestrationEventEnvelope],
+) -> Result<(), ApiError> {
+    let (_, state) = MicroCompactor::new(storage)
+        .load_state()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to load orchestration state for transaction admission");
+            ApiError::internal("could not load orchestration state")
+        })?;
+    for envelope in events {
+        let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
+            return Err(ApiError::internal(
+                "expected a cancellation event at admission",
+            ));
+        };
+        let run_id = &cancel.run_id;
+        let run = state
+            .runs
+            .get(run_id)
+            .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+        if run.state.is_terminal() {
+            return Err(ApiError::conflict(format!(
+                "run is already terminal: {run_id}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Appends an orchestration event and compacts it while holding the shared lock.
 ///

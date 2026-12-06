@@ -183,7 +183,40 @@ Unit tests in `src/keys.rs` and `src/projection.rs` cover key round-trips
 See [`runs/`](runs/) for the receipt of each run: exact commit, base, command,
 toolchain, and the raw JSON report.
 
-Results and the exact command of each run are in `runs/`.
+Latest receipt:
+[`runs/2026-12-06-release-1024-tables.md`](runs/2026-12-06-release-1024-tables.md),
+two runs at commit `01474adf`, release profile, Rust 1.88, SlateDB 0.16.0, on
+a shared host under load (load average 20-30 on 16 cores).
+
+State: 1024 tables in one schema (313 KB of row JSON), then 16 pinned
+renames (`t0` = sequence 1026 -> `t_R` = 1042). Every path runs the same
+2000-lookup mix (40% renamed-new, 40% renamed-old, 10% unrenamed, 10%
+never registered) and every answer is asserted equal to the exact Arco read.
+
+| Path, `Exact(t_R)`, warm | p50 µs (run 1 / 2) | p95 µs (run 1 / 2) | Fallbacks |
+| --- | --- | --- | --- |
+| Arco `read_at` per lookup | 411 / 403 | 461 / 450 | n/a |
+| Arco, pinned reader reused | 220 / 201 | 285 / 279 | n/a |
+| BTreeMap projection | 1.1 / 1.2 | 1.7 / 1.6 | 0 |
+| SlateDB projection | 3.9 / 4.0 | 4.9 / 5.0 | 0 |
+| SlateDB projection after flushed reopen | 64 / 57 | 309 / 89 | 0 |
+
+- Frozen projections asked for `t_R`: all 2000 lookups fall back
+  (`watermark_behind`) at about the cost of a direct `read_at` (p50 about
+  410 µs).
+- Catch-up: about 0.5 ms per advance for either backend (16 advances),
+  dominated by the Arco reads at `post`. Atomic rebuild of 1024 tables:
+  about 43 ms at `t0` and about 140 ms at `t_R` for either backend.
+- First read: Arco on a fresh store handle about 0.9 ms. SlateDB on an
+  empty in-memory store: open about 1.6 ms, rebuild about 43 ms, first read
+  about 33 µs. After a flushed close, reopen about 0.23 ms and first read
+  about 0.36 ms.
+- On the caught-up SlateDB projection, `Exact(t0)` falls back every time
+  (`exact_mismatch`, p50 127 µs at Arco's shorter `t0` L0 suffix) while
+  `AtLeast(t0)` is served from `t_R` (p50 5 µs).
+- After the reopen, reads come from SST blocks in the in-memory object
+  store. With default features off SlateDB 0.16 has no block or meta cache,
+  so that path is about 15x slower than the memtable path.
 
 ## What this probe does not show
 
@@ -201,8 +234,9 @@ Results and the exact command of each run are in `runs/`.
 - **The revision feed is a test fixture.** A single in-process writer pins
   tokens around each mutation and supplies the touched names. Arco has no
   change feed for this, and concurrent writers would break the pinning.
-- **Small data.** One schema, about a thousand tables, renames only.
-  Creates and drops go through the same apply path but are exercised only
-  by the maintenance test (creates).
+- **Small data, few mutation kinds.** One schema and about a thousand
+  tables. Renames and creates are applied as advances (creates only in the
+  maintenance test); drops are not exercised. Layout maintenance ran 64
+  times while seeding the benchmark, never inside the measured window.
 - **One writer per projection.** Applies are serialized in-process; SlateDB's
   own writer fencing is not exercised.

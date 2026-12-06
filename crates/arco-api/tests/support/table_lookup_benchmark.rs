@@ -1,5 +1,10 @@
-//! In-process UC GET measurements. Point ARCO_LOOKUP_FIXTURE at the same file
+//! In-process UC GET measurements. Point `ARCO_LOOKUP_FIXTURE` at the same file
 //! in both builds. The first run creates it using real format-9 mutations.
+
+#![allow(
+    clippy::print_stdout,
+    reason = "the benchmark emits per-request receipts"
+)]
 
 use super::*;
 use arco_catalog::{

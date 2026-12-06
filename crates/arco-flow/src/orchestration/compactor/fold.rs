@@ -2567,10 +2567,9 @@ impl FoldState {
     ///
     /// Returns `None` for ids that are not ULIDs (deterministic test ids,
     /// legacy events) or whose millisecond falls outside the representable
-    /// range; callers fall back to the event timestamp, which is what those
-    /// events have always used. No wall clock is consulted, so replay stays
-    /// byte-stable.
-    fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
+    /// range. Retry scheduling falls back to the event timestamp in that case.
+    /// No wall clock is consulted, so replay stays byte-stable.
+    pub(crate) fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
         let ulid = Ulid::from_string(event_id).ok()?;
         let millis = i64::try_from(ulid.timestamp_ms()).ok()?;
         DateTime::<Utc>::from_timestamp_millis(millis)

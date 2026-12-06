@@ -46,6 +46,11 @@ API and automation reconciler. For day and hour dimensions, after that time
 both require tagged date or timestamp values; before it, they normalize legacy time strings.
 Leaving it unset preserves the legacy normalization behavior.
 
+The automation reconciler uses `ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`
+(default 30) to give a request's companion ledger event time to become visible.
+The interval starts at the request event ID's server-minted time, independent
+of the producer timestamp. Set it to 0 to disable the grace period.
+
 The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
 `disabled`, so it starts no periodic repair loop. Set it explicitly to
 `dry_run` for periodic diagnostic checks, or `enforce` for the existing repair

@@ -129,7 +129,7 @@ async fn list_tables(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let (tables, next) = if authority::is_control_v1(&state, &ctx) {
         list_control_tables_page(
@@ -494,7 +494,7 @@ async fn load_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
@@ -657,7 +657,7 @@ async fn head_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
@@ -771,7 +771,7 @@ async fn commit_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
@@ -935,7 +935,7 @@ async fn drop_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
         .await
@@ -1022,7 +1022,7 @@ async fn get_credentials(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &path.table)
@@ -1097,7 +1097,7 @@ async fn report_metrics(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     catalog
         .get_native_table(&namespace_name, &path.table)
@@ -1176,7 +1176,7 @@ async fn register_table(
             error_type: "BadRequestException",
         })?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
     let existing = catalog
         .get_native_table(&namespace_name, &req.name)
         .await

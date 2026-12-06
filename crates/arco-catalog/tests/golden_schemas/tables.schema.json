@@ -41,6 +41,11 @@
       "name": "updated_at",
       "data_type": "Int64",
       "nullable": false
+    },
+    {
+      "name": "owner_principal_id",
+      "data_type": "Utf8",
+      "nullable": true
     }
   ]
 }

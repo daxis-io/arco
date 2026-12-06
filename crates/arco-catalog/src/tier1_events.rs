@@ -8,12 +8,49 @@ use serde::{Deserialize, Serialize};
 
 use arco_core::CatalogEventPayload;
 
+use crate::authz::formats::ADR045_FORMAT_LEVEL_1;
+
 use crate::parquet_util::{
     CatalogRecord, ColumnRecord, LineageEdgeRecord, NamespaceRecord, TableRecord,
 };
 
 /// Native metastore events used by the catalog product kernel.
 pub type MetastoreDdlEvent = crate::metastore::events::MetastoreEvent;
+
+mod sealed {
+    /// Only this crate's ledger payload types are classified.
+    pub trait Sealed {}
+}
+
+/// The ADR-045 format level a ledger payload needs (section 14.3), read from
+/// its typed fields: 0 for the old formats, [`ADR045_FORMAT_LEVEL_1`] when it
+/// carries an owner (or any other level 1 field).
+///
+/// The public ledger writers ([`crate::Tier1Writer::append_ledger_event`] and
+/// its variants) append only payloads that implement this trait, and the
+/// trait is sealed: no type outside this crate is classified, so an unknown
+/// payload type, such as one carrying a binding, cannot be appended at all.
+///
+/// ```compile_fail,E0277
+/// use arco_catalog::tier1_events::LedgerPayloadFormat;
+/// #[derive(serde::Serialize)]
+/// struct Unclassified {
+///     binding: String,
+/// }
+/// fn level<T: LedgerPayloadFormat>(payload: &T) -> u32 {
+///     payload.required_format_level()
+/// }
+/// let _ = level(&Unclassified { binding: "alice".into() });
+/// ```
+pub trait LedgerPayloadFormat: sealed::Sealed {
+    /// The format level this payload needs.
+    fn required_format_level(&self) -> u32;
+}
+
+/// The level of a payload whose only level 1 field is an owner.
+const fn owner_level(owned: bool) -> u32 {
+    if owned { ADR045_FORMAT_LEVEL_1 } else { 0 }
+}
 
 /// Catalog domain DDL events (namespaces, tables, columns).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +114,24 @@ impl CatalogEventPayload for CatalogDdlEvent {
     const EVENT_VERSION: u32 = 1;
 }
 
+impl sealed::Sealed for CatalogDdlEvent {}
+
+impl LedgerPayloadFormat for CatalogDdlEvent {
+    fn required_format_level(&self) -> u32 {
+        owner_level(match self {
+            Self::NamespaceCreated { namespace } | Self::NamespaceUpdated { namespace } => {
+                namespace.owner_principal_id.is_some()
+            }
+            Self::TableRegistered { table, .. } | Self::TableUpdated { table } => {
+                table.owner_principal_id.is_some()
+            }
+            Self::NamespaceDeleted { .. }
+            | Self::TableDropped { .. }
+            | Self::TableRenamed { .. } => false,
+        })
+    }
+}
+
 /// Catalog domain DDL events (schema v2).
 ///
 /// New variants MUST be introduced as new versions to preserve rolling upgrades:
@@ -94,6 +149,16 @@ pub enum CatalogDdlEventV2 {
 impl CatalogEventPayload for CatalogDdlEventV2 {
     const EVENT_TYPE: &'static str = "catalog.ddl";
     const EVENT_VERSION: u32 = 2;
+}
+
+impl sealed::Sealed for CatalogDdlEventV2 {}
+
+impl LedgerPayloadFormat for CatalogDdlEventV2 {
+    fn required_format_level(&self) -> u32 {
+        owner_level(match self {
+            Self::CatalogCreated { catalog } => catalog.owner_principal_id.is_some(),
+        })
+    }
 }
 
 /// Catalog domain DDL events (schema v3).
@@ -120,6 +185,17 @@ pub enum CatalogDdlEventV3 {
 impl CatalogEventPayload for CatalogDdlEventV3 {
     const EVENT_TYPE: &'static str = "catalog.ddl";
     const EVENT_VERSION: u32 = 3;
+}
+
+impl sealed::Sealed for CatalogDdlEventV3 {}
+
+impl LedgerPayloadFormat for CatalogDdlEventV3 {
+    fn required_format_level(&self) -> u32 {
+        owner_level(match self {
+            Self::CatalogUpdated { catalog } => catalog.owner_principal_id.is_some(),
+            Self::CatalogDeleted { .. } => false,
+        })
+    }
 }
 
 /// Catalog domain DDL events (schema v4).
@@ -150,6 +226,17 @@ impl CatalogEventPayload for CatalogDdlEventV4 {
     const EVENT_VERSION: u32 = 4;
 }
 
+impl sealed::Sealed for CatalogDdlEventV4 {}
+
+impl LedgerPayloadFormat for CatalogDdlEventV4 {
+    fn required_format_level(&self) -> u32 {
+        owner_level(match self {
+            Self::CatalogRenamed { catalog, .. } => catalog.owner_principal_id.is_some(),
+            Self::NamespaceRenamed { namespace, .. } => namespace.owner_principal_id.is_some(),
+        })
+    }
+}
+
 /// Lineage domain DDL events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -164,4 +251,148 @@ pub enum LineageDdlEvent {
 impl CatalogEventPayload for LineageDdlEvent {
     const EVENT_TYPE: &'static str = "lineage.ddl";
     const EVENT_VERSION: u32 = 1;
+}
+
+impl sealed::Sealed for LineageDdlEvent {}
+
+impl LedgerPayloadFormat for LineageDdlEvent {
+    fn required_format_level(&self) -> u32 {
+        match self {
+            Self::EdgesAdded { .. } => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog(owner: Option<&str>) -> CatalogRecord {
+        CatalogRecord {
+            id: "cat".into(),
+            name: "sales".into(),
+            description: None,
+            created_at: 1,
+            updated_at: 1,
+            properties_json: None,
+            storage_root: None,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    fn namespace(owner: Option<&str>) -> NamespaceRecord {
+        NamespaceRecord {
+            id: "ns".into(),
+            catalog_id: None,
+            name: "raw".into(),
+            description: None,
+            storage_root: None,
+            properties_json: None,
+            created_at: 1,
+            updated_at: 1,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    fn table(owner: Option<&str>) -> TableRecord {
+        TableRecord {
+            id: "tbl".into(),
+            namespace_id: "ns".into(),
+            name: "events".into(),
+            description: None,
+            location: None,
+            format: None,
+            created_at: 1,
+            updated_at: 1,
+            table_type: None,
+            properties_json: None,
+            owner_principal_id: owner.map(str::to_string),
+        }
+    }
+
+    /// ADR-045 P2a review round 4 (blocker 5): every ledger payload type
+    /// declares its format level from its typed fields, not from field-name
+    /// sniffing: a variant that carries an owner needs level 1, and every
+    /// other variant needs level 0.
+    #[test]
+    fn every_payload_variant_declares_its_format_level() {
+        for (owner, level) in [(None, 0), (Some("alice"), ADR045_FORMAT_LEVEL_1)] {
+            let v1 = [
+                CatalogDdlEvent::NamespaceCreated {
+                    namespace: namespace(owner),
+                },
+                CatalogDdlEvent::NamespaceUpdated {
+                    namespace: namespace(owner),
+                },
+                CatalogDdlEvent::TableRegistered {
+                    table: table(owner),
+                    columns: Vec::new(),
+                },
+                CatalogDdlEvent::TableUpdated {
+                    table: table(owner),
+                },
+            ];
+            for event in &v1 {
+                assert_eq!(event.required_format_level(), level, "{event:?}");
+            }
+            assert_eq!(
+                CatalogDdlEventV2::CatalogCreated {
+                    catalog: catalog(owner)
+                }
+                .required_format_level(),
+                level
+            );
+            assert_eq!(
+                CatalogDdlEventV3::CatalogUpdated {
+                    catalog: catalog(owner)
+                }
+                .required_format_level(),
+                level
+            );
+            assert_eq!(
+                CatalogDdlEventV4::CatalogRenamed {
+                    catalog: catalog(owner),
+                    old_name: "old".into(),
+                }
+                .required_format_level(),
+                level
+            );
+            assert_eq!(
+                CatalogDdlEventV4::NamespaceRenamed {
+                    namespace: namespace(owner),
+                    old_name: "old".into(),
+                }
+                .required_format_level(),
+                level
+            );
+        }
+        let unowned = [
+            CatalogDdlEvent::NamespaceDeleted {
+                namespace_id: "ns".into(),
+                namespace_name: "raw".into(),
+            }
+            .required_format_level(),
+            CatalogDdlEvent::TableDropped {
+                table_id: "tbl".into(),
+                namespace_id: "ns".into(),
+                table_name: "events".into(),
+            }
+            .required_format_level(),
+            CatalogDdlEvent::TableRenamed {
+                table_id: "tbl".into(),
+                namespace_id: "ns".into(),
+                old_name: "a".into(),
+                new_name: "b".into(),
+                updated_at: 1,
+            }
+            .required_format_level(),
+            CatalogDdlEventV3::CatalogDeleted {
+                catalog_id: "cat".into(),
+                catalog_name: "sales".into(),
+            }
+            .required_format_level(),
+            LineageDdlEvent::EdgesAdded { edges: Vec::new() }.required_format_level(),
+        ];
+        assert_eq!(unowned, [0; 5]);
+    }
 }

@@ -10,20 +10,91 @@ pip install arco-flow
 
 ## Quick Start
 
-```python
-from arco_flow import asset, AssetIn, AssetContext
-from arco_flow.types import DailyPartition
+Two source assets and a join that reads both. Install the Parquet extra
+(`pip install 'arco-flow[parquet]'`) for tables:
 
-@asset(
-    description="Daily user metrics",
-    partitions=DailyPartition("date"),
-)
-def user_metrics(
+```python
+import pyarrow as pa
+
+from arco_flow import AssetContext, AssetIn, asset
+
+
+@asset(namespace="raw")
+def orders(ctx: AssetContext) -> pa.Table:
+    return pa.table(
+        {"order_id": [1, 2, 3], "customer_id": [10, 10, 20], "amount": [5.0, 7.5, 3.0]}
+    )
+
+
+@asset(namespace="raw")
+def customers(ctx: AssetContext) -> pa.Table:
+    return pa.table({"customer_id": [10, 20], "region": ["eu", "us"]})
+
+
+@asset(namespace="mart")
+def revenue_by_region(
     ctx: AssetContext,
-    raw_events: AssetIn["raw_events"],
-) -> None:
-    events = raw_events.read()
-    ctx.output(events.group_by("user_id").agg(...))
+    orders: AssetIn["raw.orders"],
+    customers: AssetIn["raw.customers"],
+) -> pa.Table:
+    joined = orders.read().join(customers.read(), keys="customer_id")
+    return joined.group_by("region").aggregate([("amount", "sum")])
+```
+
+Deploy it, then run the join together with its sources:
+
+```bash
+arco-flow deploy
+arco-flow run mart.revenue_by_region --include-upstream --wait
+```
+
+## Task inputs
+
+Declare each upstream input as a parameter after `ctx`, typed
+`AssetIn["namespace.name"]` with the upstream asset's key. The manifest records
+it as a dependency, so a run that includes the upstream schedules it first.
+
+When `arco-flow worker` runs the asset, it passes one lazy input per such
+parameter. `read()` returns the upstream's output as a `pyarrow.Table`:
+
+- The worker reads it from the API with the task's token
+  (`GET /api/v1/tasks/{taskId}/inputs/{inputName}`). It needs no storage
+  credentials.
+- Arco serves only the upstream task's verified output uploaded through the
+  task output route in the same run. A verified publication at an external
+  path is not readable here. Arco rechecks the stored file before sending it.
+- The input is fetched on the first `read()` and reused after that. An input
+  the asset never reads is never fetched.
+
+These make `read()` fail the task. The error names the input and the fix:
+
+- The upstream asset is not part of the run (the run did not include it, for
+  example without `--include-upstream`). `arco-flow run --rerun <run-id> --from-failure` leaves
+  previously successful upstreams outside the new run, so reading them
+  returns `422 input_not_in_run`. Start a fresh run with
+  `arco-flow run <asset> --include-upstream`. Reading the latest verified
+  output outside the run is not supported yet. Not retried.
+- The upstream asset declares no verified output (`publishes_output=False`).
+  Not retried.
+- The upstream output is larger than the API's input read limit
+  (`ARCO_FLOW_TASK_INPUT_MAX_BYTES`, 4 MiB by default). Not retried.
+- The upstream output is not verified yet. The worker tries the read up to
+  five times, then fails the attempt as retryable. Runs that start downstream
+  tasks only after upstream verification rarely see this. Runs that start
+  downstream tasks as soon as upstream execution succeeds can hit this
+  before verification is recorded.
+- The Parquet extra is not installed. Not retried.
+- The stored output no longer matches its verified descriptor. Not retried.
+  A temporary storage read failure is retryable instead.
+
+The worker-pull pilot blocks this route along with the legacy task callbacks.
+
+A parameter after `ctx` that is not an `AssetIn[...]` must have a default,
+because the worker cannot supply it. To test an asset without Arco, pass
+inputs built from tables:
+
+```python
+orders_in = AssetIn["raw.orders"].from_table(orders_table)
 ```
 
 ## Task outputs

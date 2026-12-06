@@ -86,7 +86,8 @@ the asset declares no verified output.
 
 The worker uploads captured stdout and stderr to `POST /api/v1/tasks/{taskId}/logs`
 with its task token before reporting completion. The active attempt is checked,
-and the combined log content is limited to 2 MiB. Upload failures are warnings
+and the combined log content is limited to 2 MiB. The worker keeps the
+tails of oversized streams and marks truncation. Upload failures are warnings
 and do not fail the task. Users can read logs through the run logs API.
 
 ## Development

@@ -2708,7 +2708,7 @@
         "tags": [
           "Worker Callbacks"
         ],
-        "summary": "Stores captured logs for the task token's active attempt.",
+        "summary": "Stores captured logs for the task token's active attempt. The write is create-only.",
         "operationId": "upload_task_logs",
         "parameters": [
           {
@@ -2719,13 +2719,36 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Current one-indexed attempt number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "attemptId",
+            "in": "query",
+            "description": "Current attempt identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
+          "description": "Four-byte unsigned big-endian stdout length, followed by UTF-8 stdout and stderr (at most 2 MiB combined)",
           "content": {
-            "application/json": {
+            "application/octet-stream": {
               "schema": {
-                "$ref": "#/components/schemas/TaskLogsRequest"
+                "type": "string",
+                "format": "binary",
+                "description": "Framed UTF-8 stdout and stderr for one attempt."
               }
             }
           },
@@ -2742,14 +2765,93 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid attempt query or log framing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
-            "description": "Invalid task token"
+            "description": "Invalid, missing or superseded task token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found in this scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
           },
           "409": {
-            "description": "Attempt is no longer active"
+            "description": "Attempt mismatch or not executing, or logs already exist (even if identical)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Task is terminal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
           },
           "413": {
-            "description": "Logs exceed the limit"
+            "description": "Log body exceeds 2 MiB plus four framing bytes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to read orchestration state or store logs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Concurrent log upload limit reached; retry after Retry-After seconds",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -9521,32 +9623,6 @@
               "null"
             ],
             "description": "Optional stack trace."
-          }
-        }
-      },
-      "TaskLogsRequest": {
-        "type": "object",
-        "description": "Captured output for an active task attempt.",
-        "required": [
-          "attempt",
-          "attemptId",
-          "stdout",
-          "stderr"
-        ],
-        "properties": {
-          "attempt": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
-          "attemptId": {
-            "type": "string"
-          },
-          "stderr": {
-            "type": "string"
-          },
-          "stdout": {
-            "type": "string"
           }
         }
       },

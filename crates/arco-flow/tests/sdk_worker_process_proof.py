@@ -12,6 +12,8 @@ Cases:
   uploaded through ``PUT /api/v1/tasks/{taskId}/output``, verified by Arco on
   completion, reported ``SUCCEEDED`` through the API, and ``run --wait``
   exits 0. The object lands under the server-chosen attempt key.
+- ``taskLogReadable``: the existing user-authenticated run-log API returns
+  the tail of stdout from the successful asset, including the truncation marker.
 - ``missingOutputFails``: an asset that returns ``None`` for a task that
   requires a verified output is reported ``FAILED`` with an actionable error,
   and ``run --wait`` exits non-zero.
@@ -198,6 +200,8 @@ def write_project(project):
         @asset(namespace="analytics")
         def daily(ctx: AssetContext) -> pa.Table:
             """Return a table; the worker publishes it as Parquet."""
+            print("sdk-proof-dropped-log-head")
+            print("x" * (2 * 1024 * 1024))
             print("sdk-proof-task-log-marker")
             return pa.table({"user_id": [1, 2, 3], "events": [10, 0, 7]})
 
@@ -308,7 +312,10 @@ try:
     log_request = Request(log_url, headers={'Authorization': 'Bearer ' + user_token()})
     with urlopen(log_request, timeout=30) as response:
         assert response.status == 200
-        assert 'sdk-proof-task-log-marker' in response.read().decode()
+        captured = response.read().decode()
+        assert 'sdk-proof-task-log-marker' in captured
+        assert '[... log truncated ...]' in captured
+        assert 'sdk-proof-dropped-log-head' not in captured
     receipt['cases']['taskLogReadable'] = 'passed'
     receipt['cases']['tableOutputSucceeds'] = 'passed'
 

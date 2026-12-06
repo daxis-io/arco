@@ -303,6 +303,11 @@ pub struct Config {
     #[serde(default = "default_task_output_max_concurrent_uploads")]
     pub task_output_max_concurrent_uploads: usize,
 
+    /// Concurrent task log uploads per API process, independent of task output uploads.
+    /// Default: 2. Range: 1 to 32. Further uploads get `503` with `Retry-After`.
+    #[serde(default = "default_task_log_max_concurrent_uploads")]
+    pub task_log_max_concurrent_uploads: usize,
+
     /// Enable the operator-only control-store endpoints at
     /// `/internal/control-store/*`.
     ///
@@ -350,6 +355,21 @@ const fn default_task_output_max_bytes() -> u64 {
 
 const fn default_task_output_max_concurrent_uploads() -> usize {
     arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS
+}
+
+const MAX_TASK_LOG_CONCURRENT_UPLOADS: usize = 32;
+
+const fn default_task_log_max_concurrent_uploads() -> usize {
+    2
+}
+
+fn validate_task_log_max_concurrent_uploads(uploads: usize) -> Result<usize> {
+    if !(1..=MAX_TASK_LOG_CONCURRENT_UPLOADS).contains(&uploads) {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS must be between 1 and {MAX_TASK_LOG_CONCURRENT_UPLOADS}"
+        )));
+    }
+    Ok(uploads)
 }
 
 fn validate_task_output_max_concurrent_uploads(uploads: usize) -> Result<usize> {
@@ -477,6 +497,7 @@ impl Default for Config {
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
             task_output_max_bytes: default_task_output_max_bytes(),
             task_output_max_concurrent_uploads: default_task_output_max_concurrent_uploads(),
+            task_log_max_concurrent_uploads: default_task_log_max_concurrent_uploads(),
             control_store_operator_endpoints: false,
             control_store_operator_group: None,
         }
@@ -965,6 +986,11 @@ impl Config {
                 validate_task_output_max_concurrent_uploads(uploads)?;
         }
 
+        if let Some(uploads) = env_usize("ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS")? {
+            config.task_log_max_concurrent_uploads =
+                validate_task_log_max_concurrent_uploads(uploads)?;
+        }
+
         if !config.unity_catalog.mount_prefix.starts_with('/') {
             return Err(Error::InvalidInput(
                 "ARCO_UNITY_CATALOG_MOUNT_PREFIX must start with '/'".to_string(),
@@ -1032,6 +1058,13 @@ impl Config {
             1,
             arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_CONCURRENT_UPLOADS,
         )
+    }
+
+    /// Returns the effective bound on concurrent task log uploads.
+    #[must_use]
+    pub fn task_log_max_concurrent_uploads(&self) -> usize {
+        self.task_log_max_concurrent_uploads
+            .clamp(1, MAX_TASK_LOG_CONCURRENT_UPLOADS)
     }
 
     /// Returns the idempotency stale timeout as a `chrono::Duration`.
@@ -1341,6 +1374,20 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(zero.task_output_max_concurrent_uploads(), 1);
+    }
+
+    #[test]
+    fn task_log_upload_concurrency_limits() {
+        assert_eq!(Config::default().task_log_max_concurrent_uploads(), 2);
+        assert_eq!(validate_task_log_max_concurrent_uploads(1).unwrap(), 1);
+        assert_eq!(validate_task_log_max_concurrent_uploads(32).unwrap(), 32);
+        assert!(validate_task_log_max_concurrent_uploads(0).is_err());
+        assert!(validate_task_log_max_concurrent_uploads(33).is_err());
+        let config = Config {
+            task_log_max_concurrent_uploads: 33,
+            ..Config::default()
+        };
+        assert_eq!(config.task_log_max_concurrent_uploads(), 32);
     }
 
     #[test]

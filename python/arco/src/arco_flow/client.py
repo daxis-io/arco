@@ -12,6 +12,18 @@ from arco_flow import __version__
 from arco_flow.cli.config import ArcoFlowConfig
 
 PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
+_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_TRUNCATION_MARKER = b"[... log truncated ...]\n"
+
+
+def _log_tail(data: bytes, budget: int) -> bytes:
+    if len(data) <= budget:
+        return data
+    start = len(data) - (budget - len(_LOG_TRUNCATION_MARKER))
+    # Move past a partial UTF-8 code point at the cut.
+    while data[start] in range(0x80, 0xC0):
+        start += 1
+    return _LOG_TRUNCATION_MARKER + data[start:]
 
 
 class ApiError(RuntimeError):
@@ -339,16 +351,23 @@ class ArcoFlowApiClient:
         callback_base_url: str | None = None,
     ) -> ApiResponse:
         """Upload captured output using the dispatched attempt's token."""
-        response = self._request_json(
+        out, err = stdout.encode(errors="replace"), stderr.encode(errors="replace")
+        if len(out) + len(err) > _TASK_LOG_MAX_BYTES:
+            half = _TASK_LOG_MAX_BYTES // 2
+            out_budget = _TASK_LOG_MAX_BYTES - min(len(err), half)
+            err_budget = _TASK_LOG_MAX_BYTES - min(len(out), half)
+            out, err = _log_tail(out, out_budget), _log_tail(err, err_budget)
+        headers = self._build_headers(task_token=task_token)
+        headers["Content-Type"] = "application/octet-stream"
+        response = self._client.request(
             "POST",
-            f"/tasks/{task_id}/logs",
-            json_body={
-                "attempt": attempt, "attemptId": attempt_id, "stdout": stdout, "stderr": stderr,
-            },
-            headers=self._build_headers(task_token=task_token),
-            base_url=callback_base_url,
+            self._url(f"/tasks/{task_id}/logs", base_url=callback_base_url),
+            params={"attempt": attempt, "attemptId": attempt_id},
+            content=b"".join((len(out).to_bytes(4, "big"), out, err)),
+            headers=headers,
         )
-        return ApiResponse(payload=response)
+        self._raise_for_status(response)
+        return ApiResponse(payload=response.json())
 
     def get_logs(
         self,

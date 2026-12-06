@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 import pytest
 
 from arco_flow.cli.config import ArcoFlowConfig
@@ -129,16 +130,45 @@ def test_upload_logs_uses_dispatch_token_and_callback_base_url(
     assert captured["base_url"] == "https://callbacks.example"
 
 
-def test_upload_task_logs_uses_attempt_scoped_callback(monkeypatch: pytest.MonkeyPatch) -> None:
-    client, captured = _client_with_capture(monkeypatch)
+@pytest.mark.parametrize("mode", ["raw", "stdout-truncated", "both-truncated"])
+def test_upload_task_logs_uses_attempt_scoped_callback(mode: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.host == "callbacks.example"
+        assert request.url.path == "/api/v1/tasks/ct1_task/logs"
+        assert dict(request.url.params) == {"attempt": "1", "attemptId": "attempt-1"}
+        assert request.headers["authorization"] == f"Bearer {task_token}"
+        assert request.headers["content-type"] == "application/octet-stream"
+        assert len(request.content) <= cap + 4
+        stdout_size = int.from_bytes(request.content[:4], "big")
+        stdout = request.content[4 : 4 + stdout_size].decode("utf-8")
+        stderr = request.content[4 + stdout_size :].decode("utf-8")
+        marker = "[... log truncated ...]\n"
+        if mode == "raw":
+            assert stdout == "hello 🦀"
+        else:
+            assert stdout.startswith(marker)
+            assert "drop this" not in stdout
+            assert stdout.endswith("keep this 🦀")
+        if mode == "both-truncated":
+            assert stderr.startswith(marker)
+            assert stderr.endswith("stderr stays")
+        else:
+            assert stderr == "stderr stays"
+        return httpx.Response(200, json={"path": "logs/example"})
+
+    cap = 2 * 1024 * 1024
     task_token = "-".join(("task", "token"))
-    client.upload_task_logs(
-        task_id="ct1_task", attempt=1, attempt_id="attempt-1", stdout="hello", stderr="",
-        task_token=task_token, callback_base_url="https://callbacks.example",
-    )
-    assert captured["path"] == "/tasks/ct1_task/logs"
-    assert captured["json_body"] == {
-        "attempt": 1, "attemptId": "attempt-1", "stdout": "hello", "stderr": ""
-    }
-    assert captured["headers"]["Authorization"] == "Bearer task-token"
-    assert captured["base_url"] == "https://callbacks.example"
+    stdout = "hello 🦀" if mode == "raw" else "drop this" + "🦀" * (cap // 4) + "keep this 🦀"
+    stderr = "\x00" * cap + "stderr stays" if mode == "both-truncated" else "stderr stays"
+    with ArcoFlowApiClient(ArcoFlowConfig(api_url="https://api.example")) as client:
+        client._client = httpx.Client(transport=httpx.MockTransport(handler))
+        client.upload_task_logs(
+            task_id="ct1_task",
+            attempt=1,
+            attempt_id="attempt-1",
+            stdout=stdout,
+            stderr=stderr,
+            task_token=task_token,
+            callback_base_url="https://callbacks.example",
+        )

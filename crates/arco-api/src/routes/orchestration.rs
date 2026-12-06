@@ -523,7 +523,6 @@ fn default_limit() -> u32 {
 
 const MAX_LIST_LIMIT: u32 = 200;
 const DEFAULT_LIMIT: u32 = 50;
-const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_LOG_PAGE_LIMIT: u32 = 50;
 const MAX_LOG_PAGE_LIMIT: u32 = 200;
 const MAX_AGGREGATED_LOG_BYTES: usize = 8 * 1024 * 1024;
@@ -5537,29 +5536,42 @@ pub(crate) async fn upload_run_logs(
         )));
     }
 
-    let body = format!(
-        "=== stdout ===\n{}\n=== stderr ===\n{}\n",
-        request.stdout, request.stderr
-    );
-    let size_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    let path = format!(
-        "logs/{}/{}/attempt-{}.log",
-        run_id, request.task_key, request.attempt
+    let (response, body) = prepare_run_log(
+        &run_id,
+        &request.task_key,
+        request.attempt,
+        &request.stdout,
+        &request.stderr,
     );
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let result = storage
-        .put_raw(&path, Bytes::from(body), WritePrecondition::DoesNotExist)
+        .put_raw(&response.path, body, WritePrecondition::DoesNotExist)
         .await
         .map_err(|e| ApiError::internal(format!("failed to store logs: {e}")))?;
 
     match result {
-        WriteResult::Success { .. } => Ok(Json(RunLogsResponse { path, size_bytes })),
+        WriteResult::Success { .. } => Ok(Json(response)),
         WriteResult::PreconditionFailed { .. } => Err(ApiError::conflict(
             "logs already exist for task attempt".to_string(),
         )),
     }
+}
+
+pub(super) const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) fn prepare_run_log(
+    run_id: &str,
+    task_key: &str,
+    attempt: u32,
+    stdout: &str,
+    stderr: &str,
+) -> (RunLogsResponse, Bytes) {
+    let body = format!("=== stdout ===\n{stdout}\n=== stderr ===\n{stderr}\n");
+    let size_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+    let path = format!("logs/{run_id}/{task_key}/attempt-{attempt}.log");
+    (RunLogsResponse { path, size_bytes }, Bytes::from(body))
 }
 
 struct ReadRunLogPage {

@@ -2943,14 +2943,15 @@ mod tests {
         Ok(())
     }
 
-    /// ADR-045 P2a review round 5 (blocker 3): recovering a catalog
-    /// transaction's event intent goes through the same typed format
-    /// admission as an append. An owned intent left by a level-1 writer is
-    /// not published by this level-0 binary: recovery and the publication
-    /// point both refuse it, the intent stays byte for byte, and nothing is
-    /// appended.
+    /// ADR-045 P2a review round 5 (blocker 3), writer variant: recovering a
+    /// catalog transaction's event intent goes through the same typed format
+    /// admission as an append. Without the scope's marker, this writer holds
+    /// no permit, so an owned intent is not published: recovery and the
+    /// publication point both refuse it, the intent stays byte for byte, and
+    /// nothing is appended. Under a marker this writer meets, the
+    /// publication point publishes it.
     #[tokio::test]
-    async fn an_owned_event_intent_is_never_published_by_a_reader_binary() -> Result<()> {
+    async fn an_owned_event_intent_is_published_only_under_the_marker() -> Result<()> {
         let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
         let tier1 = Tier1Writer::new(storage.clone());
         tier1.initialize().await?;
@@ -2984,9 +2985,19 @@ mod tests {
             "nothing is appended"
         );
 
-        // The unowned intent publishes as before.
-        let (identity, intent) = catalog_transaction_intent_fixture(&tier1).await?;
-        let _ = identity;
+        let mut marker = crate::authz::formats::FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            crate::authz::formats::MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = crate::authz::formats::FormatCapabilities::new(1, 0);
+        crate::authz::formats::publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
         tier1.ensure_catalog_transaction_event(&intent).await?;
         assert!(storage.head_raw(&intent.active_event_path).await?.is_some());
         Ok(())

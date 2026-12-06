@@ -546,10 +546,10 @@ request.
 
 If your provider cannot deny a single key under a granted prefix, the runtime
 components keep write access to it, and that is a residual risk. Arco limits
-it in code: no runtime binary's normal build contains a code path that writes
-a protected key (the format-capability marker writer is compiled only with a
-feature that the normal build of no binary target selects, which a test
-checks), so only a compromised component could use that access.
+it in code: no released binary contains a code path that writes a protected
+key (the format-capability marker writer is compiled only with a feature that
+neither the binary packages' normal builds nor the release image select,
+which a test checks), so only a compromised component could use that access.
 
 ## Deriving least-privilege access
 

@@ -1670,8 +1670,7 @@ impl CatalogWriter {
     }
 
     fn idempotency_store(&self) -> IdempotencyStoreImpl<ScopedStorage> {
-        IdempotencyStoreImpl::new(Arc::new(self.storage.clone()))
-            .with_scope(self.storage.scope().clone())
+        IdempotencyStoreImpl::scoped(self.storage.clone())
     }
 
     fn idempotency_request_hash(value: &serde_json::Value) -> Result<String> {

@@ -47,6 +47,91 @@ pub trait LedgerPayloadFormat: sealed::Sealed {
     fn required_format_level(&self) -> u32;
 }
 
+/// The format level of a stored ledger event's payload, from its typed
+/// payload: the event is decoded by its event type and version into the
+/// payload type that classifies it (ADR-045 section 14.3).
+///
+/// Used where an event is published from its stored JSON (recovering a
+/// catalog transaction's event intent), so recovery goes through the same
+/// typed admission as an append. An event type or version this binary does
+/// not classify, a payload that does not decode, and a payload carrying a
+/// field its typed form does not (which would otherwise be published
+/// unclassified) are refused.
+///
+/// # Errors
+///
+/// Returns an unsupported-format error for any of those.
+pub(crate) fn stored_payload_format_level(
+    event_type: &str,
+    event_version: u32,
+    payload: &serde_json::Value,
+) -> crate::error::Result<u32> {
+    match (event_type, event_version) {
+        (CatalogDdlEvent::EVENT_TYPE, CatalogDdlEvent::EVENT_VERSION) => {
+            typed_level::<CatalogDdlEvent>(payload)
+        }
+        (CatalogDdlEventV2::EVENT_TYPE, CatalogDdlEventV2::EVENT_VERSION) => {
+            typed_level::<CatalogDdlEventV2>(payload)
+        }
+        (CatalogDdlEventV3::EVENT_TYPE, CatalogDdlEventV3::EVENT_VERSION) => {
+            typed_level::<CatalogDdlEventV3>(payload)
+        }
+        (CatalogDdlEventV4::EVENT_TYPE, CatalogDdlEventV4::EVENT_VERSION) => {
+            typed_level::<CatalogDdlEventV4>(payload)
+        }
+        (LineageDdlEvent::EVENT_TYPE, LineageDdlEvent::EVENT_VERSION) => {
+            typed_level::<LineageDdlEvent>(payload)
+        }
+        _ => Err(unclassified(format!(
+            "ledger event {event_type} version {event_version} is not classified by this binary"
+        ))),
+    }
+}
+
+fn unclassified(message: String) -> crate::error::CatalogError {
+    crate::error::CatalogError::UnsupportedAuthorityFormat { message }
+}
+
+fn typed_level<T>(payload: &serde_json::Value) -> crate::error::Result<u32>
+where
+    T: serde::de::DeserializeOwned + Serialize + LedgerPayloadFormat,
+{
+    let typed: T = serde_json::from_value(payload.clone())
+        .map_err(|error| unclassified(format!("ledger payload does not decode: {error}")))?;
+    let reencoded = serde_json::to_value(&typed)
+        .map_err(|error| unclassified(format!("ledger payload does not encode: {error}")))?;
+    if !keeps_every_field(payload, &reencoded) {
+        return Err(unclassified(
+            "ledger payload carries fields this binary does not classify".into(),
+        ));
+    }
+    Ok(typed.required_format_level())
+}
+
+/// Whether every field of `stored` survives decoding into the typed form,
+/// recursively. The typed form may add defaulted fields; it must drop none.
+fn keeps_every_field(stored: &serde_json::Value, typed: &serde_json::Value) -> bool {
+    match (stored, typed) {
+        (serde_json::Value::Object(stored), serde_json::Value::Object(typed)) => {
+            // A stored `null` carries nothing, so the typed form may omit it.
+            stored.iter().all(|(key, value)| {
+                typed
+                    .get(key)
+                    .map_or(value.is_null(), |typed| keeps_every_field(value, typed))
+            })
+        }
+        (serde_json::Value::Array(stored), serde_json::Value::Array(typed)) => {
+            stored.len() == typed.len()
+                && stored
+                    .iter()
+                    .zip(typed)
+                    .all(|(stored, typed)| keeps_every_field(stored, typed))
+        }
+        (serde_json::Value::Null, _) => true,
+        (stored, typed) => stored == typed,
+    }
+}
+
 /// The level of a payload whose only level 1 field is an owner.
 const fn owner_level(owned: bool) -> u32 {
     if owned { ADR045_FORMAT_LEVEL_1 } else { 0 }

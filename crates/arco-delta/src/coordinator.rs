@@ -58,7 +58,7 @@ pub struct DeltaCommitCoordinatorConfig {
 impl Default for DeltaCommitCoordinatorConfig {
     fn default() -> Self {
         Self {
-            inflight_ttl: Duration::from_secs(300),
+            inflight_ttl: Duration::from_mins(5),
             max_cas_retries: 16,
         }
     }
@@ -572,15 +572,15 @@ impl DeltaCommitCoordinator {
             return Ok(response);
         }
 
-        if let Some(recovered) = self.recover_inflight(now).await? {
-            if recovered.commit_id == req.idempotency_key {
-                if recovered.request_hash != request_hash {
-                    return Err(DeltaError::conflict(
-                        "Idempotency-Key already used with different request body".to_string(),
-                    ));
-                }
-                return Ok(recovered.response);
+        if let Some(recovered) = self.recover_inflight(now).await?
+            && recovered.commit_id == req.idempotency_key
+        {
+            if recovered.request_hash != request_hash {
+                return Err(DeltaError::conflict(
+                    "Idempotency-Key already used with different request body".to_string(),
+                ));
             }
+            return Ok(recovered.response);
         }
         let reserved = self
             .reserve_or_resume_inflight(&req, &payload, now, None)
@@ -900,13 +900,13 @@ impl DeltaCommitCoordinator {
                             ));
                         }
 
-                        if let Some(inflight_read_version) = inflight.read_version {
-                            if inflight_read_version != req.read_version {
-                                return Err(DeltaError::conflict(
-                                    "Idempotency-Key already used with different request body"
-                                        .to_string(),
-                                ));
-                            }
+                        if let Some(inflight_read_version) = inflight.read_version
+                            && inflight_read_version != req.read_version
+                        {
+                            return Err(DeltaError::conflict(
+                                "Idempotency-Key already used with different request body"
+                                    .to_string(),
+                            ));
                         }
 
                         if state.core.latest_version != req.read_version {
@@ -1016,12 +1016,12 @@ impl DeltaCommitCoordinator {
                 return Ok(());
             }
 
-            if let Some(inflight) = &state.core.inflight {
-                if inflight.commit_id != commit_id {
-                    return Err(DeltaError::conflict(
-                        "coordinator inflight changed during finalize; retry".to_string(),
-                    ));
-                }
+            if let Some(inflight) = &state.core.inflight
+                && inflight.commit_id != commit_id
+            {
+                return Err(DeltaError::conflict(
+                    "coordinator inflight changed during finalize; retry".to_string(),
+                ));
             }
 
             let mut updated = state.clone();

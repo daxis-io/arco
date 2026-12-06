@@ -3690,7 +3690,7 @@ fn gated_families() -> Vec<Family> {
                 does(
                     Overwrite,
                     ICEBERG_TRANSACTIONS,
-                    Item::Fn("compare_and_swap"),
+                    Item::Fn("put_cas"),
                     "let precondition = WritePrecondition::MatchesVersion(expected_version.as_str().to_string());",
                 ),
             ],
@@ -5273,13 +5273,13 @@ fn ownership_follows_the_longest_prefix_for_each_component() {
         }
     }
     for family in &families {
-        if let Some(group) = family.shared_prefix_group {
-            if !groups.iter().any(|declared| declared.id == group) {
-                problems.push(format!(
-                    "{}: unknown shared-prefix group {group}",
-                    family.id
-                ));
-            }
+        if let Some(group) = family.shared_prefix_group
+            && !groups.iter().any(|declared| declared.id == group)
+        {
+            problems.push(format!(
+                "{}: unknown shared-prefix group {group}",
+                family.id
+            ));
         }
     }
     assert!(
@@ -5537,13 +5537,16 @@ fn write_grants_exclude_protected_keys() {
 
 /// Defense in depth for the protected format-capability marker: the marker
 /// writer is compiled only with `arco-catalog`'s `format-marker-admin` feature
-/// (or in that crate's own tests). Only dev-dependencies enable the feature,
-/// and the normal build of every workspace package with a binary target,
-/// with any of its own features, never selects it (checked with `cargo tree
-/// -e no-dev`), so no runtime binary contains a code path that writes the
-/// marker. Test builds, and an `--all-features` build of `arco-catalog`
-/// itself, do select it. The unreached-writer confinement below also keeps
-/// production code from calling it outside `authz/formats.rs`.
+/// (or in that crate's own tests). Only dev-dependencies enable the feature.
+/// The normal build of every workspace package with a binary target, alone
+/// or all together, with any of their own features, never selects it
+/// (checked with `cargo tree -e no-dev`), and the release image builds only
+/// those packages with their own features (never `--workspace` or
+/// `--all-features`), so no released binary contains a code path that
+/// writes the marker. Test builds, and a `--workspace --all-features` build
+/// (which turns on `arco-catalog`'s own features), do select it. The
+/// unreached-writer confinement below also keeps production code from
+/// calling it outside `authz/formats.rs`.
 #[test]
 fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
     const FEATURE: &str = "format-marker-admin";
@@ -5627,13 +5630,21 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
         runtime_packages.iter().any(|name| name == "arco-api"),
         "the runtime binaries include arco-api: {runtime_packages:?}"
     );
-    for package in &runtime_packages {
+    let mut selections: Vec<Vec<String>> = runtime_packages
+        .iter()
+        .map(|package| vec![package.clone()])
+        .collect();
+    // The release image builds the binary packages together.
+    selections.push(runtime_packages.clone());
+    for packages in &selections {
+        let package = packages.join(" ");
         for features in [None, Some("--all-features")] {
             let mut tree = std::process::Command::new(&cargo);
-            tree.current_dir(repo_root()).args([
-                "tree",
-                "-p",
-                package,
+            tree.current_dir(repo_root()).arg("tree");
+            for name in packages {
+                tree.args(["-p", name]);
+            }
+            tree.args([
                 "-e",
                 "no-dev",
                 "-f",
@@ -5658,6 +5669,19 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
             );
         }
     }
+
+    // The release image builds packages with their own features only.
+    let dockerfile = read_repo_file("Dockerfile");
+    for line in dockerfile.lines().filter(|line| line.contains(" build ")) {
+        assert!(
+            !line.contains("--workspace") && !line.contains("--all-features"),
+            "Dockerfile builds with workspace-wide features, which select {FEATURE}: {line}"
+        );
+    }
+    assert!(
+        dockerfile.contains("cargo auditable build --release --locked ${package_args}"),
+        "Dockerfile: the release build must select its packages explicitly"
+    );
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its

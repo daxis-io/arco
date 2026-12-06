@@ -141,10 +141,9 @@ impl UnityCatalogError {
             retry_after_seconds,
             ..
         } = self
+            && let Ok(value) = retry_after_seconds.to_string().parse()
         {
-            if let Ok(value) = retry_after_seconds.to_string().parse() {
-                response.headers_mut().insert("Retry-After", value);
-            }
+            response.headers_mut().insert("Retry-After", value);
         }
         response
     }

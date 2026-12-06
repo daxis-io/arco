@@ -193,7 +193,7 @@ async fn schedule_definition_version_is_snapshotted_into_ticks() -> arco_flow::e
 
     let now = Utc.with_ymd_and_hms(2025, 1, 15, 10, 30, 0).unwrap();
     let controller = ScheduleController::new();
-    let events = controller.reconcile(&[def.clone()], &[], now);
+    let events = controller.reconcile(std::slice::from_ref(def), &[], now);
 
     // Controller must emit one due tick within the window.
     let tick_event = events
@@ -327,7 +327,7 @@ async fn schedule_controller_bounded_catchup_emits_only_recent_ticks()
 
     let now = Utc.with_ymd_and_hms(2025, 1, 15, 10, 35, 0).unwrap();
     let controller = ScheduleController::new();
-    let events = controller.reconcile(&[def.clone()], &[], now);
+    let events = controller.reconcile(std::slice::from_ref(def), &[], now);
 
     let ticks: Vec<_> = events
         .iter()
@@ -483,7 +483,7 @@ async fn disabled_schedule_emits_skipped_tick_without_run_request() -> arco_flow
 
     let now = Utc.with_ymd_and_hms(2025, 1, 15, 10, 30, 0).unwrap();
     let controller = ScheduleController::new();
-    let events = controller.reconcile(&[def.clone()], &[], now);
+    let events = controller.reconcile(std::slice::from_ref(def), &[], now);
 
     assert!(
         !events
@@ -579,7 +579,7 @@ async fn invalid_cron_emits_failed_tick_with_deterministic_tick_id() -> arco_flo
 
     let now = Utc.with_ymd_and_hms(2025, 1, 15, 10, 30, 0).unwrap();
     let controller = ScheduleController::new();
-    let events = controller.reconcile(&[def.clone()], &[], now);
+    let events = controller.reconcile(std::slice::from_ref(def), &[], now);
 
     assert!(
         !events

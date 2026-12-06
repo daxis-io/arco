@@ -270,7 +270,7 @@ const TEST_WORKSPACE: &str = "test-workspace";
 /// Scenario:
 /// 1. Initialize catalog (creates v0 manifest)
 /// 2. Configure backend to fail on manifest write
-/// 3. Attempt create_namespace (writes snapshot, then fails on CAS)
+/// 3. Attempt `create_namespace` (writes snapshot, then fails on CAS)
 /// 4. Verify: manifest still shows old version (snapshot invisible)
 /// 5. Verify: orphaned snapshot files may exist (GC will clean)
 #[tokio::test]

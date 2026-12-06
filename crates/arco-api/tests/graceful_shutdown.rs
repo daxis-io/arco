@@ -492,7 +492,7 @@ impl ApiProcess {
 
     /// Waits until the bound ports are logged: (http, grpc, ops).
     fn ports(&mut self) -> (u16, u16, u16) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         loop {
             let logs = self.logs();
             if let (Some(http), Some(grpc), Some(ops)) = (
@@ -603,7 +603,7 @@ fn ops_listener_never_prints_the_metrics_secret() {
     let mut api = ApiProcess::spawn_with_env(5, "debug", &[("ARCO_METRICS_SECRET", SENTINEL)]);
     let (http, _grpc, ops) = api.ports();
     let http_port = http.to_string();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
         assert!(
             Instant::now() < deadline,
@@ -642,7 +642,7 @@ fn assert_signal_drains_and_exits_zero(signal: &str) {
     let http_port = http.to_string();
     let ops_addr = format!("127.0.0.1:{ops}");
 
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
         assert!(
             Instant::now() < deadline,
@@ -679,7 +679,7 @@ fn stuck_request_makes_the_process_exit_at_the_deadline() {
     let mut api = ApiProcess::spawn_with(1, "info,tower_http=debug");
     let (http, _grpc, _ops) = api.ports();
     let http_port = http.to_string();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_mins(1);
     while healthcheck(&["--port", &http_port, "--timeout-secs", "1"]) != 0 {
         assert!(
             Instant::now() < deadline,

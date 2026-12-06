@@ -164,12 +164,12 @@ impl DomainManifestPointer {
             ));
         }
 
-        if let Some(ref parent_hash) = self.parent_pointer_hash {
-            if parent_hash != previous_raw_hash {
-                return Err(format!(
-                    "pointer parent hash mismatch: expected {previous_raw_hash}, got {parent_hash}"
-                ));
-            }
+        if let Some(ref parent_hash) = self.parent_pointer_hash
+            && parent_hash != previous_raw_hash
+        {
+            return Err(format!(
+                "pointer parent hash mismatch: expected {previous_raw_hash}, got {parent_hash}"
+            ));
         }
 
         if self.epoch < previous.epoch {
@@ -431,20 +431,20 @@ impl CatalogDomainManifest {
         }
 
         // Parent hash must match raw stored bytes (concurrent modification detection)
-        if let Some(ref parent_hash) = self.parent_hash {
-            if parent_hash != previous_raw_hash {
-                return Err(format!(
-                    "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
-                ));
-            }
+        if let Some(ref parent_hash) = self.parent_hash
+            && parent_hash != previous_raw_hash
+        {
+            return Err(format!(
+                "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
+            ));
         }
 
-        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token) {
-            if next < prev {
-                return Err(format!(
-                    "fencing token regression: {prev} -> {next} (stale holder)"
-                ));
-            }
+        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token)
+            && next < prev
+        {
+            return Err(format!(
+                "fencing token regression: {prev} -> {next} (stale holder)"
+            ));
         }
 
         if self.epoch < previous.epoch {
@@ -456,12 +456,11 @@ impl CatalogDomainManifest {
 
         if let (Some(prev), Some(next)) =
             (previous.commit_ulid.as_deref(), self.commit_ulid.as_deref())
+            && next <= prev
         {
-            if next <= prev {
-                return Err(format!(
-                    "commit ulid regression: {prev} -> {next} (non-monotonic)"
-                ));
-            }
+            return Err(format!(
+                "commit ulid regression: {prev} -> {next} (non-monotonic)"
+            ));
         }
 
         Ok(())
@@ -817,20 +816,20 @@ impl LineageManifest {
             ));
         }
 
-        if let Some(ref parent_hash) = self.parent_hash {
-            if parent_hash != previous_raw_hash {
-                return Err(format!(
-                    "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
-                ));
-            }
+        if let Some(ref parent_hash) = self.parent_hash
+            && parent_hash != previous_raw_hash
+        {
+            return Err(format!(
+                "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
+            ));
         }
 
-        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token) {
-            if next < prev {
-                return Err(format!(
-                    "fencing token regression: {prev} -> {next} (stale holder)"
-                ));
-            }
+        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token)
+            && next < prev
+        {
+            return Err(format!(
+                "fencing token regression: {prev} -> {next} (stale holder)"
+            ));
         }
 
         if self.epoch < previous.epoch {
@@ -842,12 +841,11 @@ impl LineageManifest {
 
         if let (Some(prev), Some(next)) =
             (previous.commit_ulid.as_deref(), self.commit_ulid.as_deref())
+            && next <= prev
         {
-            if next <= prev {
-                return Err(format!(
-                    "commit ulid regression: {prev} -> {next} (non-monotonic)"
-                ));
-            }
+            return Err(format!(
+                "commit ulid regression: {prev} -> {next} (non-monotonic)"
+            ));
         }
 
         Ok(())
@@ -962,20 +960,20 @@ impl SearchManifest {
             ));
         }
 
-        if let Some(ref parent_hash) = self.parent_hash {
-            if parent_hash != previous_raw_hash {
-                return Err(format!(
-                    "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
-                ));
-            }
+        if let Some(ref parent_hash) = self.parent_hash
+            && parent_hash != previous_raw_hash
+        {
+            return Err(format!(
+                "parent hash mismatch: expected {previous_raw_hash}, got {parent_hash} (concurrent modification detected)"
+            ));
         }
 
-        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token) {
-            if next < prev {
-                return Err(format!(
-                    "fencing token regression: {prev} -> {next} (stale holder)"
-                ));
-            }
+        if let (Some(prev), Some(next)) = (previous.fencing_token, self.fencing_token)
+            && next < prev
+        {
+            return Err(format!(
+                "fencing token regression: {prev} -> {next} (stale holder)"
+            ));
         }
 
         if self.epoch < previous.epoch {
@@ -987,12 +985,11 @@ impl SearchManifest {
 
         if let (Some(prev), Some(next)) =
             (previous.commit_ulid.as_deref(), self.commit_ulid.as_deref())
+            && next <= prev
         {
-            if next <= prev {
-                return Err(format!(
-                    "commit ulid regression: {prev} -> {next} (non-monotonic)"
-                ));
-            }
+            return Err(format!(
+                "commit ulid regression: {prev} -> {next} (non-monotonic)"
+            ));
         }
 
         Ok(())

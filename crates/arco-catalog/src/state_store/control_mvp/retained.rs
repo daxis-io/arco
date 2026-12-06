@@ -174,12 +174,12 @@ impl RetainedSourcePublication {
                     None => directory.empty_root_budgeted(&mut io).await?,
                 };
                 let existing = directory.lookup(&old, &key, &mut io).await?;
-                if let Some(existing) = &existing {
-                    if existing.first != key || existing.last != key || existing.rows != 1 {
-                        return Err(invariant_violation(
-                            "retained insertion is not an exact singleton",
-                        ));
-                    }
+                if let Some(existing) = &existing
+                    && (existing.first != key || existing.last != key || existing.rows != 1)
+                {
+                    return Err(invariant_violation(
+                        "retained insertion is not an exact singleton",
+                    ));
                 }
                 let edits = [super::directory::update::Edit {
                     old: existing,
@@ -1592,11 +1592,11 @@ mod tests {
         async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
             self.operations.fetch_add(1, Ordering::Relaxed);
             let mut meta = self.inner.head(path).await?;
-            if self.mode.load(Ordering::Relaxed) == 4 && path.ends_with("/retained/v1/current.json")
+            if self.mode.load(Ordering::Relaxed) == 4
+                && path.ends_with("/retained/v1/current.json")
+                && let Some(meta) = &mut meta
             {
-                if let Some(meta) = &mut meta {
-                    meta.version = format!("unstable-{}", self.operations.load(Ordering::Relaxed));
-                }
+                meta.version = format!("unstable-{}", self.operations.load(Ordering::Relaxed));
             }
             Ok(meta)
         }

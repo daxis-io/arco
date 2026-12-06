@@ -4296,7 +4296,7 @@
         },
         {
           "file": "crates/arco-iceberg/src/transactions.rs",
-          "item": "fn compare_and_swap",
+          "item": "fn put_cas",
           "shows": [
             "overwrite"
           ]

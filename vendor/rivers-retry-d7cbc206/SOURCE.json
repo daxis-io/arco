@@ -6,5 +6,5 @@
     "rust/rivers-core/src/execution/compute.rs": "0e130b8432460344fc1d3acf4fd5c92f746d61f0f84a9f6ce41da4fd15ce6582"
   },
   "changes": "upstream files copied verbatim; lib.rs only preserves their module paths",
-  "toolchain_scope": "Rust 1.88 qualification applies only to this extracted module, not the Rivers workspace"
+  "toolchain_scope": "Standalone Rust 1.88 validation is historical. This extraction builds in Arco's Rust 1.95 workspace and is covered by its workspace Clippy gate. This does not qualify the full Rivers workspace."
 }

@@ -293,15 +293,28 @@ pub struct Config {
     #[serde(default = "default_task_output_max_bytes")]
     pub task_output_max_bytes: u64,
 
-    /// Largest number of task output uploads one API process serves at once.
-    /// Further uploads get `503` with `Retry-After` until a permit frees.
+    /// Largest number of task output uploads and task input reads one API
+    /// process serves at once; both share one pool of permits. Further
+    /// requests get `503` with `Retry-After` until a permit frees.
     ///
-    /// Each upload holds about its body plus one 8 MiB comparison range, so
-    /// plan for roughly `(task_output_max_bytes + 8 MiB) x` this value of
-    /// process memory (96 MiB at the defaults), before buffer and adapter
+    /// Each transfer holds the buffered file and up to one 8 MiB range, so
+    /// plan for roughly
+    /// `(max(task_output_max_bytes, task_input_max_bytes) + 8 MiB) x` this value
+    /// of process memory (96 MiB at the defaults), before buffer and adapter
     /// overheads. Default: 8. Range: 1 to 1024.
     #[serde(default = "default_task_output_max_concurrent_uploads")]
     pub task_output_max_concurrent_uploads: usize,
+
+    /// Largest upstream output, in bytes, that
+    /// `GET /api/v1/tasks/{taskId}/inputs/{inputName}` serves. A larger
+    /// verified publication is refused with `413` before any of it is read.
+    ///
+    /// Default: 4 MiB, which fits the response limit of the narrowest common
+    /// serverless front door. Range: 1 byte to 256 MiB, the version-1
+    /// publication verification limit. Raise it only as far as every proxy in
+    /// front of the API returns.
+    #[serde(default = "default_task_input_max_bytes")]
+    pub task_input_max_bytes: u64,
 
     /// Enable the operator-only control-store endpoints at
     /// `/internal/control-store/*`.
@@ -350,6 +363,20 @@ const fn default_task_output_max_bytes() -> u64 {
 
 const fn default_task_output_max_concurrent_uploads() -> usize {
     arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS
+}
+
+const fn default_task_input_max_bytes() -> u64 {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_INPUT_MAX_BYTES
+}
+
+fn validate_task_input_max_bytes(bytes: u64) -> Result<u64> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_INPUT_BYTES;
+    if bytes == 0 || bytes > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_INPUT_MAX_BYTES must be between 1 and {max}"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn validate_task_output_max_concurrent_uploads(uploads: usize) -> Result<usize> {
@@ -477,6 +504,7 @@ impl Default for Config {
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
             task_output_max_bytes: default_task_output_max_bytes(),
             task_output_max_concurrent_uploads: default_task_output_max_concurrent_uploads(),
+            task_input_max_bytes: default_task_input_max_bytes(),
             control_store_operator_endpoints: false,
             control_store_operator_group: None,
         }
@@ -708,6 +736,7 @@ impl Config {
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
     /// - `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (1-268435456, default: 4194304)
     /// - `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` (1-1024, default: 8)
+    /// - `ARCO_FLOW_TASK_INPUT_MAX_BYTES` (1-268435456, default: 4194304)
     ///
     /// JWTs must include tenant/workspace/user claims. The user claim defaults
     /// to `sub` unless overridden via `ARCO_JWT_USER_CLAIM`.
@@ -968,6 +997,9 @@ impl Config {
             config.task_output_max_concurrent_uploads =
                 validate_task_output_max_concurrent_uploads(uploads)?;
         }
+        if let Some(bytes) = env_u64("ARCO_FLOW_TASK_INPUT_MAX_BYTES")? {
+            config.task_input_max_bytes = validate_task_input_max_bytes(bytes)?;
+        }
 
         if !config.unity_catalog.mount_prefix.starts_with('/') {
             return Err(Error::InvalidInput(
@@ -1027,7 +1059,17 @@ impl Config {
         )
     }
 
-    /// Returns the effective bound on concurrent task output uploads.
+    /// Returns the effective task input read cap in bytes.
+    ///
+    /// Clamped into the supported range like [`Self::task_output_max_bytes`].
+    #[must_use]
+    pub fn task_input_max_bytes(&self) -> u64 {
+        self.task_input_max_bytes
+            .clamp(1, arco_flow::orchestration::callbacks::MAX_TASK_INPUT_BYTES)
+    }
+
+    /// Returns the effective bound on concurrent task output uploads and task
+    /// input reads, which share one pool of permits.
     ///
     /// Clamped into the supported range like [`Self::task_output_max_bytes`].
     #[must_use]
@@ -1328,6 +1370,31 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(oversized.task_output_max_bytes(), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn task_input_cap_defaults_to_4_mib_and_is_bounded() {
+        assert_eq!(Config::default().task_input_max_bytes(), 4 * 1024 * 1024);
+        assert_eq!(validate_task_input_max_bytes(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_input_max_bytes(256 * 1024 * 1024).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert!(validate_task_input_max_bytes(0).is_err());
+        assert!(validate_task_input_max_bytes(256 * 1024 * 1024 + 1).is_err());
+        let oversized: Config = serde_json::from_value(serde_json::json!({
+            "http_port": 8080,
+            "grpc_port": 9090,
+            "debug": false,
+            "task_input_max_bytes": u64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(oversized.task_input_max_bytes(), 256 * 1024 * 1024);
+        let zero = Config {
+            task_input_max_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(zero.task_input_max_bytes(), 1);
     }
 
     #[test]

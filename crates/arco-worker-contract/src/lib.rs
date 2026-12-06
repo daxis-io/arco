@@ -144,6 +144,13 @@ pub struct WorkerDispatchEnvelope {
     /// envelopes from older control planes, which do not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requires_visible_output: Option<bool>,
+    /// Upstream inputs the accepted plan binds to this task in the same run.
+    /// The worker reads each one through
+    /// `GET /api/v1/tasks/{taskId}/inputs/{name}`. Present for runs with an
+    /// accepted plan, even when it binds no input; absent for envelopes from
+    /// older control planes and for legacy runs, which do not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<TaskInputs>,
     /// Target worker queue.
     pub worker_queue: String,
     /// Base URL workers use for task callbacks.
@@ -158,6 +165,65 @@ pub struct WorkerDispatchEnvelope {
     /// Engine-specific payload for worker execution.
     #[serde(default)]
     pub payload: Value,
+}
+
+/// Version of the [`TaskInputs`] binding format this crate writes.
+pub const TASK_INPUTS_VERSION: u32 = 1;
+
+/// Upstream inputs bound to one task attempt, as carried by the dispatch
+/// envelope.
+///
+/// The bindings are a pure function of the run's accepted, frozen plan: one
+/// per planned dependency of the task on an asset task in the same run. A
+/// worker that does not understand `version` must not guess bindings from
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInputs {
+    /// Binding format version; [`TASK_INPUTS_VERSION`] for this crate.
+    pub version: u32,
+    /// Bound inputs, sorted by name. Empty when the task reads no input in
+    /// this run.
+    #[serde(default)]
+    pub bindings: Vec<TaskInputBinding>,
+}
+
+/// One upstream input of a task, bound to an upstream task in the same run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInputBinding {
+    /// Input name used in `GET /api/v1/tasks/{taskId}/inputs/{name}`. In
+    /// version 1 it is the upstream asset's canonical key (`namespace.name`).
+    pub name: String,
+    /// Canonical key of the upstream asset.
+    #[serde(alias = "asset_key")]
+    pub asset_key: String,
+    /// Upstream task key in the same run.
+    #[serde(alias = "task_key")]
+    pub task_key: String,
+}
+
+impl TaskInputs {
+    /// Returns the binding named `name`, if the plan binds one.
+    #[must_use]
+    pub fn binding(&self, name: &str) -> Option<&TaskInputBinding> {
+        self.bindings.iter().find(|binding| binding.name == name)
+    }
+}
+
+/// Query parameters of `GET /api/v1/tasks/{taskId}/inputs/{inputName}`.
+///
+/// The attempt identity is fenced against current orchestration state exactly
+/// like the callbacks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInputReadQuery {
+    /// One-indexed attempt number reading the input.
+    #[schema(minimum = 1)]
+    pub attempt: u32,
+    /// Attempt identifier used for stale-worker protection.
+    #[serde(alias = "attempt_id")]
+    pub attempt_id: String,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +252,8 @@ struct RawWorkerDispatchEnvelope {
     heartbeat_timeout_sec: Option<u32>,
     #[serde(default, alias = "requires_visible_output")]
     requires_visible_output: Option<bool>,
+    #[serde(default)]
+    inputs: Option<TaskInputs>,
     #[serde(alias = "worker_queue")]
     worker_queue: String,
     #[serde(alias = "callback_base_url")]
@@ -249,6 +317,7 @@ impl<'de> Deserialize<'de> for WorkerDispatchEnvelope {
             partition_key: raw.partition_key,
             heartbeat_timeout_sec: raw.heartbeat_timeout_sec,
             requires_visible_output: raw.requires_visible_output,
+            inputs: raw.inputs,
             worker_queue: raw.worker_queue,
             callback_base_url: raw.callback_base_url,
             task_token: raw.task_token,
@@ -678,8 +747,8 @@ pub struct CallbackErrorResponse {
     /// Received attempt id, when relevant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received_attempt_id: Option<String>,
-    /// Largest accepted request body in bytes, on a `payload_too_large` (413)
-    /// rejection of a task output upload.
+    /// Size limit in bytes, on a `payload_too_large` (413) rejection: the
+    /// largest task output upload, or the largest task input read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_bytes: Option<u64>,
 }

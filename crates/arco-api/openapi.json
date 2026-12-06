@@ -2703,6 +2703,155 @@
         ]
       }
     },
+    "/api/v1/tasks/{task_id}/inputs/{input_name}": {
+      "get": {
+        "tags": [
+          "Worker Callbacks"
+        ],
+        "summary": "Reads one upstream input of the task's current attempt.",
+        "description": "Authenticated only by the task token and fenced to the current attempt like\nthe callbacks: the task must exist in the token's tenant and workspace\n(404), the token must be for the current attempt (401), and that attempt\nmust be dispatched or running (409 otherwise). The run's accepted plan\nbinds `inputName`, the upstream asset's canonical key, to an upstream task\nin the same run. Arco serves that task's owner-verified publication only,\nafter checking the stored object's version, size and SHA-256 against the\nbound descriptor; the whole object is read and checked before the response\nstarts, so a storage error or mismatch never yields partial bytes. Each\nAPI process serves a bounded number of reads and uploads at once.",
+        "operationId": "read_task_input_route",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "description": "Opaque task ID from the dispatch envelope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "input_name",
+            "in": "path",
+            "description": "Input name from the dispatch envelope's inputs: the upstream asset's canonical key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Current one-indexed attempt number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "attemptId",
+            "in": "query",
+            "description": "Current attempt identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The upstream's verified Parquet output; the x-arco-input-checksum-sha256 header carries its SHA-256",
+            "content": {
+              "application/vnd.apache.parquet": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "Raw bytes of one verified upstream Parquet output."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing attempt identity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing task token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Task not found, or no input of this name is bound to it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The attempt is not current or not executing, or the upstream output is not owner-verified yet (input_not_visible; retry after Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The upstream output exceeds the input read limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The upstream is not in this run (input_not_in_run) or publishes no output (input_not_published)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storage failed or the object no longer matches its verified publication; no bytes are served",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Concurrent transfer limit reached; retry after Retry-After seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "taskAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/tasks/{task_id}/output": {
       "put": {
         "tags": [
@@ -6057,7 +6206,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Largest accepted request body in bytes, on a `payload_too_large` (413)\nrejection of a task output upload.",
+            "description": "Size limit in bytes, on a `payload_too_large` (413) rejection: the\nlargest task output upload, or the largest task input read.",
             "minimum": 0
           },
           "message": {

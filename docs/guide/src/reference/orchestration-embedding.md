@@ -75,6 +75,20 @@ descriptor to send in the completion callback. A worker with no output to
 publish should report the attempt as failed. The
 [Publication Contract](./publication-contract-030.md) describes the route.
 
+## Worker Inputs
+
+The dispatch envelope's optional `inputs` lists the upstream inputs the run's
+accepted plan binds to the task, one per planned dependency on an asset task
+in the same run. A worker reads each with
+`GET /api/v1/tasks/{taskId}/inputs/{name}` and the task token. Arco serves the
+upstream task's owner-verified publication only, re-checked against its
+descriptor. Until it is verified the route answers 409 `input_not_visible`,
+which is retryable. Runs whose downstream tasks start only after their
+upstream outputs are verified rarely see it; runs that start a task as soon as
+its upstream succeeds can, in the short window before verification is
+recorded. The [Publication Contract](./publication-contract-030.md) describes
+the route.
+
 ## Boundaries
 
 Embedders should keep these rules:

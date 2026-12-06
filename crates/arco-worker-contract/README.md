@@ -63,6 +63,27 @@ types, but should not redefine dispatch or callback payloads locally.
   Re-uploading identical bytes for the same attempt returns the same descriptor with
   `created: false`; different bytes conflict with `409`. Verification of the descriptor is
   unchanged.
+- The orchestration-owned `inputs` lists the upstream inputs the run's accepted, frozen plan
+  binds to the task: `{"version": 1, "bindings": [{"name", "assetKey", "taskKey"}]}`, one
+  binding per planned dependency on an asset task in the same run, sorted by name. In
+  version 1 `name` is the upstream asset's canonical key (`namespace.name`). Runs with an
+  accepted plan carry the field even when it binds nothing; envelopes from older control
+  planes and legacy runs omit it, and workers must not guess bindings from an unknown
+  `version`.
+- `GET /api/v1/tasks/{taskId}/inputs/{name}?attempt=<n>&attemptId=<id>` returns one bound
+  input: the upstream task's owner-verified Parquet publication, with its SHA-256 in
+  `x-arco-input-checksum-sha256`. It is authenticated only by the task token and fenced like
+  the callbacks: 404 outside the token's tenant and workspace, 401 for a superseded attempt,
+  409 for a stale `attempt`/`attemptId` or an attempt that is not dispatched or running.
+  Arco re-checks the object's version, size and checksum against the bound descriptor and
+  sends nothing unless all of it matched; a storage error or mismatch is 500 with no bytes.
+  An upstream output that is not owner-verified yet is 409 `input_not_visible` with
+  `Retry-After` (retryable). An upstream that publishes no output is 422
+  `input_not_published`; an upstream the task declares but the run did not select is 422
+  `input_not_in_run`, since inputs outside the run are not served yet; any other name is 404
+  `input_not_found`. A publication over the API's `ARCO_FLOW_TASK_INPUT_MAX_BYTES` cap
+  (default 4 MiB) is 413 with `limitBytes`. Reads share the upload route's per-process
+  permits (503 with `Retry-After` when exhausted).
 - Heartbeat cancellation is cooperative. The embedded synchronous Python worker stops publishing
   success after cancellation is observed, but it cannot preempt an asset function that has not
   returned.
@@ -88,6 +109,7 @@ let envelope = WorkerDispatchEnvelope {
     partition_key: Some("date=d:2026-01-01".to_string()),
     heartbeat_timeout_sec: Some(300),
     requires_visible_output: Some(true),
+    inputs: None,
     worker_queue: "default-queue".to_string(),
     callback_base_url: "https://api.arco.dev".to_string(),
     task_token: "<task-scoped-jwt>".to_string(),

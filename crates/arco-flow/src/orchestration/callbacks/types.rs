@@ -243,6 +243,26 @@ impl CallbackError {
         }
     }
 
+    /// Creates an "input capacity exhausted" error (503): the API process is
+    /// already handling its configured number of concurrent task output
+    /// uploads and task input reads, which share one pool of permits.
+    #[must_use]
+    pub fn input_read_capacity_exhausted(max_concurrent: usize) -> Self {
+        Self {
+            error: "input_capacity_exhausted".to_string(),
+            message: format!(
+                "The API is already handling {max_concurrent} concurrent task output uploads \
+                 and input reads; retry after the Retry-After interval"
+            ),
+            state: None,
+            expected_attempt: None,
+            received_attempt: None,
+            expected_attempt_id: None,
+            received_attempt_id: None,
+            limit_bytes: None,
+        }
+    }
+
     /// Creates a "payload too large" error (413) for a task output upload.
     #[must_use]
     pub fn output_too_large(limit_bytes: u64) -> Self {

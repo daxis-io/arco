@@ -2436,7 +2436,7 @@
       "root": "workspace",
       "prefix": "outputs/",
       "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
-      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
       "conditions": {
         "create": [
           "if-absent"
@@ -2473,6 +2473,13 @@
         {
           "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
           "item": "fn stored_output_matches",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/input_read.rs",
+          "item": "fn read",
           "shows": [
             "read"
           ]

@@ -8,6 +8,7 @@
 //! - `POST /tasks/{task_id}/heartbeat` - Worker heartbeat (progress updates)
 //! - `POST /tasks/{task_id}/completed` - Worker finished execution
 //! - `PUT /tasks/{task_id}/output` - Worker uploads the attempt's Parquet output
+//! - `GET /tasks/{task_id}/inputs/{input_name}` - Worker reads a verified upstream input
 //!
 //! ## Authentication
 //!
@@ -37,9 +38,10 @@ use crate::server::AppState;
 use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
 use arco_flow::orchestration::callbacks::{
     AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
-    ScopedStoragePublicationVerifier, TaskState as CallbackTaskState, TaskStateLookup,
-    TaskTokenValidator, authorize_task_output_upload, handle_heartbeat, handle_task_completed,
-    handle_task_started, prepare_task_output, store_task_output,
+    ScopedStoragePublicationVerifier, TaskInputError, TaskState as CallbackTaskState,
+    TaskStateLookup, TaskTokenValidator, authorize_task_input_read, authorize_task_output_upload,
+    handle_heartbeat, handle_task_completed, handle_task_started, prepare_task_output,
+    read_task_input, resolve_task_input, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -48,8 +50,9 @@ use arco_worker_contract::parse_callback_task_id;
 pub use arco_worker_contract::{
     CallbackErrorResponse, ErrorCategory, HeartbeatRequest, HeartbeatResponse,
     PublicationDescriptor, PublicationOwnerEvidence, TaskCompletedRequest, TaskCompletedResponse,
-    TaskError, TaskMetrics, TaskOutput, TaskOutputUploadQuery, TaskOutputUploadResponse,
-    TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse, WorkerOutcome,
+    TaskError, TaskInputReadQuery, TaskMetrics, TaskOutput, TaskOutputUploadQuery,
+    TaskOutputUploadResponse, TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse,
+    WorkerOutcome,
 };
 use ulid::Ulid;
 
@@ -935,7 +938,7 @@ pub(crate) async fn upload_task_output(
 
     // Bound the memory held by buffered bodies: at most `limit_bytes` per
     // permit. The permit is released when this request finishes.
-    let Ok(_permit) = state.task_output_upload_permits().try_acquire_owned() else {
+    let Ok(_permit) = state.task_transfer_permits().try_acquire_owned() else {
         return Ok(upload_capacity_exhausted_response(
             state.config.task_output_max_concurrent_uploads(),
         ));
@@ -991,6 +994,200 @@ pub(crate) async fn upload_task_output(
         StatusCode::OK
     };
     Ok((status, Json(response)).into_response())
+}
+
+/// Response header carrying the lowercase hex SHA-256 of a served task input,
+/// so a worker can check the bytes it received end to end.
+pub const TASK_INPUT_CHECKSUM_HEADER: &str = "x-arco-input-checksum-sha256";
+
+/// Media type of a served task input and of an uploaded task output.
+const PARQUET_MEDIA_TYPE: &str = "application/vnd.apache.parquet";
+
+struct PermittedInput {
+    bytes: Bytes,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PermittedInput {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn task_input_error_response(error: TaskInputError) -> Result<axum::response::Response, ApiError> {
+    let (status, body) = match error {
+        TaskInputError::NotFound(error) => (StatusCode::NOT_FOUND, error),
+        TaskInputError::NotVisible(error) => (StatusCode::CONFLICT, error),
+        TaskInputError::TooLarge(error) => (StatusCode::PAYLOAD_TOO_LARGE, error),
+        TaskInputError::Unprocessable(error) => (StatusCode::UNPROCESSABLE_ENTITY, error),
+        TaskInputError::Unavailable(message) => return Err(ApiError::internal(message)),
+    };
+    let retryable = status == StatusCode::CONFLICT;
+    let mut response = (status, Json(callback_error_response(body))).into_response();
+    if retryable {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+    }
+    Ok(response)
+}
+
+/// Raw bytes of one verified upstream Parquet output.
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct TaskInputParquetBody(pub Vec<u8>);
+
+/// Reads one upstream input of the task's current attempt.
+///
+/// Authenticated only by the task token and fenced to the current attempt like
+/// the callbacks: the task must exist in the token's tenant and workspace
+/// (404), the token must be for the current attempt (401), and that attempt
+/// must be dispatched or running (409 otherwise). The run's accepted plan
+/// binds `inputName`, the upstream asset's canonical key, to an upstream task
+/// in the same run. Arco serves that task's owner-verified publication only,
+/// after checking the stored object's version, size and SHA-256 against the
+/// bound descriptor; the whole object is read and checked before the response
+/// starts, so a storage error or mismatch never yields partial bytes. Each
+/// API process serves a bounded number of reads and uploads at once.
+#[utoipa::path(
+    get,
+    path = "/api/v1/tasks/{task_id}/inputs/{input_name}",
+    params(
+        ("task_id" = String, Path, description = "Opaque task ID from the dispatch envelope"),
+        ("input_name" = String, Path, description = "Input name from the dispatch envelope's inputs: the upstream asset's canonical key"),
+        ("attempt" = u32, Query, description = "Current one-indexed attempt number"),
+        ("attemptId" = String, Query, description = "Current attempt identifier"),
+    ),
+    responses(
+        (status = 200, description = "The upstream's verified Parquet output; the x-arco-input-checksum-sha256 header carries its SHA-256", body = inline(TaskInputParquetBody), content_type = "application/vnd.apache.parquet"),
+        (status = 400, description = "Missing attempt identity", body = CallbackErrorResponse),
+        (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
+        (status = 404, description = "Task not found, or no input of this name is bound to it", body = CallbackErrorResponse),
+        (status = 409, description = "The attempt is not current or not executing, or the upstream output is not owner-verified yet (input_not_visible; retry after Retry-After)", body = CallbackErrorResponse),
+        (status = 413, description = "The upstream output exceeds the input read limit", body = CallbackErrorResponse),
+        (status = 422, description = "The upstream is not in this run (input_not_in_run) or publishes no output (input_not_published)", body = CallbackErrorResponse),
+        (status = 500, description = "Storage failed or the object no longer matches its verified publication; no bytes are served", body = ApiErrorBody),
+        (status = 503, description = "Concurrent transfer limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn read_task_input_route(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path((task_id, input_name)): Path<(String, String)>,
+    query: Result<Query<TaskInputReadQuery>, QueryRejection>,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            return callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "query",
+                    &format!("attempt and attemptId are required: {rejection}"),
+                ),
+            ));
+        }
+    };
+    tracing::info!(
+        task_id = %task_id,
+        input_name = %input_name,
+        attempt = query.attempt,
+        "Task input read"
+    );
+
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(run_id_scope) => run_id_scope,
+        Err(error) => {
+            return callback_result_response(CallbackResult::<()>::Unauthorized(*error));
+        }
+    };
+
+    let (callback_ctx, lookup) = build_callback_dependencies(&ctx, &state, run_id_scope).await?;
+    let authorized = match authorize_task_input_read(
+        callback_ctx.token_validator.as_ref(),
+        &task_id,
+        &token,
+        &query,
+        &lookup,
+    )
+    .await
+    {
+        CallbackResult::Ok(authorized) => authorized,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // The binding and the upstream's verified descriptor come from the same
+    // state the attempt was authorized on. A verified publication is
+    // immutable, and the read below re-checks the object against it, so no
+    // second state load is needed: a read leaves nothing behind for an
+    // attempt that is superseded meanwhile.
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let resolved = match resolve_task_input(
+        &storage,
+        &lookup.state,
+        &authorized,
+        &input_name,
+        state.config.task_input_max_bytes(),
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return task_input_error_response(error),
+    };
+
+    let Ok(permit) = state.task_transfer_permits().try_acquire_owned() else {
+        let mut response = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(callback_error_response(
+                CallbackError::input_read_capacity_exhausted(
+                    state.config.task_output_max_concurrent_uploads(),
+                ),
+            )),
+        )
+            .into_response();
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+        return Ok(response);
+    };
+
+    let bytes = match read_task_input(&storage, &resolved).await {
+        Ok(bytes) => bytes,
+        Err(error) => return task_input_error_response(error),
+    };
+
+    // Keep the permit while the HTTP transport still owns the buffered bytes.
+    let body = Body::from(Bytes::from_owner(PermittedInput {
+        bytes,
+        _permit: permit,
+    }));
+    let mut response = (StatusCode::OK, body).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(PARQUET_MEDIA_TYPE),
+    );
+    response_headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(checksum) = HeaderValue::from_str(&resolved.publication.checksum_sha256) {
+        response_headers.insert(
+            HeaderName::from_static(TASK_INPUT_CHECKSUM_HEADER),
+            checksum,
+        );
+    }
+    Ok(response)
 }
 
 /// Owner-verified publication descriptor for one completed task attempt.
@@ -1084,6 +1281,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/tasks/:task_id/completed", post(task_completed))
         .route("/tasks/:task_id/publication", get(inspect_publication))
         .route("/tasks/:task_id/output", put(upload_task_output))
+        .route(
+            "/tasks/:task_id/inputs/:input_name",
+            get(read_task_input_route),
+        )
 }
 
 #[cfg(test)]

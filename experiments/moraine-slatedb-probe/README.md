@@ -75,13 +75,13 @@ fixture (`src/oracle.rs`) is the feed:
   `ControlMvpStateStore` handle on one scoped `MemoryBackend`;
 - a no-op projection notifier, so no projection drain commits behind the
   fixture's back;
-- one serialized writer: every fixture mutation (registration, rename,
-  layout maintenance) takes the same lock, pins the current head, and
-  requires it to be exactly the head the fixture itself last published.
+- one in-process lock: every fixture mutation (registration, rename,
+  layout maintenance) takes it, pins the current head, and requires it to be
+  exactly the head the fixture itself last published.
   `rename_after(expected_pre, ..)` also requires it to be exactly the
   caller's expected pre (scope, sequence and manifest id). A mismatch fails
-  before anything commits, and a write made outside the fixture stops all
-  further issuance;
+  before anything commits. This only sees drift that is already visible when
+  the head is pinned; see [Single-writer assumption](#single-writer-assumption);
 - `rename_table` returns a `Table`, not a token, so the writer pins the head
   with `current_state_token()` immediately before and after the one commit.
 
@@ -90,15 +90,48 @@ every table name the mutation can change, which the fixture derives from the
 mutation itself (a rename: old and new name; a registration: its name). The
 type is opaque. Its fields are private and it has no public constructor or
 setter, so callers cannot forge one, substitute its pre token, or drop a
-touched name (three `compile_fail` doctests in `src/oracle.rs`). Ancestry
-between pre and post rests on the serialized writer, not on sequence
-numbers; the one-step sequence check is only a sanity check.
+touched name (three `compile_fail` doctests in `src/oracle.rs`). That post
+descends from pre rests on the single-writer assumption below, not on
+sequence numbers; the one-step sequence check is only a sanity check.
 
 Every value the projection writes is read from the authority at exactly
 `post`: each touched name's index entry is inserted or deleted, each
 affected row is rewritten or deleted, and the batch is rejected (and the
 projection marked) if a row at `post` shows the touched names were
 incomplete.
+
+## Single-writer assumption
+
+Only the fixture may write the authority throughout a run, the measured
+benchmark runs included, and that covers layout maintenance (the fixture
+runs it under its own lock). The probe relies on this; it does not enforce
+it.
+
+- **What is detected.** When the fixture pins `pre` it compares the full
+  current head (scope, sequence and manifest id) with the head it last
+  published. Outside drift that is already visible at that moment stops the
+  mutation before it commits, and stops all later issuance
+  (`outside_write_visible_at_the_pre_pin_stops_issuance`).
+- **What is not detected.** A same-sequence republish, for example an
+  outside layout-maintenance publication, that lands after that check and
+  before the fixture's catalog mutation (or before it pins `post`). The
+  mutation then commits on top of the republished manifest, `post` is still
+  exactly one sequence after `pre`, and the issued advance claims
+  `pre -> post` although `post`'s parent is the republished manifest.
+- **Why that invalidates lineage.** Applying that advance records `pre`'s
+  manifest in the projection's lineage as an ancestor of `post`, which is
+  false. `AtLeast(pre)` reads would then be admitted on ancestry that does
+  not exist. If the republish were not layout-only, the touched-name delta
+  would be applied against the wrong parent state. The probe cannot tell a
+  layout-only republish from any other publication at the same sequence.
+- **Partly detected.** An outside commit that advances the sequence in that
+  window fails the one-step check on `post`, so the fixture stops issuing.
+  This happens only after the fixture's own commit has landed.
+- **What production would need.** Commit evidence that names the exact
+  parent manifest a commit was published on, or a conditional publication
+  that commits only if the head is still exactly the expected `pre` token.
+  The probe has neither. It makes no multi-writer safety or concurrent-write
+  detection claim.
 
 ## Gaps and rebuilds
 
@@ -199,7 +232,7 @@ marked):
 | `slatedb_flushed_reopen_keeps_index_and_watermark_coherent` | after flush, close and reopen on the same in-memory object store: watermark, index, rows and lineage are coherent and hits resume; a needs-rebuild mark also survives the flushed reopen |
 | `{btreemap,slatedb}_issued_renames_are_complete_and_never_silently_negative` | a rename chain and a swap through a temporary name: every issued rename names both entries; after each one the new name is a projection hit, the old name an authoritative negative, and every name ever used answers as Arco does |
 | `{btreemap,slatedb}_substituted_pre_maintenance_token_is_refused` | after maintenance republishes the watermark's sequence, `rename_after(pre-maintenance token)` is refused without committing; the genuine advance (republished pre) is a gap, reads fall back, `catch_up` rebuilds and hits resume |
-| `writes_outside_the_fixture_stop_further_issuance` | after a write by a second authority on the same storage, the fixture issues nothing, even when given the true current head |
+| `outside_write_visible_at_the_pre_pin_stops_issuance` | a write by a second authority that has already landed when the fixture pins `pre`: the fixture issues nothing, even when given the true current head. It does not cover a write racing the pin |
 | `{btreemap,slatedb}_unavailable_projection_falls_back_to_exact_arco` | injected snapshot and read failures: positive, negative and at-least lookups are counted `projection_unavailable` fallbacks that agree with Arco; hits resume afterwards |
 | `arco_failures_propagate_through_every_fallback` | with Arco storage reads failing, an unavailable projection and a behind projection both return the Arco error, never an empty answer; correct answers once storage recovers |
 
@@ -300,11 +333,15 @@ never registered) and every answer is asserted equal to the exact Arco read.
 - **No durable history across arbitrary revisions.** The projection holds one
   revision; older exact reads always fall back to Arco. The lineage only
   admits `AtLeast` reads for revisions applied since the last rebuild.
-- **The revision feed is a test fixture.** A single serialized in-process
+- **The revision feed is a single-writer test fixture.** One in-process
   writer pins tokens around each mutation and derives the touched names.
-  Arco has no change feed for this. A concurrent writer is detected (the
-  fixture stops issuing), not tolerated. There is no ancestry proof from
-  Arco; ancestry rests on the fixture's serialization.
+  Arco has no change feed for this. Only the fixture may write the
+  authority. Outside drift visible when `pre` is pinned is detected. A
+  same-sequence republish racing the fixture's mutation is not, and would
+  make the issued lineage false (see
+  [Single-writer assumption](#single-writer-assumption)). No multi-writer
+  safety, concurrent-write detection, or ancestry proof from Arco is
+  claimed.
 - **Small data, few mutation kinds.** One schema and about a thousand
   tables. Renames and creates are applied as advances (creates only in the
   maintenance test); drops are not exercised. Layout maintenance ran 64

@@ -7,10 +7,35 @@
 //! never used as an oracle here.
 //!
 //! The catalog projection audit outbox is not a change feed and the probe
-//! never reads it. The revision feed is the fixture itself: one serialized
-//! writer, no projection drain (a no-op notifier), and every mutation
-//! bracketed by the state tokens pinned immediately before and after it,
-//! issued as an opaque [`RevisionAdvance`].
+//! never reads it. The revision feed is the fixture itself: one in-process
+//! lock around every mutation, no projection drain (a no-op notifier), and
+//! every mutation bracketed by the state tokens pinned immediately before and
+//! after it, issued as an opaque [`RevisionAdvance`].
+//!
+//! # Single-writer assumption
+//!
+//! Only the fixture may write the authority while it is in use, layout
+//! maintenance included (the fixture runs maintenance inside its lock). The
+//! fixture compares the full current head (scope, sequence and manifest id)
+//! with the head it last published when it pins `pre`, so it detects outside
+//! drift that is already visible at that moment. It cannot detect a
+//! same-sequence republish, such as an outside layout-maintenance
+//! publication, that lands after that check and before its catalog mutation
+//! (or before it pins `post`). The mutation then commits on top of the
+//! republished manifest, `post` is still exactly one sequence after `pre`,
+//! and the issued advance claims `pre -> post` although `post`'s parent is
+//! the republished manifest, not `pre`. A projection applying it would record
+//! `pre`'s manifest in its lineage as an ancestor of `post`, which is false:
+//! `AtLeast(pre)` reads would be admitted on ancestry that does not exist,
+//! and if the republish were not layout-only the rows would be applied
+//! against the wrong parent. An outside commit that advances the sequence in
+//! that window is caught by the one-step check on `post`, but only after the
+//! fixture's own commit has landed.
+//!
+//! A production design would need commit evidence that names the exact
+//! parent manifest, or a conditional publication that commits only if the
+//! head is still exactly `pre`. The probe has neither and makes no
+//! multi-writer or concurrent-write detection claim.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,11 +215,12 @@ impl CatalogProjectionNotifier for NoopNotifier {
 /// One authoritative revision advance, issued only by [`CatalogFixture`].
 ///
 /// It binds, inseparably, the head the fixture pinned immediately before one
-/// serialized mutation (after checking it is exactly the head the fixture
-/// last published), the head pinned immediately after it, and every table
-/// name that mutation can change. The fixture derives the names from the
-/// mutation itself: a rename touches its old and its new name, a
-/// registration its one name.
+/// mutation under its lock (after checking it is exactly the head the
+/// fixture last published), the head pinned immediately after it, and every
+/// table name that mutation can change. The fixture derives the names from
+/// the mutation itself: a rename touches its old and its new name, a
+/// registration its one name. That `post` descends from `pre` holds only
+/// under the single-writer assumption described in the module docs.
 ///
 /// The fields are private and there is no public constructor or setter, so
 /// a caller can neither forge an advance, substitute its pre token, nor drop
@@ -270,13 +296,17 @@ pub struct PinnedRename {
 
 /// Controlled single-writer catalog over one scoped storage backend.
 ///
-/// Every mutation goes through one serialized writer. It pins the current
-/// head, requires it to be exactly the head this fixture last published (and,
-/// for [`Self::rename_after`], exactly the caller's expected pre), commits
-/// once, pins the new head and records it. A write made outside the fixture,
-/// or any other head the fixture did not publish, stops all further
-/// mutations before they commit. Ancestry between `pre` and `post` rests on
-/// that serialization; the one-step sequence check is only a sanity check.
+/// Only this fixture may write the authority while it is in use, layout
+/// maintenance included (see the module docs). Every mutation takes one
+/// in-process lock, pins the current head, requires it to be exactly the head
+/// this fixture last published (and, for [`Self::rename_after`], exactly the
+/// caller's expected pre), commits once, pins the new head and records it.
+/// The pre check catches outside drift already visible when `pre` is pinned,
+/// and then nothing more commits. The one-step check on `post` catches an
+/// outside commit that advanced the sequence meanwhile, after the fixture's
+/// own commit. Neither catches a same-sequence republish between the pre
+/// check and the post pin, so the ancestry of an issued advance rests on the
+/// single-writer assumption, not on these checks.
 pub struct CatalogFixture {
     /// Scoped storage shared by the authority, the oracle and maintenance.
     pub storage: ScopedStorage,
@@ -375,7 +405,7 @@ impl CatalogFixture {
             .await?)
     }
 
-    /// Registers one table (one serialized commit).
+    /// Registers one table (one commit under the fixture lock).
     ///
     /// # Errors
     ///
@@ -441,7 +471,8 @@ impl CatalogFixture {
     /// Renames one table and issues its advance.
     ///
     /// `rename_table` returns the renamed `Table`, not a state token, so the
-    /// serialized writer pins the head immediately before and after the call.
+    /// fixture pins the head immediately before and after the call, under its
+    /// lock.
     ///
     /// # Errors
     ///
@@ -452,8 +483,9 @@ impl CatalogFixture {
     }
 
     /// Renames one table only if the current head is exactly `expected_pre`
-    /// (scope, sequence and manifest id), checked inside the serialized
-    /// writer before the commit.
+    /// (scope, sequence and manifest id), checked under the fixture lock
+    /// before the commit. Like every fixture check, it sees only drift that
+    /// is already visible when it runs.
     ///
     /// # Errors
     ///
@@ -498,7 +530,7 @@ impl CatalogFixture {
     }
 
     /// Runs one layout-maintenance job to publication if the authority has
-    /// requested one, inside the serialized writer. Returns whether a job
+    /// requested one, under the fixture lock. Returns whether a job
     /// published.
     ///
     /// Publication keeps the logical sequence and installs a new manifest id;
@@ -568,9 +600,11 @@ impl CatalogFixture {
         ArcoOracle::open(&self.storage, &self.scope)
     }
 
-    /// Takes the serialized writer and pins `pre`: the current head, which
-    /// must be exactly the head this fixture last published and, when given,
-    /// exactly `expected_pre`. Fails closed before anything commits.
+    /// Takes the fixture lock and pins `pre`: the current head, which must be
+    /// exactly the head this fixture last published and, when given, exactly
+    /// `expected_pre`. Fails closed before anything commits, but only for
+    /// drift already visible now; it cannot see a write that lands after this
+    /// check (see the module docs).
     async fn begin_write(
         &self,
         expected_pre: Option<&StateToken>,

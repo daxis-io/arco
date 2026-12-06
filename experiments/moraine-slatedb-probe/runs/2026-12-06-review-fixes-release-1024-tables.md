@@ -122,5 +122,7 @@ These are in-process numbers on in-memory object stores (Arco
 `MemoryBackend`, SlateDB `object_store::memory::InMemory`) on a shared,
 loaded host. They make no live object-store, network, or Turntable
 performance claim. They say nothing about crash recovery or durable
-multi-revision history. The revision feed is the probe's serialized test
-fixture, not an Arco change stream.
+multi-revision history. The revision feed is the probe's single-writer
+test fixture, not an Arco change stream. Only the fixture wrote the
+authority during these runs. No multi-writer safety or concurrent-write
+detection is claimed (see the README's "Single-writer assumption").

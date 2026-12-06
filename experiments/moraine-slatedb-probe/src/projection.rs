@@ -429,9 +429,10 @@ impl<B: KvBackend> HotCellProjection<B> {
             return Err(ProbeError::NeedsRebuild);
         }
         // Exact pre identity (scope, sequence and manifest id). The one-step
-        // sequence check is a sanity check, not evidence of ancestry: that
-        // comes from the fixture issuing `pre` and `post` around one
-        // serialized commit.
+        // sequence check is a sanity check, not evidence of ancestry. That
+        // `post` descends from `pre` is an assumption of the single-writer
+        // fixture that issued the advance (see `oracle`), not something
+        // checked here.
         if watermark.revision != pre || post.logical_sequence != pre.logical_sequence + 1 {
             drop(snapshot);
             self.mark_needs_rebuild(watermark.clone()).await?;

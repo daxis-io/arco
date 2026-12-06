@@ -878,8 +878,12 @@ impl CatalogProjectionNotifier for NoopNotifier {
     }
 }
 
+/// Covers only an outside write that has already landed when the fixture
+/// pins `pre`. A write racing the pin (in particular a same-sequence
+/// republish before the fixture's mutation) is not detected; the probe
+/// assumes a single writer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn writes_outside_the_fixture_stop_further_issuance() {
+async fn outside_write_visible_at_the_pre_pin_stops_issuance() {
     let fixture = CatalogFixture::new(TENANT, "outside-writer")
         .await
         .expect("fixture");
@@ -908,8 +912,9 @@ async fn writes_outside_the_fixture_stop_further_issuance() {
     let moved = fixture.token().await.expect("moved");
     assert_eq!(moved.logical_sequence(), before.logical_sequence() + 1);
 
-    // The fixture did not publish `moved`, so it issues nothing after it,
-    // even when the caller names the true current head.
+    // `moved` is already visible when the fixture pins pre, and it is not
+    // the head the fixture published, so it issues nothing after it, even
+    // when the caller names the true current head.
     let pinned = fixture.rename_pinned("alpha", "alpha_1").await;
     assert!(
         matches!(pinned, Err(ProbeError::Invariant(_))),

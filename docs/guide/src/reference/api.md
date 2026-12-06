@@ -76,13 +76,22 @@ when every selected task's direct upstreams are included.
 
 Only `selection`, `includeUpstream`, and `includeDownstream` are accepted
 in the JSON body. Unsupported fields, including partition selectors, rerun
-modes, and run keys, return HTTP 422. Query parameters, an `Idempotency-Key`
-header, or an empty or unknown selection return HTTP 400.
+modes, and run keys, return HTTP 422. HTTP 400 covers an empty selection, a selection
+that exceeds the item count or key length limit, a malformed or unknown asset
+key, or a workspace with no deployed manifest. Query parameters or an
+`Idempotency-Key` header also return HTTP 400. Missing or invalid authentication
+returns HTTP 401. A workspace ID in the URL that differs from the authenticated
+workspace returns HTTP 404.
 
-Preview is advisory. It reads manifest metadata without inspecting published
-inputs, reserving a run key, saving a plan, appending events, or dispatching
-work. A later trigger resolves its own manifest and may admit a partial
-selection. Workers resolve input data when user code reads it.
+HTTP 200 describes how the selection expands against the manifest identified
+in the response. A fresh trigger resolves the manifest deployed at submission
+time, so a deployment after preview can change the result. At trigger time,
+worker-pull admission checks validate execution limits and output declarations
+and verify authorization for any native Delta output.
+
+Preview reads manifest metadata without inspecting published inputs, reserving
+a run key, saving a plan, appending events, or dispatching work. A trigger may
+admit a partial selection. Workers resolve input data when user code reads it.
 
 ## Run Log Pagination
 

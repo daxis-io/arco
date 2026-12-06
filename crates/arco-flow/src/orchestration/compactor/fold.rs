@@ -768,7 +768,7 @@ pub struct BackfillRow {
     pub partition_selector: PartitionSelector,
     /// Number of partitions per chunk.
     pub chunk_size: u32,
-    /// Maximum concurrent chunk runs.
+    /// Maximum concurrent partition runs for new chunks.
     pub max_concurrent_runs: u32,
     /// Current state.
     pub state: BackfillState,
@@ -814,9 +814,9 @@ pub struct BackfillChunkRow {
     pub chunk_index: u32,
     /// Partition keys in this chunk.
     pub partition_keys: Vec<String>,
-    /// Run key for this chunk.
+    /// Legacy run key or versioned prefix for partition run keys.
     pub run_key: String,
-    /// Run ID (filled when run resolves).
+    /// Legacy run ID (filled when its single run resolves).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// Chunk state.
@@ -830,6 +830,28 @@ impl BackfillChunkRow {
     #[must_use]
     pub fn primary_key(&self) -> (&str, &str, &str) {
         (&self.tenant_id, &self.workspace_id, &self.chunk_id)
+    }
+
+    /// Whether this chunk uses the run-per-partition event format.
+    #[must_use]
+    pub fn is_partitioned_run_format(&self) -> bool {
+        self.run_key
+            == format!(
+                "backfill:{}:chunk:{}:v2",
+                self.backfill_id, self.chunk_index
+            )
+    }
+
+    /// Run keys for a chunk, retaining the original key for legacy chunks.
+    #[must_use]
+    pub fn run_keys(&self) -> Vec<String> {
+        if self.is_partitioned_run_format() {
+            (0..self.partition_keys.len())
+                .map(|index| format!("{}:part:{index}", self.run_key))
+                .collect()
+        } else {
+            vec![self.run_key.clone()]
+        }
     }
 }
 
@@ -1297,7 +1319,24 @@ impl FoldState {
             counter!(metrics_names::UNKNOWN_EVENT_FOLDS_TOTAL, "event_type" => event_type)
                 .increment(1);
         }
-        if self
+        if matches!(
+            event.data,
+            OrchestrationEventData::BackfillStateChanged { .. }
+        ) {
+            if self
+                .idempotency_keys
+                .get(event.idempotency_key.as_str())
+                .is_some_and(|row| row.event_id == event.event_id)
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_applied:{}", event.event_id))
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_rejected:{}", event.event_id))
+            {
+                return;
+            }
+        } else if self
             .idempotency_keys
             .contains_key(event.idempotency_key.as_str())
         {
@@ -1306,7 +1345,6 @@ impl FoldState {
             }
             return;
         }
-
         let applied: bool;
         match &event.data {
             OrchestrationEventData::RunTriggered {
@@ -1757,6 +1795,9 @@ impl FoldState {
                     );
                 }
             }
+            OrchestrationEventData::RunRequestRejected { .. } => {
+                applied = true;
+            }
             OrchestrationEventData::BackfillCreated {
                 backfill_id,
                 client_request_id: _,
@@ -1783,6 +1824,95 @@ impl FoldState {
                     &event.event_id,
                 );
             }
+            OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let shape = match reason.as_str() {
+                        "legacy_shape_unsupported/unpinned_range" => "unpinned_range",
+                        "legacy_shape_unsupported/unpinned_filter" => "unpinned_filter",
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_single" => {
+                            "legacy_chunk_unstarted_single"
+                        }
+                        "legacy_shape_unsupported/legacy_chunk_started" => "legacy_chunk_started",
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_multi" => {
+                            "legacy_chunk_unstarted_multi"
+                        }
+                        "legacy_shape_unsupported/noncanonical_explicit_keys" => {
+                            "noncanonical_explicit_keys"
+                        }
+                        _ => "other",
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_LEGACY_REJECTIONS_TOTAL, "reason" => shape).increment(1);
+                    tracing::warn!(%backfill_id, %reason, "legacy backfill requires recreation");
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillLegacyRejected:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let class = if reason.starts_with("integrity/") {
+                        "integrity"
+                    } else {
+                        "invalid_selector"
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_PLANNING_FAILURES_TOTAL, "class" => class).increment(1);
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillPlanningFailed:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
             OrchestrationEventData::BackfillChunkPlanned {
                 backfill_id,
                 chunk_id,
@@ -1807,15 +1937,48 @@ impl FoldState {
                 from_state,
                 to_state,
                 state_version,
-                changed_by: _,
+                changed_by,
             } => {
                 applied = self.fold_backfill_state_changed(
                     backfill_id,
                     *from_state,
                     *to_state,
                     *state_version,
+                    changed_by.is_some()
+                        || matches!(to_state, BackfillState::Paused | BackfillState::Cancelled)
+                        || (*from_state == BackfillState::Paused
+                            && *to_state == BackfillState::Running),
                     &event.event_id,
                 );
+                if applied {
+                    let applied_key = format!("backfill_state_applied:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        applied_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: applied_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeApplied".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                } else {
+                    let rejected_key = format!("backfill_state_rejected:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        rejected_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: rejected_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeRejected:InvalidTransition".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
             }
             OrchestrationEventData::Unknown => {
                 applied = false;
@@ -1830,6 +1993,144 @@ impl FoldState {
 
         if applied {
             self.record_idempotency_key(event);
+            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data {
+                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                    row.event_type = format!("RunRequestRejected:{reason}");
+                }
+            }
+            let chunk_id = match &event.data {
+                OrchestrationEventData::RunRequestRejected { run_key, .. } => {
+                    Self::partitioned_chunk_id(run_key)
+                }
+                OrchestrationEventData::RunRequested {
+                    trigger_source_ref: SourceRef::Backfill { chunk_id, .. },
+                    ..
+                }
+                | OrchestrationEventData::BackfillChunkPlanned { chunk_id, .. } => {
+                    Some(chunk_id.clone())
+                }
+                _ => event
+                    .data
+                    .run_id()
+                    .and_then(|run_id| self.runs.get(run_id))
+                    .and_then(|run| run.run_key.as_deref())
+                    .and_then(Self::partitioned_chunk_id),
+            };
+            if let Some(chunk_id) = chunk_id {
+                self.refresh_partitioned_backfill_chunk(&chunk_id, &event.event_id);
+            }
+        }
+    }
+
+    fn partitioned_chunk_id(run_key: &str) -> Option<String> {
+        let (prefix, partition_index) = run_key.rsplit_once(":v2:part:")?;
+        partition_index.parse::<usize>().ok()?;
+        let (backfill_id, chunk_index) =
+            prefix.strip_prefix("backfill:")?.rsplit_once(":chunk:")?;
+        chunk_index.parse::<u32>().ok()?;
+        Some(format!("{backfill_id}:{chunk_index}"))
+    }
+
+    /// Returns a run's state after accounting for required output visibility.
+    #[must_use]
+    pub fn effective_run_state(&self, run_id: &str) -> Option<RunState> {
+        let run = self.runs.get(run_id)?;
+        if run.state == RunState::Cancelled {
+            return Some(RunState::Cancelled);
+        }
+        let mut pending = false;
+        for task in self.tasks.values().filter(|task| task.run_id == run_id) {
+            if task.requires_visible_output && task.state == TaskState::Succeeded {
+                match task.output_visibility_state {
+                    Some(OutputVisibilityState::Failed) => return Some(RunState::Failed),
+                    None | Some(OutputVisibilityState::Pending) => pending = true,
+                    Some(OutputVisibilityState::Visible) => {}
+                }
+            }
+        }
+        if run.state == RunState::Succeeded && pending {
+            Some(RunState::Running)
+        } else {
+            Some(run.state)
+        }
+    }
+
+    fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
+        let Some(chunk) = self
+            .backfill_chunks
+            .get(chunk_id)
+            .filter(|chunk| chunk.is_partitioned_run_format())
+        else {
+            return;
+        };
+        let mut latest = event_id;
+        let mut any_run = false;
+        let mut all_terminal = !chunk.partition_keys.is_empty();
+        let mut all_succeeded = true;
+        for key in chunk.run_keys() {
+            if let Some(rejection) = self
+                .idempotency_keys
+                .get(&format!("run_request_rejected:{key}"))
+            {
+                latest = latest.max(rejection.row_version.as_str());
+                all_succeeded = false;
+                continue;
+            }
+            let Some(index) = self.run_key_index.get(&key) else {
+                all_terminal = false;
+                continue;
+            };
+            latest = latest.max(index.row_version.as_str());
+            let Some(run) = self.runs.get(&index.run_id) else {
+                all_terminal = false;
+                continue;
+            };
+            latest = latest.max(run.row_version.as_str());
+            for task in self.tasks.values().filter(|task| task.run_id == run.run_id) {
+                latest = latest.max(task.row_version.as_str());
+            }
+            let effective = self.effective_run_state(&run.run_id).unwrap_or(run.state);
+            any_run = true;
+            all_terminal &= effective.is_terminal();
+            all_succeeded &= effective == RunState::Succeeded;
+        }
+        let next = if all_terminal {
+            if all_succeeded {
+                ChunkState::Succeeded
+            } else {
+                ChunkState::Failed
+            }
+        } else if any_run {
+            ChunkState::Running
+        } else {
+            ChunkState::Planned
+        };
+        if next == chunk.state {
+            return;
+        }
+        let previous = chunk.state;
+        let backfill_id = chunk.backfill_id.clone();
+        let version = latest.max(chunk.row_version.as_str()).to_string();
+        if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
+            chunk.state = next;
+            chunk.row_version.clone_from(&version);
+        }
+        if let Some(backfill) = self.backfills.get_mut(&backfill_id) {
+            if previous == ChunkState::Succeeded {
+                backfill.completed_chunks = backfill.completed_chunks.saturating_sub(1);
+            }
+            if previous == ChunkState::Failed {
+                backfill.failed_chunks = backfill.failed_chunks.saturating_sub(1);
+            }
+            if next == ChunkState::Succeeded {
+                backfill.completed_chunks = backfill.completed_chunks.saturating_add(1);
+            }
+            if next == ChunkState::Failed {
+                backfill.failed_chunks = backfill.failed_chunks.saturating_add(1);
+            }
+            if version.as_str() > backfill.row_version.as_str() {
+                backfill.row_version = version;
+            }
         }
     }
 
@@ -3307,7 +3608,9 @@ impl FoldState {
             }
             SourceRef::Backfill { chunk_id, .. } => {
                 if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
-                    chunk.run_id = Some(run_id.to_string());
+                    if !chunk.is_partitioned_run_format() {
+                        chunk.run_id = Some(run_id.to_string());
+                    }
                 }
             }
             SourceRef::Sensor { eval_id, .. } => {
@@ -3363,6 +3666,24 @@ impl FoldState {
             }
         }
 
+        let mut completed_chunks = 0_u32;
+        let mut failed_chunks = 0_u32;
+        let mut row_version = event_id.to_string();
+        for chunk in self
+            .backfill_chunks
+            .values()
+            .filter(|chunk| chunk.backfill_id == backfill_id && chunk.is_partitioned_run_format())
+        {
+            match chunk.state {
+                ChunkState::Succeeded => completed_chunks = completed_chunks.saturating_add(1),
+                ChunkState::Failed => failed_chunks = failed_chunks.saturating_add(1),
+                _ => {}
+            }
+            if chunk.row_version > row_version {
+                row_version.clone_from(&chunk.row_version);
+            }
+        }
+
         self.backfills.insert(
             backfill_id.to_string(),
             BackfillRow {
@@ -3378,11 +3699,11 @@ impl FoldState {
                 state_version: 1,
                 total_partitions,
                 planned_chunks,
-                completed_chunks: 0,
-                failed_chunks: 0,
+                completed_chunks,
+                failed_chunks,
                 parent_backfill_id: parent_backfill_id.cloned(),
                 created_at: timestamp,
-                row_version: event_id.to_string(),
+                row_version,
             },
         );
         true
@@ -3441,7 +3762,9 @@ impl FoldState {
 
             if next_index != backfill.planned_chunks {
                 backfill.planned_chunks = next_index;
-                backfill.row_version = event_id.to_string();
+                if event_id > backfill.row_version.as_str() {
+                    backfill.row_version = event_id.to_string();
+                }
                 changed = true;
             }
         }
@@ -3454,17 +3777,14 @@ impl FoldState {
         from_state: BackfillState,
         to_state: BackfillState,
         state_version: u32,
+        operator: bool,
         event_id: &str,
     ) -> bool {
         let Some(backfill) = self.backfills.get_mut(backfill_id) else {
             return false;
         };
 
-        if event_id <= backfill.row_version.as_str() {
-            return false;
-        }
-
-        if backfill.state != from_state {
+        if !operator && backfill.state != from_state {
             return false;
         }
 
@@ -3473,13 +3793,15 @@ impl FoldState {
         }
 
         let expected_version = backfill.state_version.saturating_add(1);
-        if state_version != expected_version {
+        if !operator && state_version != expected_version {
             return false;
         }
 
         backfill.state = to_state;
-        backfill.state_version = state_version;
-        backfill.row_version = event_id.to_string();
+        backfill.state_version = expected_version;
+        if event_id > backfill.row_version.as_str() {
+            backfill.row_version = event_id.to_string();
+        }
         true
     }
 
@@ -7129,6 +7451,371 @@ mod tests {
     }
 
     #[test]
+    fn legacy_backfill_chunk_replay_keeps_single_run_identity() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_legacy"));
+        let planned = backfill_chunk_planned_event("bf_legacy", 0);
+        state.fold_event(&planned);
+        let request = OrchestrationEvent::new_with_event_id(
+            "tenant-abc",
+            "workspace-prod",
+            OrchestrationEventData::RunRequested {
+                run_key: "backfill:bf_legacy:chunk:0".into(),
+                request_fingerprint: "fp_backfill_chunk".into(),
+                asset_selection: vec!["analytics.daily".into()],
+                partition_selection: Some(vec!["2025-01-01".into(), "2025-01-02".into()]),
+                trigger_source_ref: SourceRef::Backfill {
+                    backfill_id: "bf_legacy".into(),
+                    chunk_id: "bf_legacy:0".into(),
+                },
+                labels: HashMap::new(),
+                code_version: None,
+            },
+            "evt_bf_legacy_03_request",
+        );
+        state.fold_event(&request);
+        let before = state.backfill_chunks["bf_legacy:0"].clone();
+        assert_eq!(before.run_keys(), vec!["backfill:bf_legacy:chunk:0"]);
+        assert!(before.run_id.is_some());
+        let bytes =
+            super::super::parquet_util::write_backfill_chunks(std::slice::from_ref(&before))
+                .unwrap();
+        let restored = super::super::parquet_util::read_backfill_chunks(&bytes).unwrap();
+        assert_eq!(restored, vec![before.clone()]);
+        state.fold_event(&planned);
+        state.fold_event(&request);
+        assert_eq!(state.backfill_chunks["bf_legacy:0"], before);
+    }
+
+    #[test]
+    fn rejected_partition_requests_fail_the_chunk() {
+        #[derive(Debug)]
+        struct Resolver;
+        impl crate::orchestration::controllers::PartitionResolver for Resolver {
+            fn count_range(&self, _: &str, _: &str, _: &str) -> u32 {
+                2
+            }
+            fn list_range_chunk(&self, _: &str, _: &str, _: &str, _: u32, _: u32) -> Vec<String> {
+                vec![]
+            }
+        }
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_rejected"));
+        let mut chunk = backfill_chunk_planned_event("bf_rejected", 0);
+        let OrchestrationEventData::BackfillChunkPlanned { run_key, .. } = &mut chunk.data else {
+            unreachable!()
+        };
+        *run_key = "backfill:bf_rejected:chunk:0:v2".into();
+        state.fold_event(&chunk);
+        let keys = state.backfill_chunks["bf_rejected:0"].run_keys();
+        for (i, key) in keys.iter().enumerate() {
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunRequestRejected {
+                    run_key: key.clone(),
+                    reason: "AssetNotInManifest".into(),
+                    message: "asset removed".into(),
+                    manifest_sha256: None,
+                    planner_version: 1,
+                },
+                format!("evt_rejected_{i}"),
+            ));
+        }
+        assert_eq!(
+            state.backfill_chunks["bf_rejected:0"].state,
+            ChunkState::Failed
+        );
+        assert_eq!(state.backfills["bf_rejected"].failed_chunks, 1);
+        state
+            .backfills
+            .get_mut("bf_rejected")
+            .unwrap()
+            .total_partitions = 2;
+        let controller = crate::orchestration::controllers::BackfillController::new(
+            std::sync::Arc::new(Resolver),
+        );
+        let watermarks = Watermarks {
+            last_processed_at: Utc::now(),
+            ..Default::default()
+        };
+        let completion = controller.reconcile(
+            &watermarks,
+            &state.backfills,
+            &state.backfill_chunks,
+            &state.runs,
+        );
+        assert_eq!(completion.len(), 1);
+        state.fold_event(&completion[0]);
+        assert_eq!(state.backfills["bf_rejected"].state, BackfillState::Failed);
+        let child = controller
+            .retry_failed(
+                "retry",
+                &state.backfills["bf_rejected"],
+                &[state.backfill_chunks["bf_rejected:0"].clone()],
+                "request",
+                "tenant-abc",
+                "workspace-prod",
+            )
+            .unwrap();
+        assert!(
+            matches!(child.data, OrchestrationEventData::BackfillCreated { parent_backfill_id: Some(parent), .. } if parent == "bf_rejected")
+        );
+    }
+
+    #[test]
+    fn partitioned_chunk_completes_only_after_every_run_finishes() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_new"));
+        let mut chunk = backfill_chunk_planned_event("bf_new", 0);
+        let OrchestrationEventData::BackfillChunkPlanned { run_key, .. } = &mut chunk.data else {
+            unreachable!()
+        };
+        *run_key = "backfill:bf_new:chunk:0:v2".into();
+        state.fold_event(&chunk);
+        for (index, key) in state.backfill_chunks["bf_new:0"]
+            .run_keys()
+            .iter()
+            .enumerate()
+        {
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunRequested {
+                    run_key: key.clone(),
+                    request_fingerprint: format!("fp{index}"),
+                    asset_selection: vec!["analytics.daily".into()],
+                    partition_selection: Some(vec![format!("part{index}")]),
+                    trigger_source_ref: SourceRef::Backfill {
+                        backfill_id: "bf_new".into(),
+                        chunk_id: "bf_new:0".into(),
+                    },
+                    labels: HashMap::new(),
+                    code_version: None,
+                },
+                format!("evt_bf_new_03_req_{index}"),
+            ));
+            let run_id = state.run_key_index[key].run_id.clone();
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunTriggered {
+                    run_id,
+                    plan_id: format!("plan{index}"),
+                    trigger: TriggerInfo::Manual {
+                        user_id: "backfill".into(),
+                    },
+                    root_assets: vec!["analytics.daily".into()],
+                    run_key: Some(key.clone()),
+                    labels: HashMap::new(),
+                    code_version: None,
+                },
+                format!("evt_bf_new_04_run_{index}"),
+            ));
+        }
+        let keys = state.backfill_chunks["bf_new:0"].run_keys();
+        let first = state.run_key_index[&keys[0]].run_id.clone();
+        let second = state.run_key_index[&keys[1]].run_id.clone();
+        let mut out_of_order = state.clone();
+        let late_index = out_of_order.run_key_index.remove(&keys[1]).unwrap();
+        for run_id in [&first, &second] {
+            let run = out_of_order.runs.get_mut(run_id).unwrap();
+            run.state = RunState::Succeeded;
+            run.row_version = "evt_bf_new_06_all_done".into();
+        }
+        out_of_order.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_all_done");
+        assert_eq!(
+            out_of_order.backfill_chunks["bf_new:0"].state,
+            ChunkState::Running
+        );
+        out_of_order
+            .run_key_index
+            .insert(keys[1].clone(), late_index);
+        out_of_order.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_03_late_request");
+        assert_eq!(
+            out_of_order.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        let mut visibility = state.clone();
+        visibility.fold_event(&OrchestrationEvent::new_with_event_id(
+            "tenant-abc",
+            "workspace-prod",
+            OrchestrationEventData::PlanCreated {
+                run_id: first.clone(),
+                plan_id: "plan0".into(),
+                tasks: vec![TaskDef {
+                    key: "analytics.daily".into(),
+                    depends_on: vec![],
+                    asset_key: Some("analytics.daily".into()),
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: true,
+                }],
+            },
+            "evt_bf_new_05_plan",
+        ));
+        for run_id in [&first, &second] {
+            visibility.runs.get_mut(run_id).unwrap().state = RunState::Succeeded;
+        }
+        let task_key = (first.clone(), "analytics.daily".to_string());
+        visibility.tasks.get_mut(&task_key).unwrap().state = TaskState::Succeeded;
+        visibility.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_computed");
+        assert_eq!(
+            visibility.backfill_chunks["bf_new:0"].state,
+            ChunkState::Running
+        );
+        let mut failed = visibility.clone();
+        let failed_task = failed.tasks.get_mut(&task_key).unwrap();
+        failed_task.output_visibility_state = Some(OutputVisibilityState::Failed);
+        failed_task.row_version = "evt_bf_new_07_failed".into();
+        failed.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_failed");
+        assert_eq!(failed.backfill_chunks["bf_new:0"].state, ChunkState::Failed);
+        assert_eq!(failed.backfills["bf_new"].failed_chunks, 1);
+        let task = visibility.tasks.get_mut(&task_key).unwrap();
+        task.output_visibility_state = Some(OutputVisibilityState::Visible);
+        task.row_version = "evt_bf_new_07_visible".into();
+        visibility.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_visible");
+        assert_eq!(
+            visibility.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        state.runs.get_mut(&first).unwrap().state = RunState::Succeeded;
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_05_first_done");
+        assert_eq!(state.backfill_chunks["bf_new:0"].state, ChunkState::Running);
+        let mut paused = state.clone();
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Paused);
+        let reloaded = merge_backfill_rows(vec![
+            state.backfills["bf_new"].clone(),
+            paused.backfills["bf_new"].clone(),
+        ])
+        .unwrap();
+        assert_eq!(reloaded.state, BackfillState::Paused);
+        assert!(reloaded.row_version >= state.backfills["bf_new"].row_version);
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Paused,
+            BackfillState::Running,
+            3,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Running);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        assert_eq!(
+            cancelled.backfills["bf_new"].state,
+            BackfillState::Cancelled
+        );
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 0);
+        state.runs.get_mut(&second).unwrap().state = RunState::Succeeded;
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_all_done");
+        assert_eq!(
+            state.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_replay");
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+        let created = backfill_created_event("bf_new");
+        state.backfills.remove("bf_new");
+        state.idempotency_keys.remove(&created.idempotency_key);
+        state.fold_event(&created);
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+    }
+
+    #[test]
+    fn legacy_rejection_fails_running_backfill_once_and_respects_cancel() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_legacy"));
+        let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+            "type": "backfill_legacy_rejected", "backfill_id": "bf_legacy",
+            "reason": "legacy_shape_unsupported/unpinned_range"
+        }))
+        .unwrap();
+        let event = OrchestrationEvent::new("tenant-abc", "workspace-prod", data);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_legacy",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        cancelled.fold_event(&event);
+        assert_eq!(
+            cancelled.backfills["bf_legacy"].state,
+            BackfillState::Cancelled
+        );
+        state.fold_event(&event);
+        state.fold_event(&event);
+        assert_eq!(state.backfills["bf_legacy"].state, BackfillState::Failed);
+        assert_eq!(state.backfills["bf_legacy"].state_version, 2);
+    }
+
+    #[test]
+    fn operator_pause_then_same_version_cancel_is_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_race"));
+        let pause = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        let mut cancel = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_bf_race_04_cancel".into();
+        state.fold_event(&pause);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state, BackfillState::Cancelled);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state_version, 3);
+    }
+
+    #[test]
+    fn terminal_backfill_rejects_later_operator_change() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_terminal"));
+        state.fold_event(&backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Succeeded,
+            2,
+        ));
+        let mut cancel = backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_terminal_cancel".into();
+        state.fold_event(&cancel);
+        state.fold_event(&cancel);
+        assert_eq!(
+            state.backfills["bf_terminal"].state,
+            BackfillState::Succeeded
+        );
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_terminal_cancel")
+        );
+    }
+
+    #[test]
     fn test_fold_backfill_state_changed_updates_state() {
         let mut state = FoldState::new();
 
@@ -7150,7 +7837,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fold_backfill_state_changed_rejects_invalid_version() {
+    fn test_operator_state_changed_uses_current_version() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_004"));
@@ -7166,12 +7853,49 @@ mod tests {
             .backfills
             .get("bf_004")
             .expect("backfill should exist");
-        assert_eq!(backfill.state, BackfillState::Running);
-        assert_eq!(backfill.state_version, 1);
+        assert_eq!(backfill.state, BackfillState::Paused);
+        assert_eq!(backfill.state_version, 2);
     }
 
     #[test]
-    fn test_rejected_backfill_state_changed_does_not_consume_idempotency_key() {
+    fn distinct_operator_events_with_same_version_are_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_same"));
+        let mut pause = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        pause.event_id = "evt_pause_1".into();
+        state.fold_event(&pause);
+        let mut resume = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Paused,
+            BackfillState::Running,
+            2,
+        );
+        resume.event_id = "evt_resume".into();
+        state.fold_event(&resume);
+        let mut second_pause = pause.clone();
+        second_pause.event_id = "evt_pause_2".into();
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state, BackfillState::Paused);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        let mut invalid = pause;
+        invalid.event_id = "evt_pause_3".into();
+        state.fold_event(&invalid);
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_pause_3")
+        );
+    }
+
+    #[test]
+    fn test_rejected_backfill_state_changed_records_rejection() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_005"));
@@ -7192,8 +7916,10 @@ mod tests {
         assert_eq!(backfill.state, BackfillState::Running);
         assert_eq!(backfill.state_version, 1);
         assert!(
-            !state.idempotency_keys.contains_key(&rejected_key),
-            "rejected transition must not poison the shared idempotency key"
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_bf_005_03_rejected"),
+            "rejected transition must record its outcome without poisoning the shared key"
         );
 
         let mut accepted = backfill_state_changed_event(

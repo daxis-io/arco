@@ -41,12 +41,18 @@ pub fn no_automatic_request_retries() -> RetryConfig {
 /// adapter owns only protocol translation: opaque version tokens, conditional
 /// writes, range validation, bounded listing, metadata, and signed URLs.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent provider options, each set by its own builder method"
+)]
 pub struct ObjectStoreBackend {
     store: Arc<DynObjectStore>,
     conditional_write_store: Arc<DynObjectStore>,
     signer: Option<Arc<dyn ObjectStoreSigner>>,
     ordered_listing: bool,
     etag_version_tokens: bool,
+    generation_preconditions: bool,
+    conditional_request_conflicts: bool,
 }
 
 impl ObjectStoreBackend {
@@ -69,6 +75,8 @@ impl ObjectStoreBackend {
             signer,
             ordered_listing: false,
             etag_version_tokens: false,
+            generation_preconditions: false,
+            conditional_request_conflicts: false,
         }
     }
 
@@ -90,6 +98,8 @@ impl ObjectStoreBackend {
             signer,
             ordered_listing: true,
             etag_version_tokens: false,
+            generation_preconditions: false,
+            conditional_request_conflicts: false,
         }
     }
 
@@ -107,6 +117,51 @@ impl ObjectStoreBackend {
     pub const fn with_etag_version_tokens(mut self) -> Self {
         self.etag_version_tokens = true;
         self
+    }
+
+    /// Matches compare-and-swap tokens against numeric object generations.
+    ///
+    /// Use this for stores whose conditional writes compare the token's
+    /// version with an object generation, such as Google Cloud Storage's
+    /// `x-goog-if-generation-match`. Generations are positive signed 64-bit
+    /// integers. Such a store treats `0` as create-if-absent, and GCS is
+    /// expected to refuse a value that is not a 64-bit integer as a bad
+    /// request (400) rather than a failed precondition (412). A token whose
+    /// version is missing or is not a positive signed 64-bit integer in
+    /// canonical decimal form cannot match any object, so the adapter reports
+    /// it as a failed precondition with the current version read back,
+    /// without sending the write. Token encoding is unchanged.
+    #[must_use]
+    pub const fn with_generation_preconditions(mut self) -> Self {
+        self.generation_preconditions = true;
+        self
+    }
+
+    /// Reports a 409 Conflict on a compare-and-swap write as a failed
+    /// precondition.
+    ///
+    /// Use this for S3 and S3-compatible stores. S3 can answer concurrent
+    /// `If-Match` writes with `409 ConditionalRequestConflict` rather than
+    /// 412, and the write was not applied. The adapter reads the current
+    /// version back as it does after a 412. When the store refused every
+    /// writer, that is the version the caller expected, and the caller can
+    /// retry. Without this option such a 409 is a storage error, because other
+    /// stores send it for states that refuse every write, such as a lease or
+    /// an immutability policy on an Azure blob.
+    #[must_use]
+    pub const fn with_conditional_request_conflicts(mut self) -> Self {
+        self.conditional_request_conflicts = true;
+        self
+    }
+
+    /// Reports a conditional write that was not applied, with the object's
+    /// current version read back, or an empty version when it is absent.
+    async fn precondition_failed(&self, path: &str) -> Result<WriteResult> {
+        let current_version = self
+            .head(path)
+            .await?
+            .map_or_else(String::new, |meta| meta.version);
+        Ok(WriteResult::PreconditionFailed { current_version })
     }
 }
 
@@ -167,9 +222,16 @@ fn map_object_store_error(error: object_store::Error) -> Error {
     }
 }
 
+/// Returns whether a failed conditional write lost its precondition.
+///
+/// Every error classified here means the provider did not apply the write,
+/// so the caller receives a typed loser with the current version read back.
+/// `conflicts_lose` adds a 409 on a compare-and-swap write; see
+/// [`ObjectStoreBackend::with_conditional_request_conflicts`].
 fn is_write_precondition_failure(
     precondition: &WritePrecondition,
     error: &object_store::Error,
+    conflicts_lose: bool,
 ) -> bool {
     match precondition {
         WritePrecondition::None => false,
@@ -178,7 +240,12 @@ fn is_write_precondition_failure(
             object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }
         ),
         WritePrecondition::MatchesVersion(_) => match error {
+            // 412, or 404 for a missing object.
             object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. } => true,
+            // 409, which S3 can send to concurrent `If-Match` writes
+            // (`ConditionalRequestConflict`). The write was not applied, and
+            // the version read back stays correct even if every racer lost.
+            object_store::Error::AlreadyExists { .. } => conflicts_lose,
             object_store::Error::Generic { source, .. } => {
                 let message = source.to_string();
                 message.contains("ETag required for conditional update")
@@ -188,6 +255,15 @@ fn is_write_precondition_failure(
             _ => false,
         },
     }
+}
+
+/// Returns whether `version` can name an object generation: a positive
+/// signed 64-bit integer in the canonical decimal form that stores issue,
+/// with no sign and no leading zeros.
+fn is_object_generation(version: &str) -> bool {
+    version.bytes().all(|byte| byte.is_ascii_digit())
+        && !version.starts_with('0')
+        && version.parse::<i64>().is_ok()
 }
 
 fn object_store_meta_to_meta(
@@ -370,9 +446,17 @@ impl StorageBackend for ObjectStoreBackend {
         let location = ObjectStorePath::from(path);
         let options = match &precondition {
             WritePrecondition::DoesNotExist => PutOptions::from(PutMode::Create),
-            WritePrecondition::MatchesVersion(token) => PutOptions::from(PutMode::Update(
-                VersionToken::decode(token).to_update_version(),
-            )),
+            WritePrecondition::MatchesVersion(token) => {
+                let version = VersionToken::decode(token).to_update_version();
+                if self.generation_preconditions
+                    && !version.version.as_deref().is_some_and(is_object_generation)
+                {
+                    // No object can have this generation. Sending it risks a
+                    // bad-request error, and `0` would create a missing object.
+                    return self.precondition_failed(path).await;
+                }
+                PutOptions::from(PutMode::Update(version))
+            }
             WritePrecondition::None => PutOptions::default(),
         };
         let write_store = match &precondition {
@@ -389,12 +473,16 @@ impl StorageBackend for ObjectStoreBackend {
                 )
                 .encode(),
             }),
-            Err(error) if is_write_precondition_failure(&precondition, &error) => {
-                let current_version = self
-                    .head(path)
-                    .await?
-                    .map_or_else(String::new, |meta| meta.version);
-                Ok(WriteResult::PreconditionFailed { current_version })
+            Err(error)
+                if is_write_precondition_failure(
+                    &precondition,
+                    &error,
+                    self.conditional_request_conflicts,
+                ) =>
+            {
+                // The caller sees only the loss; keep the provider's answer.
+                tracing::debug!(path, %error, "conditional write was not applied");
+                self.precondition_failed(path).await
             }
             Err(error) => Err(map_object_store_error(error)),
         }
@@ -491,13 +579,88 @@ impl StorageBackend for ObjectStoreBackend {
 mod tests {
     use std::io;
 
-    use super::{VersionToken, is_write_precondition_failure, object_store_meta_to_meta};
+    use super::{
+        VersionToken, is_object_generation, is_write_precondition_failure,
+        object_store_meta_to_meta,
+    };
     use arco_core::storage::WritePrecondition;
 
     fn s3_generic_error(message: &str) -> object_store::Error {
         object_store::Error::Generic {
             store: "S3",
             source: Box::new(io::Error::other(message.to_string())),
+        }
+    }
+
+    /// How the vendored clients surface an HTTP 409 Conflict.
+    fn conflict_error() -> object_store::Error {
+        object_store::Error::AlreadyExists {
+            path: "head.json".to_string(),
+            source: Box::new(io::Error::other("409 ConditionalRequestConflict")),
+        }
+    }
+
+    #[test]
+    fn classifies_conflicts_as_losers_only_where_they_mean_a_lost_race() {
+        let compare_and_swap = WritePrecondition::MatchesVersion("\"etag\"".to_string());
+        for conflicts_lose in [true, false] {
+            // Create-if-absent already treats an existing object as a loser.
+            assert!(is_write_precondition_failure(
+                &WritePrecondition::DoesNotExist,
+                &conflict_error(),
+                conflicts_lose
+            ));
+            // An unconditional write has no precondition to lose.
+            assert!(!is_write_precondition_failure(
+                &WritePrecondition::None,
+                &conflict_error(),
+                conflicts_lose
+            ));
+            // A rejected request that is not a conflict stays an error.
+            assert!(!is_write_precondition_failure(
+                &compare_and_swap,
+                &s3_generic_error("Client error with status 400 Bad Request"),
+                conflicts_lose
+            ));
+        }
+        // A compare-and-swap write answered with 409 was not applied. Only a
+        // store that sends 409 for a lost race reports it as a loser.
+        assert!(is_write_precondition_failure(
+            &compare_and_swap,
+            &conflict_error(),
+            true
+        ));
+        assert!(!is_write_precondition_failure(
+            &compare_and_swap,
+            &conflict_error(),
+            false
+        ));
+    }
+
+    #[test]
+    fn object_generations_are_positive_canonical_64_bit_integers() {
+        for generation in ["1", "42", "1700000000000042", "9223372036854775807"] {
+            assert!(is_object_generation(generation), "{generation:?}");
+        }
+        for version in [
+            "",
+            "0",
+            "00",
+            "042",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "0x2a",
+            "9223372036854775808",
+            "18446744073709551616",
+            "\u{0661}",
+            "\"etag\"",
+            "not-a-backend-version-token",
+        ] {
+            assert!(!is_object_generation(version), "{version:?}");
         }
     }
 
@@ -537,7 +700,7 @@ mod tests {
             "MissingETag",
         ] {
             assert!(
-                is_write_precondition_failure(&precondition, &s3_generic_error(message)),
+                is_write_precondition_failure(&precondition, &s3_generic_error(message), true),
                 "expected a precondition failure for: {message}"
             );
         }

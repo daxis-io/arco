@@ -44,6 +44,7 @@ pub mod events;
 /// Helpers for flow controller services.
 pub mod flow_service;
 pub mod ids;
+pub mod interim_manifest_planning;
 pub mod ledger;
 pub mod proto;
 mod retry_policy;

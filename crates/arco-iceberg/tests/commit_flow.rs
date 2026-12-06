@@ -290,17 +290,17 @@ async fn stopgap_preserves_v2_and_v3_metadata_across_commits() {
             .unwrap();
 
         let no_op = stopgap_commit(&fixture, json!([])).await;
+        let mut commits = vec![(no_op, false)];
         let mut appended = serde_json::to_value(snapshot(102, Some(101), 2)).unwrap();
         appended["future-snapshot-key"] = json!(false);
-        if version == 3 {
-            appended["first-row-id"] = json!(10);
-            appended["added-rows"] = json!(2);
+        if version == 2 {
+            let append = stopgap_commit(&fixture, json!([
+                {"action": "add-snapshot", "snapshot": appended},
+                {"action": "set-snapshot-ref", "type": "branch", "ref-name": "main", "snapshot-id": 102}
+            ])).await;
+            commits.push((append, true));
         }
-        let append = stopgap_commit(&fixture, json!([
-            {"action": "add-snapshot", "snapshot": appended},
-            {"action": "set-snapshot-ref", "type": "branch", "ref-name": "main", "snapshot-id": 102}
-        ])).await;
-        for (mut actual, was_append) in [(no_op, false), (append, true)] {
+        for (mut actual, was_append) in commits {
             if was_append {
                 assert_eq!(actual["current-snapshot-id"], 102);
                 assert_eq!(actual["refs"]["main"]["snapshot-id"], 102);
@@ -354,6 +354,41 @@ async fn stopgap_ref_updates_keep_and_override_retention() {
             "type": "branch", "snapshot-id": 101, "min-snapshots-to-keep": 5, "max-snapshot-age-ms": 9000,
             "max-ref-age-ms": 18000, "future-ref-key": {"new": true}
         })
+    );
+}
+
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+#[tokio::test]
+async fn stopgap_ref_type_changes_do_not_inherit_attributes() {
+    use serde_json::json;
+
+    let fixture = Fixture::new().await;
+    let metadata = stopgap_commit(
+        &fixture,
+        json!([
+            {"action": "add-snapshot", "snapshot": snapshot(101, None, 1)},
+            {"action": "set-snapshot-ref", "ref-name": "release", "type": "branch", "snapshot-id": 101,
+             "min-snapshots-to-keep": 4, "max-snapshot-age-ms": 9_000, "max-ref-age-ms": 12_000,
+             "future-branch-key": true},
+            {"action": "set-snapshot-ref", "ref-name": "release", "type": "tag", "snapshot-id": 101,
+             "max-ref-age-ms": 18_000, "future-tag-key": true}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        metadata["refs"]["release"],
+        json!({"type": "tag", "snapshot-id": 101, "max-ref-age-ms": 18_000, "future-tag-key": true})
+    );
+    let metadata = stopgap_commit(
+        &fixture,
+        json!([
+            {"action": "set-snapshot-ref", "ref-name": "release", "type": "branch", "snapshot-id": 101}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        metadata["refs"]["release"],
+        json!({"type": "branch", "snapshot-id": 101})
     );
 }
 
@@ -3157,7 +3192,7 @@ async fn stopgap_replays_legacy_add_spec_hashes() {
 }
 
 #[tokio::test]
-async fn stopgap_new_transaction_hash_distinguishes_metadata_extensions() {
+async fn stopgap_transaction_hash_ignores_metadata_extensions() {
     use serde_json::json;
 
     let fixture = MultiTableHttpFixture::new(IcebergConfig {
@@ -3192,8 +3227,149 @@ async fn stopgap_new_transaction_hash_distinguishes_metadata_extensions() {
             .send_transaction(path, Some(key), &body)
             .await
             .status(),
-        StatusCode::CONFLICT
+        StatusCode::NO_CONTENT
     );
+}
+
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+#[tokio::test]
+async fn stopgap_written_records_match_pre_pr_transaction_hashes() {
+    use arco_iceberg::transactions::{TransactionStatus, TransactionStore, TransactionStoreImpl};
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..Default::default()
+    })
+    .await;
+    let path = "/v1/arco/transactions/commit";
+    let single_key = Uuid::now_v7().to_string();
+    let mut body = json!({"table-changes": [{
+        "identifier": {"namespace": ["sales"], "name": "orders"},
+        "updates": [{"action": "add-spec", "spec": {"spec-id": 3, "future-field": true}}]
+    }]});
+    let mut legacy_order = json!({
+        "identifier": {"namespace": ["sales"], "name": "orders"}, "requirements": [],
+        "updates": [{"action": "add-partition-spec", "spec": {"spec-id": 3, "fields": []}}]
+    });
+    assert_eq!(
+        fixture
+            .send_transaction(path, Some(single_key.clone()), &body)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (marker, _) = IdempotencyStoreImpl::new(Arc::clone(&fixture.storage))
+        .load(
+            &fixture.table_ids[0],
+            &IdempotencyMarker::hash_key(&single_key),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.status, IdempotencyStatus::Committed);
+    assert_eq!(
+        marker.request_hash,
+        canonical_request_hash(&legacy_order).unwrap()
+    );
+
+    let multi_key = Uuid::now_v7().to_string();
+    body["table-changes"][0]["updates"][0]["spec"]["spec-id"] = json!(4);
+    legacy_order["updates"][0]["spec"]["spec-id"] = json!(4);
+    let customers = json!({
+        "identifier": {"namespace": ["sales"], "name": "customers"}, "requirements": [], "updates": []
+    });
+    body["table-changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(customers.clone());
+    assert_eq!(
+        fixture
+            .send_transaction(path, Some(multi_key.clone()), &body)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (record, _) = TransactionStoreImpl::new(Arc::clone(&fixture.storage))
+        .load(&multi_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, TransactionStatus::Committed);
+    assert_eq!(
+        record.request_hash,
+        canonical_request_hash(&json!([legacy_order, customers])).unwrap()
+    );
+}
+
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+async fn stopgap_assert_row_lineage_guard(response: Response<Body>) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("ADR-047"));
+}
+
+#[tokio::test]
+async fn stopgap_rejects_upgrade_to_v3_or_higher() {
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        ..Default::default()
+    })
+    .await;
+    for version in [3, 4] {
+        let response = fixture
+            .send_transaction(
+                "/v1/arco/namespaces/sales/tables/orders",
+                None,
+                &json!({"updates": [{"action": "upgrade-format-version", "format-version": version}]}),
+            )
+            .await;
+        stopgap_assert_row_lineage_guard(response).await;
+    }
+}
+
+#[tokio::test]
+async fn stopgap_rejects_snapshot_append_to_v3_or_higher() {
+    use serde_json::json;
+
+    for version in [3, 4] {
+        let fixture = MultiTableHttpFixture::new(IcebergConfig {
+            allow_write: true,
+            ..Default::default()
+        })
+        .await;
+        let mut metadata = base_metadata(
+            fixture.table_ids[0],
+            format!(
+                "tenant={}/workspace={}/warehouse/orders",
+                fixture.tenant, fixture.workspace
+            ),
+        );
+        metadata.format_version = version;
+        metadata.extra.insert("next-row-id".into(), json!(10));
+        fixture
+            .storage
+            .put(
+                "warehouse/orders/metadata/00000.metadata.json",
+                Bytes::from(serde_json::to_vec(&metadata).unwrap()),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let response = fixture
+            .send_transaction(
+                "/v1/arco/namespaces/sales/tables/orders",
+                None,
+                &json!({"updates": [{"action": "add-snapshot", "snapshot": snapshot(101, None, 1)}]}),
+            )
+            .await;
+        stopgap_assert_row_lineage_guard(response).await;
+    }
 }
 
 #[tokio::test]

@@ -38,75 +38,43 @@ pub fn canonical_request_hash(value: &serde_json::Value) -> Result<String, Canon
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Request digest and, for typed transaction requests, its pre-stopgap replay digest.
+/// Hashes the pre-stopgap typed transaction projection for rolling compatibility.
 ///
 /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
-#[derive(Debug)]
-pub struct CommitRequestHash {
-    pub(crate) current: String,
-    legacy: Option<String>,
-}
-
-impl From<String> for CommitRequestHash {
-    fn from(current: String) -> Self {
-        Self {
-            current,
-            legacy: None,
+pub(crate) fn transaction_request_hash(changes: &[CommitTableRequest]) -> IcebergResult<String> {
+    let mut legacy = Vec::with_capacity(changes.len());
+    for change in changes {
+        let mut change = change.clone();
+        for update in &mut change.updates {
+            update.clear_metadata_extensions();
         }
-    }
-}
-
-impl CommitRequestHash {
-    pub(crate) fn matches(&self, stored: &str) -> bool {
-        self.current == stored || self.legacy.as_deref() == Some(stored)
-    }
-
-    pub(crate) fn for_transaction(changes: &[CommitTableRequest]) -> IcebergResult<Self> {
-        fn hash(value: &serde_json::Value) -> IcebergResult<String> {
-            canonical_request_hash(value).map_err(|err| IcebergError::BadRequest {
-                message: format!("Invalid commit request: {err}"),
-                error_type: "BadRequestException",
-            })
-        }
-
-        let serialization_error = |err| IcebergError::Internal {
+        let mut value = serde_json::to_value(change).map_err(|err| IcebergError::Internal {
             message: format!("Failed to serialize commit request: {err}"),
-        };
-        let full = serde_json::to_value(changes).map_err(serialization_error)?;
-        // The prefix keeps new records from matching the lossy legacy projection.
-        let current = format!("iceberg-tx-v2:{}", hash(&full)?);
-        let mut legacy = Vec::with_capacity(changes.len());
-        for change in changes {
-            let mut change = change.clone();
-            for update in &mut change.updates {
-                update.clear_metadata_extensions();
-            }
-            let mut value = serde_json::to_value(change).map_err(serialization_error)?;
-            if let Some(updates) = value
-                .get_mut("updates")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for update in updates {
-                    if let Some(action) = update.get_mut("action")
-                        && *action == "add-spec"
-                    {
-                        *action = "add-partition-spec".into();
-                    }
+        })?;
+        if let Some(updates) = value
+            .get_mut("updates")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for update in updates {
+                if let Some(action) = update.get_mut("action")
+                    && *action == "add-spec"
+                {
+                    *action = "add-partition-spec".into();
                 }
             }
-            legacy.push(value);
         }
-        // The original single-table route hashed a lone object, not an array.
-        let legacy = if legacy.len() == 1 {
-            legacy.remove(0)
-        } else {
-            legacy.into()
-        };
-        Ok(Self {
-            current,
-            legacy: Some(hash(&legacy)?),
-        })
+        legacy.push(value);
     }
+    // The original single-table route hashed a lone object, not an array.
+    let legacy = if legacy.len() == 1 {
+        legacy.remove(0)
+    } else {
+        legacy.into()
+    };
+    canonical_request_hash(&legacy).map_err(|err| IcebergError::BadRequest {
+        message: format!("Invalid commit request: {err}"),
+        error_type: "BadRequestException",
+    })
 }
 
 /// Error validating an idempotency key.
@@ -169,7 +137,9 @@ pub struct IdempotencyMarker {
     /// The table this commit targets.
     pub table_uuid: Uuid,
 
-    /// SHA256 hash of the canonical request body (RFC 8785 JCS).
+    /// SHA256 hash of RFC 8785 canonical JSON. Direct commits hash the request
+    /// body. Single-table transactions hash the pre-stopgap typed request with
+    /// legacy action spelling and no unmodeled metadata fields.
     pub request_hash: String,
 
     /// When this marker was created/claimed.

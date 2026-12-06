@@ -14,8 +14,8 @@ use crate::error::{IcebergError, IcebergErrorResponse, IcebergResult};
 use crate::events::{CommittedReceipt, PendingReceipt};
 use crate::governance::TableLocationGovernance;
 use crate::idempotency::{
-    ClaimResult, CommitRequestHash, FinalizeResult, IdempotencyMarker, IdempotencyStatus,
-    IdempotencyStore, IdempotencyStoreImpl,
+    ClaimResult, FinalizeResult, IdempotencyMarker, IdempotencyStatus, IdempotencyStore,
+    IdempotencyStoreImpl,
 };
 use crate::metrics;
 use crate::paths::resolve_metadata_path;
@@ -291,13 +291,12 @@ impl<S: StorageBackend> CommitService<S> {
         namespace: &str,
         table: &str,
         request: CommitTableRequest,
-        request_hash: impl Into<CommitRequestHash>,
+        request_hash: String,
         idempotency_key: String,
         source: UpdateSource,
         tenant: &str,
         workspace: &str,
     ) -> Result<CommitTableResponse, CommitError> {
-        let request_hash = request_hash.into();
         let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_key_hash = IdempotencyMarker::hash_key(&idempotency_key);
@@ -348,7 +347,7 @@ impl<S: StorageBackend> CommitService<S> {
             let mut marker = IdempotencyMarker::new_in_progress(
                 idempotency_key.clone(),
                 table_uuid,
-                request_hash.current.clone(),
+                request_hash.clone(),
                 pointer.current_metadata_location.clone(),
                 new_metadata_location.clone(),
             );
@@ -361,7 +360,7 @@ impl<S: StorageBackend> CommitService<S> {
 
             if let Some(existing) = existing_marker {
                 // Same idempotency key but different payload - deterministic conflict.
-                if !request_hash.matches(&existing.request_hash) {
+                if existing.request_hash != request_hash {
                     return Err(IcebergError::idempotency_key_conflict().into());
                 }
 
@@ -1235,6 +1234,15 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             metadata.table_uuid = TableUuid::new(*uuid);
         }
         TableUpdate::UpgradeFormatVersion { format_version } => {
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            if *format_version >= 3 {
+                return Err(IcebergError::BadRequest {
+                    message:
+                        "Upgrading to Iceberg v3 or higher requires row-lineage support (ADR-047)"
+                            .to_string(),
+                    error_type: "BadRequestException",
+                });
+            }
             if *format_version < metadata.format_version {
                 return Err(IcebergError::BadRequest {
                     message: "format-version cannot be downgraded".to_string(),
@@ -1316,6 +1324,14 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             metadata.default_sort_order_id = *sort_order_id;
         }
         TableUpdate::AddSnapshot { snapshot } => {
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            if metadata.format_version >= 3 {
+                return Err(IcebergError::BadRequest {
+                    message: "Adding snapshots to Iceberg v3 or higher requires row-lineage support (ADR-047)"
+                        .to_string(),
+                    error_type: "BadRequestException",
+                });
+            }
             metadata.last_sequence_number =
                 metadata.last_sequence_number.max(snapshot.sequence_number);
             metadata.snapshots.push(snapshot.clone());
@@ -1347,6 +1363,7 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             let mut attributes = metadata
                 .refs
                 .get(ref_name)
+                .filter(|r| r.ref_type == ref_type)
                 .map(|r| r.extra.clone())
                 .unwrap_or_default();
             attributes.extend(extra.clone());

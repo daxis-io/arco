@@ -29,7 +29,7 @@ use crate::coordinator::{
 };
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
-use crate::idempotency::{CommitRequestHash, IdempotencyMarker};
+use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
 use crate::routes::authority;
 use crate::routes::utils::{
@@ -220,7 +220,7 @@ async fn commit_transaction(
             error_type: "BadRequestException",
         })?;
 
-    let request_hash = CommitRequestHash::for_transaction(std::slice::from_ref(&commit_req))?;
+    let request_hash = transaction_request_hash(std::slice::from_ref(&commit_req))?;
 
     if let Some(reason) = commit_req.check_guardrails() {
         return Err(IcebergError::BadRequest {
@@ -375,7 +375,7 @@ async fn handle_multi_table_commit(
     IdempotencyMarker::validate_uuidv7(&tx_id)
         .map_err(|err| IcebergError::invalid_idempotency_key(err.to_string()))?;
 
-    let request_hash = CommitRequestHash::for_transaction(&req.table_changes)?;
+    let request_hash = transaction_request_hash(&req.table_changes)?;
 
     let separator = state.config.namespace_separator_decoded();
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;

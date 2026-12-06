@@ -359,6 +359,10 @@ pub(crate) async fn create_catalog(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let catalog = catalog_authority::resolve(&state, &ctx)
@@ -390,7 +394,8 @@ pub(crate) async fn create_catalog(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
+    let idempotency_store =
+        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
     let idempotency_check = check_idempotency(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
@@ -413,7 +418,7 @@ pub(crate) async fn create_catalog(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let catalog = reader
                 .get_catalog(&entity_name)
                 .await
@@ -535,7 +540,7 @@ pub(crate) async fn list_catalogs(
         "Listing catalogs"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (catalogs, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -600,7 +605,7 @@ pub(crate) async fn get_catalog(
         "Getting catalog"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let catalog = reader
         .get_catalog(&name)
@@ -657,6 +662,10 @@ pub(crate) async fn create_schema(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let schema_record = catalog_authority::resolve(&state, &ctx)
@@ -691,7 +700,8 @@ pub(crate) async fn create_schema(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
+    let idempotency_store =
+        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
     let idempotency_check = check_idempotency(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
@@ -714,7 +724,7 @@ pub(crate) async fn create_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let schema = reader
                 .list_schemas(&catalog)
                 .await
@@ -851,7 +861,7 @@ pub(crate) async fn list_schemas(
         "Listing schemas"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (schemas, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -931,6 +941,10 @@ pub(crate) async fn register_table_in_schema(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let requested_format = normalize_requested_format(req.format.as_deref())?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     // #358 sibling-route closure: a client-supplied location must satisfy
     // storage governance when a governance projection exists for this scope
@@ -1007,7 +1021,8 @@ pub(crate) async fn register_table_in_schema(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
+    let idempotency_store =
+        IdempotencyStoreImpl::new(storage_arc).with_scope(storage.scope().clone());
     let idempotency_check = check_idempotency(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
@@ -1030,7 +1045,7 @@ pub(crate) async fn register_table_in_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let table = reader
                 .get_table(&catalog, &schema, &entity_name)
                 .await
@@ -1192,7 +1207,7 @@ pub(crate) async fn list_tables_in_schema(
         "Listing tables in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1267,7 +1282,7 @@ pub(crate) async fn get_table_in_schema(
         "Getting table in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_table(&catalog, &schema, &name)

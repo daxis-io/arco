@@ -241,6 +241,30 @@ message WorkerDispatchEnvelope {
   // sends the returned descriptor on completion, or reports failure. Absent
   // for envelopes from older control planes.
   optional bool requires_visible_output = 18;
+  // Upstream inputs the accepted plan binds to this task in the same run. The
+  // worker reads each through GET /api/v1/tasks/{taskId}/inputs/{name}.
+  // Present for runs with an accepted plan, even when it binds none; absent
+  // for envelopes from older control planes and for legacy runs.
+  optional WorkerTaskInputs inputs = 19;
+}
+
+// Upstream inputs bound to one task attempt.
+message WorkerTaskInputs {
+  // Binding format version; 1.
+  uint32 version = 1;
+  // Bound inputs, sorted by name.
+  repeated WorkerTaskInputBinding bindings = 2;
+}
+
+// One upstream input, bound to an upstream task in the same run.
+message WorkerTaskInputBinding {
+  // Input name used in the read route; in version 1, the upstream asset's
+  // canonical key.
+  string name = 1;
+  // Canonical key of the upstream asset.
+  string asset_key = 2;
+  // Upstream task key in the same run.
+  string task_key = 3;
 }
 
 // Request body for task-started callbacks.

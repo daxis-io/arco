@@ -10,6 +10,11 @@ on:
       - 'crates/**'
       - 'proto/**'
       - 'python/arco/**'
+      - 'scripts/flow_local_driver.py'
+      - 'scripts/flow_dogfood_stack.py'
+      - 'scripts/flow_dogfood/**'
+      - 'scripts/tests/test_flow_local_driver.py'
+      - 'scripts/tests/test_flow_dogfood_stack.py'
   push:
     branches: [main]
     tags: ['v*']
@@ -21,6 +26,11 @@ on:
       - 'crates/**'
       - 'proto/**'
       - 'python/arco/**'
+      - 'scripts/flow_local_driver.py'
+      - 'scripts/flow_dogfood_stack.py'
+      - 'scripts/flow_dogfood/**'
+      - 'scripts/tests/test_flow_local_driver.py'
+      - 'scripts/tests/test_flow_dogfood_stack.py'
   workflow_dispatch:
 
 permissions:
@@ -76,6 +86,7 @@ jobs:
           set -o pipefail
           cargo build --locked -p arco-api -p arco-flow \
             --bin arco-api --bin arco_flow_dispatcher --bin arco_flow_sweeper \
+            --bin arco_flow_automation_reconciler --bin arco_flow_compactor \
             --example pilot_flow_process_seed 2>&1 | tee receipts/build.log
           cargo metadata --locked --no-deps --format-version 1 > receipts/metadata.json
       - name: Exercise independent catalog, execution, publication and repair
@@ -88,6 +99,11 @@ jobs:
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
           python crates/arco-flow/tests/sdk_worker_process_proof.py \
             "$target_dir/debug" "$RUNNER_TEMP/arco-sdk-worker-proof"
+      - name: Run a DAG on the local dogfood stack with its resident driver
+        run: |
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          python crates/arco-flow/tests/local_dogfood_proof.py \
+            "$target_dir/debug" "$RUNNER_TEMP/arco-local-dogfood-proof"
       - name: Retain sanitized receipts and process logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -99,6 +115,9 @@ jobs:
             ${{ runner.temp }}/arco-independent-proof/*.log
             ${{ runner.temp }}/arco-sdk-worker-proof/receipt.json
             ${{ runner.temp }}/arco-sdk-worker-proof/*.log
+            ${{ runner.temp }}/arco-local-dogfood-proof/receipt.json
+            ${{ runner.temp }}/arco-local-dogfood-proof/launcher.log
+            ${{ runner.temp }}/arco-local-dogfood-proof/stack/logs/*.log
           if-no-files-found: error
           retention-days: 30
       - name: Record final capacity

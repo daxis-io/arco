@@ -150,21 +150,19 @@ attempted version on its own.
   and the `thrift-0.17.1` backport for GHSA-2f9f-gq7v-9h6m with the
   Parquet upgrade. Verify that the fixes and provider behavior carry over.
   [Dependency versions][arco-deps], [Vendor patches][arco-patches].
-- The [delta-rs development manifest][delta-d1-deps] aliases `delta_kernel`
-  to `buoyant_kernel` and `delta_kernel_default_engine` to
-  `buoyant_kernel_engine`, both in the range `0.30.1,<0.30.100`. It selects
-  `arrow-60`. Published [`deltalake-core` 1.1.5][delta-core-release] instead
-  selects the 0.28.x aliases, Arrow 59 and `object_store` 0.13.2.
-  The isolated D1 test pins the development line's registry packages at
-  0.30.2 and 0.30.1 respectively. Both declare Rust 1.88. The qualification
-  builds on Arco's pinned Rust 1.95. Its lock resolves Arrow/Parquet 60.2.0,
-  `object_store` 0.14.2 and `quick-xml` 0.41.0. The compiled graph contains
-  one Kernel implementation and excludes DataFusion.
-  When adopting `deltalake-core`, require a compatible release and check the
-  resolved graph again. A separate build of the same corpus also passed on
-  the registry `delta_kernel` / `delta_kernel_default_engine` 0.30.1 pair.
-  It has a different Cargo package identity from the delta-rs aliases. Keep
-  only the alias-compatible pair in the qualification lock.
+- The isolated D1 test pins the official delta-io crates `delta_kernel` and
+  `delta_kernel_default_engine` at exactly 0.30.1. Both crates.io archives
+  come from [the same upstream commit][d1-release] and declare Rust 1.88.
+  On Arco's Rust 1.95 the engine uses Arrow/Parquet 60.2.0 and
+  `object_store` 0.14.2. The lock resolves `quick-xml` 0.41.0 and the
+  test graph contains one Kernel implementation and no DataFusion.
+- Full delta-rs has a different dependency tree. The inspected
+  [development manifest][delta-d1-deps] aliases the Kernel and engine to
+  the distinct `buoyant_kernel` and `buoyant_kernel_engine` fork on the
+  0.30.x line. Published [`deltalake-core` 1.1.5][delta-core-release]
+  selects the 0.28.x fork, Arrow 59 and `object_store` 0.13.2.
+  Before introducing full delta-rs, qualify its resolved graph against
+  the single upstream Kernel requirement.
 - The inspected Lakekeeper revision needs axum 0.8 and
   `--cfg tracing_unstable`. Its crates are not on crates.io. Its workspace
   relies on three git forks (iceberg-rust, Azure SDK and SQLx, the last for
@@ -278,7 +276,8 @@ workspace while the platform PR is pending.
   [Engine construction][d1-engine], [JSON reads][d1-json],
   [Storage reads][d1-storage], [Parquet reads][d1-parquet].
 
-  Run the qualification from the root.
+  The [D1 workflow][d1-workflow] runs this suite when its inputs change.
+  To reproduce it from the root, run
 
   ```sh
   cargo shared test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot
@@ -437,10 +436,12 @@ runtime test.
 [arco-rust]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/rust-toolchain.toml#L1-L4
 [arco-staged-create]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-iceberg/src/routes/tables.rs#L230-L237
 [arco-updates]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-iceberg/src/types/commit.rs#L16-L203
-[d1-engine]: https://github.com/buoyant-data/delta-kernel-rs/blob/216cb64912a62880ed71d3e6bc22297119dccd31/default-engine/src/lib.rs#L313-L339
-[d1-json]: https://github.com/buoyant-data/delta-kernel-rs/blob/216cb64912a62880ed71d3e6bc22297119dccd31/default-engine/src/json.rs#L212-L226
-[d1-storage]: https://github.com/buoyant-data/delta-kernel-rs/blob/216cb64912a62880ed71d3e6bc22297119dccd31/default-engine/src/filesystem.rs#L97-L125
-[d1-parquet]: https://github.com/buoyant-data/delta-kernel-rs/blob/216cb64912a62880ed71d3e6bc22297119dccd31/default-engine/src/parquet.rs#L285-L310
+[d1-workflow]: ../../.github/workflows/delta-kernel-read.yml
+[d1-release]: https://github.com/delta-io/delta-kernel-rs/tree/89bb0848322b2ccf868954ab2f9446e5f2ddfe22
+[d1-engine]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/lib.rs#L312-L339
+[d1-json]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/json.rs#L212-L226
+[d1-storage]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/filesystem.rs#L97-L125
+[d1-parquet]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/parquet.rs#L285-L310
 [delta-d1-test]: ../../experiments/delta-kernel-read/tests/finalized_snapshot.rs
 [delta-d1-deps]: https://github.com/delta-io/delta-rs/blob/0a8c4492998b5c064f65089f00aeb27612b71804/Cargo.toml#L23-L47
 [delta-core-release]: https://github.com/delta-io/delta-rs/blob/a034fe030d65baddf2c412330374953295672498/Cargo.toml#L23-L47

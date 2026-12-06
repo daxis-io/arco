@@ -1,0 +1,32 @@
+name: Delta Kernel D1
+
+on:
+  pull_request:
+    paths: &inputs
+      - '.github/workflows/delta-kernel-read.yml'
+      - 'experiments/delta-kernel-read/**'
+      - 'crates/arco-api/tests/support/delta_log_fixture.rs'
+      - 'crates/arco-core/**'
+      - 'crates/arco-delta/**'
+      - 'crates/arco-uc/src/routes/table_reads/delta.rs'
+      - '.cargo/config.toml'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  finalized-snapshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Test the finalized snapshot with the locked Kernel
+        run: cargo test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot

@@ -677,6 +677,55 @@ async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> R
     Ok(())
 }
 
+/// In a run bound to the verified-output rule, `mart.joined` is held while
+/// `raw.customers` is unverified, so no attempt of it can read the unverified
+/// input. Once the late publication verifies, the reader is dispatched and
+/// reads exactly the verified bytes.
+#[tokio::test]
+async fn a_bound_run_holds_the_reader_until_its_input_is_verified() -> Result<()> {
+    let mut flow = Flow::new(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;
+    flow.trigger(&[JOINED], true).await?;
+    let ready = flow.dispatch_ready().await?;
+    let customers = ready.get(CUSTOMERS).context("customers is ready")?.clone();
+    for (task_key, attempt) in &ready {
+        flow.start(attempt).await?;
+        match task_key.as_str() {
+            AUDIT | CUSTOMERS => flow.complete(attempt, None).await?,
+            _ => flow.publish(attempt, &parquet_bytes(&[1, 2, 3])).await?,
+        }
+    }
+
+    // The gate holds the reader: nothing is dispatched, so the held task has
+    // no current attempt. A direct read with a token for one is refused before
+    // any input lookup (401), and no bytes are served.
+    assert!(flow.dispatch_ready().await?.is_empty());
+    let held = DispatchedTask {
+        task_key: JOINED.to_string(),
+        task_id: callback_task_id(&flow.run_id, JOINED),
+        attempt: 1,
+        attempt_id: "att_held".to_string(),
+    };
+    let refused = flow.read(&held, CUSTOMERS).await?;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.json()
+    );
+    assert!(!refused.bytes.starts_with(b"PAR1"));
+
+    // The late publication verifies the output and releases the reader.
+    let verified = parquet_bytes(&[10, 20]);
+    flow.publish(&customers, &verified).await?;
+    let mut ready = flow.dispatch_ready().await?;
+    let joined = ready.remove(JOINED).context("joined is ready")?;
+    flow.start(&joined).await?;
+    let read = flow.read(&joined, CUSTOMERS).await?;
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.json());
+    assert_eq!(read.bytes, verified);
+    Ok(())
+}
+
 #[tokio::test]
 async fn unservable_and_unknown_inputs_are_refused() -> Result<()> {
     let run = JoinedRun::published(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;

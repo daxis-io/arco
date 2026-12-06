@@ -215,7 +215,7 @@ mod tests {
     async fn fenced_empty_compaction_reaches_remote_compactor() {
         use axum::Json;
 
-        let lock_path = arco_core::orchestration_compaction_lock_path();
+        let lock_path = crate::orchestration_compaction_lock_path();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
@@ -226,7 +226,7 @@ mod tests {
                     assert_eq!(request.fencing_token, 7);
                     assert_eq!(
                         request.lock_path,
-                        arco_core::orchestration_compaction_lock_path()
+                        crate::orchestration_compaction_lock_path()
                     );
                     Json(OrchestrationCompactionResponse {
                         events_processed: 0,

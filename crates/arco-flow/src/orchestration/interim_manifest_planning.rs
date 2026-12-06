@@ -1930,7 +1930,7 @@ mod tests {
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
-        let rejected = |reason| {
+        let rejected = |reason: &str| {
             OrchestrationEvent::new_with_idempotency_key(
                 "tenant",
                 "workspace",

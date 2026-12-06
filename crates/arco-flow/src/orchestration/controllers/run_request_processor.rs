@@ -175,9 +175,7 @@ impl RunRequestProcessor {
             }
             let chunk = backfill_chunk_for_key(state, key);
             let backfill = chunk.and_then(|chunk| state.backfills.get(&chunk.backfill_id));
-            if !run_exists
-                && backfill.is_some_and(|backfill| backfill.state != BackfillState::Running)
-            {
+            if backfill.is_some_and(|row| !row.state.admits_child(run_exists)) {
                 continue;
             }
             if let Some(chunk) =

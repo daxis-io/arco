@@ -671,6 +671,82 @@ impl OrchestrationStateService {
         outcome
     }
 
+    /// Requests cancellation for executing children of cancelled backfills in this workspace.
+    /// A repeat request or automation activation picks up any unfinished cancellations.
+    ///
+    /// # Errors
+    /// Returns the first run cancellation error other than a race with execution completion.
+    pub async fn cancel_backfill_children(
+        &self,
+        state: &FoldState,
+        backfill_id: Option<&str>,
+        requested_by: &str,
+    ) -> StateServiceResult<usize> {
+        let mut run_ids = HashSet::new();
+        let mut legacy_keys = HashSet::new();
+        for chunk in state.backfill_chunks.values().filter(|chunk| {
+            backfill_id.is_none_or(|id| id == chunk.backfill_id)
+                && state.backfills.get(&chunk.backfill_id).is_some_and(|row| {
+                    row.state == crate::orchestration::events::BackfillState::Cancelled
+                })
+        }) {
+            if let Some(id) = &chunk.run_id {
+                run_ids.insert(id.as_str());
+            }
+            if !chunk.is_partitioned_run_format() {
+                legacy_keys.insert(chunk.run_key.as_str());
+            }
+            for key in chunk.run_keys() {
+                if let Some(index) = state.run_key_index.get(&key) {
+                    run_ids.insert(index.run_id.as_str());
+                }
+            }
+        }
+        if !legacy_keys.is_empty() {
+            run_ids.extend(
+                state
+                    .runs
+                    .values()
+                    .filter(|run| {
+                        run.run_key
+                            .as_deref()
+                            .is_some_and(|key| legacy_keys.contains(key))
+                    })
+                    .map(|run| run.run_id.as_str()),
+            );
+        }
+        let mut requested = 0;
+        let mut first_error = None;
+        for id in run_ids {
+            let Some(run) = state.runs.get(id) else {
+                continue;
+            };
+            if (run.tasks_total > 0 && run.tasks_completed == run.tasks_total)
+                || run.cancel_requested
+            {
+                continue;
+            }
+            let result = self
+                .cancel_run(CancelRunRequest {
+                    run_id: run.run_id.clone(),
+                    reason: Some("Parent backfill cancelled".into()),
+                    requested_by: requested_by.to_string(),
+                })
+                .await;
+            match result {
+                Ok(outcome) => {
+                    requested +=
+                        usize::from(outcome.disposition == CancelRunDisposition::Requested);
+                }
+                Err(StateServiceError::TerminalRun { .. }) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(requested), Err)
+    }
+
     async fn load_state(&self) -> StateServiceResult<(OrchestrationManifest, FoldState)> {
         Ok(MicroCompactor::new(self.storage.clone())
             .load_state()

@@ -112,11 +112,19 @@ fn workspace_log_upload_contract_is_retired() -> Result<()> {
     let post = &path["post"];
     anyhow::ensure!(post["deprecated"] == true);
     anyhow::ensure!(post.get("requestBody").is_none());
-    anyhow::ensure!(post["responses"].get("200").is_none());
     anyhow::ensure!(
-        post["responses"]["410"]["content"]["application/json"]["schema"]["$ref"]
-            == "#/components/schemas/ApiErrorBody"
+        spec["components"]["schemas"]
+            .get("RunLogsRequest")
+            .is_none()
     );
+    anyhow::ensure!(post["responses"].get("200").is_none());
+    for code in ["401", "404", "410"] {
+        anyhow::ensure!(
+            post["responses"][code]["content"]["application/json"]["schema"]["$ref"]
+                == "#/components/schemas/ApiErrorBody",
+            "response {code}"
+        );
+    }
     anyhow::ensure!(path["get"]["responses"]["200"]["content"]["text/plain"].is_object());
     Ok(())
 }

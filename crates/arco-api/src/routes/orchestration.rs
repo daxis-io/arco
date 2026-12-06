@@ -10487,13 +10487,16 @@ mod tests {
         .map_err(|e| anyhow!("{e}"))?;
         let run_id = Ulid::new().to_string();
         let plan_id = Ulid::new().to_string();
-        let task_payloads = match shape {
-            OldShapePlan::WithoutDeclarations => tasks
-                .iter()
-                .map(|task| (task.key.clone(), serde_json::json!({})))
-                .collect(),
-            _ => context.task_payloads.clone(),
-        };
+        let task_payloads = tasks
+            .iter()
+            .map(|task| {
+                let payload = match shape {
+                    OldShapePlan::WithoutDeclarations => serde_json::json!({}),
+                    _ => context.task_payloads[&task.key].clone(),
+                };
+                (task.key.clone(), payload)
+            })
+            .collect();
         let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: Some(context.accepted_manifest.clone()),
@@ -10953,7 +10956,10 @@ mod tests {
             version: 1,
             manifest: Some(context.accepted_manifest.clone()),
             native_delta: None,
-            task_payloads: context.task_payloads.clone(),
+            task_payloads: old_tasks
+                .iter()
+                .map(|task| (task.key.clone(), context.task_payloads[&task.key].clone()))
+                .collect(),
             events: build_run_events(
                 &ctx.tenant,
                 &ctx.workspace,

@@ -102,6 +102,7 @@ fn tasks_schema() -> Arc<Schema> {
         Field::new("delta_partition", DataType::Utf8, true),
         Field::new("execution_lineage_ref", DataType::Utf8, true),
         Field::new("row_version", DataType::Utf8, false),
+        Field::new("fold_capabilities", DataType::Utf8, true),
     ]))
 }
 
@@ -756,6 +757,21 @@ pub fn write_tasks(rows: &[TaskRow]) -> Result<Bytes> {
             .collect::<Vec<_>>(),
     );
 
+    let fold_capabilities = StringArray::from(
+        rows.iter()
+            .map(|r| {
+                if r.fold_capabilities.is_empty() {
+                    Ok(None)
+                } else {
+                    serde_json::to_string(&r.fold_capabilities).map(Some)
+                }
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| {
+                Error::parquet(format!("failed to serialize task fold capabilities: {e}"))
+            })?,
+    );
+
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -787,6 +803,7 @@ pub fn write_tasks(rows: &[TaskRow]) -> Result<Bytes> {
             Arc::new(delta_partitions),
             Arc::new(execution_lineage_refs),
             Arc::new(row_versions),
+            Arc::new(fold_capabilities),
         ],
     )
     .map_err(|e| Error::parquet(format!("record batch build failed: {e}")))?;
@@ -2390,8 +2407,19 @@ pub fn read_tasks(bytes: &Bytes) -> Result<Vec<TaskRow>> {
         let delta_partition = col_string_opt(&batch, "delta_partition");
         let execution_lineage_ref = col_string_opt(&batch, "execution_lineage_ref");
         let row_version = col_string(&batch, "row_version")?;
+        let fold_capabilities = col_string_opt(&batch, "fold_capabilities");
 
         for row in 0..batch.num_rows() {
+            // Projections written before the column existed carry no capabilities.
+            let fold_capabilities = match fold_capabilities {
+                Some(col) if !col.is_null(row) => {
+                    serde_json::from_str::<std::collections::BTreeSet<String>>(col.value(row))
+                        .map_err(|e| {
+                            Error::parquet(format!("failed to parse task fold capabilities: {e}"))
+                        })?
+                }
+                _ => std::collections::BTreeSet::new(),
+            };
             out.push(TaskRow {
                 run_id: run_id.value(row).to_string(),
                 task_key: task_key.value(row).to_string(),
@@ -2453,6 +2481,7 @@ pub fn read_tasks(bytes: &Bytes) -> Result<Vec<TaskRow>> {
                 }),
                 requires_visible_output: requires_visible_output
                     .is_some_and(|col| !col.is_null(row) && col.value(row)),
+                fold_capabilities,
                 materialization_id: materialization_id.as_ref().and_then(|col| {
                     if col.is_null(row) {
                         None
@@ -3989,6 +4018,7 @@ mod tests {
     #[test]
     fn test_tasks_roundtrip() {
         let rows = vec![TaskRow {
+            fold_capabilities: Default::default(),
             run_id: "run_01HQXYZ123".to_string(),
             task_key: "extract".to_string(),
             state: TaskState::Ready,
@@ -4088,6 +4118,7 @@ mod tests {
         let published_at = Utc.with_ymd_and_hms(2026, 3, 24, 12, 0, 0).unwrap();
         let rows = vec![
             TaskRow {
+                fold_capabilities: Default::default(),
                 run_id: "run_visible".to_string(),
                 task_key: "visible_task".to_string(),
                 state: TaskState::Succeeded,
@@ -4118,6 +4149,7 @@ mod tests {
                 row_version: "01HQXYZ901".to_string(),
             },
             TaskRow {
+                fold_capabilities: Default::default(),
                 run_id: "run_failed".to_string(),
                 task_key: "failed_task".to_string(),
                 state: TaskState::Succeeded,
@@ -4632,6 +4664,7 @@ mod tests {
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Some("01A")])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])), // fold_capabilities
             ],
         )
         .expect("record batch");
@@ -4675,6 +4708,7 @@ mod tests {
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Option::<&str>::None])),
                 Arc::new(StringArray::from(vec![Some("01A")])),
+                Arc::new(StringArray::from(vec![Option::<&str>::None])), // fold_capabilities
             ],
         )
         .expect("record batch");
@@ -4731,5 +4765,49 @@ mod tests {
         assert!(parsed[0].delta_version.is_none());
         assert!(parsed[0].delta_partition.is_none());
         assert!(parsed[0].execution_lineage_ref.is_none());
+        // A projection written before plans carried a binding reads as unbound.
+        assert!(parsed[0].fold_capabilities.is_empty());
+    }
+
+    #[test]
+    fn test_tasks_fold_capabilities_roundtrip() {
+        let bound =
+            std::collections::BTreeSet::from(["dependency_release.verified_output.v1".to_string()]);
+        let mut rows = read_tasks(
+            &write_tasks(&[TaskRow {
+                fold_capabilities: bound.clone(),
+                run_id: "run_bound".to_string(),
+                task_key: "up".to_string(),
+                state: TaskState::Blocked,
+                attempt: 0,
+                attempt_id: None,
+                started_at: None,
+                completed_at: None,
+                error_message: None,
+                deps_total: 0,
+                deps_satisfied_count: 0,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                last_heartbeat_at: None,
+                ready_at: None,
+                asset_key: None,
+                partition_key: None,
+                requires_visible_output: true,
+                materialization_id: None,
+                output_visibility_state: None,
+                published_at: None,
+                publish_error: None,
+                publication: None,
+                retry_not_before: None,
+                delta_table: None,
+                delta_version: None,
+                delta_partition: None,
+                execution_lineage_ref: None,
+                row_version: "01A".to_string(),
+            }])
+            .expect("write"),
+        )
+        .expect("read");
+        assert_eq!(rows.pop().expect("row").fold_capabilities, bound);
     }
 }

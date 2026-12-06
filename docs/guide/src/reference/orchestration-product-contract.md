@@ -168,8 +168,11 @@ sensors and backfills, which freeze their plans through the same path. Before
 the first bound run in a workspace, the writer establishes the shared
 fold-capability barrier for `dependency_release.verified_output.v1` (see
 [Fold-capability rollout](#fold-capability-rollout)). The binding is
-server-authored: it is recorded on the frozen run event and the run row, and no
-run label or other client input selects it. Under this rule:
+server-authored: it is recorded on the frozen run and plan events, the run row
+and every task row of the plan, and no run label or other client input selects
+it. Because the plan carries it too, the rule holds in any fold order, including
+a replay that folds a task's completion before the run's own trigger event.
+Under this rule:
 
 - A downstream task becomes `READY` only when every upstream that requires a
   visible output has `SUCCEEDED` and its output is owner-verified (`Visible`),

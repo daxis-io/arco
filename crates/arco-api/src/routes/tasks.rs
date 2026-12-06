@@ -1654,6 +1654,7 @@ mod tests {
 
     fn task_row(run_id: &str, task_key: &str) -> TaskRow {
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state: FoldTaskState::Running,
@@ -2415,6 +2416,7 @@ mod tests {
     fn test_task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

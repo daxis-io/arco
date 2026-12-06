@@ -157,10 +157,17 @@ fold capability `dependency_release.verified_output.v1`, which uses the shared
 fold-capability barrier described in ADR-046 ("Fold capability barrier"):
 
 - Every writer that freezes a run plan binds the capability on its frozen
-  `RunTriggered` event, through the shared freeze path
-  (`interim_manifest_planning::persist_plan`). This covers manual runs, reruns
-  and automation-created runs. The binding is part of the accepted plan's
-  canonical bytes and is persisted on the run row (`runs.fold_capabilities`).
+  `RunTriggered` event and on its frozen `PlanCreated` event, through the shared
+  freeze path (`interim_manifest_planning::persist_plan`). This covers manual
+  runs, reruns and automation-created runs. The binding is part of the accepted
+  plan's canonical bytes and is persisted on the run row
+  (`runs.fold_capabilities`) and on every task row the plan creates
+  (`tasks.fold_capabilities`). The writer appends both events in one batch. A
+  replay sorted by event ID can still fold a plan's task events before its run
+  event; those task events follow the plan's binding, so no dependent is
+  released and no materialization is recorded before verification in any fold
+  order. A plan event never binds a rule its run event lacks, and plans whose
+  plan event carries no binding fold exactly as before.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it
   cannot, the plan keeps the legacy rule. Once the capability is enabled, every

@@ -814,3 +814,96 @@ fn late_trigger_derives_an_unbound_run_from_task_counts_as_before() {
     );
     assert!(!state.run_awaits_publication(RUN));
 }
+
+/// The late-trigger order with a dependent: the plan, then `up` succeeding
+/// with its required output pending, and only then the run's `RunTriggered`.
+/// A bound plan carries the binding itself, as the frozen run event does.
+fn late_triggered_up_down(bound: bool) -> FoldState {
+    let mut state = FoldState::new();
+    let mut plan = plan_created(UP_DOWN);
+    if bound {
+        plan.fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    }
+    state.fold_event(&plan);
+    start(&mut state, "up", 1);
+    complete(
+        &mut state,
+        "up",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    assert!(!state.runs.contains_key(RUN));
+    if bound {
+        assert_held(&state, "before the trigger");
+    }
+    state.fold_event(&run_triggered(bound, HashMap::new()));
+    state
+}
+
+/// `down` is not released and `up` has no verified materialization.
+fn assert_held(state: &FoldState, when: &str) {
+    assert_eq!(task(state, "up").state, TaskState::Succeeded, "{when}");
+    assert_eq!(task(state, "down").state, TaskState::Blocked, "{when}");
+    assert_eq!(task(state, "down").deps_satisfied_count, 0, "{when}");
+    assert!(!edge(state, "up", "down").satisfied, "{when}");
+    assert!(state.ready_tasks().is_empty(), "{when}");
+    let partition = &state.partition_status[&("up".to_string(), PARTITION.to_string())];
+    assert_eq!(
+        partition.last_attempt_outcome,
+        Some(TaskOutcome::Succeeded),
+        "{when}"
+    );
+    assert_eq!(partition.last_materialization_run_id, None, "{when}");
+}
+
+#[test]
+fn late_trigger_holds_the_dependent_and_materialization_until_verified() {
+    let mut state = late_triggered_up_down(true);
+    assert_held(&state, "after the trigger");
+    assert_eq!(state.runs[RUN].state, RunState::Running);
+
+    verify(&mut state, "up", 1, OutputVisibilityState::Visible);
+    assert_eq!(task(&state, "down").state, TaskState::Ready);
+    assert!(edge(&state, "up", "down").satisfied);
+    assert_eq!(materialized_by(&state, "up").as_deref(), Some(RUN));
+
+    // Recorded once: a repeated verification changes nothing.
+    let partitions = state.partition_status.clone();
+    let edges = state.dep_satisfaction.clone();
+    verify(&mut state, "up", 1, OutputVisibilityState::Visible);
+    assert_eq!(state.partition_status, partitions);
+    assert_eq!(state.dep_satisfaction, edges);
+}
+
+#[test]
+fn late_trigger_then_rejection_skips_the_dependent_and_fails_the_run() {
+    let mut state = late_triggered_up_down(true);
+    verify(&mut state, "up", 1, OutputVisibilityState::Failed);
+
+    assert_eq!(task(&state, "up").state, TaskState::Failed);
+    let down = task(&state, "down");
+    assert_eq!(down.state, TaskState::Skipped);
+    assert!(
+        down.error_message
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(UPSTREAM_OUTPUT_UNVERIFIED)),
+        "{down:?}"
+    );
+    assert_eq!(materialized_by(&state, "up"), None);
+    assert_eq!(state.runs[RUN].state, RunState::Failed);
+    assert_eq!(public_run(&state).state, RunStateView::Failed);
+    let statuses = catalog_run_statuses(&state);
+    assert!(!statuses.is_empty());
+    assert!(statuses.iter().all(|status| *status == RunState::Failed));
+}
+
+#[test]
+fn late_trigger_without_a_binding_releases_on_computation_success_as_before() {
+    let state = late_triggered_up_down(false);
+    assert_eq!(task(&state, "down").state, TaskState::Ready);
+    assert!(edge(&state, "up", "down").satisfied);
+    assert_eq!(materialized_by(&state, "up").as_deref(), Some(RUN));
+    assert_eq!(state.runs[RUN].state, RunState::Running);
+}

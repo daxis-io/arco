@@ -207,8 +207,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   deadline is the follow-up that bounds it. Only `Visible` outputs record
   `last_materialization_*` in partition
   status. The rule is bound per run by the server-authored fold capability
-  `dependency_release.verified_output.v1` on the frozen run event, never by a
-  run label. Runs accepted before this release keep their previous behavior, as
+  `dependency_release.verified_output.v1` on the frozen run and plan events,
+  never by a run label. The task projection gains a nullable
+  `fold_capabilities` column that carries the plan's binding, so a replay that
+  folds task events before their run event still holds dependents and
+  materializations until verification; projections written without the column
+  read as unbound. Runs accepted before this release keep their previous behavior, as
   do runs whose writer could not establish the barrier below.
   Migration: before any workspace gets a capability marker, upgrade every
   compactor first, then the dispatcher, sweeper and other controllers, and last

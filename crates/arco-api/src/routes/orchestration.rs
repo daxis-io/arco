@@ -8042,6 +8042,7 @@ mod tests {
         publish_error: Option<&str>,
     ) -> TaskRow {
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: "run_123".to_string(),
             task_key: "analytics.daily".to_string(),
             state: FoldTaskState::Succeeded,

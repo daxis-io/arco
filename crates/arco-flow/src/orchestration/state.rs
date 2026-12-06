@@ -2207,6 +2207,122 @@ mod tests {
         assert_eq!(run.state, RunStateView::Failed);
     }
 
+    /// A replay sorted by event ID can fold a bound plan and its upstream's
+    /// successful completion before the run's `RunTriggered`. The plan carries
+    /// the binding, so the dependent stays held and no materialization is
+    /// recorded until owner verification, which then releases or skips it.
+    #[tokio::test]
+    async fn late_triggered_bound_plan_holds_its_dependent_until_verification() {
+        use crate::orchestration::compactor::{RunState as FoldRunState, TaskState};
+        use crate::orchestration::dependency_release::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, UPSTREAM_OUTPUT_UNVERIFIED,
+        };
+
+        for verdict in [
+            OutputVisibilityState::Visible,
+            OutputVisibilityState::Failed,
+        ] {
+            let storage = test_storage();
+            let run_id = "run-late-plan";
+            let partition = "2026-12-06";
+            let attempt_id = attempt_id(run_id, "up", 1);
+            let partitioned = |key: &str, depends_on: Vec<&str>| TaskDef {
+                partition_key: Some(partition.to_string()),
+                ..required_output_task_def(key, depends_on)
+            };
+            let mut plan = plan_created_event(
+                &storage,
+                run_id,
+                vec![partitioned("up", vec![]), partitioned("down", vec!["up"])],
+                2,
+            );
+            plan.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let mut finished = task_finished_event(&storage, run_id, "up", 1, &attempt_id, 4);
+            if let OrchestrationEventData::TaskFinished { partition_key, .. } = &mut finished.data {
+                *partition_key = Some(partition.to_string());
+            }
+            // Event IDs follow the offsets, so the trigger sorts last.
+            let mut triggered = run_triggered_event(&storage, run_id, 10);
+            triggered
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            seed_events(
+                &storage,
+                vec![
+                    plan,
+                    task_started_event(&storage, run_id, "up", 1, &attempt_id, 3),
+                    finished,
+                    triggered,
+                ],
+            )
+            .await;
+            let service = OrchestrationStateService::new(storage.clone());
+            let (_, folded) = service.load_state().await.expect("load state");
+            let key = |task: &str| (run_id.to_string(), task.to_string());
+            let materialization = |folded: &FoldState| {
+                folded
+                    .partition_status
+                    .get(&("asset.up".to_string(), partition.to_string()))
+                    .and_then(|row| row.last_materialization_run_id.clone())
+            };
+            assert_eq!(folded.tasks[&key("up")].state, TaskState::Succeeded);
+            assert_eq!(folded.tasks[&key("down")].state, TaskState::Blocked);
+            assert!(folded.ready_tasks().is_empty());
+            assert_eq!(
+                folded.partition_status[&("asset.up".to_string(), partition.to_string())]
+                    .last_attempt_outcome,
+                Some(TaskOutcome::Succeeded)
+            );
+            assert_eq!(materialization(&folded), None);
+            assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+
+            seed_events(
+                &storage,
+                vec![event(
+                    &storage,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        run_id: run_id.to_string(),
+                        task_key: "up".to_string(),
+                        attempt: 1,
+                        attempt_id: attempt_id.clone(),
+                        visibility_state: verdict,
+                        published_at: None,
+                        publish_error: (verdict == OutputVisibilityState::Failed)
+                            .then(|| "publication checksum mismatch".to_string()),
+                        publication: None,
+                    },
+                    11,
+                )],
+            )
+            .await;
+            let (_, folded) = service.load_state().await.expect("load state");
+            let down = &folded.tasks[&key("down")];
+            if verdict == OutputVisibilityState::Visible {
+                assert_eq!(down.state, TaskState::Ready);
+                assert_eq!(materialization(&folded).as_deref(), Some(run_id));
+                assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+            } else {
+                assert_eq!(down.state, TaskState::Skipped);
+                assert!(
+                    down.error_message
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with(UPSTREAM_OUTPUT_UNVERIFIED)),
+                    "{down:?}"
+                );
+                assert_eq!(materialization(&folded), None);
+                assert_eq!(folded.runs[run_id].state, FoldRunState::Failed);
+                assert!(
+                    folded
+                        .catalog_run_index
+                        .values()
+                        .filter(|row| row.run_id == run_id)
+                        .all(|row| row.run_status == FoldRunState::Failed)
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn state_service_cancel_run_is_idempotent_when_cancel_already_requested() {
         let storage = test_storage();
@@ -2513,6 +2629,7 @@ mod tests {
     fn task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,
@@ -2550,6 +2667,7 @@ mod tests {
         visibility_state: OutputVisibilityState,
     ) -> TaskRow {
         TaskRow {
+            fold_capabilities: Default::default(),
             requires_visible_output: true,
             output_visibility_state: Some(visibility_state),
             ..task_row(run_id, task_key, FoldTaskState::Succeeded, 1)

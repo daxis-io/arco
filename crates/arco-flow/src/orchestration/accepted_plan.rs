@@ -93,9 +93,11 @@ impl AcceptedRunPlan {
     /// Binds the verified-output dependency-release rule before the plan is frozen.
     ///
     /// The rule is recorded as the server-authored fold capability
-    /// [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] on the frozen run event, which
-    /// is part of the plan's canonical bytes. Plans persisted without it keep
-    /// releasing dependencies on computation success. Writers bind it through
+    /// [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] on the frozen run event and on
+    /// the frozen plan event, both part of the plan's canonical bytes. The plan
+    /// event carries it so that task events a replay folds before the run
+    /// event still follow the rule. Plans persisted without it keep releasing
+    /// dependencies on computation success. Writers bind it through
     /// `interim_manifest_planning::persist_plan`, which first establishes the
     /// rollout barrier.
     ///
@@ -111,20 +113,33 @@ impl AcceptedRunPlan {
     /// # Errors
     /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
     pub fn bind_verified_output_release(&mut self) -> Result<()> {
-        let Some(OrchestrationEvent {
-            data: OrchestrationEventData::RunTriggered { labels, .. },
-            fold_capabilities,
-            ..
-        }) = self.events.first_mut()
-        else {
+        let Some((run_event, rest)) = self.events.split_first_mut() else {
             return Err(Error::configuration("accepted plan lacks run event"));
         };
-        if !fold_capabilities.is_empty() || labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL) {
+        let OrchestrationEventData::RunTriggered { labels, .. } = &run_event.data else {
+            return Err(Error::configuration("accepted plan lacks run event"));
+        };
+        let plan_event = rest
+            .iter_mut()
+            .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }));
+        if !run_event.fold_capabilities.is_empty()
+            || labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL)
+            || plan_event
+                .as_ref()
+                .is_some_and(|event| !event.fold_capabilities.is_empty())
+        {
             return Err(Error::configuration(
                 "incompatible dependency release binding",
             ));
         }
-        fold_capabilities.insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        run_event
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        if let Some(plan_event) = plan_event {
+            plan_event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        }
         Ok(())
     }
 
@@ -270,6 +285,17 @@ impl AcceptedRunPlan {
             return Err(Error::configuration(format!(
                 "accepted plan requires unsupported fold capability '{capability}'"
             )));
+        }
+        // The plan event repeats the run event's binding; it never selects a
+        // rule the run event lacks. Plans frozen before it carried the binding
+        // bind through the run event alone.
+        if !plan_event
+            .fold_capabilities
+            .is_subset(&run_event.fold_capabilities)
+        {
+            return Err(Error::configuration(
+                "accepted plan event binds a rule its run event lacks",
+            ));
         }
         if run != run_id
             || plan != plan_id

@@ -1590,7 +1590,13 @@ async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers
             .fold_capabilities
             .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
     );
-    assert!(bound.events[1].fold_capabilities.is_empty());
+    // The plan event repeats the binding for task events a replay folds
+    // before the run event.
+    assert!(
+        bound.events[1]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    );
     assert!(bound.clone().with_verified_output_release().is_err());
     let pilot = bound.with_rivers_retry_policy().unwrap();
     assert_eq!(pilot.version, 2);

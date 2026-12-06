@@ -921,7 +921,22 @@ async fn barrier_is_published_before_the_first_bound_event() {
     let run_id = h.trigger(&[REPORT], "gate-barrier-order").await;
     assert!(h.bound(&run_id).await);
     let bound_paths = h.bound_ledger_paths(&run_id).await;
-    assert_eq!(bound_paths.len(), 1, "the run event is bound");
+    // The run event and the plan event both carry the binding, so a replay
+    // that folds the plan's tasks before the run event still follows it.
+    assert_eq!(bound_paths.len(), 2, "the run and plan events are bound");
+    let mut bound_types: Vec<String> = Vec::new();
+    for path in &bound_paths {
+        let event: OrchestrationEvent =
+            serde_json::from_slice(&h.storage.get_raw(path).await.unwrap()).unwrap();
+        assert!(
+            event
+                .fold_capabilities
+                .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+        );
+        bound_types.push(event.event_type);
+    }
+    bound_types.sort();
+    assert_eq!(bound_types, ["PlanCreated", "RunTriggered"]);
 
     // The chain is newest first; each manifest's predecessor is the next entry.
     let chain = h.manifest_chain().await;
@@ -945,6 +960,16 @@ async fn barrier_is_published_before_the_first_bound_event() {
                 .is_some_and(|events| events.iter().any(|event| event["path"] == bound_paths[0]))
         })
         .expect("the bound event was folded");
+    // Both bound events were appended and folded in one batch.
+    let witnessed = chain[folded_at]["publication_witness"]["events"]
+        .as_array()
+        .unwrap();
+    assert!(
+        bound_paths
+            .iter()
+            .all(|path| witnessed.iter().any(|event| event["path"] == *path)),
+        "the run and plan events were folded by one publication: {witnessed:?}"
+    );
     assert!(
         folded_at < barrier_index,
         "the bound event was folded after the barrier"

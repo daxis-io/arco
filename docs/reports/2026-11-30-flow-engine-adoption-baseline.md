@@ -451,7 +451,8 @@ owner adopted the requirement, with these terms:
 - **Pending verification.** Dependents wait, and the run stays `RUNNING`.
   There is no publication deadline yet; that is backlog (section 10).
 - **Versioning.** The rule is bound per run by the server-authored fold
-  capability `dependency_release.verified_output.v1` on the frozen run event.
+  capability `dependency_release.verified_output.v1` on the frozen run and plan
+  events.
   Before the first bound run, the writer publishes the shared fold-capability
   barrier (ADR-046) and checks that the selected manifest supports the
   capability. Manual, rerun and automation-created plans are frozen through the

@@ -416,6 +416,14 @@ pub struct TaskRow {
     /// Whether this task requires visible output before the run is publicly successful.
     #[serde(default)]
     pub requires_visible_output: bool,
+    /// Server-authored fold capabilities its run's frozen `PlanCreated` event
+    /// carried.
+    ///
+    /// The plan binds the run's dependency-release rule as its run event does,
+    /// so a task event that folds before its run's `RunTriggered` still
+    /// follows that rule. Plans without the binding carry none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fold_capabilities: BTreeSet<String>,
     /// Materialization identifier from worker output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialization_id: Option<String>,
@@ -1380,8 +1388,13 @@ impl FoldState {
                 }
             }
             OrchestrationEventData::PlanCreated { run_id, tasks, .. } => {
-                let changed =
-                    self.fold_plan_created(run_id, tasks, &event.event_id, event.timestamp);
+                let changed = self.fold_plan_created(
+                    run_id,
+                    tasks,
+                    &event.fold_capabilities,
+                    &event.event_id,
+                    event.timestamp,
+                );
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -2337,6 +2350,7 @@ impl FoldState {
         &mut self,
         run_id: &str,
         task_defs: &[TaskDef],
+        fold_capabilities: &BTreeSet<String>,
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) -> bool {
@@ -2401,6 +2415,7 @@ impl FoldState {
                 asset_key: task_def.asset_key.clone(),
                 partition_key: task_def.partition_key.clone(),
                 requires_visible_output: task_def.requires_visible_output,
+                fold_capabilities: fold_capabilities.clone(),
                 materialization_id: None,
                 output_visibility_state: None,
                 published_at: None,
@@ -3019,12 +3034,20 @@ impl FoldState {
         true
     }
 
-    /// Returns whether the run's frozen run event binds the verified-output
-    /// dependency-release capability. Runs without it fold as before.
+    /// Returns whether the run is bound to the verified-output
+    /// dependency-release rule: by its frozen run event, or, while its
+    /// `RunTriggered` has not folded yet, by its frozen plan, which carries the
+    /// same binding. Runs without it fold as before.
     fn releases_on_verified_output(&self, run_id: &str) -> bool {
-        self.runs
-            .get(run_id)
-            .is_some_and(dependency_release::releases_on_verified_output)
+        match self.runs.get(run_id) {
+            Some(run) => dependency_release::releases_on_verified_output(run),
+            None => self.tasks.values().any(|task| {
+                task.run_id == run_id
+                    && task
+                        .fold_capabilities
+                        .contains(dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+            }),
+        }
     }
 
     /// Settles the state of a run bound to the verified-output rule.
@@ -6457,6 +6480,7 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, row_version: &str) -> TaskRow {
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: "run1".into(),
             task_key: task_key.into(),
             state,

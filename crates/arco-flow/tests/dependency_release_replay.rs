@@ -398,6 +398,67 @@ async fn historical_run_with_the_formerly_valid_label_replays_identically() {
     assert_eq!(actual, expected);
 }
 
+/// Binding the rule marks both frozen events, so task events a replay folds
+/// before the run event follow the plan's binding.
+#[tokio::test]
+async fn binding_marks_the_run_and_plan_events() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let plan = old_shape_plan().with_verified_output_release().unwrap();
+    assert!(plan.binds_verified_output_release());
+    for event in &plan.events {
+        assert_eq!(
+            event.fold_capabilities,
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]),
+            "{}",
+            event.event_type
+        );
+    }
+    let sha256 = plan.persist(&storage, RUN, PLAN).await.unwrap();
+    let stored = load_accepted_run_plan(&storage, RUN, PLAN, &sha256)
+        .await
+        .unwrap();
+    assert!(stored.publication_events(&sha256).iter().all(|event| {
+        event
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    }));
+}
+
+/// The plan event only repeats the run event's binding. A plan whose plan
+/// event selects a rule its run event lacks is refused, while a plan bound
+/// through its run event alone (frozen before plan events carried the
+/// binding) stays valid.
+#[tokio::test]
+async fn a_plan_event_cannot_bind_a_rule_its_run_event_lacks() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let mut plan_only = old_shape_plan();
+    plan_only
+        .events
+        .iter_mut()
+        .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }))
+        .unwrap()
+        .fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+    let error = plan_only.persist(&storage, RUN, PLAN).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("binds a rule its run event lacks"),
+        "{error}"
+    );
+
+    let mut run_only = old_shape_plan().with_verified_output_release().unwrap();
+    run_only
+        .events
+        .iter_mut()
+        .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }))
+        .unwrap()
+        .fold_capabilities
+        .clear();
+    assert!(run_only.binds_verified_output_release());
+    run_only.persist(&storage, RUN, PLAN).await.unwrap();
+}
+
 /// A compactor folds no event that depends on a fold capability it does not
 /// implement, and refuses a manifest that records one. A capability-aware
 /// build fails closed this way against a newer capability, as builds released

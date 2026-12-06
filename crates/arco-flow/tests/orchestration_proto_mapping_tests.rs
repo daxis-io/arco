@@ -27,6 +27,7 @@ use arco_proto::arco::orchestration::v1::{
 
 fn base_task_row(state: FoldTaskState) -> TaskRow {
     TaskRow {
+        fold_capabilities: Default::default(),
         run_id: "run-01".to_string(),
         task_key: "extract".to_string(),
         state,
@@ -451,4 +452,62 @@ fn task_row_public_output_uses_task_output_visibility_contract_not_callback_payl
     output
         .validate_contract()
         .expect("derived public output should satisfy the proto contract");
+}
+
+/// The dependency-release binding is server-authored. The protobuf envelope
+/// has no field that carries it, so a run or plan event a client submits as
+/// protobuf always maps to an event without fold capabilities, even when it
+/// was encoded from a server event that had them.
+#[test]
+fn client_protobuf_run_and_plan_events_cannot_carry_the_binding() {
+    use arco_flow::orchestration::events::{TaskDef, TriggerInfo};
+    use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+    let bound = |data| {
+        let mut event = OrchestrationEvent::new("tenant-01", "workspace-01", data);
+        event
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        event
+    };
+    let events = [
+        bound(OrchestrationEventData::RunTriggered {
+            run_id: "run-01".to_string(),
+            plan_id: "plan-01".to_string(),
+            trigger: TriggerInfo::Manual {
+                user_id: "user-01".to_string(),
+            },
+            root_assets: vec!["analytics.daily_orders".to_string()],
+            run_key: None,
+            labels: HashMap::default(),
+            code_version: None,
+        }),
+        bound(OrchestrationEventData::PlanCreated {
+            run_id: "run-01".to_string(),
+            plan_id: "plan-01".to_string(),
+            tasks: vec![TaskDef {
+                key: "analytics.daily_orders".to_string(),
+                depends_on: Vec::new(),
+                asset_key: Some("analytics.daily_orders".to_string()),
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: true,
+            }],
+        }),
+    ];
+    for event in events {
+        let envelope = event_to_proto_envelope(&event).expect("event should map to proto");
+        envelope
+            .validate_contract()
+            .expect("mapped proto event should satisfy the orchestration contract");
+        let client = event_from_proto_envelope("tenant-01", "workspace-01", &envelope)
+            .expect("proto event should map back to runtime");
+        assert_eq!(client.event_type, event.event_type);
+        assert!(
+            client.fold_capabilities.is_empty(),
+            "{} kept a binding",
+            client.event_type
+        );
+    }
 }

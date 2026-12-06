@@ -537,6 +537,7 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, ready_at: Option<DateTime<Utc>>) -> TaskRow {
         TaskRow {
+            fold_capabilities: Default::default(),
             run_id: "run1".to_string(),
             task_key: task_key.to_string(),
             state,

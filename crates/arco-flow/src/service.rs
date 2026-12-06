@@ -20,7 +20,7 @@
 //!   and `/ready`.
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::OnceLock;
 
 use axum::Json;
@@ -176,7 +176,7 @@ pub fn arm_process_exit(lifecycle: &Lifecycle) -> Result<ProcessExit> {
 pub struct FlowService {
     /// Service name used in lifecycle logs.
     pub name: &'static str,
-    /// Main listener port, bound on all interfaces (0 binds an ephemeral port).
+    /// Main listener port (0 binds an ephemeral port).
     pub port: u16,
     /// Request router. [`bind`] adds `GET /ready`; it must not define one.
     pub app: Router,
@@ -247,7 +247,22 @@ impl BoundFlowService {
     }
 }
 
+fn bind_ip(configured: std::result::Result<String, std::env::VarError>) -> Result<IpAddr> {
+    match configured {
+        Ok(ip) => ip
+            .parse()
+            .map_err(|_| Error::configuration("invalid ARCO_FLOW_BIND_IP")),
+        Err(std::env::VarError::NotPresent) => Ok(Ipv4Addr::UNSPECIFIED.into()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Error::configuration("invalid ARCO_FLOW_BIND_IP"))
+        }
+    }
+}
+
 /// Binds the main and optional operations listeners for `service`.
+///
+/// The main listener uses `ARCO_FLOW_BIND_IP` when set and otherwise binds
+/// all IPv4 interfaces.
 ///
 /// # Errors
 ///
@@ -262,7 +277,8 @@ pub async fn bind(lifecycle: &Lifecycle, service: FlowService) -> Result<BoundFl
     } = service;
     let shutdown = lifecycle.shutdown().clone();
     let app = app.route("/ready", ready_route(shutdown.clone()));
-    let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], port)))
+    let ip = bind_ip(std::env::var("ARCO_FLOW_BIND_IP"))?;
+    let listener = TcpListener::bind(SocketAddr::new(ip, port))
         .await
         .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
     let addr = listener
@@ -341,6 +357,19 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
+
+    #[test]
+    fn main_listener_bind_ip_defaults_to_ipv4_wildcard_and_rejects_invalid_values() {
+        assert_eq!(
+            bind_ip(Err(std::env::VarError::NotPresent)).unwrap(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            bind_ip(Ok("127.0.0.1".to_owned())).unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert!(bind_ip(Ok("localhost".to_owned())).is_err());
+    }
 
     async fn get_status(router: Router, request: Request<Body>) -> (StatusCode, String) {
         let response = router.oneshot(request).await.unwrap();

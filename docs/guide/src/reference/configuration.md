@@ -26,6 +26,10 @@ Representative variables include:
   `(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES + 8 MiB)` times this value of memory per
   API process (96 MiB at the defaults). This is an approximate bound that
   buffers and adapter allocations add to.
+- `ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS` bounds concurrent task log uploads
+  independently of task output uploads, from 1 to 32 (default 2). Further
+  log uploads get 503 with `Retry-After`. See
+  [request size limits](../operations/deploying.md#request-size-limits) for sizing.
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
 `ARCO_JWT_SECRET_FILE` and `ARCO_TASK_TOKEN_SECRET_FILE` name a file that holds
@@ -45,6 +49,10 @@ Dispatcher/sweeper/compactor binaries consume environment-driven configuration u
 - `crates/arco-flow/src/bin/arco_flow_compactor.rs`
 
 Common required values include tenant/workspace IDs, storage bucket, target URLs, and cloud queue settings.
+Set `ARCO_PARTITION_TIME_STRING_CUTOFF` to the same RFC 3339 timestamp on the
+API and automation reconciler. For day and hour dimensions, after that time
+both require tagged date or timestamp values; before it, they normalize legacy time strings.
+Leaving it unset preserves the legacy normalization behavior.
 
 The flow compactor defaults `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE` to
 `disabled`, so it starts no periodic repair loop. Set it explicitly to

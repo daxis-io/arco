@@ -69,6 +69,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::orchestration::create_backfill,
         crate::routes::orchestration::list_backfills,
         crate::routes::orchestration::get_backfill,
+        crate::routes::orchestration::resume_backfill,
         crate::routes::orchestration::list_backfill_chunks,
         crate::routes::orchestration::list_partitions,
         crate::routes::orchestration::get_asset_partition_summary,
@@ -80,6 +81,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::tasks::task_completed,
         crate::routes::tasks::inspect_publication,
         crate::routes::tasks::upload_task_output,
+        crate::routes::tasks::upload_task_logs,
     ),
     components(
         schemas(
@@ -159,6 +161,7 @@ use utoipa::{Modify, OpenApi};
             crate::routes::orchestration::ChunkCounts,
             crate::routes::orchestration::ListBackfillsResponse,
             crate::routes::orchestration::BackfillChunkResponse,
+            crate::routes::orchestration::BackfillPartitionRunResponse,
             crate::routes::orchestration::ChunkStateResponse,
             crate::routes::orchestration::ListBackfillChunksResponse,
             crate::routes::orchestration::PartitionStatusApiResponse,

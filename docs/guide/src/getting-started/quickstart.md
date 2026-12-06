@@ -118,6 +118,25 @@ quickstart is laid out for it. Every setup step is a one-shot service that
 `compose.yaml`, run from the same image with `arco-api`'s storage settings.
 The engine steps stay the same.
 
+## Run a Flow DAG locally
+
+The Flow dogfood stack is separate from the Iceberg Compose stack. From the
+repository root, run:
+
+```bash
+uv run scripts/flow_dogfood_stack.py --run-dag
+```
+
+This starts a Moto S3 emulator, the orchestration compactor, `arco-api`, the
+Flow automation reconciler, sweeper and dispatcher, a local operator HTTP
+ingress, the Python SDK worker and a resident local driver. It deploys and
+runs an example two-step DAG with no external cron. The driver is
+**local only, not zero-idle and not a durable wake**. It polls the controllers
+while it runs. Production wake-up belongs to the stage 2 and 3 activation
+design (durable wake obligations, managed delivery and an independent repair
+sweep). See the [local dogfood runbook](https://github.com/daxis-io/arco/blob/main/docs/runbooks/local-dogfood.md)
+for prerequisites and options.
+
 ## Contributing to Arco
 
 To build from source and run the repository gates, see

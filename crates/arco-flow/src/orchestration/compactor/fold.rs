@@ -1,6 +1,7 @@
 //! Event fold logic for compacting orchestration events into Parquet state.
 //!
-//! The fold processes events in ULID order and builds up the state tables:
+//! The fold processes accepted batches in manifest order, with events sorted
+//! by ULID within each batch, and builds up the state tables:
 //! - `runs`: Run state and counters
 //! - `tasks`: Task state machine with dependencies
 //! - `dep_satisfaction`: Per-edge dependency facts
@@ -12,11 +13,12 @@
 //! - State transitions are monotonic (can't go backward)
 //! - Duplicate events are no-ops
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use arco_core::Redacted;
 use chrono::{DateTime, Utc};
 use metrics::counter;
+use sha2::Digest as _;
 use ulid::Ulid;
 
 use crate::metrics::{labels as metrics_labels, names as metrics_names};
@@ -766,7 +768,7 @@ pub struct BackfillRow {
     pub partition_selector: PartitionSelector,
     /// Number of partitions per chunk.
     pub chunk_size: u32,
-    /// Maximum concurrent chunk runs.
+    /// Maximum concurrent partition runs for new chunks.
     pub max_concurrent_runs: u32,
     /// Current state.
     pub state: BackfillState,
@@ -812,9 +814,9 @@ pub struct BackfillChunkRow {
     pub chunk_index: u32,
     /// Partition keys in this chunk.
     pub partition_keys: Vec<String>,
-    /// Run key for this chunk.
+    /// Legacy run key or versioned prefix for partition run keys.
     pub run_key: String,
-    /// Run ID (filled when run resolves).
+    /// Legacy run ID (filled when its single run resolves).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// Chunk state.
@@ -828,6 +830,28 @@ impl BackfillChunkRow {
     #[must_use]
     pub fn primary_key(&self) -> (&str, &str, &str) {
         (&self.tenant_id, &self.workspace_id, &self.chunk_id)
+    }
+
+    /// Whether this chunk uses the run-per-partition event format.
+    #[must_use]
+    pub fn is_partitioned_run_format(&self) -> bool {
+        self.run_key
+            == format!(
+                "backfill:{}:chunk:{}:v2",
+                self.backfill_id, self.chunk_index
+            )
+    }
+
+    /// Run keys for a chunk, retaining the original key for legacy chunks.
+    #[must_use]
+    pub fn run_keys(&self) -> Vec<String> {
+        if self.is_partitioned_run_format() {
+            (0..self.partition_keys.len())
+                .map(|index| format!("{}:part:{index}", self.run_key))
+                .collect()
+        } else {
+            vec![self.run_key.clone()]
+        }
     }
 }
 
@@ -1219,6 +1243,9 @@ pub struct FoldState {
     /// Idempotency key index keyed by `idempotency_key`.
     pub idempotency_keys: HashMap<String, IdempotencyKeyRow>,
 
+    // Derived from persisted idempotency rows when a projection is loaded.
+    expired_attempt_versions: HashSet<String>,
+
     // ========================================================================
     // Configuration
     // ========================================================================
@@ -1238,6 +1265,15 @@ impl FoldState {
     ///
     /// Used after loading state from Parquet where graphs are not persisted.
     pub fn rebuild_dependency_graph(&mut self) {
+        self.expired_attempt_versions = self
+            .idempotency_keys
+            .values()
+            .filter(|row| {
+                row.event_type == "TaskLeaseExpired"
+                    && row.idempotency_key.starts_with("lease_expired:")
+            })
+            .map(|row| row.event_id.clone())
+            .collect();
         self.task_dependencies.clear();
         self.task_dependents.clear();
 
@@ -1269,19 +1305,46 @@ impl FoldState {
         self.fold_event_with_rivers_retry(event, false);
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub(crate) fn fold_event_with_rivers_retry(
         &mut self,
         event: &OrchestrationEvent,
         rivers_retry: bool,
     ) {
-        if self
+        if matches!(event.data, OrchestrationEventData::Unknown) {
+            let event_type = match event.event_type.as_str() {
+                "TaskLeaseExpired" => "TaskLeaseExpired",
+                _ => "other",
+            };
+            counter!(metrics_names::UNKNOWN_EVENT_FOLDS_TOTAL, "event_type" => event_type)
+                .increment(1);
+        }
+        if matches!(
+            event.data,
+            OrchestrationEventData::BackfillStateChanged { .. }
+        ) {
+            if self
+                .idempotency_keys
+                .get(event.idempotency_key.as_str())
+                .is_some_and(|row| row.event_id == event.event_id)
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_applied:{}", event.event_id))
+                || self
+                    .idempotency_keys
+                    .contains_key(&format!("backfill_state_rejected:{}", event.event_id))
+            {
+                return;
+            }
+        } else if self
             .idempotency_keys
             .contains_key(event.idempotency_key.as_str())
         {
+            if matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }) {
+                counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
+            }
             return;
         }
-
         let applied: bool;
         match &event.data {
             OrchestrationEventData::RunTriggered {
@@ -1359,14 +1422,8 @@ impl FoldState {
             } => {
                 // heartbeat_at is optional; use event timestamp as fallback
                 let ts = heartbeat_at.unwrap_or(event.timestamp);
-                let changed = self.fold_task_heartbeat(
-                    run_id,
-                    task_key,
-                    *attempt,
-                    attempt_id,
-                    ts,
-                    &event.event_id,
-                );
+                let changed =
+                    self.fold_task_heartbeat(run_id, task_key, *attempt, attempt_id, ts, event);
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -1376,6 +1433,9 @@ impl FoldState {
                         event.timestamp,
                     );
                 }
+            }
+            OrchestrationEventData::TaskLeaseExpired { .. } => {
+                applied = self.fold_task_lease_expired(event, rivers_retry);
             }
             OrchestrationEventData::TaskFinished {
                 run_id,
@@ -1735,6 +1795,9 @@ impl FoldState {
                     );
                 }
             }
+            OrchestrationEventData::RunRequestRejected { .. } => {
+                applied = true;
+            }
             OrchestrationEventData::BackfillCreated {
                 backfill_id,
                 client_request_id: _,
@@ -1761,6 +1824,95 @@ impl FoldState {
                     &event.event_id,
                 );
             }
+            OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let shape = match reason.as_str() {
+                        "legacy_shape_unsupported/unpinned_range" => "unpinned_range",
+                        "legacy_shape_unsupported/unpinned_filter" => "unpinned_filter",
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_single" => {
+                            "legacy_chunk_unstarted_single"
+                        }
+                        "legacy_shape_unsupported/legacy_chunk_started" => "legacy_chunk_started",
+                        "legacy_shape_unsupported/legacy_chunk_unstarted_multi" => {
+                            "legacy_chunk_unstarted_multi"
+                        }
+                        "legacy_shape_unsupported/noncanonical_explicit_keys" => {
+                            "noncanonical_explicit_keys"
+                        }
+                        _ => "other",
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_LEGACY_REJECTIONS_TOTAL, "reason" => shape).increment(1);
+                    tracing::warn!(%backfill_id, %reason, "legacy backfill requires recreation");
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillLegacyRejected:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id,
+                reason,
+            } => {
+                applied = if let Some(backfill) = self.backfills.get_mut(backfill_id) {
+                    if backfill.state == BackfillState::Running {
+                        backfill.state = BackfillState::Failed;
+                        backfill.state_version = backfill.state_version.saturating_add(1);
+                        if event.event_id > backfill.row_version {
+                            backfill.row_version.clone_from(&event.event_id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    let class = if reason.starts_with("integrity/") {
+                        "integrity"
+                    } else {
+                        "invalid_selector"
+                    };
+                    metrics::counter!(metrics_names::BACKFILL_PLANNING_FAILURES_TOTAL, "class" => class).increment(1);
+                    self.idempotency_keys.insert(
+                        event.idempotency_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: event.idempotency_key.clone(),
+                            event_id: event.event_id.clone(),
+                            event_type: format!("BackfillPlanningFailed:{reason}"),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
+            }
             OrchestrationEventData::BackfillChunkPlanned {
                 backfill_id,
                 chunk_id,
@@ -1785,15 +1937,48 @@ impl FoldState {
                 from_state,
                 to_state,
                 state_version,
-                changed_by: _,
+                changed_by,
             } => {
                 applied = self.fold_backfill_state_changed(
                     backfill_id,
                     *from_state,
                     *to_state,
                     *state_version,
+                    changed_by.is_some()
+                        || matches!(to_state, BackfillState::Paused | BackfillState::Cancelled)
+                        || (*from_state == BackfillState::Paused
+                            && *to_state == BackfillState::Running),
                     &event.event_id,
                 );
+                if applied {
+                    let applied_key = format!("backfill_state_applied:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        applied_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: applied_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeApplied".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                } else {
+                    let rejected_key = format!("backfill_state_rejected:{}", event.event_id);
+                    self.idempotency_keys.insert(
+                        rejected_key.clone(),
+                        IdempotencyKeyRow {
+                            tenant_id: event.tenant_id.clone(),
+                            workspace_id: event.workspace_id.clone(),
+                            idempotency_key: rejected_key,
+                            event_id: event.event_id.clone(),
+                            event_type: "BackfillStateChangeRejected:InvalidTransition".into(),
+                            recorded_at: event.timestamp,
+                            row_version: event.event_id.clone(),
+                        },
+                    );
+                }
             }
             OrchestrationEventData::Unknown => {
                 applied = false;
@@ -1808,6 +1993,144 @@ impl FoldState {
 
         if applied {
             self.record_idempotency_key(event);
+            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data {
+                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
+                    row.event_type = format!("RunRequestRejected:{reason}");
+                }
+            }
+            let chunk_id = match &event.data {
+                OrchestrationEventData::RunRequestRejected { run_key, .. } => {
+                    Self::partitioned_chunk_id(run_key)
+                }
+                OrchestrationEventData::RunRequested {
+                    trigger_source_ref: SourceRef::Backfill { chunk_id, .. },
+                    ..
+                }
+                | OrchestrationEventData::BackfillChunkPlanned { chunk_id, .. } => {
+                    Some(chunk_id.clone())
+                }
+                _ => event
+                    .data
+                    .run_id()
+                    .and_then(|run_id| self.runs.get(run_id))
+                    .and_then(|run| run.run_key.as_deref())
+                    .and_then(Self::partitioned_chunk_id),
+            };
+            if let Some(chunk_id) = chunk_id {
+                self.refresh_partitioned_backfill_chunk(&chunk_id, &event.event_id);
+            }
+        }
+    }
+
+    fn partitioned_chunk_id(run_key: &str) -> Option<String> {
+        let (prefix, partition_index) = run_key.rsplit_once(":v2:part:")?;
+        partition_index.parse::<usize>().ok()?;
+        let (backfill_id, chunk_index) =
+            prefix.strip_prefix("backfill:")?.rsplit_once(":chunk:")?;
+        chunk_index.parse::<u32>().ok()?;
+        Some(format!("{backfill_id}:{chunk_index}"))
+    }
+
+    /// Returns a run's state after accounting for required output visibility.
+    #[must_use]
+    pub fn effective_run_state(&self, run_id: &str) -> Option<RunState> {
+        let run = self.runs.get(run_id)?;
+        if run.state == RunState::Cancelled {
+            return Some(RunState::Cancelled);
+        }
+        let mut pending = false;
+        for task in self.tasks.values().filter(|task| task.run_id == run_id) {
+            if task.requires_visible_output && task.state == TaskState::Succeeded {
+                match task.output_visibility_state {
+                    Some(OutputVisibilityState::Failed) => return Some(RunState::Failed),
+                    None | Some(OutputVisibilityState::Pending) => pending = true,
+                    Some(OutputVisibilityState::Visible) => {}
+                }
+            }
+        }
+        if run.state == RunState::Succeeded && pending {
+            Some(RunState::Running)
+        } else {
+            Some(run.state)
+        }
+    }
+
+    fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
+        let Some(chunk) = self
+            .backfill_chunks
+            .get(chunk_id)
+            .filter(|chunk| chunk.is_partitioned_run_format())
+        else {
+            return;
+        };
+        let mut latest = event_id;
+        let mut any_run = false;
+        let mut all_terminal = !chunk.partition_keys.is_empty();
+        let mut all_succeeded = true;
+        for key in chunk.run_keys() {
+            if let Some(rejection) = self
+                .idempotency_keys
+                .get(&format!("run_request_rejected:{key}"))
+            {
+                latest = latest.max(rejection.row_version.as_str());
+                all_succeeded = false;
+                continue;
+            }
+            let Some(index) = self.run_key_index.get(&key) else {
+                all_terminal = false;
+                continue;
+            };
+            latest = latest.max(index.row_version.as_str());
+            let Some(run) = self.runs.get(&index.run_id) else {
+                all_terminal = false;
+                continue;
+            };
+            latest = latest.max(run.row_version.as_str());
+            for task in self.tasks.values().filter(|task| task.run_id == run.run_id) {
+                latest = latest.max(task.row_version.as_str());
+            }
+            let effective = self.effective_run_state(&run.run_id).unwrap_or(run.state);
+            any_run = true;
+            all_terminal &= effective.is_terminal();
+            all_succeeded &= effective == RunState::Succeeded;
+        }
+        let next = if all_terminal {
+            if all_succeeded {
+                ChunkState::Succeeded
+            } else {
+                ChunkState::Failed
+            }
+        } else if any_run {
+            ChunkState::Running
+        } else {
+            ChunkState::Planned
+        };
+        if next == chunk.state {
+            return;
+        }
+        let previous = chunk.state;
+        let backfill_id = chunk.backfill_id.clone();
+        let version = latest.max(chunk.row_version.as_str()).to_string();
+        if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
+            chunk.state = next;
+            chunk.row_version.clone_from(&version);
+        }
+        if let Some(backfill) = self.backfills.get_mut(&backfill_id) {
+            if previous == ChunkState::Succeeded {
+                backfill.completed_chunks = backfill.completed_chunks.saturating_sub(1);
+            }
+            if previous == ChunkState::Failed {
+                backfill.failed_chunks = backfill.failed_chunks.saturating_sub(1);
+            }
+            if next == ChunkState::Succeeded {
+                backfill.completed_chunks = backfill.completed_chunks.saturating_add(1);
+            }
+            if next == ChunkState::Failed {
+                backfill.failed_chunks = backfill.failed_chunks.saturating_add(1);
+            }
+            if version.as_str() > backfill.row_version.as_str() {
+                backfill.row_version = version;
+            }
         }
     }
 
@@ -2056,6 +2379,92 @@ impl FoldState {
         changed
     }
 
+    fn fold_task_lease_expired(&mut self, event: &OrchestrationEvent, rivers_retry: bool) -> bool {
+        let OrchestrationEventData::TaskLeaseExpired {
+            run_id,
+            task_key,
+            attempt,
+            attempt_id,
+            observed_row_version,
+            ..
+        } = &event.data
+        else {
+            return false;
+        };
+        let key = (run_id.clone(), task_key.clone());
+        let matches = self.tasks.get(&key).is_some_and(|task| {
+            task.state == TaskState::Running
+                && task.attempt == *attempt
+                && task.attempt_id.as_deref() == Some(attempt_id.as_str())
+                && task.row_version == *observed_row_version
+        });
+        let applied = matches
+            && self.fold_task_finished(
+                run_id,
+                task_key,
+                *attempt,
+                attempt_id,
+                TaskOutcome::Failed,
+                Some(true),
+                None,
+                Some("lease_expired".to_string()),
+                None,
+                None,
+                None,
+                None,
+                &event.event_id,
+                event.timestamp,
+                &event.tenant_id,
+                &event.workspace_id,
+                rivers_retry,
+            );
+        if applied {
+            if let Some(task) = self.tasks.get_mut(&key)
+                && let Some(deadline) = task.retry_not_before
+            {
+                let anchor =
+                    Self::server_reference_time(&event.event_id).unwrap_or(event.timestamp);
+                let backoff = deadline.signed_duration_since(anchor);
+                let deadline = event
+                    .timestamp
+                    .checked_add_signed(backoff)
+                    .map_or(deadline, |from_observation| deadline.max(from_observation));
+                let width = (backoff.num_seconds() / 4).max(1);
+                let hash = sha2::Sha256::digest(event.event_id.as_bytes());
+                let jitter = 1 + i64::from(hash.first().copied().unwrap_or(0)) % width;
+                task.retry_not_before = deadline
+                    .checked_add_signed(chrono::Duration::seconds(jitter))
+                    .or(Some(deadline));
+            }
+            self.refresh_catalog_run_index_for_run(
+                &event.tenant_id,
+                &event.workspace_id,
+                run_id,
+                event.timestamp,
+            );
+        } else {
+            counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
+        }
+        applied
+    }
+
+    fn is_expired_attempt(
+        &self,
+        run_id: &str,
+        task_key: &str,
+        attempt: u32,
+        attempt_id: &str,
+    ) -> bool {
+        self.tasks
+            .get(&(run_id.to_string(), task_key.to_string()))
+            .is_some_and(|task| {
+                task.state == TaskState::RetryWait
+                    && task.attempt == attempt
+                    && task.attempt_id.as_deref() == Some(attempt_id)
+                    && self.expired_attempt_versions.contains(&task.row_version)
+            })
+    }
+
     fn fold_task_started(
         &mut self,
         run_id: &str,
@@ -2065,6 +2474,9 @@ impl FoldState {
         timestamp: DateTime<Utc>,
         event_id: &str,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
 
         if let Some(task) = self.tasks.get_mut(&key) {
@@ -2100,8 +2512,11 @@ impl FoldState {
         attempt: u32,
         attempt_id: &str,
         heartbeat_at: DateTime<Utc>,
-        event_id: &str,
+        event: &OrchestrationEvent,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
         if let Some(task) = self.tasks.get_mut(&key) {
             if task.state.is_terminal() {
@@ -2109,8 +2524,13 @@ impl FoldState {
             }
             // Only update if attempt_id matches (concurrency guard per ADR-022)
             if task.attempt_id.as_deref() == Some(attempt_id) && task.attempt == attempt {
-                task.last_heartbeat_at = Some(heartbeat_at);
-                task.row_version = event_id.to_string();
+                task.last_heartbeat_at = Some(if event.server_heartbeat_version == Some(2) {
+                    task.last_heartbeat_at
+                        .map_or(heartbeat_at, |previous| previous.max(heartbeat_at))
+                } else {
+                    heartbeat_at
+                });
+                task.row_version.clone_from(&event.event_id);
                 return true;
             }
         }
@@ -2195,6 +2615,9 @@ impl FoldState {
         workspace_id: &str,
         rivers_retry: bool,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
 
         if let Some(task) = self.tasks.get(&key) {
@@ -2714,6 +3137,13 @@ impl FoldState {
             return false;
         };
         let key = (run_id.to_string(), task_key.to_string());
+        if self.tasks.get(&key).is_some_and(|task| {
+            task.attempt_id.as_deref().is_some_and(|attempt_id| {
+                self.is_expired_attempt(run_id, task_key, attempt, attempt_id)
+            })
+        }) {
+            return false;
+        }
         let Some(task) = self.tasks.get_mut(&key) else {
             return false;
         };
@@ -3178,7 +3608,9 @@ impl FoldState {
             }
             SourceRef::Backfill { chunk_id, .. } => {
                 if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
-                    chunk.run_id = Some(run_id.to_string());
+                    if !chunk.is_partitioned_run_format() {
+                        chunk.run_id = Some(run_id.to_string());
+                    }
                 }
             }
             SourceRef::Sensor { eval_id, .. } => {
@@ -3234,6 +3666,24 @@ impl FoldState {
             }
         }
 
+        let mut completed_chunks = 0_u32;
+        let mut failed_chunks = 0_u32;
+        let mut row_version = event_id.to_string();
+        for chunk in self
+            .backfill_chunks
+            .values()
+            .filter(|chunk| chunk.backfill_id == backfill_id && chunk.is_partitioned_run_format())
+        {
+            match chunk.state {
+                ChunkState::Succeeded => completed_chunks = completed_chunks.saturating_add(1),
+                ChunkState::Failed => failed_chunks = failed_chunks.saturating_add(1),
+                _ => {}
+            }
+            if chunk.row_version > row_version {
+                row_version.clone_from(&chunk.row_version);
+            }
+        }
+
         self.backfills.insert(
             backfill_id.to_string(),
             BackfillRow {
@@ -3249,11 +3699,11 @@ impl FoldState {
                 state_version: 1,
                 total_partitions,
                 planned_chunks,
-                completed_chunks: 0,
-                failed_chunks: 0,
+                completed_chunks,
+                failed_chunks,
                 parent_backfill_id: parent_backfill_id.cloned(),
                 created_at: timestamp,
-                row_version: event_id.to_string(),
+                row_version,
             },
         );
         true
@@ -3312,7 +3762,9 @@ impl FoldState {
 
             if next_index != backfill.planned_chunks {
                 backfill.planned_chunks = next_index;
-                backfill.row_version = event_id.to_string();
+                if event_id > backfill.row_version.as_str() {
+                    backfill.row_version = event_id.to_string();
+                }
                 changed = true;
             }
         }
@@ -3325,17 +3777,14 @@ impl FoldState {
         from_state: BackfillState,
         to_state: BackfillState,
         state_version: u32,
+        operator: bool,
         event_id: &str,
     ) -> bool {
         let Some(backfill) = self.backfills.get_mut(backfill_id) else {
             return false;
         };
 
-        if event_id <= backfill.row_version.as_str() {
-            return false;
-        }
-
-        if backfill.state != from_state {
+        if !operator && backfill.state != from_state {
             return false;
         }
 
@@ -3344,13 +3793,15 @@ impl FoldState {
         }
 
         let expected_version = backfill.state_version.saturating_add(1);
-        if state_version != expected_version {
+        if !operator && state_version != expected_version {
             return false;
         }
 
         backfill.state = to_state;
-        backfill.state_version = state_version;
-        backfill.row_version = event_id.to_string();
+        backfill.state_version = expected_version;
+        if event_id > backfill.row_version.as_str() {
+            backfill.row_version = event_id.to_string();
+        }
         true
     }
 
@@ -3548,6 +3999,11 @@ impl FoldState {
     }
 
     fn record_idempotency_key(&mut self, event: &OrchestrationEvent) {
+        if event.event_type == "TaskLeaseExpired"
+            && event.idempotency_key.starts_with("lease_expired:")
+        {
+            self.expired_attempt_versions.insert(event.event_id.clone());
+        }
         self.idempotency_keys
             .entry(event.idempotency_key.clone())
             .or_insert_with(|| IdempotencyKeyRow {
@@ -4201,6 +4657,382 @@ mod tests {
             progress_pct: Some(50),
             message: Some("halfway".to_string()),
         })
+    }
+
+    #[test]
+    fn heartbeat_timestamps_do_not_move_backwards() {
+        let newer = Utc::now();
+        let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", newer);
+        let mut second = task_heartbeat_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            newer - chrono::Duration::seconds(10),
+        );
+        first.server_heartbeat_version = Some(2);
+        second.server_heartbeat_version = Some(2);
+        let events = vec![
+            run_triggered_event("run1"),
+            plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ),
+            task_started_event("run1", "extract", 1, "attempt1"),
+            first,
+            second,
+        ];
+        assert!(
+            events
+                .iter()
+                .filter(|event| matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }))
+                .all(|event| event.server_heartbeat_version == Some(2))
+        );
+        let stored = serde_json::to_string(&events).unwrap();
+        let replayed: Vec<OrchestrationEvent> = serde_json::from_str(&stored).unwrap();
+        let mut state = FoldState::new();
+        for event in &replayed {
+            state.fold_event(event);
+        }
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .last_heartbeat_at,
+            Some(newer)
+        );
+    }
+
+    #[test]
+    fn lease_expiry_consumes_the_running_attempt_once() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+            "type": "task_lease_expired", "run_id": "run1", "task_key": "extract",
+            "attempt": 1, "attempt_id": "attempt1", "observed_row_version": row.row_version,
+            "observed_last_heartbeat_at": row.last_heartbeat_at, "heartbeat_timeout_sec": 300
+        }))
+        .unwrap();
+        let expiry = make_event(data);
+        assert_eq!(expiry.event_type, "TaskLeaseExpired");
+        assert_eq!(
+            expiry.idempotency_key,
+            format!("lease_expired:run1:extract:1:attempt1:{}", row.row_version)
+        );
+        let unknown = OrchestrationEvent::new_with_idempotency_key(
+            "tenant-test",
+            "workspace-test",
+            OrchestrationEventData::Unknown,
+            expiry.idempotency_key.clone(),
+        );
+        state.fold_event(&unknown);
+        assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+        let mut replay = state.clone();
+        replay.fold_event(&expiry);
+        state.fold_event(&expiry);
+        let duplicate = make_event(expiry.data.clone());
+        assert_ne!(duplicate.event_id, expiry.event_id);
+        assert_eq!(duplicate.idempotency_key, expiry.idempotency_key);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || state.fold_event(&duplicate));
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_lease_expiry_precondition_failed_total 1")
+        );
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert_eq!(task.attempt, 1);
+        assert_eq!(task.row_version, expiry.event_id);
+        assert!(
+            task.retry_not_before
+                > FoldState::retry_deadline(&expiry.event_id, expiry.timestamp, 1)
+        );
+        assert_eq!(
+            task.retry_not_before,
+            replay
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .retry_not_before
+        );
+        let deadline = task.retry_not_before;
+        state.fold_event(&make_event(OrchestrationEventData::TimerRequested {
+            timer_id: "late-retry-timer".into(),
+            timer_type: EventTimerType::Retry,
+            run_id: Some("run1".into()),
+            task_key: Some("extract".into()),
+            attempt: Some(1),
+            fire_at: Utc::now() - chrono::Duration::seconds(1),
+        }));
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.retry_not_before, deadline);
+        assert_eq!(task.row_version, expiry.event_id);
+        state.fold_event(&task_heartbeat_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            Utc::now(),
+        ));
+        state.fold_event(&task_finished_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            TaskOutcome::Succeeded,
+        ));
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert_eq!(task.row_version, expiry.event_id);
+        state.idempotency_keys.remove("started:run1:extract:1");
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .state,
+            TaskState::RetryWait
+        );
+    }
+
+    #[test]
+    fn lease_expiry_rechecks_the_observed_row_after_heartbeat_or_completion() {
+        for completed in [false, true] {
+            let mut state = FoldState::new();
+            state.fold_event(&run_triggered_event("run1"));
+            state.fold_event(&plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ));
+            state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+            let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+            let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+                "type": "task_lease_expired", "run_id": "run1", "task_key": "extract",
+                "attempt": 1, "attempt_id": "attempt1", "observed_row_version": row.row_version,
+                "observed_last_heartbeat_at": row.last_heartbeat_at, "heartbeat_timeout_sec": 300
+            }))
+            .unwrap();
+            let expiry = make_event(data);
+            let intervening = if completed {
+                task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Succeeded)
+            } else {
+                task_heartbeat_event("run1", "extract", 1, "attempt1", Utc::now())
+            };
+            state.fold_event(&intervening);
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || state.fold_event(&expiry));
+            assert!(
+                handle
+                    .render()
+                    .contains("arco_flow_lease_expiry_precondition_failed_total 1")
+            );
+            let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+            assert_eq!(
+                row.state,
+                if completed {
+                    TaskState::Succeeded
+                } else {
+                    TaskState::Running
+                }
+            );
+            assert_eq!(row.row_version, intervening.event_id);
+            assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+        }
+    }
+
+    #[test]
+    fn unknown_event_does_not_consume_expiry_idempotency_key() {
+        let mut state = FoldState::new();
+        let mut event = OrchestrationEvent::new_with_idempotency_key(
+            "tenant-test",
+            "workspace-test",
+            OrchestrationEventData::Unknown,
+            "lease_expired:run1:extract:1:attempt1:version1",
+        );
+        event.event_type = "FutureExpiry".into();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || state.fold_event(&event));
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_unknown_event_folds_total{event_type=\"other\"} 1")
+        );
+        assert!(!state.idempotency_keys.contains_key(&event.idempotency_key));
+    }
+
+    #[test]
+    fn lease_expiry_for_a_stale_attempt_is_ignored() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 2, "attempt2"));
+        let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        let data = OrchestrationEventData::TaskLeaseExpired {
+            run_id: "run1".into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id: "attempt1".into(),
+            observed_row_version: row.row_version.clone(),
+            observed_last_heartbeat_at: row.last_heartbeat_at,
+            heartbeat_timeout_sec: 300,
+        };
+        let expiry = make_event(data);
+        state.fold_event(&expiry);
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::Running);
+        assert_eq!(task.attempt, 2);
+        assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+    }
+
+    #[test]
+    fn base_fold_golden_history_replays_identically() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/lease_expiry_base_replay.json"
+        ))
+        .unwrap();
+        let events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["events"].clone()).unwrap();
+        let expected: TaskRow = serde_json::from_value(fixture["task"].clone()).unwrap();
+        let mut state = FoldState::new();
+        for event in events {
+            state.fold_event(&event);
+        }
+        assert_eq!(
+            state.tasks.get(&("run1".into(), "extract".into())),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn existing_shape_task_history_replays_identically() {
+        let heartbeat = Utc::now();
+        let older = heartbeat - chrono::Duration::seconds(10);
+        let mut triggered = run_triggered_event("run1");
+        if let OrchestrationEventData::RunTriggered { labels, .. } = &mut triggered.data {
+            labels.insert("fold_capabilities".into(), "lease_expiry.v1".into());
+        }
+        let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", heartbeat);
+        let mut second = task_heartbeat_event("run1", "extract", 1, "attempt1", older);
+        first.event_version = 1;
+        second.event_version = 2; // Historical clients could set the envelope version.
+        let events = vec![
+            triggered,
+            plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ),
+            task_started_event("run1", "extract", 1, "attempt1"),
+            first,
+            second,
+            task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Succeeded),
+        ];
+        let stored = serde_json::to_string(&events).unwrap();
+        let replayed: Vec<OrchestrationEvent> = serde_json::from_str(&stored).unwrap();
+        let mut original = FoldState::new();
+        let mut replay = FoldState::new();
+        for event in &events {
+            original.fold_event(event);
+        }
+        for event in &replayed {
+            replay.fold_event(event);
+        }
+        assert_eq!(original.tasks, replay.tasks);
+        let task = replay
+            .tasks
+            .get(&("run1".into(), "extract".into()))
+            .unwrap();
+        assert_eq!(task.state, TaskState::Succeeded);
+        assert_eq!(task.last_heartbeat_at, Some(older));
+    }
+
+    #[test]
+    fn legacy_failure_message_does_not_claim_expiry_semantics() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        let mut failure =
+            task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Failed);
+        if let OrchestrationEventData::TaskFinished { error_message, .. } = &mut failure.data {
+            *error_message = Some("lease_expired".into());
+        }
+        state.fold_event(&failure);
+        let heartbeat = task_heartbeat_event("run1", "extract", 1, "attempt1", Utc::now());
+        state.fold_event(&heartbeat);
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .row_version,
+            heartbeat.event_id
+        );
     }
 
     fn task_finished_success_with_materialization(
@@ -6619,6 +7451,371 @@ mod tests {
     }
 
     #[test]
+    fn legacy_backfill_chunk_replay_keeps_single_run_identity() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_legacy"));
+        let planned = backfill_chunk_planned_event("bf_legacy", 0);
+        state.fold_event(&planned);
+        let request = OrchestrationEvent::new_with_event_id(
+            "tenant-abc",
+            "workspace-prod",
+            OrchestrationEventData::RunRequested {
+                run_key: "backfill:bf_legacy:chunk:0".into(),
+                request_fingerprint: "fp_backfill_chunk".into(),
+                asset_selection: vec!["analytics.daily".into()],
+                partition_selection: Some(vec!["2025-01-01".into(), "2025-01-02".into()]),
+                trigger_source_ref: SourceRef::Backfill {
+                    backfill_id: "bf_legacy".into(),
+                    chunk_id: "bf_legacy:0".into(),
+                },
+                labels: HashMap::new(),
+                code_version: None,
+            },
+            "evt_bf_legacy_03_request",
+        );
+        state.fold_event(&request);
+        let before = state.backfill_chunks["bf_legacy:0"].clone();
+        assert_eq!(before.run_keys(), vec!["backfill:bf_legacy:chunk:0"]);
+        assert!(before.run_id.is_some());
+        let bytes =
+            super::super::parquet_util::write_backfill_chunks(std::slice::from_ref(&before))
+                .unwrap();
+        let restored = super::super::parquet_util::read_backfill_chunks(&bytes).unwrap();
+        assert_eq!(restored, vec![before.clone()]);
+        state.fold_event(&planned);
+        state.fold_event(&request);
+        assert_eq!(state.backfill_chunks["bf_legacy:0"], before);
+    }
+
+    #[test]
+    fn rejected_partition_requests_fail_the_chunk() {
+        #[derive(Debug)]
+        struct Resolver;
+        impl crate::orchestration::controllers::PartitionResolver for Resolver {
+            fn count_range(&self, _: &str, _: &str, _: &str) -> u32 {
+                2
+            }
+            fn list_range_chunk(&self, _: &str, _: &str, _: &str, _: u32, _: u32) -> Vec<String> {
+                vec![]
+            }
+        }
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_rejected"));
+        let mut chunk = backfill_chunk_planned_event("bf_rejected", 0);
+        let OrchestrationEventData::BackfillChunkPlanned { run_key, .. } = &mut chunk.data else {
+            unreachable!()
+        };
+        *run_key = "backfill:bf_rejected:chunk:0:v2".into();
+        state.fold_event(&chunk);
+        let keys = state.backfill_chunks["bf_rejected:0"].run_keys();
+        for (i, key) in keys.iter().enumerate() {
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunRequestRejected {
+                    run_key: key.clone(),
+                    reason: "AssetNotInManifest".into(),
+                    message: "asset removed".into(),
+                    manifest_sha256: None,
+                    planner_version: 1,
+                },
+                format!("evt_rejected_{i}"),
+            ));
+        }
+        assert_eq!(
+            state.backfill_chunks["bf_rejected:0"].state,
+            ChunkState::Failed
+        );
+        assert_eq!(state.backfills["bf_rejected"].failed_chunks, 1);
+        state
+            .backfills
+            .get_mut("bf_rejected")
+            .unwrap()
+            .total_partitions = 2;
+        let controller = crate::orchestration::controllers::BackfillController::new(
+            std::sync::Arc::new(Resolver),
+        );
+        let watermarks = Watermarks {
+            last_processed_at: Utc::now(),
+            ..Default::default()
+        };
+        let completion = controller.reconcile(
+            &watermarks,
+            &state.backfills,
+            &state.backfill_chunks,
+            &state.runs,
+        );
+        assert_eq!(completion.len(), 1);
+        state.fold_event(&completion[0]);
+        assert_eq!(state.backfills["bf_rejected"].state, BackfillState::Failed);
+        let child = controller
+            .retry_failed(
+                "retry",
+                &state.backfills["bf_rejected"],
+                &[state.backfill_chunks["bf_rejected:0"].clone()],
+                "request",
+                "tenant-abc",
+                "workspace-prod",
+            )
+            .unwrap();
+        assert!(
+            matches!(child.data, OrchestrationEventData::BackfillCreated { parent_backfill_id: Some(parent), .. } if parent == "bf_rejected")
+        );
+    }
+
+    #[test]
+    fn partitioned_chunk_completes_only_after_every_run_finishes() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_new"));
+        let mut chunk = backfill_chunk_planned_event("bf_new", 0);
+        let OrchestrationEventData::BackfillChunkPlanned { run_key, .. } = &mut chunk.data else {
+            unreachable!()
+        };
+        *run_key = "backfill:bf_new:chunk:0:v2".into();
+        state.fold_event(&chunk);
+        for (index, key) in state.backfill_chunks["bf_new:0"]
+            .run_keys()
+            .iter()
+            .enumerate()
+        {
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunRequested {
+                    run_key: key.clone(),
+                    request_fingerprint: format!("fp{index}"),
+                    asset_selection: vec!["analytics.daily".into()],
+                    partition_selection: Some(vec![format!("part{index}")]),
+                    trigger_source_ref: SourceRef::Backfill {
+                        backfill_id: "bf_new".into(),
+                        chunk_id: "bf_new:0".into(),
+                    },
+                    labels: HashMap::new(),
+                    code_version: None,
+                },
+                format!("evt_bf_new_03_req_{index}"),
+            ));
+            let run_id = state.run_key_index[key].run_id.clone();
+            state.fold_event(&OrchestrationEvent::new_with_event_id(
+                "tenant-abc",
+                "workspace-prod",
+                OrchestrationEventData::RunTriggered {
+                    run_id,
+                    plan_id: format!("plan{index}"),
+                    trigger: TriggerInfo::Manual {
+                        user_id: "backfill".into(),
+                    },
+                    root_assets: vec!["analytics.daily".into()],
+                    run_key: Some(key.clone()),
+                    labels: HashMap::new(),
+                    code_version: None,
+                },
+                format!("evt_bf_new_04_run_{index}"),
+            ));
+        }
+        let keys = state.backfill_chunks["bf_new:0"].run_keys();
+        let first = state.run_key_index[&keys[0]].run_id.clone();
+        let second = state.run_key_index[&keys[1]].run_id.clone();
+        let mut out_of_order = state.clone();
+        let late_index = out_of_order.run_key_index.remove(&keys[1]).unwrap();
+        for run_id in [&first, &second] {
+            let run = out_of_order.runs.get_mut(run_id).unwrap();
+            run.state = RunState::Succeeded;
+            run.row_version = "evt_bf_new_06_all_done".into();
+        }
+        out_of_order.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_all_done");
+        assert_eq!(
+            out_of_order.backfill_chunks["bf_new:0"].state,
+            ChunkState::Running
+        );
+        out_of_order
+            .run_key_index
+            .insert(keys[1].clone(), late_index);
+        out_of_order.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_03_late_request");
+        assert_eq!(
+            out_of_order.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        let mut visibility = state.clone();
+        visibility.fold_event(&OrchestrationEvent::new_with_event_id(
+            "tenant-abc",
+            "workspace-prod",
+            OrchestrationEventData::PlanCreated {
+                run_id: first.clone(),
+                plan_id: "plan0".into(),
+                tasks: vec![TaskDef {
+                    key: "analytics.daily".into(),
+                    depends_on: vec![],
+                    asset_key: Some("analytics.daily".into()),
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: true,
+                }],
+            },
+            "evt_bf_new_05_plan",
+        ));
+        for run_id in [&first, &second] {
+            visibility.runs.get_mut(run_id).unwrap().state = RunState::Succeeded;
+        }
+        let task_key = (first.clone(), "analytics.daily".to_string());
+        visibility.tasks.get_mut(&task_key).unwrap().state = TaskState::Succeeded;
+        visibility.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_computed");
+        assert_eq!(
+            visibility.backfill_chunks["bf_new:0"].state,
+            ChunkState::Running
+        );
+        let mut failed = visibility.clone();
+        let failed_task = failed.tasks.get_mut(&task_key).unwrap();
+        failed_task.output_visibility_state = Some(OutputVisibilityState::Failed);
+        failed_task.row_version = "evt_bf_new_07_failed".into();
+        failed.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_failed");
+        assert_eq!(failed.backfill_chunks["bf_new:0"].state, ChunkState::Failed);
+        assert_eq!(failed.backfills["bf_new"].failed_chunks, 1);
+        let task = visibility.tasks.get_mut(&task_key).unwrap();
+        task.output_visibility_state = Some(OutputVisibilityState::Visible);
+        task.row_version = "evt_bf_new_07_visible".into();
+        visibility.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_visible");
+        assert_eq!(
+            visibility.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        state.runs.get_mut(&first).unwrap().state = RunState::Succeeded;
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_05_first_done");
+        assert_eq!(state.backfill_chunks["bf_new:0"].state, ChunkState::Running);
+        let mut paused = state.clone();
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Paused);
+        let reloaded = merge_backfill_rows(vec![
+            state.backfills["bf_new"].clone(),
+            paused.backfills["bf_new"].clone(),
+        ])
+        .unwrap();
+        assert_eq!(reloaded.state, BackfillState::Paused);
+        assert!(reloaded.row_version >= state.backfills["bf_new"].row_version);
+        paused.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Paused,
+            BackfillState::Running,
+            3,
+        ));
+        assert_eq!(paused.backfills["bf_new"].state, BackfillState::Running);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_new",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        assert_eq!(
+            cancelled.backfills["bf_new"].state,
+            BackfillState::Cancelled
+        );
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 0);
+        state.runs.get_mut(&second).unwrap().state = RunState::Succeeded;
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_06_all_done");
+        assert_eq!(
+            state.backfill_chunks["bf_new:0"].state,
+            ChunkState::Succeeded
+        );
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+        state.refresh_partitioned_backfill_chunk("bf_new:0", "evt_bf_new_07_replay");
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+        let created = backfill_created_event("bf_new");
+        state.backfills.remove("bf_new");
+        state.idempotency_keys.remove(&created.idempotency_key);
+        state.fold_event(&created);
+        assert_eq!(state.backfills["bf_new"].completed_chunks, 1);
+    }
+
+    #[test]
+    fn legacy_rejection_fails_running_backfill_once_and_respects_cancel() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_legacy"));
+        let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+            "type": "backfill_legacy_rejected", "backfill_id": "bf_legacy",
+            "reason": "legacy_shape_unsupported/unpinned_range"
+        }))
+        .unwrap();
+        let event = OrchestrationEvent::new("tenant-abc", "workspace-prod", data);
+        let mut cancelled = state.clone();
+        cancelled.fold_event(&backfill_state_changed_event(
+            "bf_legacy",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        ));
+        cancelled.fold_event(&event);
+        assert_eq!(
+            cancelled.backfills["bf_legacy"].state,
+            BackfillState::Cancelled
+        );
+        state.fold_event(&event);
+        state.fold_event(&event);
+        assert_eq!(state.backfills["bf_legacy"].state, BackfillState::Failed);
+        assert_eq!(state.backfills["bf_legacy"].state_version, 2);
+    }
+
+    #[test]
+    fn operator_pause_then_same_version_cancel_is_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_race"));
+        let pause = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        let mut cancel = backfill_state_changed_event(
+            "bf_race",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_bf_race_04_cancel".into();
+        state.fold_event(&pause);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state, BackfillState::Cancelled);
+        state.fold_event(&cancel);
+        assert_eq!(state.backfills["bf_race"].state_version, 3);
+    }
+
+    #[test]
+    fn terminal_backfill_rejects_later_operator_change() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_terminal"));
+        state.fold_event(&backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Succeeded,
+            2,
+        ));
+        let mut cancel = backfill_state_changed_event(
+            "bf_terminal",
+            BackfillState::Running,
+            BackfillState::Cancelled,
+            2,
+        );
+        cancel.event_id = "evt_terminal_cancel".into();
+        state.fold_event(&cancel);
+        state.fold_event(&cancel);
+        assert_eq!(
+            state.backfills["bf_terminal"].state,
+            BackfillState::Succeeded
+        );
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_terminal_cancel")
+        );
+    }
+
+    #[test]
     fn test_fold_backfill_state_changed_updates_state() {
         let mut state = FoldState::new();
 
@@ -6640,7 +7837,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fold_backfill_state_changed_rejects_invalid_version() {
+    fn test_operator_state_changed_uses_current_version() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_004"));
@@ -6656,12 +7853,49 @@ mod tests {
             .backfills
             .get("bf_004")
             .expect("backfill should exist");
-        assert_eq!(backfill.state, BackfillState::Running);
-        assert_eq!(backfill.state_version, 1);
+        assert_eq!(backfill.state, BackfillState::Paused);
+        assert_eq!(backfill.state_version, 2);
     }
 
     #[test]
-    fn test_rejected_backfill_state_changed_does_not_consume_idempotency_key() {
+    fn distinct_operator_events_with_same_version_are_not_dropped() {
+        let mut state = FoldState::new();
+        state.fold_event(&backfill_created_event("bf_same"));
+        let mut pause = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Running,
+            BackfillState::Paused,
+            2,
+        );
+        pause.event_id = "evt_pause_1".into();
+        state.fold_event(&pause);
+        let mut resume = backfill_state_changed_event(
+            "bf_same",
+            BackfillState::Paused,
+            BackfillState::Running,
+            2,
+        );
+        resume.event_id = "evt_resume".into();
+        state.fold_event(&resume);
+        let mut second_pause = pause.clone();
+        second_pause.event_id = "evt_pause_2".into();
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state, BackfillState::Paused);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        state.fold_event(&second_pause);
+        assert_eq!(state.backfills["bf_same"].state_version, 4);
+        let mut invalid = pause;
+        invalid.event_id = "evt_pause_3".into();
+        state.fold_event(&invalid);
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_pause_3")
+        );
+    }
+
+    #[test]
+    fn test_rejected_backfill_state_changed_records_rejection() {
         let mut state = FoldState::new();
 
         state.fold_event(&backfill_created_event("bf_005"));
@@ -6682,8 +7916,10 @@ mod tests {
         assert_eq!(backfill.state, BackfillState::Running);
         assert_eq!(backfill.state_version, 1);
         assert!(
-            !state.idempotency_keys.contains_key(&rejected_key),
-            "rejected transition must not poison the shared idempotency key"
+            state
+                .idempotency_keys
+                .contains_key("backfill_state_rejected:evt_bf_005_03_rejected"),
+            "rejected transition must record its outcome without poisoning the shared key"
         );
 
         let mut accepted = backfill_state_changed_event(

@@ -144,7 +144,7 @@ def test_dispatch_worker_uses_envelope_token_and_callback_url() -> None:
         def task_completed(self, **kwargs: Any) -> None:
             self.completed_calls.append(kwargs)
 
-        def upload_logs(self, **kwargs: Any) -> None:
+        def upload_task_logs(self, **kwargs: Any) -> None:
             _ = kwargs
 
         def close(self) -> None:
@@ -194,7 +194,7 @@ class _RejectingClient:
         _ = kwargs
         raise AssertionError("scope mismatch should be rejected before callbacks")
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:

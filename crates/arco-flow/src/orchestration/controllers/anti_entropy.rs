@@ -17,32 +17,11 @@
 //!
 //! ## Watermark Freshness Guard
 //!
-//! Like all controllers, the sweeper checks watermark freshness before
-//! creating repair actions. This prevents false positives when compaction
-//! is behind and the Parquet state doesn't reflect recent events.
-//!
-//! The wall-clock watermark (`Watermarks::last_processed_at`) only advances
-//! when a new ledger event is compacted, so an idle-but-healthy workspace
-//! looks identical to a broken compactor. Callers that have shown no append
-//! epoch is open (see [`LedgerFreshness::Current`]) bypass the wall-clock
-//! guard for **non-destructive** repairs, which keeps dispatch re-drive and
-//! retry bootstrap reachable in an idle workspace (issues #337 and #338): the
-//! task-staleness threshold (300s heartbeat timeout + 30s grace = 330s) is
-//! larger than the 300s compaction-lag guard, and a dead worker stops the
-//! event flow that would keep the watermark fresh.
-//!
-//! That check compares the orchestration compaction lock's fencing sequence
-//! with the epoch of the last visible publish. It cannot see an append made
-//! outside the lock protocol, or an earlier batch that never published once a
-//! later one did, so it cannot prove the folded prefix is contiguous and is
-//! not a warrant for destroying evidence. `FailStaleRunningTask` therefore
-//! still requires the wall-clock guard — see
-//! [`AntiEntropySweeper::scan_with_ledger_freshness`]. Making the
-//! zombie reaper reachable in a genuinely idle workspace needs the compactor
-//! to refresh `last_processed_at` on idle ticks so that "idle" stops looking
-//! like "lagging"; until then a stale-watermark workspace reports
-//! [`Repair::SkippedDueToLag`] for its stale RUNNING tasks instead of
-//! force-failing them on unproven evidence.
+//! The legacy failure event is guarded by watermark and ledger freshness.
+//! When the selected manifest declares lease-expiry fold support, a reaper
+//! proposes the observed row version instead. The fold checks that version at
+//! acceptance, so the proposal can be made even after a long idle period.
+//! Other repairs retain their existing freshness rules.
 
 use chrono::{DateTime, Duration, Utc};
 use metrics::{counter, histogram};
@@ -91,6 +70,12 @@ pub enum Repair {
         attempt: u32,
         /// Current attempt ID.
         attempt_id: String,
+        /// Version observed when deciding to expire the attempt.
+        observed_row_version: String,
+        /// Last heartbeat observed by the scanner.
+        observed_last_heartbeat_at: Option<DateTime<Utc>>,
+        /// Heartbeat timeout observed by the scanner.
+        heartbeat_timeout_sec: u32,
         /// Reason the repair was triggered.
         reason: String,
     },
@@ -108,9 +93,9 @@ pub enum Repair {
 impl Repair {
     /// Whether executing this repair destroys evidence that cannot be recovered.
     ///
-    /// [`Repair::FailStaleRunningTask`] writes a terminal failure over an
-    /// attempt that may still be running, or that may already have completed
-    /// durably without the projection showing it. Nothing undoes that.
+    /// The legacy form of [`Repair::FailStaleRunningTask`] writes an
+    /// unconditional failure. The conditional form carries a row version and
+    /// is checked by the fold.
     ///
     /// The dispatch repairs are re-drives: they route work through
     /// deterministic dispatch ids that the control plane and the worker both
@@ -139,15 +124,14 @@ pub enum LedgerFreshness {
     /// event that is durable but unfolded because it was appended outside the
     /// lock protocol, or by an earlier acquisition whose compaction failed
     /// before a later one published, is invisible to it. Non-destructive
-    /// repairs may run on this evidence; destructive ones may not.
+    /// repairs may run on this evidence; legacy destructive ones may not.
     Current,
     /// The check ran and did **not** find the ledger current: an append epoch
     /// is open or never published, or the witness could not be read.
     ///
     /// This is treated as positive evidence that the projection may be behind,
-    /// so it blocks destructive repair outright — the stale RUNNING row the
-    /// sweeper is about to overwrite may be contradicted by the very event
-    /// that has not been folded.
+    /// so it blocks legacy destructive repair. A conditional expiry is checked
+    /// against the selected state at acceptance instead.
     Stale,
     /// The caller did not check. Only the wall-clock compaction-lag guard
     /// applies, which is the behaviour that predates the freshness check.
@@ -165,6 +149,7 @@ pub struct AntiEntropySweeper {
     dispatch_timeout: Duration,
     /// Maximum compaction lag before skipping repairs.
     max_compaction_lag: Duration,
+    max_reaps: usize,
 }
 
 const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
@@ -182,13 +167,8 @@ const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
 ///   `heartbeat_timeout_sec / 5` seconds, clamped to at most 60s
 ///   (`python/arco/src/arco_flow/worker/server.py`), so several consecutive
 ///   heartbeats must be lost before the window can expire.
-/// - `DEFAULT_MAX_COMPACTION_LAG` (300s) is *smaller* than the 330s force-fail
-///   window, so a workspace whose watermark has gone stale reports
-///   [`Repair::SkippedDueToLag`] for its stale RUNNING tasks.
-///   [`LedgerFreshness::Current`] does not lift that guard for the force-fail,
-///   because the epoch witness cannot exclude a durable-but-unfolded event
-///   (appended outside the lock protocol, or by an earlier acquisition that
-///   never published) carrying the task's terminal result.
+/// - Legacy unconditioned failures retain the compaction-lag guard. Conditional
+///   expiry uses the observed row version instead.
 pub const RUNNING_TASK_STALENESS_GRACE: Duration = Duration::seconds(30);
 
 impl AntiEntropySweeper {
@@ -203,6 +183,7 @@ impl AntiEntropySweeper {
             ready_timeout,
             dispatch_timeout,
             max_compaction_lag,
+            max_reaps: 100,
         }
     }
 
@@ -219,6 +200,13 @@ impl AntiEntropySweeper {
             Duration::minutes(10),
             DEFAULT_MAX_COMPACTION_LAG,
         )
+    }
+
+    /// Limits lease expiries emitted by one scan.
+    #[must_use]
+    pub const fn with_max_reaps(mut self, max_reaps: usize) -> Self {
+        self.max_reaps = max_reaps;
+        self
     }
 
     /// Scans for stuck work and returns repair actions.
@@ -283,6 +271,20 @@ impl AntiEntropySweeper {
         outbox: &[DispatchOutboxRow],
         now: DateTime<Utc>,
     ) -> Vec<Repair> {
+        self.scan_with_lease_expiry(watermarks, ledger_freshness, tasks, outbox, now, false)
+    }
+
+    /// Scans with conditional lease expiry enabled only after reader rollout.
+    #[must_use]
+    pub fn scan_with_lease_expiry(
+        &self,
+        watermarks: &Watermarks,
+        ledger_freshness: LedgerFreshness,
+        tasks: &[TaskRow],
+        outbox: &[DispatchOutboxRow],
+        now: DateTime<Utc>,
+        lease_expiry_supported: bool,
+    ) -> Vec<Repair> {
         let _guard = TimingGuard::new(|duration| {
             histogram!(
                 metrics_names::ORCH_CONTROLLER_RECONCILE_SECONDS,
@@ -291,10 +293,7 @@ impl AntiEntropySweeper {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness first. A current freshness witness lets
-        // non-destructive repairs proceed despite wall-clock staleness;
-        // destructive ones still need the wall-clock guard, because the
-        // witness cannot prove that every durable event was folded.
+        // The lag and witness guards remain in force for legacy failures.
         let compaction_lag = now - watermarks.last_processed_at;
         let lag_exceeded = compaction_lag > self.max_compaction_lag;
         let skip_for_lag = ledger_freshness != LedgerFreshness::Current && lag_exceeded;
@@ -302,15 +301,21 @@ impl AntiEntropySweeper {
         // positive evidence that the ledger is behind. Freshness can only
         // withhold that permission, never grant it.
         let block_destructive = lag_exceeded || ledger_freshness == LedgerFreshness::Stale;
-        let repairs = if skip_for_lag {
-            // Skip all repairs when compaction is lagging
+        let mut repairs = if skip_for_lag {
+            // Conditional expiry remains safe when the watermark is old.
             tasks
                 .iter()
                 .filter(|t| self.needs_repair(t, now))
-                .map(|t| Repair::SkippedDueToLag {
-                    run_id: t.run_id.clone(),
-                    task_key: t.task_key.clone(),
-                    compaction_lag_secs: compaction_lag.num_seconds(),
+                .filter_map(|t| {
+                    if lease_expiry_supported && t.state == TaskState::Running {
+                        Self::check_running_task(t, now)
+                    } else {
+                        Some(Repair::SkippedDueToLag {
+                            run_id: t.run_id.clone(),
+                            task_key: t.task_key.clone(),
+                            compaction_lag_secs: compaction_lag.num_seconds(),
+                        })
+                    }
                 })
                 .collect()
         } else {
@@ -325,7 +330,7 @@ impl AntiEntropySweeper {
 
             for task in tasks {
                 if let Some(repair) = self.check_task(task, &dispatched_tasks, outbox, now) {
-                    if block_destructive && repair.is_destructive() {
+                    if block_destructive && repair.is_destructive() && !lease_expiry_supported {
                         repairs.push(Repair::SkippedDueToLag {
                             run_id: task.run_id.clone(),
                             task_key: task.task_key.clone(),
@@ -340,6 +345,21 @@ impl AntiEntropySweeper {
             repairs
         };
 
+        let mut reaps = 0;
+        let mut deferred = 0;
+        repairs.retain(|repair| {
+            if matches!(repair, Repair::FailStaleRunningTask { .. }) {
+                if reaps >= self.max_reaps {
+                    deferred += 1;
+                    return false;
+                }
+                reaps += 1;
+            }
+            true
+        });
+        if deferred > 0 {
+            counter!(metrics_names::LEASE_EXPIRY_LIMIT_TOTAL).increment(deferred);
+        }
         let count = u64::try_from(repairs.len()).unwrap_or(0);
         counter!(
             metrics_names::ORCH_CONTROLLER_ACTIONS_TOTAL,
@@ -494,12 +514,15 @@ impl AntiEntropySweeper {
             task_key: task.task_key.clone(),
             attempt: task.attempt,
             attempt_id,
+            observed_row_version: task.row_version.clone(),
+            observed_last_heartbeat_at: task.last_heartbeat_at,
+            heartbeat_timeout_sec: task.heartbeat_timeout_sec,
             reason: "heartbeat_timeout_anti_entropy".to_string(),
         })
     }
 
     fn running_task_is_stale(task: &TaskRow, now: DateTime<Utc>) -> bool {
-        let Some(reference_time) = task.last_heartbeat_at.or(task.started_at) else {
+        let Some(reference_time) = task.last_heartbeat_at.max(task.started_at) else {
             return false;
         };
         let timeout = Duration::seconds(i64::from(task.heartbeat_timeout_sec));
@@ -897,6 +920,78 @@ mod tests {
             }
             _ => panic!("Expected FailStaleRunningTask repair"),
         }
+    }
+
+    #[test]
+    fn idle_running_attempt_is_reaped_after_heartbeat_timeout() {
+        let now = Utc::now();
+        let silence_started = now - Duration::seconds(331);
+        let mut watermarks = fresh_watermarks(now);
+        watermarks.last_processed_at = silence_started;
+        let mut task = make_task_row("extract", TaskState::Running, None);
+        task.heartbeat_timeout_sec = 300;
+        task.last_heartbeat_at = Some(silence_started);
+
+        let repairs = AntiEntropySweeper::with_defaults().scan_with_lease_expiry(
+            &watermarks,
+            LedgerFreshness::Current,
+            &[task],
+            &[],
+            now,
+            true,
+        );
+        assert!(matches!(
+            repairs.as_slice(),
+            [Repair::FailStaleRunningTask { .. }]
+        ));
+    }
+
+    #[test]
+    fn heartbeat_deadline_uses_the_later_of_start_and_heartbeat() {
+        let now = Utc::now();
+        let mut task = make_task_row("extract", TaskState::Running, None);
+        task.started_at = Some(now - Duration::seconds(10));
+        task.last_heartbeat_at = Some(now - Duration::seconds(200));
+        assert!(!AntiEntropySweeper::running_task_is_stale(&task, now));
+        task.started_at = Some(now - Duration::seconds(200));
+        task.last_heartbeat_at = None;
+        assert!(AntiEntropySweeper::running_task_is_stale(&task, now));
+    }
+
+    #[test]
+    fn expiry_burst_is_bounded_per_activation() {
+        let now = Utc::now();
+        let mut watermarks = fresh_watermarks(now);
+        watermarks.last_processed_at = now - Duration::hours(1);
+        let tasks: Vec<_> = (0..101)
+            .map(|index| {
+                let mut task = make_task_row(&format!("task{index}"), TaskState::Running, None);
+                task.started_at = Some(now - Duration::hours(1));
+                task
+            })
+            .collect();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let repairs = metrics::with_local_recorder(&recorder, || {
+            AntiEntropySweeper::with_defaults().scan_with_lease_expiry(
+                &watermarks,
+                LedgerFreshness::Stale,
+                &tasks,
+                &[],
+                now,
+                true,
+            )
+        });
+        assert_eq!(repairs.len(), 100);
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_lease_expiry_limit_total 1")
+        );
+        let limited = AntiEntropySweeper::with_defaults()
+            .with_max_reaps(2)
+            .scan_with_lease_expiry(&watermarks, LedgerFreshness::Stale, &tasks, &[], now, true);
+        assert_eq!(limited.len(), 2);
     }
 
     /// Issue #338 regression: at default configuration

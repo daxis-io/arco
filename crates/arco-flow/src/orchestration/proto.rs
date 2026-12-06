@@ -105,6 +105,11 @@ pub enum OrchestrationProtoError {
 pub fn event_to_proto_envelope(
     event: &OrchestrationEvent,
 ) -> Result<proto::OrchestrationEventEnvelope, OrchestrationProtoError> {
+    if event.server_heartbeat_version.is_some() {
+        return Err(OrchestrationProtoError::UnsupportedEventKind {
+            kind: "server-versioned TaskHeartbeat",
+        });
+    }
     Ok(proto::OrchestrationEventEnvelope {
         event_id: event.event_id.clone(),
         event_version: event.event_version,
@@ -142,6 +147,7 @@ pub fn event_from_proto_envelope(
         event_id: envelope.event_id.clone(),
         event_type: data.event_type().to_string(),
         event_version: envelope.event_version,
+        server_heartbeat_version: None,
         timestamp: protobuf_to_chrono(
             envelope.timestamp.as_ref(),
             "orchestration_event_envelope.timestamp",
@@ -729,6 +735,11 @@ fn event_data_to_proto(
                 state_version: *state_version,
                 changed_by: changed_by.clone(),
             })
+        }
+        OrchestrationEventData::TaskLeaseExpired { .. } => {
+            return Err(OrchestrationProtoError::UnsupportedEventKind {
+                kind: "TaskLeaseExpired",
+            });
         }
         OrchestrationEventData::Unknown => {
             return Err(OrchestrationProtoError::UnsupportedEventKind { kind: "Unknown" });

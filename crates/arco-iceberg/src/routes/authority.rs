@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
 use crate::context::IcebergRequestContext;
@@ -15,7 +16,43 @@ pub(super) fn is_control_v1(state: &IcebergState, ctx: &IcebergRequestContext) -
         == CatalogAuthorityKind::ControlV1
 }
 
-pub(super) fn read(
+/// Resolves the request's catalog authority for a read, after the production
+/// activation check for reads (ADR-045 section 14.3).
+pub(super) async fn read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Read).await?;
+    read_unchecked(state, ctx)
+}
+
+/// Resolves the catalog authority of a handler that reads the catalog and
+/// then writes (a commit, drop, register or property update), after the
+/// production activation check for writes (ADR-045 section 14.3).
+pub(super) async fn read_for_write(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Write).await?;
+    read_unchecked(state, ctx)
+}
+
+/// Refuses a request in a scope whose format-capability marker this binary
+/// cannot serve for `access`: an invalid marker, a marker bound to another
+/// scope, or one above this binary's levels (ADR-045 section 14.3).
+async fn require_format_access(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    access: FormatAccess,
+) -> IcebergResult<()> {
+    let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    load_format_gate(&storage, access)
+        .await
+        .map_err(IcebergError::from)?;
+    Ok(())
+}
+
+fn read_unchecked(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
@@ -38,6 +75,7 @@ pub(super) async fn write(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Write).await?;
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     if is_control_v1(state, ctx) {
         return CatalogAuthority::control_v1_bound(

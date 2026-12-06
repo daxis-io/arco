@@ -66,7 +66,8 @@ impl std::fmt::Debug for DispatchEnvelopeSpec {
 /// `requires_visible_output` tells the worker whether success must carry an
 /// owner-verifiable publication. A missing row (repair paths racing state
 /// pruning) degrades to an envelope without execution scope, matching the
-/// legacy wire shape.
+/// legacy wire shape. Input bindings come from the accepted plan and are added
+/// by [`populate_accepted_payload`](super::accepted_plan::populate_accepted_payload).
 #[must_use]
 pub fn dispatch_envelope_for_attempt(
     spec: DispatchEnvelopeSpec,
@@ -85,6 +86,7 @@ pub fn dispatch_envelope_for_attempt(
         partition_key: task.and_then(|row| row.partition_key.clone()),
         heartbeat_timeout_sec: task.map(|row| row.heartbeat_timeout_sec),
         requires_visible_output: task.map(|row| row.requires_visible_output),
+        inputs: None,
         worker_queue: spec.worker_queue,
         callback_base_url: spec.callback_base_url,
         task_token: spec.task_token,

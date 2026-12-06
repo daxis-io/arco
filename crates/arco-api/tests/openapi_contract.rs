@@ -73,3 +73,54 @@ fn asset_output_default_and_task_requirement_are_documented() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn task_log_contract_documents_framing_auth_and_errors() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    let post = &spec["paths"]["/api/v1/tasks/{task_id}/logs"]["post"];
+    anyhow::ensure!(post["security"] == serde_json::json!([{"taskAuth": []}]));
+    anyhow::ensure!(
+        post["requestBody"]["content"]["application/octet-stream"]["schema"]["format"] == "binary"
+    );
+    let parameters = post["parameters"].as_array().context("query parameters")?;
+    for name in ["attempt", "attemptId"] {
+        anyhow::ensure!(
+            parameters
+                .iter()
+                .any(|p| p["name"] == name && p["in"] == "query")
+        );
+    }
+    for code in ["400", "401", "404", "409", "410", "413", "500", "503"] {
+        let schema = if code == "500" {
+            "ApiErrorBody"
+        } else {
+            "CallbackErrorResponse"
+        };
+        anyhow::ensure!(
+            post["responses"][code]["content"]["application/json"]["schema"]["$ref"]
+                == format!("#/components/schemas/{schema}"),
+            "response {code}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task_upload_contracts_document_one_indexed_attempts() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    for (route, method) in [("logs", "post"), ("output", "put")] {
+        let parameters =
+            spec["paths"][format!("/api/v1/tasks/{{task_id}}/{route}")][method]["parameters"]
+                .as_array()
+                .context("query parameters")?;
+        let attempt = parameters
+            .iter()
+            .find(|p| p["name"] == "attempt" && p["in"] == "query")
+            .context("attempt query parameter")?;
+        anyhow::ensure!(
+            attempt["schema"]["minimum"] == 1,
+            "{route} attempt must start at 1"
+        );
+    }
+    Ok(())
+}

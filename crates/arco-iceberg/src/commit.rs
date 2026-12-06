@@ -301,7 +301,10 @@ impl<S: StorageBackend> CommitService<S> {
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_key_hash = IdempotencyMarker::hash_key(&idempotency_key);
 
-        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
+        // Aborting a stale pending transaction rewrites a record in the
+        // request's own storage scope.
+        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage))
+            .with_scope(self.governance.scope().clone());
 
         for _ in 0..MAX_TAKEOVER_ATTEMPTS {
             let (pointer, mut pointer_version) = pointer_store

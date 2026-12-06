@@ -21,6 +21,7 @@ fn sample_envelope() -> WorkerDispatchEnvelope {
         partition_key: Some("date=d:2026-01-01".to_string()),
         heartbeat_timeout_sec: Some(300),
         requires_visible_output: Some(true),
+        inputs: None,
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://api.arco.dev".to_string(),
         task_token: "jwt-token".to_string(),

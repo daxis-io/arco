@@ -269,11 +269,14 @@ task-scoped bearer token:
   that closes the stalled upstream connection or resets its stream.
 
 How often a worker sees `input_not_visible` depends on when the run starts a
-downstream task. Runs that start a task as soon as its upstream succeeded can
-start it in the short window between the upstream's recorded success and the
-recorded verification of its output; the 409 protects them, and the Python
-worker waits and retries it a bounded number of times. Runs that start a
-downstream task only once its upstream outputs are verified rarely see it.
+downstream task. Runs that keep the legacy dependency-release rule start a task
+as soon as its upstream succeeded. Those are runs accepted before the rule
+existed, and runs whose writer could not establish the fold-capability barrier.
+They can start it in the short window between the upstream's recorded success
+and the recorded verification of its output. The 409 protects them, and the
+Python worker waits and retries it a bounded number of times. Runs bound to the
+verified-output rule start a downstream task only once its upstream outputs are
+verified, so they rarely see it.
 
 `GET /api/v1/tasks/{taskId}/publication` uses the same task-scoped bearer token
 and returns a descriptor only when the current attempt is `Visible` and carries

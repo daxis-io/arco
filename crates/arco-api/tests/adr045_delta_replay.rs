@@ -70,6 +70,10 @@ struct Faults {
     hang_completion: AtomicBool,
     /// Fail the next Delta log write once: an ambiguous coordinator failure.
     fail_log_once: AtomicBool,
+    /// Interrupt once after the Delta log is durable, before the receipt.
+    fail_receipt_once: AtomicBool,
+    /// Hide an existing receipt from the initial replay lookup, but not from commit.
+    hide_receipt_once: AtomicBool,
     /// Hold the first Delta log write until [`Faults::log_release`], and
     /// answer the next one as if another writer had already written that
     /// version: one attempt is mid-commit while another sees no log yet.
@@ -109,6 +113,11 @@ impl StorageBackend for FaultBackend {
         data: bytes::Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.contains("delta/idempotency/")
+            && self.faults.fail_receipt_once.swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::storage("injected Delta receipt failure"));
+        }
         let index = path.contains("delta/replay-index/");
         let completion = index && String::from_utf8_lossy(&data).contains("committedVersion");
         if index
@@ -157,6 +166,11 @@ impl StorageBackend for FaultBackend {
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        if path.contains("delta/idempotency/")
+            && self.faults.hide_receipt_once.swap(false, Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
         self.inner.head(path).await
     }
 
@@ -591,6 +605,56 @@ async fn before_the_marker_nothing_is_bound_and_replays_are_unchanged() {
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed, committed);
     assert!(fixture.entry(&key).await.is_none());
+}
+
+#[tokio::test]
+async fn new_delta_receipt_fingerprint_requires_an_active_marker() {
+    assert_delta_receipt_fingerprint_gate(false).await;
+}
+
+#[tokio::test]
+async fn recovered_delta_receipt_fingerprint_requires_an_active_marker() {
+    assert_delta_receipt_fingerprint_gate(true).await;
+}
+
+async fn assert_delta_receipt_fingerprint_gate(recover: bool) {
+    for marker in [false, true] {
+        let fixture = fixture(marker).await;
+        let key = Uuid::now_v7().to_string();
+        let path = fixture.receipt_path(&key);
+        if recover {
+            fixture
+                .faults
+                .fail_receipt_once
+                .store(true, Ordering::SeqCst);
+            let (status, body) = fixture.commit(Some("alice"), &key).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(fixture.committed_any_log().await);
+            assert!(
+                fixture
+                    .storage
+                    .head_raw(&path)
+                    .await
+                    .expect("head")
+                    .is_none()
+            );
+        }
+
+        let (status, body) = fixture.commit(Some("alice"), &key).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "marker={marker} recover={recover}: {body}"
+        );
+        let receipt: Value =
+            serde_json::from_slice(&fixture.storage.get_raw(&path).await.expect("receipt"))
+                .expect("decode receipt");
+        if marker {
+            assert!(receipt["request_fingerprint"].is_string(), "{receipt}");
+        } else {
+            assert!(receipt.get("request_fingerprint").is_none(), "{receipt}");
+        }
+    }
 }
 
 /// Review round 2, blockers 5 and 6: a failed reservation write fails the
@@ -1083,4 +1147,56 @@ async fn a_receipt_without_matching_evidence_is_not_adopted() {
             "{case}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_receipt_for_another_staged_version_does_not_settle_a_bound_key() {
+    assert_other_staged_version_is_refused(false).await;
+}
+
+#[tokio::test]
+async fn a_receipt_found_during_commit_does_not_settle_a_different_bound_request() {
+    assert_other_staged_version_is_refused(true).await;
+}
+
+async fn assert_other_staged_version_is_refused(hide_initial_receipt: bool) {
+    let mut fixture = fixture(true).await;
+    let key = Uuid::now_v7().to_string();
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Keep the staged path and bytes identical so the legacy payload hash matches.
+    let staged = fixture.staged_path();
+    let bytes = fixture.storage.get_raw(&staged).await.expect("stage");
+    fixture.storage.delete(&staged).await.expect("delete stage");
+    let write = fixture
+        .storage
+        .put_raw(&staged, bytes, WritePrecondition::DoesNotExist)
+        .await
+        .expect("recreate staged bytes");
+    let version = match write {
+        WriteResult::Success { version } => Some(version),
+        WriteResult::PreconditionFailed { .. } => None,
+    }
+    .expect("stage should be recreated");
+    assert_ne!(fixture.commit_body["staged_version"], version);
+    fixture.commit_body["staged_version"] = json!(version);
+    fixture.leave_pending("alice", &key).await;
+    fixture
+        .faults
+        .hide_receipt_once
+        .store(hide_initial_receipt, Ordering::SeqCst);
+
+    let (status, body) = fixture.commit(Some("alice"), &key).await;
+    assert!(!fixture.faults.hide_receipt_once.load(Ordering::SeqCst));
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "hidden={hide_initial_receipt}: {body}"
+    );
+    assert_eq!(body["code"], "DELTA_IDEMPOTENCY_KEY_UNSETTLED");
+    assert_eq!(
+        fixture.state(&key).await,
+        Some(DeltaReplayEntryState::Pending)
+    );
 }

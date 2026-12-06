@@ -330,6 +330,7 @@ dependencies = [
 name = "arco-delta"
 version = "0.3.0"
 dependencies = [
+ "arco-catalog",
  "arco-core",
  "async-trait",
  "bytes",

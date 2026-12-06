@@ -386,7 +386,7 @@ pub(crate) async fn commit_staged(
         // Validate everything cheap before anything durable: placement
         // resolution and the request's key and staged path. A malformed
         // request never leaves a reservation behind.
-        let coordinator =
+        let mut coordinator =
             match bind_delta_table(&state, &ctx, storage.clone(), &table, table_id).await {
                 Ok(bound) => bound.coordinator,
                 Err(error) => {
@@ -403,6 +403,9 @@ pub(crate) async fn commit_staged(
                     return Err(error);
                 }
             };
+        if let Some(record) = &replay.bindings.record {
+            coordinator = coordinator.with_new_format_permit(record.permit())?;
+        }
         coordinator.validate_commit_request(&commit_request)?;
         // The binding is durable before any result can be committed or
         // replayed: a key reserved by another request is refused here.

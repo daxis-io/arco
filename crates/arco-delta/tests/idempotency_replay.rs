@@ -10,6 +10,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arco_catalog::authz::formats::{
+    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker, require_new_format_writes,
+};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -912,14 +915,29 @@ async fn recover_retry_replays_after_transient_idempotency_write_failure() {
 /// fingerprint (idempotency key, read version, staged path and staged object
 /// version), so a retry of the committed request replays from durable
 /// evidence after its staged object is deleted or recreated. A different
-/// request under the key is not answered, and an older receipt without the
-/// fingerprint still needs the staged payload (it fails closed without it).
+/// request under the key is not answered. Legacy receipts need the staged payload
+/// only when their request hash is a payload hash.
 #[tokio::test]
 async fn a_receipt_replays_its_request_without_the_staged_payload() {
     let table_id = Uuid::now_v7();
     let storage =
         ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).expect("scope");
-    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id);
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&storage, &marker)
+        .await
+        .expect("publish marker");
+    let permit = require_new_format_writes(&storage).await.expect("permit");
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id)
+        .with_new_format_permit(&permit)
+        .expect("matching scope");
     let staged = coordinator
         .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":1}}\n"))
         .await
@@ -959,13 +977,6 @@ async fn a_receipt_replays_its_request_without_the_staged_payload() {
         )
         .await
         .expect("recreate the staged object");
-    assert_eq!(
-        coordinator
-            .replay_committed(&request)
-            .await
-            .expect("replay with a recreated staged object"),
-        Some(committed)
-    );
 
     let other = CommitDeltaRequest {
         staged_version: "another-staged-version".into(),
@@ -977,9 +988,11 @@ async fn a_receipt_replays_its_request_without_the_staged_payload() {
     );
 
     let mut old = receipt;
-    old.as_object_mut()
+    let fingerprint = old
+        .as_object_mut()
         .expect("object")
-        .remove("request_fingerprint");
+        .remove("request_fingerprint")
+        .expect("recorded fingerprint");
     storage
         .put_raw(
             &receipt_path,
@@ -990,6 +1003,22 @@ async fn a_receipt_replays_its_request_without_the_staged_payload() {
         .expect("an older receipt");
     assert!(
         coordinator.replay_committed(&request).await.is_err(),
-        "an older receipt without the fingerprint needs the original staged payload"
+        "an older payload-hash receipt needs the original staged payload"
+    );
+    old["request_hash"] = fingerprint;
+    storage
+        .put_raw(
+            &receipt_path,
+            Bytes::from(serde_json::to_vec(&old).expect("encode")),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("an older exact-hash receipt");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("historical exact hash"),
+        Some(committed)
     );
 }

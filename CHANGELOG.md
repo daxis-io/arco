@@ -159,8 +159,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `dependency_release.verified_output.v1` on the frozen run event, never by a
   run label. Runs accepted before this release keep their previous behavior, as
   do runs whose writer could not establish the barrier below.
-  Migration: deploy every compactor, and every binary that compacts in process,
-  before the API and the automation reconciler. Before the first bound run in a
+  Migration: before any workspace gets a capability marker, upgrade every
+  compactor first, then the dispatcher, sweeper and other controllers, and last
+  the API and the automation reconciler, which bind runs (ADR-046, "Deployment
+  order"). Once a marker exists, never roll a reader back to a release before
+  #548: it loads the projection without validating the schema. Before the
+  first bound run in a
   workspace, the writer that freezes its plan publishes the shared
   fold-capability barrier (ADR-046) through the fenced compaction path: the
   orchestration manifest moves to schema version 4 and lists
@@ -175,10 +179,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   delay their dependents until they publish. In a workspace with any fold
   capability enabled, orchestration projection deltas keep acceptance order, so
   a late publication claim stays bound across a reload even when its event ID
-  sorts below the completion it follows. A compaction request naming
-  `lease_expiry.v1` is refused (400) by a compactor without
-  `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`, and a published capability is never
-  removed.
+  sorts below the completion it follows. While a workspace lacks the
+  `lease_expiry.v1` marker, a compaction request naming it is refused (400) by
+  a compactor without `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`. Once the marker
+  exists, such a compactor accepts the request and keeps the marker. A
+  published capability is never removed.
 - Owner verification of a publication claim now separates a definitive
   rejection from an unavailable owner. A storage read error or a verification
   timeout no longer records `Failed`. The output stays `Pending`, and the

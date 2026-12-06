@@ -178,8 +178,10 @@ barrier:
 - Writers enable new semantics for new work only when the selected manifest
   supports the capability.
 - The barrier is published before the first capability-dependent work.
-  Only compactors configured as ready publish `lease_expiry.v1`, and a
-  compaction request naming it is refused by any other compactor. The writer
+  Only compactors configured as ready first publish `lease_expiry.v1`. While
+  the marker is absent, any other compactor refuses a compaction request naming
+  it (400). Once the marker is present, a readiness-off compactor accepts such a
+  request and keeps the marker. The writer
   that binds the first run publishes `dependency_release.verified_output.v1`
   through the fenced compaction path and checks that it is visible. If it
   cannot, the work keeps the old rules.
@@ -189,10 +191,20 @@ barrier:
   therefore stays bound across a reload even if its event ID sorts below the
   completion it follows.
 
-Deploy compactors, and every binary that compacts in process, before the API
-and controllers. Rolling a compactor back after a barrier exists halts
-compaction for that workspace until the compactor is upgraded again. It never
-folds capability-dependent work under the old rules.
+Upgrade every state reader and every compactor before any workspace gets a
+capability marker, in this order:
+
+1. compactors, with `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` off;
+2. the other state readers: dispatcher, sweeper and other controllers;
+3. the writers that bind runs: the API and the automation reconciler.
+
+Enable lease-expiry readiness only after that. ADR-046 ("Deployment order")
+explains why. Rolling a compactor back after a barrier exists halts compaction
+for that workspace until the compactor is upgraded again. It never folds
+capability-dependent work under the old rules. Once any workspace carries a
+marker, never roll a reader back to a release before #548. Such a reader loads
+the projection without validating its schema, so it would merge
+acceptance-ordered deltas by event ID.
 
 ## Run Code Version
 

@@ -44,12 +44,17 @@ heartbeat, completion, or expiry while retaining its idempotency key.
 
 Manifest order also holds, whether or not lease expiry is enabled, for every new
 delta in a workspace whose selected manifest carries any fold capability, and
-for a delta whose batch requires one. Only readers that implement the
-fold-capability barrier can read such a manifest, and they all merge ordered
-deltas. Without this, a late publication claim accepted after a completion, but
-minted with a lower event ID by another API replica, could be dropped on reload
-while its idempotency key blocks the retry. Workspaces without a capability keep
-the original merge rule.
+for a delta whose batch requires one. Readers released with the barrier
+(#548 onward) validate the manifest's capabilities before they use its
+projection, and they merge ordered deltas. Compactors released before the
+barrier refuse the manifest's schema. A projection reader released before #548
+does not: an API, dispatcher, sweeper or controller of that age loads the
+projection without validating the schema and would merge these deltas by event
+ID. Readers must therefore be upgraded first (see "Deployment order" under
+"Fold capability barrier"). Without ordered deltas, a late publication claim
+accepted after a completion, but minted with a lower event ID by another API
+replica, could be dropped on reload while its idempotency key blocks the retry.
+Workspaces without a capability keep the original merge rule.
 
 The deadline is the later of attempt start and the last accepted heartbeat,
 plus the configured timeout and 30 seconds of grace. Only the reaper clock being
@@ -126,6 +131,23 @@ Each capability is first enabled only under its own readiness rule. A marker
 the selected manifest already carries is never removed: a compactor rolled back
 to a configuration that would not enable it keeps it on every manifest it
 publishes.
+
+Deployment order. Every state reader and every compactor must run a release
+with the barrier before any workspace gets its first capability marker. A
+workspace gets one when a ready compactor publishes `lease_expiry.v1`, or when
+an upgraded API or automation reconciler binds its first run to
+`dependency_release.verified_output.v1`. Roll out in this order:
+
+1. compactors, with `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` off;
+2. the other state readers: dispatcher, sweeper and other controllers;
+3. the writers that bind runs: the API and the automation reconciler.
+
+Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done.
+Once any workspace carries a marker, never roll a reader back to a release
+before #548: it would read the projection without validating the schema and
+merge ordered deltas by event ID. A reader from #548 onward that lacks one of
+the manifest's capabilities fails closed instead, and a compactor rollback
+halts compaction for the workspace.
 
 A new capability adds its name to the registry, defines its readiness rule,
 binds new work only through a server-authored field, and establishes the

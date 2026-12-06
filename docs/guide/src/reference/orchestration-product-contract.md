@@ -91,8 +91,8 @@ accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
 Missing or unreadable manifest data prevents acceptance and can be retried.
 Backfill chunks group work for progress tracking; each partition key has a
-separate run. A partition key is applied to every selected task, matching the
-current manual-run planner. Range and filter backfills bind the manifest used
+separate run. Each run's key is scoped to its tasks as described in
+[Partition scope](#partition-scope). Range and filter backfills bind the manifest used
 to resolve their partition list when the backfill is accepted; each resulting
 run separately binds the deployed manifest when that run is accepted. Range
 selection supports a single static or time dimension. Multi-asset backfills
@@ -108,6 +108,32 @@ in-flight runs, then fail once with a reason and must be recreated. The API
 provides create, list, get, resume and chunks routes; it has no pause or cancel
 routes. Terminal states remain terminal. Projection merges select the greatest
 state version and then row version.
+
+## Partition scope
+
+A run selects at most one partition key. Manual runs, schedules, sensors and
+backfills plan through one shared manifest planner, which scopes that key to
+each planned task:
+
+- When a key is selected, every selected root asset must be partitioned and
+  the roots must share identical partitioning.
+- A task for a partitioned asset carries the key, normalized by that asset's
+  own partition declaration. Every partitioned asset in the plan, including
+  upstreams and downstreams added by `includeUpstream` or
+  `includeDownstream`, must accept the key. Otherwise the run is rejected:
+  `400` for a manual run, `RunRequestRejected` for automation. Partition
+  mappings between differently partitioned assets are not defined, and the
+  manifest's per-dependency `mapping` field is not read.
+- A task for an unpartitioned asset carries no key, even in a partitioned run.
+  Its dispatch envelope has no `partitionKey`, and its completion adds no
+  `partition_status` row under the run's key. A worker-reported Delta
+  partition in the task output is still recorded as before.
+- A rerun inherits each task's key from the parent run, except that a task
+  whose frozen asset declaration is unpartitioned runs without a key. A task
+  whose parent plan froze no asset declaration keeps the inherited key.
+- Accepted plans are frozen. Runs accepted before this scoping, whose plans
+  carry the key on unpartitioned upstream tasks, recover, replay and fold with
+  the keys they were accepted with, including their `partition_status` rows.
 
 ## Run Code Version
 

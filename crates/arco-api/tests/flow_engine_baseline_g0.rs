@@ -1546,11 +1546,11 @@ async fn g0_b_one_run_selects_the_partition_set() {
     );
 }
 
-/// Proposed: unpartitioned upstream assets are planned, dispatched and
-/// recorded without the downstream partition key. No current contract
-/// defines how a selected partition applies to unpartitioned upstreams.
+/// Unpartitioned upstream assets are planned, dispatched and recorded without
+/// the downstream partition key. Adopted by owner decision as
+/// `G0-PROPOSED-UPSTREAM-PARTITION`: a selected partition key reaches only
+/// partitioned assets that accept it.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-UPSTREAM-PARTITION (owner decision pending): the selected partition key is stamped on unpartitioned upstream tasks"]
 async fn g0_b_unpartitioned_upstreams_carry_no_partition_key() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;

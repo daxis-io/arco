@@ -40,6 +40,28 @@ head `0fb6dd6cdf27c397605c2235bc4b940e4184ed29`, the complete default G0
 harness collected 18 cases: 12 passed and 6 remained ignored. The three known
 gaps listed above flipped to passing in this PR.
 
+## Follow-up: upstream partition scope
+
+The owner adopted `G0-PROPOSED-UPSTREAM-PARTITION`. A later change implements
+it in the shared manifest planner (`plan_manifest_tasks` in
+`crates/arco-flow/src/orchestration/interim_manifest_planning.rs`), which
+manual runs and automation both use. A selected key reaches only partitioned
+assets whose declaration accepts it. Unpartitioned upstreams and downstreams
+are planned, dispatched and recorded without a key, and a partitioned asset
+that does not accept the key rejects the plan. Reruns drop the inherited key
+from tasks whose frozen asset declaration is unpartitioned. Plans accepted
+before the change are frozen and recover with the keys they were accepted
+with. The contract is in the orchestration product contract's "Partition
+scope" section (`docs/guide/src/reference/orchestration-product-contract.md`).
+
+`g0_b_unpartitioned_upstreams_carry_no_partition_key` is no longer ignored. On
+that change's base, main `98d864188cd3902cbf9208694c4c1a23fb2bdc74`, plus the
+change, the default G0 run collected 18 cases: 13 passed (12 G0 cases plus
+the self-check) and 5 remained ignored. The ignored run (`-- --ignored`) gave
+5 failed, each at the assertion its ignore reason names. The remaining
+ignored cases are two entry-point limitations and three proposed-requirement
+cases covering `G0-PROPOSED-PUB-GATE` and `G0-PROPOSED-PARTITION-SET`.
+
 ## 1. Pins and toolchains
 
 | Item | Value |
@@ -201,7 +223,7 @@ self-check.
 | (a) | `g0_a_dependency_order_join_waits_for_both_sources` | PASS | The first dispatch held only the two sources. With `g0.src_a` succeeded and `g0.src_b` still running, a dispatch pass handed nothing to the queue. `g0.joined` dispatched only after both sources were acknowledged, and the aggregate only after the join, with key `region=s:ZWFzdA`. Run `SUCCEEDED`; all four outputs `VISIBLE` |
 | (b) | `g0_b_partition_runs_plan_one_aggregate_task_per_key` | PASS | The manual partitioned baseline has the representative shape: three aggregate tasks with exactly the three keys, one each, each over `g0.joined` and both sources. Each aggregate envelope carried its key; all runs `SUCCEEDED` |
 | (b) | `g0_b_one_run_selects_the_partition_set` | PROPOSED `G0-PROPOSED-PARTITION-SET` | See section 6. The established requirement (three partitions, one task each) is met by the per-partition runs above |
-| (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` | See section 6 |
+| (b) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` at this pin; adopted and passing since (see "Follow-up: upstream partition scope") | See section 6 |
 | (c) | `g0_c_failing_source_leaves_downstream_not_run` | PASS | `g0.src_a` failed with a non-retryable error. Only the two sources were ever dispatched. API states: `g0.src_a` `FAILED`, `g0.src_b` `SUCCEEDED`, `g0.joined` `SKIPPED`, `g0.region_totals` `SKIPPED`, run `FAILED`. A sweeper activation afterwards created no repairs |
 | (d) | `g0_d_one_injected_failure_is_retried_exactly_once` | PASS | `g0.src_b` attempt 1 failed (retryable) and entered `RETRY_WAIT`. Its durable deadline fell just under 30 s after the failure callback was acknowledged (29,981 ms in the recorded run; the value varies by a few milliseconds per run). Timing is judged from reliable action times, not from when a call returned (see "Retry timing" below). Recorded verdicts: early dispatch pass, early sweeper activation and early re-dispatch pass `NO-RETRY-ACTION`. The sweeper activation after the deadline was `ON-TIME`, with `DispatchRequested` 1,516 ms after the deadline. Dispatch and delivery was `ON-TIME`, with `DispatchEnqueued` and the queue handoff both 1,551 ms after it. Run result: **CONCLUSIVE**, meaning no window was `INCONCLUSIVE`. Across all sweeper activations exactly one retry repair was created. Dispatch counts were `src_a` ×1, `src_b` ×2, `joined` ×1 and aggregate ×1. Run `SUCCEEDED`, `retryAttribution.retries = 1`. **Retry owner:** see below |
 | (e) | `g0_e_missing_publication_cannot_complete_run` | PASS | The aggregate reported success with no publication. Read after the workflow quiesced: run `RUNNING`, task `SUCCEEDED`, output visibility `PENDING`. This matches the publication contract (`docs/guide/src/reference/publication-contract-030.md`): required-output computation with no publication state remains pending in public run inspection |
@@ -354,7 +376,7 @@ process.
 | LIMITATION | `G0-LIMIT-SCHEDULE-PARTITIONS` | Schedule ticks cannot select partitions | `g0_f_schedule_tick_runs_the_representative_workflow` |
 | LIMITATION | `G0-LIMIT-BACKFILL-ASSETS` | A backfill selects one asset, so it cannot plan the aggregate with its upstreams | `g0_f_backfill_runs_the_representative_workflow` |
 | PROPOSED | `G0-PROPOSED-PUB-GATE` | Downstream dispatch waits for upstream output verification | `g0_e_forged_upstream_publication_holds_downstream`, `g0_e_missing_upstream_publication_holds_downstream` |
-| PROPOSED | `G0-PROPOSED-UPSTREAM-PARTITION` | Unpartitioned upstream tasks carry no selected partition | `g0_b_unpartitioned_upstreams_carry_no_partition_key` |
+| ADOPTED, PASS | `G0-PROPOSED-UPSTREAM-PARTITION` | Unpartitioned upstream tasks carry no selected partition (adopted by owner decision; passing since the follow-up above) | `g0_b_unpartitioned_upstreams_carry_no_partition_key` |
 | PROPOSED | `G0-PROPOSED-PARTITION-SET` | One run selects a partition set and plans one aggregate task per key under one join | `g0_b_one_run_selects_the_partition_set` |
 
 ## 6. Proposed requirements awaiting a contract decision
@@ -411,6 +433,10 @@ about when downstream tasks may dispatch.
   than in a pre-adoption patch.
 
 ### `G0-PROPOSED-UPSTREAM-PARTITION`: unpartitioned upstream tasks carry no selected partition
+
+**Decision.** Adopted by the owner and implemented; see "Follow-up: upstream
+partition scope". The case now passes. The observation and arguments below are
+kept as recorded at `551f1c49`.
 
 **Candidate requirement.** When a run selects a partition of a partitioned
 asset and plans its unpartitioned upstreams, the upstream tasks, their
@@ -521,7 +547,7 @@ otherwise.
 | One static partition per run | Supported | One-key backfill chunk only | (b) PASS |
 | Partition set in one run | Not supported | Schedules: none (`G0-LIMIT-SCHEDULE-PARTITIONS`). Backfills: a chunk with more than one key loses the key (`G0-BACKFILL-PARTITIONS`) | PROPOSED `G0-PROPOSED-PARTITION-SET` |
 | Representative workflow end to end | Supported as three per-partition runs | Schedule cannot select partitions; backfill cannot select upstreams | (b) PASS; two LIMITATION cases |
-| Unpartitioned upstream of a partitioned asset | Key stamped on upstream | Not planned | PROPOSED `G0-PROPOSED-UPSTREAM-PARTITION` |
+| Unpartitioned upstream of a partitioned asset | Key stamped on upstream (at this pin); planned without a key since the follow-up | Not planned | `G0-PROPOSED-UPSTREAM-PARTITION`: PROPOSED at this pin, now adopted and passing |
 | Multi-output asset | Not representable | Not representable | UNSUPPORTED |
 | Failure propagation | Supported | Same fold | (c) PASS |
 | Retry (push) | Legacy fold policy plus sweeper | Same | (d) PASS |
@@ -561,9 +587,10 @@ otherwise.
   The case's request may need to change to the new interface; its required
   outcome does not.
 - Proposed requirements (`G0-PROPOSED-PUB-GATE`,
-  `G0-PROPOSED-UPSTREAM-PARTITION`, `G0-PROPOSED-PARTITION-SET`) need an
-  owner decision first. If adopted, the id
-  becomes a known gap; if rejected, the case is deleted or inverted.
+  `G0-PROPOSED-PARTITION-SET`) need an owner decision first. If adopted, the
+  id becomes a known gap; if rejected, the case is deleted or inverted.
+  `G0-PROPOSED-UPSTREAM-PARTITION` was adopted and implemented in the same
+  change, so its case went straight to passing.
 - A replacement engine must keep every PASS case passing. The multi-asset
   backfill invariant must hold either way: refuse with nothing recorded, or
   plan every selected asset.

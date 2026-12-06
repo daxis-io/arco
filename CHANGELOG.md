@@ -102,7 +102,21 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `arco_flow_unknown_event_folds_total`.
 - Retry timers wait until the task's persisted retry deadline before emitting
   a dispatch request. Late timer requests cannot shorten an expiry retry.
-
+- **Behavior change for new Flow runs:** a run's selected partition key now
+  reaches only partitioned assets that accept it. Manual runs no longer stamp
+  the key on unpartitioned upstream or downstream tasks added by
+  `includeUpstream` or `includeDownstream`. Those tasks are planned, dispatched
+  (no `partitionKey` in the envelope) and recorded without a key, and they add
+  no `partition_status` row under the run's key. A plan with a partitioned asset
+  that does not accept the key, such as a differently partitioned upstream, is
+  now rejected with `400` instead of carrying a key that asset cannot name.
+  Manual runs and automation share this planner. Reruns drop the inherited key
+  from tasks whose frozen asset declaration is unpartitioned. Accepted plans
+  are frozen, so runs accepted before this change recover and fold unchanged.
+  **Migration:** a worker or `partition_status` reader that took a run's key
+  from an unpartitioned upstream task must read it from the partitioned task
+  instead. Requests that pull a differently partitioned asset into a
+  partitioned run must select that asset in its own run.
 - **BREAKING for Flow backfills and automation:** Pre-upgrade backfills with
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
   then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the

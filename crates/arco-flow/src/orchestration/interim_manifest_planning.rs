@@ -17,7 +17,8 @@ use super::compactor::FoldState;
 use super::compactor::fold::BackfillRow;
 use super::controllers::{BackfillController, PartitionResolver};
 use super::events::{
-    BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
+    BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TaskDef,
+    TriggerInfo,
 };
 use super::{AssetGraph, SelectionOptions, build_task_defs_for_selection, canonicalize_asset_key};
 use crate::error::{Error, Result};
@@ -572,6 +573,126 @@ fn parse_rfc3339_timestamp(value: &str, require_hour_boundary: bool) -> Option<S
     Some(utc.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
 }
 
+/// Scopes a run's selected partition key to one planned asset.
+///
+/// The key applies only to a partitioned asset whose declaration accepts it
+/// through [`normalize_partition_key`]; the task then carries the normalized
+/// key. An unpartitioned asset is planned without a key.
+///
+/// # Errors
+/// Rejects a key that a partitioned asset's declaration does not accept.
+pub fn scope_partition_key(
+    partitioning: &PartitioningSpec,
+    key: &PartitionKey,
+    cutoff: Option<DateTime<Utc>>,
+    evaluation_time: DateTime<Utc>,
+) -> std::result::Result<Option<String>, PartitionKeyError> {
+    if !partitioning.is_partitioned {
+        return Ok(None);
+    }
+    let dimensions: HashMap<_, _> = key
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let (normalized, _) =
+        normalize_partition_key(&dimensions, partitioning, cutoff, evaluation_time)?;
+    if normalized.is_empty() {
+        return Err(PartitionKeyError::invalid(
+            "partitioned asset declares no partition dimensions",
+        ));
+    }
+    Ok(Some(normalized.canonical_string()))
+}
+
+/// A run selection that cannot be lowered to manifest-backed tasks.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum TaskPlanError {
+    /// The selection names an invalid asset key.
+    #[error("{0}")]
+    Selection(String),
+    /// A planned asset does not accept the selected partition key.
+    #[error(transparent)]
+    Partition(#[from] PartitionKeyError),
+}
+
+/// Plans one run's tasks against a manifest graph and its partition declarations.
+///
+/// This is the shared planner for manual runs and automation. The selection
+/// closure comes from [`build_task_defs_for_selection`]. A selected partition
+/// key is then scoped to each task with [`scope_partition_key`]: unpartitioned
+/// assets, including unpartitioned upstreams and downstreams pulled in by the
+/// selection options, run unpartitioned, and every partitioned asset in the
+/// plan must accept the key.
+///
+/// # Errors
+/// Rejects an invalid selection, or a key that a planned partitioned asset
+/// does not accept.
+pub fn plan_manifest_tasks(
+    graph: &AssetGraph,
+    partitioning: &BTreeMap<String, Value>,
+    roots: &[String],
+    options: SelectionOptions,
+    partition_key: Option<&str>,
+    cutoff: Option<DateTime<Utc>>,
+    evaluation_time: DateTime<Utc>,
+) -> std::result::Result<Vec<TaskDef>, TaskPlanError> {
+    let mut tasks = build_task_defs_for_selection(graph, roots, options, None)
+        .map_err(TaskPlanError::Selection)?;
+    let Some(raw) = partition_key else {
+        return Ok(tasks);
+    };
+    let key = PartitionKey::parse(raw)
+        .map_err(|error| PartitionKeyError::invalid(format!("invalid partition key: {error}")))?;
+    for task in &mut tasks {
+        let asset = task.asset_key.as_deref().unwrap_or(task.key.as_str());
+        let spec = partitioning.get(asset).ok_or_else(|| {
+            PartitionKeyError::new(
+                "AssetNotInManifest",
+                format!("planned asset {asset} has no partition declaration"),
+            )
+        })?;
+        task.partition_key = scope_partition_key(
+            &PartitioningSpec::from_value(spec),
+            &key,
+            cutoff,
+            evaluation_time,
+        )
+        .map_err(|error| {
+            PartitionKeyError::new(
+                error.reason,
+                format!(
+                    "selected partition key does not apply to planned asset {asset}: {}",
+                    error.message
+                ),
+            )
+        })?;
+    }
+    Ok(tasks)
+}
+
+/// Scopes partition keys that a rerun inherits from its parent's frozen plan.
+///
+/// A rerun keeps each task's accepted partition key, except that a task whose
+/// frozen asset declaration is unpartitioned runs unpartitioned. This removes
+/// the key that plans accepted before upstream scoping stamped on unpartitioned
+/// assets. A task whose frozen payload carries no partition declaration, such
+/// as one from a plan accepted before declarations were frozen, keeps the
+/// inherited key.
+pub fn scope_inherited_partition_keys(tasks: &mut [TaskDef], payloads: &BTreeMap<String, Value>) {
+    for task in tasks {
+        let Some(partitioning) = payloads
+            .get(&task.key)
+            .and_then(|payload| payload.get("asset"))
+            .and_then(|asset| asset.get("partitioning"))
+        else {
+            continue;
+        };
+        if !PartitioningSpec::from_value(partitioning).is_partitioned {
+            task.partition_key = None;
+        }
+    }
+}
+
 /// Automation request to plan against one deployed manifest snapshot.
 pub struct AutomationPlanRequest<'a> {
     /// Tenant scope.
@@ -643,19 +764,24 @@ pub fn plan_automation(
             });
         }
     };
-    let tasks = build_task_defs_for_selection(
-        &snapshot.graph,
-        &roots,
-        SelectionOptions {
-            include_upstream: false,
-            include_downstream: false,
-        },
-        partition.as_deref(),
-    )
-    .map_err(|message| Error::AutomationRejected {
-        reason: "InvalidSelection",
-        message,
-    })?;
+    let tasks = snapshot
+        .plan_tasks(
+            &roots,
+            SelectionOptions {
+                include_upstream: false,
+                include_downstream: false,
+            },
+            partition.as_deref(),
+            request.partition_time_string_cutoff,
+            request.evaluation_time,
+        )
+        .map_err(|error| match error {
+            TaskPlanError::Selection(message) => Error::AutomationRejected {
+                reason: "InvalidSelection",
+                message,
+            },
+            TaskPlanError::Partition(error) => Error::PartitionKey(error),
+        })?;
     let task_payloads = tasks
         .iter()
         .map(|task| {
@@ -986,6 +1112,30 @@ impl ManifestSnapshot {
         }
         normalized
             .ok_or_else(|| PartitionKeyError::invalid("partitioned run has no selected roots"))
+    }
+
+    /// Plans one run's tasks against this snapshot; see [`plan_manifest_tasks`].
+    ///
+    /// # Errors
+    /// Rejects an invalid selection, or a key that a planned partitioned asset
+    /// does not accept.
+    pub fn plan_tasks(
+        &self,
+        roots: &[String],
+        options: SelectionOptions,
+        partition_key: Option<&str>,
+        cutoff: Option<DateTime<Utc>>,
+        evaluation_time: DateTime<Utc>,
+    ) -> std::result::Result<Vec<TaskDef>, TaskPlanError> {
+        plan_manifest_tasks(
+            &self.graph,
+            &self.partitioning,
+            roots,
+            options,
+            partition_key,
+            cutoff,
+            evaluation_time,
+        )
     }
 }
 
@@ -1736,5 +1886,217 @@ mod tests {
         assert_eq!(tasks[0].depends_on, vec!["analytics.source"]);
         assert!(!tasks[0].requires_visible_output);
         assert_eq!(tasks[1].partition_key.as_deref(), Some("day=2025-01-01"));
+    }
+
+    /// `src` and `joined` are unpartitioned, `totals` and `regional` share the
+    /// static `region` dimension, `daily` is time-partitioned, and `report` is
+    /// an unpartitioned downstream of `totals`.
+    const SCOPE_MANIFEST: &[u8] = br#"{"manifestId":"m1","tenantId":"tenant","workspaceId":"workspace","codeVersionId":"v1","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[
+        {"key":{"namespace":"g","name":"src"},"id":"1"},
+        {"key":{"namespace":"g","name":"regional"},"id":"2","partitioning":{"dimensions":[{"name":"region","kind":"static","values":["east","west"]}]}},
+        {"key":{"namespace":"g","name":"daily"},"id":"3","partitioning":{"dimensions":[{"name":"date","kind":"time","granularity":"day"}]}},
+        {"key":{"namespace":"g","name":"joined"},"id":"4","partitioning":{"is_partitioned":false},"dependencies":[{"upstreamKey":{"namespace":"g","name":"src"}}]},
+        {"key":{"namespace":"g","name":"totals"},"id":"5","partitioning":{"dimensions":[{"name":"region","kind":"static","values":["east","west"]}]},"dependencies":[{"upstreamKey":{"namespace":"g","name":"joined"}},{"upstreamKey":{"namespace":"g","name":"regional"}}]},
+        {"key":{"namespace":"g","name":"mixed"},"id":"6","partitioning":{"dimensions":[{"name":"region","kind":"static","values":["east","west"]}]},"dependencies":[{"upstreamKey":{"namespace":"g","name":"daily"}}]},
+        {"key":{"namespace":"g","name":"report"},"id":"7","dependencies":[{"upstreamKey":{"namespace":"g","name":"totals"}}]}
+    ]}"#;
+
+    fn scope_snapshot() -> ManifestSnapshot {
+        ManifestSnapshot::from_bytes("tenant", "workspace", "m1", SCOPE_MANIFEST).unwrap()
+    }
+
+    fn east() -> String {
+        let mut key = PartitionKey::new();
+        key.insert("region", ScalarValue::String("east".into()));
+        key.canonical_string()
+    }
+
+    fn planned_keys(tasks: &[TaskDef]) -> BTreeMap<String, Option<String>> {
+        tasks
+            .iter()
+            .map(|task| (task.key.clone(), task.partition_key.clone()))
+            .collect()
+    }
+
+    // G0-PROPOSED-UPSTREAM-PARTITION: the key reaches only partitioned assets.
+    #[test]
+    fn selected_partition_key_reaches_only_partitioned_tasks() {
+        let snapshot = scope_snapshot();
+        let east = east();
+        let tasks = snapshot
+            .plan_tasks(
+                &["g.totals".into()],
+                SelectionOptions {
+                    include_upstream: true,
+                    include_downstream: true,
+                },
+                Some(&east),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            planned_keys(&tasks),
+            BTreeMap::from([
+                ("g.joined".to_string(), None),
+                ("g.regional".to_string(), Some(east.clone())),
+                ("g.report".to_string(), None),
+                ("g.src".to_string(), None),
+                ("g.totals".to_string(), Some(east.clone())),
+            ])
+        );
+        // Scoping never changes the planned graph.
+        let unscoped = build_task_defs_for_selection(
+            &snapshot.graph,
+            &["g.totals".into()],
+            SelectionOptions {
+                include_upstream: true,
+                include_downstream: true,
+            },
+            Some(&east),
+        )
+        .unwrap();
+        assert_eq!(tasks.len(), unscoped.len());
+        for (scoped, unscoped) in tasks.iter().zip(&unscoped) {
+            assert_eq!(scoped.key, unscoped.key);
+            assert_eq!(scoped.depends_on, unscoped.depends_on);
+            assert_eq!(
+                scoped.requires_visible_output,
+                unscoped.requires_visible_output
+            );
+        }
+    }
+
+    #[test]
+    fn unpartitioned_run_plans_no_partition_keys() {
+        let tasks = scope_snapshot()
+            .plan_tasks(
+                &["g.totals".into()],
+                SelectionOptions {
+                    include_upstream: true,
+                    include_downstream: false,
+                },
+                None,
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(tasks.iter().all(|task| task.partition_key.is_none()));
+    }
+
+    // A partitioned upstream that cannot name the selected key is not run
+    // unscoped or with a key it cannot name: the plan is rejected.
+    #[test]
+    fn partitioned_task_that_rejects_the_key_rejects_the_plan() {
+        let error = scope_snapshot()
+            .plan_tasks(
+                &["g.mixed".into()],
+                SelectionOptions {
+                    include_upstream: true,
+                    include_downstream: false,
+                },
+                Some(&east()),
+                None,
+                Utc::now(),
+            )
+            .unwrap_err();
+        let TaskPlanError::Partition(error) = error else {
+            panic!("expected a partition rejection, got {error:?}");
+        };
+        assert_eq!(error.reason, "DimensionMismatch");
+        assert!(error.message.contains("g.daily"), "{}", error.message);
+    }
+
+    #[test]
+    fn scope_partition_key_normalizes_through_the_shared_normalizer() {
+        let snapshot = scope_snapshot();
+        let now = Utc::now();
+        let key = PartitionKey::parse(&east()).unwrap();
+        let unpartitioned = PartitioningSpec::from_value(&snapshot.partitioning["g.src"]);
+        assert_eq!(
+            scope_partition_key(&unpartitioned, &key, None, now).unwrap(),
+            None
+        );
+        let regional = PartitioningSpec::from_value(&snapshot.partitioning["g.regional"]);
+        assert_eq!(
+            scope_partition_key(&regional, &key, None, now).unwrap(),
+            Some(east())
+        );
+        let mut undeclared = PartitionKey::new();
+        undeclared.insert("region", ScalarValue::String("north".into()));
+        assert_eq!(
+            scope_partition_key(&regional, &undeclared, None, now)
+                .unwrap_err()
+                .reason,
+            "ValueNotAllowed"
+        );
+    }
+
+    // Automation shares the planner: roots only, keyed by the validated key.
+    #[test]
+    fn automation_plans_through_the_shared_scoping() {
+        let snapshot = scope_snapshot();
+        let east = east();
+        let plan = plan_automation(
+            &snapshot,
+            AutomationPlanRequest {
+                tenant: "tenant",
+                workspace: "workspace",
+                run_id: "run",
+                plan_id: "plan",
+                run_key: "key",
+                selection: &["g.totals".into(), "g.regional".into()],
+                partitions: Some(std::slice::from_ref(&east)),
+                trigger: TriggerInfo::Manual {
+                    user_id: "user".into(),
+                },
+                labels: HashMap::new(),
+                partition_time_string_cutoff: None,
+                evaluation_time: Utc::now(),
+            },
+        )
+        .unwrap();
+        let Some(OrchestrationEventData::PlanCreated { tasks, .. }) =
+            plan.events.get(1).map(|event| &event.data)
+        else {
+            panic!("expected a plan event");
+        };
+        assert_eq!(
+            planned_keys(tasks),
+            BTreeMap::from([
+                ("g.regional".to_string(), Some(east.clone())),
+                ("g.totals".to_string(), Some(east)),
+            ])
+        );
+    }
+
+    #[test]
+    fn inherited_keys_drop_only_for_frozen_unpartitioned_declarations() {
+        let snapshot = scope_snapshot();
+        let east = east();
+        // An old-shape plan stamped the key on every task.
+        let mut tasks = build_task_defs_for_selection(
+            &snapshot.graph,
+            &["g.totals".into()],
+            SelectionOptions {
+                include_upstream: true,
+                include_downstream: false,
+            },
+            Some(&east),
+        )
+        .unwrap();
+        let mut payloads = snapshot.task_payloads;
+        // A legacy payload without a frozen declaration keeps the inherited key.
+        payloads.insert("g.src".into(), serde_json::json!({}));
+        scope_inherited_partition_keys(&mut tasks, &payloads);
+        assert_eq!(
+            planned_keys(&tasks),
+            BTreeMap::from([
+                ("g.joined".to_string(), None),
+                ("g.regional".to_string(), Some(east.clone())),
+                ("g.src".to_string(), Some(east.clone())),
+                ("g.totals".to_string(), Some(east)),
+            ])
+        );
     }
 }

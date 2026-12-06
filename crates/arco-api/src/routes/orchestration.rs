@@ -1350,6 +1350,8 @@ struct RunPlanContext {
     task_payloads: BTreeMap<String, serde_json::Value>,
     code_version_id: String,
     graph: arco_flow::orchestration::AssetGraph,
+    /// Partition declarations of the accepted manifest, keyed by canonical asset key.
+    partitioning: BTreeMap<String, serde_json::Value>,
     root_assets: Vec<String>,
     partitioning_spec: PartitioningSpec,
 }
@@ -1589,28 +1591,37 @@ fn run_plan_context_from_manifest(
         task_payloads: snapshot.task_payloads,
         code_version_id: snapshot.code_version_id,
         graph: snapshot.graph,
+        partitioning: snapshot.partitioning,
         root_assets,
         partitioning_spec,
     })
 }
 
+/// Plans a manual run through the shared manifest planner.
+///
+/// The selected partition key reaches only partitioned assets that accept it;
+/// unpartitioned upstreams and downstreams run unpartitioned.
 fn build_task_defs_for_request(
     context: &RunPlanContext,
     request: &TriggerRunRequest,
     partition_key: Option<&str>,
+    partition_time_string_cutoff: Option<DateTime<Utc>>,
 ) -> Result<Vec<TaskDef>, ApiError> {
     let options = arco_flow::orchestration::SelectionOptions {
         include_upstream: request.include_upstream,
         include_downstream: request.include_downstream,
     };
 
-    arco_flow::orchestration::build_task_defs_for_selection(
+    arco_flow::orchestration::interim_manifest_planning::plan_manifest_tasks(
         &context.graph,
+        &context.partitioning,
         &context.root_assets,
         options,
         partition_key,
+        partition_time_string_cutoff,
+        Utc::now(),
     )
-    .map_err(ApiError::bad_request)
+    .map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
 type PlanGraph = (
@@ -4349,8 +4360,12 @@ pub(crate) async fn trigger_run(
     let context = plan_context
         .as_ref()
         .ok_or_else(|| ApiError::internal("missing plan context"))?;
-    let mut tasks =
-        build_task_defs_for_request(context, &request, resolved_partition_key.canonical())?;
+    let mut tasks = build_task_defs_for_request(
+        context,
+        &request,
+        resolved_partition_key.canonical(),
+        state.config.partition_time_string_cutoff,
+    )?;
     let mut native_table = None;
     let task_payloads = tasks
         .iter_mut()
@@ -4654,7 +4669,7 @@ pub(crate) async fn rerun_run(
     }
 
     let root_assets = roots.clone();
-    let tasks = task_defs_for_rerun(&tasks_by_key, &selected, &upstream_by_task);
+    let mut tasks = task_defs_for_rerun(&tasks_by_key, &selected, &upstream_by_task);
 
     let mut labels = request.labels.clone();
     labels.insert(LABEL_PARENT_RUN_ID.to_string(), parent_run_id.clone());
@@ -4712,6 +4727,15 @@ pub(crate) async fn rerun_run(
     } else {
         None
     };
+    if let Some(parent) = &parent_plan {
+        // A new plan never carries a key on an asset whose frozen declaration
+        // is unpartitioned, including a rerun of a run accepted before upstream
+        // scoping stamped one there.
+        arco_flow::orchestration::interim_manifest_planning::scope_inherited_partition_keys(
+            &mut tasks,
+            &parent.task_payloads,
+        );
+    }
     let task_payloads = tasks
         .iter()
         .map(|task| {
@@ -9492,9 +9516,13 @@ mod tests {
         let context = load_run_plan_context(&storage, &request)
             .await
             .map_err(|e| anyhow!("{e:?}"))?;
-        let tasks =
-            build_task_defs_for_request(&context, &request, resolved_partition_key.canonical())
-                .map_err(|e| anyhow!("{e:?}"))?;
+        let tasks = build_task_defs_for_request(
+            &context,
+            &request,
+            resolved_partition_key.canonical(),
+            None,
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
         let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: Some(context.accepted_manifest),
@@ -10169,6 +10197,363 @@ mod tests {
         };
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        Ok(())
+    }
+
+    use arco_flow::orchestration::events::TaskOutcome;
+
+    fn partition_scope_asset(
+        name: &str,
+        partitioning: serde_json::Value,
+        upstream: Option<&str>,
+    ) -> AssetEntry {
+        AssetEntry {
+            key: AssetKey {
+                namespace: "scope".to_string(),
+                name: name.to_string(),
+            },
+            id: format!("01HQSCOPE{name}"),
+            description: String::new(),
+            owners: vec![],
+            tags: serde_json::Value::Null,
+            partitioning,
+            dependencies: upstream
+                .map(|upstream| crate::routes::manifests::AssetDependency {
+                    upstream_key: AssetKey {
+                        namespace: "scope".to_string(),
+                        name: upstream.to_string(),
+                    },
+                    parameter_name: String::new(),
+                    mapping: String::new(),
+                })
+                .into_iter()
+                .collect(),
+            code: serde_json::Value::Null,
+            checks: vec![],
+            execution: serde_json::Value::Null,
+            resources: serde_json::Value::Null,
+            io: serde_json::Value::Null,
+            publishes_output: true,
+            transform_fingerprint: String::new(),
+        }
+    }
+
+    /// Folds one terminal attempt for `task_key` as the callback handler
+    /// would: the finished event carries the task row's partition key.
+    async fn fold_terminal_attempt(
+        state: &AppState,
+        storage: &ScopedStorage,
+        ctx: &RequestContext,
+        run_id: &str,
+        task_key: &str,
+        outcome: TaskOutcome,
+    ) -> Result<()> {
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        let row = folded
+            .tasks
+            .get(&(run_id.to_string(), task_key.to_string()))
+            .ok_or_else(|| anyhow!("missing task {task_key}"))?
+            .clone();
+        let attempt = row.max_attempts;
+        let attempt_id = Ulid::new().to_string();
+        let mut events = vec![
+            OrchestrationEvent::new(
+                &ctx.tenant,
+                &ctx.workspace,
+                OrchestrationEventData::TaskStarted {
+                    run_id: run_id.to_string(),
+                    task_key: task_key.to_string(),
+                    attempt,
+                    attempt_id: attempt_id.clone(),
+                    worker_id: "worker".to_string(),
+                },
+            ),
+            OrchestrationEvent::new(
+                &ctx.tenant,
+                &ctx.workspace,
+                OrchestrationEventData::TaskFinished {
+                    run_id: run_id.to_string(),
+                    task_key: task_key.to_string(),
+                    attempt,
+                    attempt_id,
+                    worker_id: "worker".to_string(),
+                    outcome,
+                    materialization_id: None,
+                    error_message: (outcome == TaskOutcome::Failed).then(|| "boom".to_string()),
+                    output: None,
+                    error: None,
+                    metrics: None,
+                    cancelled_during_phase: None,
+                    partial_progress_json: None,
+                    asset_key: row.asset_key.clone(),
+                    partition_key: row.partition_key.clone(),
+                    code_version: None,
+                },
+            ),
+        ];
+        let mut ids = ulid::Generator::new();
+        let base = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        for (index, event) in events.iter_mut().enumerate() {
+            event.event_id = ids
+                .generate_from_datetime(
+                    base + std::time::Duration::from_millis(u64::try_from(index)?),
+                )
+                .map_err(|e| anyhow!("{e}"))?
+                .to_string();
+        }
+        append_events_and_compact(&state.config, storage.clone(), events, None)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        Ok(())
+    }
+
+    // G0-PROPOSED-UPSTREAM-PARTITION: frozen plans accepted before upstream
+    // scoping recover and fold exactly as accepted; new plans, including a
+    // rerun of such a run, carry no key on unpartitioned assets.
+    #[tokio::test]
+    async fn old_shape_stamped_plan_recovers_as_frozen_and_reruns_scoped() -> Result<()> {
+        let config = crate::config::Config {
+            debug: true,
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::with_memory_storage(config));
+        let ctx = RequestContext {
+            tenant: "tenant".to_string(),
+            workspace: "workspace".to_string(),
+            user_id: Some("user@example.com".to_string()),
+            groups: vec![],
+            request_id: "req_scope".to_string(),
+            idempotency_key: None,
+        };
+        let backend = state.storage_backend()?;
+        let storage = ctx.scoped_storage(backend)?;
+
+        let region = serde_json::json!({
+            "dimensions": [{"name": "region", "kind": "static", "values": ["east", "west"]}]
+        });
+        let manifest_id = Ulid::new().to_string();
+        let stored_manifest = StoredManifest {
+            manifest_id: manifest_id.clone(),
+            tenant_id: ctx.tenant.clone(),
+            workspace_id: ctx.workspace.clone(),
+            manifest_version: "1.0".to_string(),
+            code_version_id: "abc123".to_string(),
+            fingerprint: "fp".to_string(),
+            git: GitContext::default(),
+            assets: vec![
+                partition_scope_asset("src", serde_json::Value::Null, None),
+                partition_scope_asset("totals", region, Some("src")),
+            ],
+            schedules: vec![],
+            deployed_at: Utc::now(),
+            deployed_by: "test".to_string(),
+            metadata: serde_json::Value::Null,
+        };
+        storage
+            .put_raw(
+                &crate::paths::manifest_path(&manifest_id),
+                Bytes::from(serde_json::to_vec(&stored_manifest)?),
+                WritePrecondition::None,
+            )
+            .await?;
+        storage
+            .put_raw(
+                MANIFEST_LATEST_INDEX_PATH,
+                Bytes::from(serde_json::to_vec(&LatestManifestIndex {
+                    latest_manifest_id: manifest_id,
+                    deployed_at: stored_manifest.deployed_at,
+                })?),
+                WritePrecondition::None,
+            )
+            .await?;
+
+        let mut east = PartitionKey::new();
+        east.insert("region", ScalarValue::String("east".into()));
+        let east = east.canonical_string();
+        let request = |run_key: &str| TriggerRunRequest {
+            selection: vec!["scope.totals".to_string()],
+            include_upstream: true,
+            include_downstream: false,
+            partitions: vec![],
+            partition_key: Some(east.clone()),
+            run_key: Some(run_key.to_string()),
+            labels: HashMap::new(),
+        };
+        let keys_of = |folded: &FoldState, run_id: &str| -> BTreeMap<String, Option<String>> {
+            folded
+                .tasks
+                .values()
+                .filter(|row| row.run_id == run_id)
+                .map(|row| (row.task_key.clone(), row.partition_key.clone()))
+                .collect()
+        };
+        let stamped = BTreeMap::from([
+            ("scope.src".to_string(), Some(east.clone())),
+            ("scope.totals".to_string(), Some(east.clone())),
+        ]);
+        let scoped = BTreeMap::from([
+            ("scope.src".to_string(), None),
+            ("scope.totals".to_string(), Some(east.clone())),
+        ]);
+
+        // Freeze a plan as the planner did before upstream scoping: the run key
+        // stamped on every task, including the unpartitioned upstream.
+        let old_request = request("old-shape");
+        let context = load_run_plan_context(&storage, &old_request)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let resolved = resolve_partition_key(&old_request, &context.partitioning_spec, None)
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let old_tasks = arco_flow::orchestration::build_task_defs_for_selection(
+            &context.graph,
+            &context.root_assets,
+            arco_flow::orchestration::SelectionOptions {
+                include_upstream: true,
+                include_downstream: false,
+            },
+            resolved.canonical(),
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        let mut reservation = RunKeyReservation {
+            run_key: "old-shape".to_string(),
+            run_id: Ulid::new().to_string(),
+            plan_id: Ulid::new().to_string(),
+            event_id: Ulid::new().to_string(),
+            plan_event_id: Some(Ulid::new().to_string()),
+            request_fingerprint: Some(
+                build_request_fingerprint_variants(&old_request, &resolved)
+                    .map_err(|e| anyhow!("{e:?}"))?
+                    .0,
+            ),
+            accepted_plan_sha256: None,
+            created_at: Utc::now(),
+        };
+        let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+            version: 1,
+            manifest: Some(context.accepted_manifest.clone()),
+            native_delta: None,
+            task_payloads: context.task_payloads.clone(),
+            events: build_run_events(
+                &ctx.tenant,
+                &ctx.workspace,
+                user_id_for_events(&ctx),
+                &reservation.run_id,
+                &reservation.plan_id,
+                Some(reservation.run_key.clone()),
+                HashMap::new(),
+                Some("abc123".into()),
+                context.root_assets.clone(),
+                old_tasks,
+                Some(&RunEventOverrides {
+                    run_event_id: reservation.event_id.clone(),
+                    plan_event_id: reservation.plan_event_id.clone().expect("plan event"),
+                    created_at: reservation.created_at,
+                }),
+            ),
+        };
+        reservation.accepted_plan_sha256 = Some(
+            arco_flow::orchestration::interim_manifest_planning::persist_plan(
+                &storage,
+                &reservation.run_id,
+                &reservation.plan_id,
+                &mut accepted,
+            )
+            .await?,
+        );
+        let reserved =
+            reserve_run_key(&storage, &reservation, FingerprintPolicy::lenient()).await?;
+        assert!(matches!(reserved, ReservationResult::Reserved));
+
+        // Recovery publishes the frozen task definitions unchanged.
+        let response = trigger_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path(ctx.workspace.clone()),
+            Json(old_request),
+        )
+        .await
+        .map_err(|e| anyhow!("{e:?}"))?
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(keys_of(&folded, &reservation.run_id), stamped);
+
+        // Its history folds as before: the stamped upstream still records a
+        // partition attempt under the run key.
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &reservation.run_id,
+            "scope.src",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(folded.runs[&reservation.run_id].state, FoldRunState::Failed);
+        assert!(
+            folded
+                .partition_status
+                .contains_key(&("scope.src".to_string(), east.clone()))
+        );
+
+        // A rerun of the old run is a new plan: the unpartitioned upstream runs
+        // unpartitioned and the partitioned task keeps its key.
+        let response = rerun_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path((ctx.workspace.clone(), reservation.run_id.clone())),
+            Json(RerunRunRequest {
+                mode: RerunMode::FromFailure,
+                selection: vec![],
+                include_upstream: false,
+                include_downstream: false,
+                run_key: None,
+                labels: HashMap::new(),
+            }),
+        )
+        .await
+        .map_err(|e| anyhow!("{e:?}"))?
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let rerun: RerunRunResponse = serde_json::from_slice(&body)?;
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(keys_of(&folded, &rerun.run_id), scoped);
+        assert_eq!(keys_of(&folded, &reservation.run_id), stamped);
+
+        // A new manual run plans the same selection scoped.
+        let response = trigger_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path(ctx.workspace.clone()),
+            Json(request("new-shape")),
+        )
+        .await
+        .map_err(|e| anyhow!("{e:?}"))?
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let created: TriggerRunResponse = serde_json::from_slice(&body)?;
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(keys_of(&folded, &created.run_id), scoped);
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &created.run_id,
+            "scope.src",
+            TaskOutcome::Succeeded,
+        )
+        .await?;
+        let (_, folded) = MicroCompactor::new(storage).load_state().await?;
+        let src_rows: Vec<_> = folded
+            .partition_status
+            .values()
+            .filter(|row| row.asset_key == "scope.src")
+            .filter(|row| row.last_attempt_run_id.as_deref() == Some(created.run_id.as_str()))
+            .collect();
+        assert!(src_rows.is_empty(), "{src_rows:?}");
         Ok(())
     }
 }

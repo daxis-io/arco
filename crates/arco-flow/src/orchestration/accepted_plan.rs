@@ -287,6 +287,15 @@ impl AcceptedRunPlan {
         Ok(())
     }
 
+    /// Returns the tasks of the plan event, when the plan has one.
+    #[must_use]
+    pub fn planned_tasks(&self) -> Option<&[super::events::TaskDef]> {
+        self.events.iter().find_map(|event| match &event.data {
+            OrchestrationEventData::PlanCreated { tasks, .. } => Some(tasks.as_slice()),
+            _ => None,
+        })
+    }
+
     /// Returns the original events with their server-owned integrity binding.
     #[must_use]
     pub fn publication_events(&self, sha256: &str) -> Vec<OrchestrationEvent> {
@@ -345,10 +354,16 @@ pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result
     Ok(bytes)
 }
 
-/// Adds the frozen payload to a dispatch or repair envelope.
+/// Adds the frozen payload and input bindings to a dispatch or repair envelope.
+///
+/// The envelope's `inputs` are the accepted plan's bindings for the task
+/// ([`super::callbacks::task_inputs_for_plan`]), present even when the plan
+/// binds none, so a worker can tell an unbound input from an older control
+/// plane.
 ///
 /// # Errors
-/// Refuses a mismatched run or an unavailable accepted plan. Legacy runs retain their old payload.
+/// Refuses a mismatched run or an unavailable accepted plan. Legacy runs retain their old payload
+/// and carry no input bindings.
 pub async fn populate_accepted_payload(
     storage: &ScopedStorage,
     run: &super::compactor::fold::RunRow,
@@ -367,6 +382,11 @@ pub async fn populate_accepted_payload(
             .get(&envelope.task_key)
             .cloned()
             .ok_or_else(|| Error::dispatch("accepted task payload is missing"))?;
+        envelope.inputs = Some(
+            plan.planned_tasks()
+                .and_then(|tasks| super::callbacks::task_inputs_for_plan(tasks, &envelope.task_key))
+                .ok_or_else(|| Error::dispatch("accepted plan does not plan this task"))?,
+        );
     }
     Ok(())
 }

@@ -8,6 +8,7 @@
 //! | `/v1/tasks/{task_id}/heartbeat` | Worker is still alive |
 //! | `/v1/tasks/{task_id}/completed` | Task finished (success or failure) |
 //! | `/v1/tasks/{task_id}/output` | Attempt-bound task output upload |
+//! | `/v1/tasks/{task_id}/inputs/{input_name}` | Attempt-bound upstream input read |
 //!
 //! ## Design Principles
 //!
@@ -17,11 +18,13 @@
 //! 4. **Token validation**: Scoped bearer tokens for authentication
 
 mod handlers;
+mod input_read;
 mod output_upload;
 mod publication;
 mod types;
 
 pub use handlers::*;
+pub use input_read::*;
 pub use output_upload::*;
 pub use publication::*;
 pub use types::*;

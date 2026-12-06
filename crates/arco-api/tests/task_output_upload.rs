@@ -1798,6 +1798,34 @@ const LOG_BODY: &[u8] = b"\0\0\0\x05hello world";
 const LOG_CONTENT_LIMIT: usize = 2 * 1024 * 1024;
 
 #[tokio::test]
+async fn retired_user_log_upload_checks_scope_without_polling_the_body() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let user = user_jwt();
+    for (workspace, bearer, expected) in [
+        (WORKSPACE, None, StatusCode::UNAUTHORIZED),
+        ("foreign", Some(user.as_str()), StatusCode::NOT_FOUND),
+        (WORKSPACE, Some(user.as_str()), StatusCode::GONE),
+    ] {
+        let (body, polled) = watched_body();
+        let (status, rejected) = send(
+            &harness.router,
+            Method::POST,
+            &format!(
+                "/api/v1/workspaces/{workspace}/runs/{}/logs",
+                harness.run_id
+            ),
+            bearer,
+            body,
+            Some("application/json"),
+        )
+        .await?;
+        assert_eq!(status, expected, "{rejected}");
+        assert!(!polled.load(Ordering::SeqCst), "body polled for {expected}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn task_logs_reject_out_of_scope_or_inactive_attempts_before_polling() -> Result<()> {
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
@@ -1853,6 +1881,30 @@ async fn task_logs_reject_out_of_scope_or_inactive_attempts_before_polling() -> 
 async fn task_logs_are_create_only_and_readable_until_and_after_completion() -> Result<()> {
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let token = harness.token();
+    let user = user_jwt();
+    let log_url = format!(
+        "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
+        harness.run_id
+    );
+    let (status, rejected) = send(
+        &harness.router,
+        Method::POST,
+        &log_url,
+        Some(&user),
+        Body::from(
+            json!({"taskKey": harness.task_key, "attempt": harness.attempt, "stdout": "user"})
+                .to_string(),
+        ),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("/api/v1/tasks/{task_id}/logs"))
+    );
+
     let (status, uploaded) = harness
         .log_upload(Some(&token), harness.attempt, Body::from(LOG_BODY))
         .await?;
@@ -1882,11 +1934,8 @@ async fn task_logs_are_create_only_and_readable_until_and_after_completion() -> 
     let (status, content) = send(
         &harness.router,
         Method::GET,
-        &format!(
-            "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
-            harness.run_id
-        ),
-        Some(&user_jwt()),
+        &log_url,
+        Some(&user),
         Body::empty(),
         None,
     )
@@ -1898,6 +1947,43 @@ async fn task_logs_are_create_only_and_readable_until_and_after_completion() -> 
             .unwrap_or_default()
             .contains("=== stdout ===\nhello\n=== stderr ===\n world\n")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_user_log_upload_does_not_fill_a_terminal_attempt_without_logs() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    harness
+        .complete(&harness.token(), "SUCCEEDED", false)
+        .await?;
+    let user = user_jwt();
+    let log_url = format!(
+        "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
+        harness.run_id
+    );
+    let (status, rejected) = send(
+        &harness.router,
+        Method::POST,
+        &log_url,
+        Some(&user),
+        Body::from(
+            json!({"taskKey": harness.task_key, "attempt": harness.attempt, "stdout": "user"})
+                .to_string(),
+        ),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    let (status, _) = send(
+        &harness.router,
+        Method::GET,
+        &log_url,
+        Some(&user),
+        Body::empty(),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
 }
 

@@ -686,6 +686,24 @@ message RunRequested {
   optional string code_version = 7;
 }
 
+message RunRequestRejected {
+  string run_key = 1;
+  string reason = 2;
+  string message = 3;
+  optional string manifest_sha256 = 4;
+  uint32 planner_version = 5;
+}
+
+message BackfillLegacyRejected {
+  string backfill_id = 1;
+  string reason = 2;
+}
+
+message BackfillPlanningFailed {
+  string backfill_id = 1;
+  string reason = 2;
+}
+
 message BackfillCreated {
   string backfill_id = 1;
   string client_request_id = 2;
@@ -751,5 +769,8 @@ message OrchestrationEventEnvelope {
     BackfillStateChanged backfill_state_changed = 37;
     TaskOutputVisibilityChanged task_output_visibility_changed = 38;
     TaskCompletionRecorded task_completion_recorded = 39;
+    RunRequestRejected run_request_rejected = 40;
+    BackfillLegacyRejected backfill_legacy_rejected = 41;
+    BackfillPlanningFailed backfill_planning_failed = 42;
   }
 }

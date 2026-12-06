@@ -833,7 +833,11 @@ impl Config {
         if let Some(cutoff) = env_datetime("ARCO_RUN_KEY_FINGERPRINT_CUTOFF")? {
             config.run_key_fingerprint_cutoff = Some(cutoff);
         }
-        if let Some(cutoff) = env_datetime("ARCO_PARTITION_TIME_STRING_CUTOFF")? {
+        if let Some(cutoff) =
+            arco_flow::orchestration::interim_manifest_planning::parse_partition_time_string_cutoff(
+            )
+            .map_err(|error| Error::InvalidInput(error.to_string()))?
+        {
             config.partition_time_string_cutoff = Some(cutoff);
         }
         if let Some(code_version) = env_string("ARCO_CODE_VERSION") {

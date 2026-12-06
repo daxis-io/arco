@@ -13,10 +13,9 @@ pub use arco_uc::GovernedCatalogReadConfig;
 
 use crate::rate_limit::RateLimitConfig;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
 /// Deployment posture for runtime guardrails.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Posture {
     /// Local development posture (debug allowed).
     #[default]
@@ -42,9 +41,8 @@ impl Posture {
 }
 
 /// Compactor auth mode for sync compaction calls.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-#[derive(Default)]
 pub enum CompactorAuthMode {
     /// Do not attach authorization headers.
     #[default]

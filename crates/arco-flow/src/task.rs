@@ -783,21 +783,20 @@ impl TaskExecution {
                 // Record initial heartbeat when task starts
                 self.last_heartbeat = Some(now);
             }
-            TaskState::Ready
-                // On retry, increment attempt counter
-                if self.state == TaskState::RetryWait => {
-                    self.attempt += 1;
-                    self.queued_at = None;
-                    self.dispatched_at = None;
-                    self.started_at = None;
-                    self.completed_at = None;
-                    self.last_heartbeat = None;
-                    self.worker_id = None;
-                    self.output = None;
-                    self.error = None;
-                    self.metrics = TaskMetrics::default();
-                    self.retry_at = None;
-                }
+            TaskState::Ready if self.state == TaskState::RetryWait => {
+                // On retry, increment the attempt counter.
+                self.attempt += 1;
+                self.queued_at = None;
+                self.dispatched_at = None;
+                self.started_at = None;
+                self.completed_at = None;
+                self.last_heartbeat = None;
+                self.worker_id = None;
+                self.output = None;
+                self.error = None;
+                self.metrics = TaskMetrics::default();
+                self.retry_at = None;
+            }
             TaskState::Succeeded
             | TaskState::Failed
             | TaskState::Skipped

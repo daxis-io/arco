@@ -2,11 +2,11 @@
 
 This is the object_store 0.11.2 crate, whose published archive SHA-256 is
 `3cfccb68961a56facde1163f9319e0d15743352344e7808a11795fb99698dcaf`,
-with the two changes below. `Cargo.toml.orig` is kept as published.
+with the changes below. `Cargo.toml.orig` is kept as published.
 
 ## Qualification-only HTTP redirect control
 
-The upstream source change is confined to `src/client/mod.rs`: an opt-in
+The redirect-control change is confined to `src/client/mod.rs`: an opt-in
 `ClientOptions::with_no_redirects()` sets reqwest's redirect policy to `none`.
 Its default is false, preserving existing callers' behavior.
 
@@ -15,6 +15,12 @@ Gate 7 uses this option because reqwest can resend a conditional PUT after a
 probes require exactly one physical conditional PUT for either response. The
 qualification client alone opts in. Upstream file hashes and the exact source patch
 are retained in the external qualification evidence.
+
+## Rust 1.95 lint cleanup
+
+`src/azure/credential.rs` drops redundant parentheses around the Azure header
+filter's closure body. This changes the local file hash, not the predicate or
+the published archive hash.
 
 ## Patched quick-xml requirement
 
@@ -53,10 +59,11 @@ with line breaks, with loopback list tests. Arco CI
 exercises only the S3 XML path. To re-check the Azure, GCS and HTTP parsers, run
 this crate's unit tests from a copy outside the workspace, the way CI runs the
 vendored thrift tests; the workspace lock does not cover the dev-dependencies
-of excluded path crates. On Rust 1.88 the copy's test-only `src/integration.rs`
-compiles only after its twelve `{:05300000}` format widths are shortened, since
-rustc caps literal widths at 65535. With the workspace lock as the starting
-resolution, `aws::builder::tests::s3_test_proxy_url`,
+of excluded path crates. Rust 1.95 still rejects the oversized `{:05300000}`
+format widths in the copy's test-only `src/integration.rs`. Shorten them to at
+most 65535 before running the standalone suite. In the historical Rust 1.88
+run, using the workspace lock as the starting resolution,
+`aws::builder::tests::s3_test_proxy_url`,
 `gcp::builder::tests::gcs_test_proxy_url` and `client::retry::tests::test_retry`
 fail on quick-xml 0.37 and 0.41 alike, while every offline XML test passes on
 0.41.

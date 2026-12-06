@@ -6020,7 +6020,7 @@ mod restore_preflight_tests {
     use super::*;
 
     #[test]
-    #[ignore = "Rust 1.88 64-bit decoder qualification; requires separate pinned-source evidence"]
+    #[ignore = "Rust 1.95 64-bit decoder qualification; requires separate pinned-source evidence"]
     fn restore_decoder_fixed_layout_qualification() {
         use arrow::{
             array::{ArrayRef, BinaryArray, BooleanArray, Int64Array, UInt8Array, UInt64Array},

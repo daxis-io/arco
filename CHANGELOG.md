@@ -78,6 +78,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
+
 - **Rust API:** `WorkerDispatchEnvelope` now has a public `inputs` field. Rust callers constructing the envelope with a struct literal must set it (use `inputs: None` if there are no bindings).
 
 - **Python SDK worker behavior:** an asset with parameters after `ctx` no longer fails with "assets with dependencies are not supported by the minimal worker". Each `AssetIn["ns.name"]` parameter is supplied as a lazy input. A parameter that is not an `AssetIn[...]` and has no default fails the attempt as a non-retryable `USER_CODE` error that names it. `AssetIn` still refuses direct instantiation.

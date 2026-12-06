@@ -115,7 +115,7 @@ pub mod names {
     pub const RUN_REQUESTS_REJECTED_TOTAL: &str = "arco_flow_run_requests_rejected_total";
     /// Counter: legacy backfills rejected by shape.
     pub const BACKFILL_LEGACY_REJECTIONS_TOTAL: &str = "arco_flow_backfill_legacy_rejections_total";
-    /// Counter: backfill conditional publications, visible stale-cut repairs and exhausted budgets.
+    /// Counter: backfill conditional publications, stale-cut outcomes, and exhausted budgets.
     pub const BACKFILL_CAS_TOTAL: &str = "arco_flow_backfill_cas_total";
     /// Counter: non-legacy backfill planning failures.
     pub const BACKFILL_PLANNING_FAILURES_TOTAL: &str = "arco_flow_backfill_planning_failures_total";

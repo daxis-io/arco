@@ -1069,6 +1069,7 @@ impl MicroCompactor {
             let mut visibility_status = CompactionVisibility::Visible;
             let mut repair_pending = false;
             let manifest_revision = if manifest_changed {
+                let mut skipped_snapshot = false;
                 manifest.manifest_id = if pull.is_some() {
                     // One proposal per lock acquisition, including after an abandoned snapshot.
                     fencing_token
@@ -1088,6 +1089,7 @@ impl MicroCompactor {
                             .await?
                             .is_some()
                         {
+                            skipped_snapshot = true;
                             next = next_manifest_id(&next).map_err(Error::serialization)?;
                         }
                     }
@@ -1105,7 +1107,7 @@ impl MicroCompactor {
                 let new_revision = Ulid::new().to_string();
                 manifest.revision_ulid.clone_from(&new_revision);
                 manifest.published_at = Utc::now();
-                match self
+                let publish = self
                     .publish_manifest(
                         &manifest,
                         Some(&previous_manifest),
@@ -1116,8 +1118,48 @@ impl MicroCompactor {
                         lock_path,
                         pull,
                     )
-                    .await
+                    .await;
+                if skipped_snapshot
+                    && matches!(
+                        publish,
+                        Err(PublishManifestError::ConcurrentWrite)
+                            | Ok(PublishOutcome::PersistedNotVisible)
+                    )
                 {
+                    // The occupied snapshot may have belonged to a still-publishing twin.
+                    if let Some((selected, pointer_version)) =
+                        Box::pin(self.selected_batch_after_pointer_race(fencing_token, &manifest))
+                            .await?
+                    {
+                        record_compaction_metrics(
+                            self.durability_mode,
+                            ack_started.elapsed(),
+                            &selected,
+                            CompactionVisibility::Visible,
+                            "success",
+                        );
+                        return Ok(CompactionResult {
+                            events_processed: u32::try_from(events.len()).unwrap_or(u32::MAX),
+                            delta_id: None,
+                            manifest_id: selected.manifest_id,
+                            manifest_revision: selected.revision_ulid,
+                            pointer_version,
+                            visibility_status: CompactionVisibility::Visible,
+                            repair_pending: false,
+                        });
+                    }
+                    if let Some(&delay_ms) = COMPACTION_PUBLISH_RETRY_DELAYS_MS.get(retry_attempt) {
+                        record_compaction_publish_retry(
+                            self.durability_mode,
+                            PublishRetryReason::ConcurrentWrite,
+                            retry_attempt + 1,
+                            delay_ms,
+                        );
+                        wait_for_publish_retry(delay_ms).await;
+                        continue 'retry;
+                    }
+                }
+                match publish {
                     Ok(outcome) => {
                         visibility_status = outcome.visibility_status();
                         repair_pending = outcome.repair_pending();
@@ -1186,6 +1228,24 @@ impl MicroCompactor {
         }
 
         unreachable!("bounded compaction publish retry loop must return or continue")
+    }
+
+    async fn selected_batch_after_pointer_race(
+        &self,
+        fencing_token: Option<u64>,
+        proposal: &OrchestrationManifest,
+    ) -> Result<Option<(OrchestrationManifest, String)>> {
+        let (selected, version, _, _) = self.read_manifest_with_version().await?;
+        if let Some(version) = version
+            && Some(selected.epoch) == fencing_token
+            && selected.publication_witness == proposal.publication_witness
+            // The pointer HEAD and payload GET are separate storage reads.
+            && self.storage.head_raw(orchestration_manifest_pointer_path()).await?
+                .is_some_and(|head| head.version == version)
+        {
+            return Ok(Some((selected, version)));
+        }
+        Ok(None)
     }
 
     async fn validate_fencing_lock(
@@ -3508,6 +3568,9 @@ mod tests {
         manifest_suffix: String,
         race_barrier: Barrier,
         race_hits: AtomicUsize,
+        order_pointer_writes: bool,
+        pointer_writes: AtomicUsize,
+        twin_published: tokio::sync::Notify,
     }
 
     impl SnapshotRaceBackend {
@@ -3517,6 +3580,9 @@ mod tests {
                 manifest_suffix: manifest_suffix.into(),
                 race_barrier: Barrier::new(2),
                 race_hits: AtomicUsize::new(0),
+                order_pointer_writes: false,
+                pointer_writes: AtomicUsize::new(0),
+                twin_published: tokio::sync::Notify::new(),
             }
         }
 
@@ -3550,6 +3616,22 @@ mod tests {
                 && self.race_hits.fetch_add(1, Ordering::SeqCst) < 2
             {
                 self.race_barrier.wait().await;
+            }
+            if self.order_pointer_writes
+                && path.ends_with(orchestration_manifest_pointer_path())
+                && matches!(precondition, WritePrecondition::MatchesVersion(_))
+            {
+                let pointer: OrchestrationManifestPointer = serde_json::from_slice(&data).unwrap();
+                if self.pointer_writes.fetch_add(1, Ordering::SeqCst) < 2 {
+                    // Both candidates now exist. Publish the unskipped ID before its twin can CAS.
+                    self.race_barrier.wait().await;
+                    if pointer.manifest_path == self.manifest_suffix {
+                        let result = self.inner.put(path, data, precondition).await;
+                        self.twin_published.notify_one();
+                        return result;
+                    }
+                    self.twin_published.notified().await;
+                }
             }
             self.inner.put(path, data, precondition).await
         }
@@ -3728,6 +3810,92 @@ mod tests {
             "exactly one fenced racing compaction should publish a new delta"
         );
 
+        Ok(())
+    }
+
+    async fn race_fenced_batches_after_skip(
+        mode: DurabilityMode,
+        duplicate: bool,
+    ) -> Result<(
+        CompactionResult,
+        CompactionResult,
+        OrchestrationManifest,
+        usize,
+    )> {
+        let backend = Arc::new(SnapshotRaceBackend {
+            order_pointer_writes: true,
+            ..SnapshotRaceBackend::new(orchestration_manifest_snapshot_path("00000000000000000001"))
+        });
+        let (compactor, storage) = create_test_compactor_with_backend(backend.clone()).await?;
+        let compactor = compactor
+            .with_durability_mode(mode)
+            .with_lease_expiry_fold_support(false);
+        compactor.compact_events(vec![]).await?;
+        let paths = write_basic_compaction_events(&storage).await?;
+        let competing_paths = if duplicate {
+            paths.clone()
+        } else {
+            write_events(&storage, make_history_run_events(2)).await?
+        };
+        let lock_path = orchestration_compaction_lock_path();
+        let lock = DistributedLock::new(storage.backend().clone(), lock_path);
+        let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+        let fence = guard.fencing_token().sequence();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                compactor.compact_events_fenced(competing_paths, fence, lock_path),
+                compactor.compact_events_fenced(paths, fence, lock_path)
+            )
+        })
+        .await
+        .expect("both pointer writers reached the ordered CAS");
+        let (first, second) = (first?, second?);
+        let selected = load_current_manifest(&storage).await?;
+        Ok((
+            first,
+            second,
+            selected,
+            backend.pointer_writes.load(Ordering::SeqCst),
+        ))
+    }
+
+    #[tokio::test]
+    async fn same_fence_duplicate_losing_pointer_cas_after_skip_returns_selected_batch()
+    -> Result<()> {
+        for mode in [DurabilityMode::Visible, DurabilityMode::Persisted] {
+            let (first, second, selected, writes) =
+                race_fenced_batches_after_skip(mode, true).await?;
+            assert_eq!(writes, 2);
+            assert_eq!(selected.manifest_id, "00000000000000000001");
+            assert_eq!(selected.l0_count, 1);
+            assert_eq!(selected.l0_deltas.len(), 1);
+            assert!(first.delta_id.is_some() ^ second.delta_id.is_some());
+            assert_eq!(first.pointer_version, second.pointer_version);
+            for ack in [first, second] {
+                assert_eq!(ack.visibility_status, CompactionVisibility::Visible);
+                assert_eq!(ack.manifest_id, selected.manifest_id);
+                assert_eq!(ack.manifest_revision, selected.revision_ulid);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn different_batch_losing_pointer_cas_after_skip_retries_from_selected_parent()
+    -> Result<()> {
+        let (first, second, selected, writes) =
+            race_fenced_batches_after_skip(DurabilityMode::Visible, false).await?;
+        assert_eq!(writes, 3);
+        assert_eq!(
+            selected.previous_manifest_path,
+            Some(orchestration_manifest_snapshot_path("00000000000000000001"))
+        );
+        assert_eq!(selected.l0_count, 2);
+        assert_eq!(selected.l0_deltas.len(), 2);
+        assert!(first.delta_id.is_some() && second.delta_id.is_some());
+        assert_ne!(first.manifest_revision, second.manifest_revision);
+        assert_eq!(first.visibility_status, CompactionVisibility::Visible);
+        assert_eq!(second.visibility_status, CompactionVisibility::Visible);
         Ok(())
     }
 

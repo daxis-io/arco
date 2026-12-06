@@ -90,7 +90,10 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   phase (default 3, range 0–16). For remote compaction, upgrade all Flow
   compactor replicas before the automation reconciler. Repair relies on the
   fenced-empty epoch stamp from #548 and on fenced writes skipping snapshot
-  IDs left behind by a failed pointer publication.
+  IDs left behind by a failed pointer publication. If a same-fence retry skips
+  its twin's snapshot and loses the pointer CAS, it can acknowledge the
+  selected batch as visible. Backfill attempts that remain stale after the
+  repair check increment `arco_flow_backfill_cas_total{outcome="stale_unrepaired"}`.
 
 - **BREAKING for orchestration transaction clients:** Standalone orchestration batches and root orchestration participants accept only `RunCancelRequested`. Use `POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs instead of submitting `RunTriggered` or `RunRequested`. Submit task lifecycle facts through the task-token callback routes. The event key must be `cancel_req:{run_id}`. The API sets `requested_by` from the authenticated principal and derives ledger time from the canonical ULID. At first admission the ULID may be up to 300 seconds old and up to 10 seconds ahead by default. These limits are configurable with `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1–300) and `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29). Matching retries and newly validated staged handles do not recheck the clock window. New cancellation transactions return 404 for unknown runs and 409 for terminal runs, without writing a transaction. **Drain in-flight direct and root orchestration transactions before upgrading.** The request hash now includes the ULID-derived timestamp and authenticated actor, so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and `RunRequested` now return 400, and reusing an idempotency key under a different principal returns 409. Restage pending orchestration handles created under older admission rules in a new handle. Previously published histories fold as before.
 

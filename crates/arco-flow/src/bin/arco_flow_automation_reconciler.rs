@@ -503,6 +503,8 @@ async fn publish_at_fresh_cut(
         let (cut, fold, freshness) =
             load_backfill_cut(&state.ledger, &state.compactor, url).await?;
         if freshness != LedgerFreshness::Current {
+            metrics::counter!(arco_flow::metrics::names::BACKFILL_CAS_TOTAL, "outcome" => "stale_unrepaired")
+                .increment(1);
             continue;
         }
         let events = propose(&fold);
@@ -1180,12 +1182,15 @@ mod tests {
             storage.backend().clone(),
             arco_flow::orchestration_compaction_lock_path(),
         );
-        lock.acquire(DEFAULT_LOCK_TTL, 1)
-            .await
-            .unwrap()
-            .release()
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 1).await.unwrap();
+        let admitted = publish_at_fresh_cut(&state, |_| panic!("a held lock must defer planning"))
             .await
             .unwrap();
+        assert_eq!(admitted, 0);
+        let counters = handle.render();
+        assert!(counters.contains(r#"arco_flow_backfill_cas_total{outcome="stale_unrepaired"} 4"#));
+        assert!(!counters.contains(r#"outcome="lost""#));
+        guard.release().await.unwrap();
         assert_eq!(
             orchestration_ledger_freshness(
                 &storage,

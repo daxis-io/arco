@@ -312,7 +312,7 @@ async fn watchdog_waits_past_the_deadline_for_a_critical_section() {
     lifecycle.shutdown().trigger();
     let triggered = lifecycle.shutdown().triggered_at().unwrap();
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
     assert!(
         !watchdog.is_finished(),
         "the exit must wait for the critical section"
@@ -354,6 +354,7 @@ async fn watchdog_gives_up_on_critical_sections_at_the_grace_cap() {
 #[tokio::test]
 async fn incoming_stream_ends_and_closes_listener_on_shutdown() {
     use futures::StreamExt as _;
+    use tokio::io::AsyncReadExt as _;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -363,9 +364,23 @@ async fn incoming_stream_ends_and_closes_listener_on_shutdown() {
     let _client = TcpStream::connect(addr).await.unwrap();
     assert!(incoming.next().await.unwrap().is_ok());
 
+    // A queued connection belongs to this listener even if its port is reused.
+    let mut queued = TcpStream::connect(addr).await.unwrap();
     shutdown.trigger();
     assert!(incoming.next().await.is_none());
-    assert!(TcpStream::connect(addr).await.is_err());
+    let read = tokio::time::timeout(Duration::from_secs(5), queued.read(&mut [0]))
+        .await
+        .expect("closing the listener disconnects its queued client");
+    match read {
+        Ok(bytes) => assert_eq!(bytes, 0),
+        Err(err) => assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
+            "{err}"
+        ),
+    }
 }
 
 #[tokio::test]
@@ -509,7 +524,7 @@ async fn crossing_the_deadline_fixes_the_forced_outcome_through_the_grace_wait()
         std::thread::spawn(move || lifecycle.resolve_deadline())
     };
     lifecycle.shutdown().trigger();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
     // The deadline passed with a critical section still active: the outcome
     // is already forced. `main` finishing now (as after the dispatch
     // completes) cannot turn it into a clean exit.
@@ -586,12 +601,7 @@ async fn a_second_signal_ends_the_grace_wait() {
         std::thread::spawn(move || lifecycle.resolve_deadline())
     };
     lifecycle.shutdown().trigger();
-    // Wait until the watchdog owns the exit and is in its grace wait.
-    let in_grace = Instant::now() + Duration::from_secs(5);
-    while !lifecycle.forced_exit_claimed() {
-        assert!(Instant::now() < in_grace, "the watchdog never claimed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
     assert!(!watchdog.is_finished());
 
     // The second signal cannot claim (the watchdog owns the exit), but it
@@ -603,7 +613,15 @@ async fn a_second_signal_ends_the_grace_wait() {
         .await
         .unwrap();
     let verdict = resolved.expect("the watchdog owns the exit");
-    assert!(signalled.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        *lifecycle.exit.watchdog_phase.borrow(),
+        WatchdogPhase::Hurried
+    );
+    assert!(
+        signalled.elapsed() < Duration::from_secs(10),
+        "second signal took {:?} to end the grace wait",
+        signalled.elapsed()
+    );
     assert_eq!(verdict.critical_abandoned, 1);
     assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
 }
@@ -618,18 +636,11 @@ async fn a_second_signal_during_the_response_linger_ends_it() {
         std::thread::spawn(move || lifecycle.resolve_deadline())
     };
     lifecycle.shutdown().trigger();
-    let in_grace = Instant::now() + Duration::from_secs(5);
-    while !lifecycle.forced_exit_claimed() {
-        assert!(Instant::now() < in_grace, "the watchdog never claimed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
     // The last critical section finishes: the watchdog now lingers (20 s)
     // for its response, with no guard held.
     drop(critical);
-    while !lifecycle.lingering() {
-        assert!(Instant::now() < in_grace, "the watchdog never lingered");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    lifecycle.wait_for_watchdog(WatchdogPhase::Linger).await;
     assert_eq!(lifecycle.critical_sections(), 0);
 
     let signalled = Instant::now();
@@ -638,11 +649,16 @@ async fn a_second_signal_during_the_response_linger_ends_it() {
         .await
         .unwrap();
     let verdict = resolved.expect("the watchdog owns the exit");
+    assert_eq!(
+        *lifecycle.exit.watchdog_phase.borrow(),
+        WatchdogPhase::Hurried
+    );
     assert!(
-        signalled.elapsed() < Duration::from_secs(2),
-        "the second signal ends the linger: {:?}",
+        signalled.elapsed() < Duration::from_secs(10),
+        "second signal took {:?} to end the linger wait",
         signalled.elapsed()
     );
+    assert_eq!(verdict.critical_at_deadline, 1);
     assert_eq!(verdict.critical_abandoned, 0);
     assert_eq!(verdict.exit_code, DEADLINE_EXIT_CODE);
 }

@@ -426,8 +426,18 @@ struct ExitArbiter {
     /// Set by a second signal: the watchdog's critical-section wait and its
     /// response linger end at once, so the exit owner exits now.
     hurry: AtomicBool,
-    /// Set while the watchdog lingers for a finished handler's response.
-    lingering: AtomicBool,
+    #[cfg(test)]
+    watchdog_phase: watch::Sender<WatchdogPhase>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WatchdogPhase {
+    #[default]
+    Draining,
+    Grace,
+    Linger,
+    Hurried,
 }
 
 /// Outcome of [`Lifecycle::claim_exit`].
@@ -908,17 +918,22 @@ impl Lifecycle {
     }
 
     fn wait_for_critical_sections(&self, cap: Instant) -> usize {
+        // The exit claim precedes the critical-section snapshot. Only here may
+        // tests release a guard that must have been counted at the deadline.
+        #[cfg(test)]
+        self.exit.watchdog_phase.send_replace(WatchdogPhase::Grace);
         loop {
             let active = self.critical_sections();
             if active == 0 {
                 // Let the finished handler's response reach its caller,
                 // unless a second signal asks to exit now (checked
                 // throughout the linger).
-                self.exit.lingering.store(true, Ordering::Release);
+                #[cfg(test)]
+                self.exit.watchdog_phase.send_replace(WatchdogPhase::Linger);
                 self.sleep_unless_hurried((Instant::now() + self.linger).min(cap));
                 return 0;
             }
-            if self.exit.hurry.load(Ordering::Acquire) || Instant::now() >= cap {
+            if self.immediate_exit_requested() || Instant::now() >= cap {
                 return active;
             }
             std::thread::sleep(WATCHDOG_POLL.min(cap.saturating_duration_since(Instant::now())));
@@ -931,7 +946,7 @@ impl Lifecycle {
     /// a second signal set the hurry flag.
     fn sleep_unless_hurried(&self, until: Instant) {
         loop {
-            if self.exit.hurry.load(Ordering::Acquire) {
+            if self.immediate_exit_requested() {
                 return;
             }
             let remaining = until.saturating_duration_since(Instant::now());
@@ -942,10 +957,24 @@ impl Lifecycle {
         }
     }
 
-    /// Whether the watchdog is (or was) lingering for a response.
+    fn immediate_exit_requested(&self) -> bool {
+        let hurried = self.exit.hurry.load(Ordering::Acquire);
+        #[cfg(test)]
+        if hurried {
+            self.exit
+                .watchdog_phase
+                .send_replace(WatchdogPhase::Hurried);
+        }
+        hurried
+    }
+
     #[cfg(test)]
-    pub(crate) fn lingering(&self) -> bool {
-        self.exit.lingering.load(Ordering::Acquire)
+    async fn wait_for_watchdog(&self, phase: WatchdogPhase) {
+        let mut phases = self.exit.watchdog_phase.subscribe();
+        tokio::time::timeout(self.config.critical_grace, phases.wait_for(|p| *p == phase))
+            .await
+            .unwrap_or_else(|_| panic!("watchdog did not reach {phase:?}"))
+            .expect("lifecycle holds the sender");
     }
 }
 

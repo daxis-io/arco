@@ -156,7 +156,7 @@ class CallOutcome:
 class _RejectRedirect(HTTPRedirectHandler):
     """Never follow a redirect: a controller answers ``/run`` itself."""
 
-    def redirect_request(
+    def redirect_request(  # noqa: PLR0917 - urllib's positional callback signature
         self,
         req: Request,
         fp: object,
@@ -318,6 +318,7 @@ class Driver:
         status: int | None = None
         for attempt in range(1, self.policy.max_attempts + 1):
             retryable = True
+            LOG.debug("POST %s (attempt %d)", controller.run_url, attempt)
             try:
                 result = self._post(controller.run_url, self.timeout)
             except (URLError, HTTPException, OSError) as exc:

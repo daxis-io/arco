@@ -9,9 +9,10 @@
 > managed delivery adapter, and an independent repair sweep. That design is
 > not implemented yet; stage 2 replaces this driver.
 
-One command starts every component of a Flow deployment on loopback, deploys
-an example two-step DAG, and keeps a resident driver ticking the controllers,
-so a run completes without any external cron or manual `/run` call.
+One command starts the components needed for the local DAG on loopback,
+deploys the two-step example, and keeps a resident driver ticking the
+controllers. The example needs neither timer ingest nor an external cron or
+manual `/run` call.
 
 ## Start the stack
 
@@ -77,6 +78,13 @@ The state directory holds a log per component under `logs/`, the ingress
 spool under `ingress/`, the served `project/` copy, `sdk.env` (API URL, user
 token, tenant and workspace; mode 0600) and `stack.json` (addresses and
 process IDs, no secrets).
+
+Ctrl-C cancels startup or stops a running stack. A second Ctrl-C does not
+interrupt cleanup. If the launcher was forcibly killed, check the `pids`
+map in `stack.json` (or the launcher's startup log if this file was not yet
+written). Confirm each PID still belongs to this stack with
+`ps -p <pid> -o pid=,command=`, then send `kill -TERM <pid>` to any matching
+child still running. The ingress lives in the launcher and has no separate PID.
 
 Every secret (API JWT secret, task-token secret, compactor internal-auth
 secret, ingress token, worker dispatch secret) is generated at startup. The
@@ -230,8 +238,10 @@ prebuilt binaries and checks, with no `/run` call of its own:
 - the downstream starts only after the source succeeded;
 - both tasks have owner-verified publications whose stored Parquet matches
   the descriptor and the expected rows;
-- every Flow controller and the compactor listen on loopback;
-- `flow_local_driver.py --once` against the live controllers exits 0.
+- every stack listener accepts loopback TCP connections and refuses them
+  on the host's non-loopback IPv4 address when one is available;
+- neither resident driver process logs an error, and the separate post-run
+  `flow_local_driver.py --once` makes exactly one call per controller and exits 0.
 
 It runs in the `Independent Integration Profile` workflow. To run it locally:
 

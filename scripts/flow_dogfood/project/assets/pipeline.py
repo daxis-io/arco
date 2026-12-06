@@ -3,9 +3,9 @@
 LOCAL ONLY example served by ``scripts/flow_dogfood_stack.py``; see
 ``docs/runbooks/local-dogfood.md``.
 
-``dogfood.events`` is the source. ``dogfood.summary`` runs only after it has
-succeeded with an Arco-verified output, and both publish a Parquet table
-through the attempt-bound upload route.
+``dogfood.events`` is the source. Arco releases ``dogfood.summary`` after the
+source succeeds. Both assets publish a Parquet table through the attempt-bound
+upload route. This example does not exercise publication-gated release (#547).
 
 Interim edge declaration: today the SDK records a dependency only from an
 ``AssetIn[...]`` parameter, and the worker does not yet run assets with
@@ -65,6 +65,7 @@ def summary(ctx: AssetContext) -> pa.Table:
     return pa.table({"user_id": users, "total_events": [totals[user] for user in users]})
 
 
+# TODO(A-3): Drop the private registry mutation when SDK asset inputs land.
 def _declare_upstream(downstream: str, upstream: str, parameter_name: str) -> None:
     """Record ``upstream`` as a dependency of ``downstream`` (interim, see above)."""
     registered = get_registry().get(downstream)

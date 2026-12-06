@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import signal
 import stat
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -216,7 +218,7 @@ class HelperTests(unittest.TestCase):
                 "PORT": "80",
             }
         )
-        self.assertEqual(cleaned, {"PATH": "/bin", "HOME": "/home/x"})
+        self.assertEqual(cleaned, {"PATH": "/bin", "HOME": "/home/x", "NO_COLOR": "1"})
 
     def test_default_ports_match_the_driver_defaults(self) -> None:
         ports = stack.Ports.from_base(stack.DEFAULT_PORT_BASE)
@@ -237,6 +239,89 @@ class HelperTests(unittest.TestCase):
         first, second = stack.Secrets.generate(), stack.Secrets.generate()
         self.assertEqual(len(set(vars(first).values())), 5)
         self.assertNotEqual(first, second)
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_sigint_defers_until_new_child_can_be_cleaned_up(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            launcher = stack.Stack(stack.StackConfig(bin_dir=Path(root), state_dir=Path(root)))
+            child = Mock(pid=42)
+            child.poll.return_value = None
+            child.returncode = 0
+
+            def interrupt_during_spawn(*_args: object, **_kwargs: object) -> Mock:
+                launcher.interrupt(signal.SIGINT, None)
+                return child
+
+            with (
+                patch("flow_dogfood_stack.subprocess.Popen", side_effect=interrupt_during_spawn),
+                self.assertRaises(stack.StackInterruptedError),
+            ):
+                launcher._start("api", ["unused"], {})
+            self.assertEqual(list(launcher.processes), ["api"])
+            launcher.close()
+            child.send_signal.assert_called_once_with(signal.SIGTERM)
+            child.wait.assert_called_once()
+            self.assertFalse(launcher.processes)
+
+    def test_close_stops_components_in_dependency_order(self) -> None:
+        launcher = stack.Stack(stack.StackConfig(bin_dir=Path(), state_dir=Path()))
+        order = [
+            "driver",
+            "worker",
+            "ingress",
+            "dispatcher",
+            "sweeper",
+            "automation",
+            "api",
+            "compactor",
+            "s3",
+        ]
+        launcher.processes = {
+            name: Mock(spec=stack.ManagedProcess) for name in reversed(order) if name != "ingress"
+        }
+        launcher._ingress_started = True
+        stopped: list[str] = []
+
+        def stop(name: str) -> None:
+            stopped.append(name)
+            launcher.processes.pop(name)
+
+        with (
+            patch.object(launcher, "stop_process", side_effect=stop),
+            patch.object(launcher.ingress, "close", side_effect=lambda: stopped.append("ingress")),
+        ):
+            launcher.close()
+            launcher.close()
+        self.assertEqual(stopped, order)
+
+    def test_sigint_aborts_startup_and_second_sigint_does_not_abort_cleanup(self) -> None:
+        stopped: list[str] = []
+
+        def interrupt_start(launcher: stack.Stack) -> None:
+            launcher.processes["api"] = Mock(spec=stack.ManagedProcess)
+            launcher.processes["s3"] = Mock(spec=stack.ManagedProcess)
+            signal.raise_signal(signal.SIGINT)
+            self.fail("startup continued after Ctrl-C")
+
+        def stop(_launcher: stack.Stack, name: str) -> None:
+            if not stopped:
+                signal.raise_signal(signal.SIGINT)
+            stopped.append(name)
+            _launcher.processes.pop(name)
+
+        prior = signal.getsignal(signal.SIGINT)
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(stack.Stack, "start", autospec=True, side_effect=interrupt_start),
+            patch.object(stack.Stack, "stop_process", autospec=True, side_effect=stop),
+        ):
+            self.assertEqual(
+                stack.main(["--bin-dir", root, "--state-dir", str(Path(root) / "state")]),
+                0,
+            )
+        self.assertEqual(stopped, ["api", "s3"])
+        self.assertIs(signal.getsignal(signal.SIGINT), prior)
 
 
 if __name__ == "__main__":

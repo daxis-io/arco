@@ -62,6 +62,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -73,7 +74,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from flow_local_driver import DriverConfigError, loopback_origin
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from types import FrameType
 
 LOG = logging.getLogger("flow-dogfood-stack")
@@ -121,6 +122,10 @@ class StackError(RuntimeError):
     """Raised when the stack cannot start or a component fails."""
 
 
+class StackInterruptedError(Exception):
+    """The launcher received a stop signal."""
+
+
 def hs256_jwt(secret: str, claims: Mapping[str, object]) -> str:
     """Sign ``claims`` as a compact HS256 JWT."""
 
@@ -134,8 +139,9 @@ def hs256_jwt(secret: str, claims: Mapping[str, object]) -> str:
 
 
 def clean_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return ``source`` without provider, Arco or proxy configuration."""
+    """Build a color-free child environment without ambient service credentials."""
     env = dict(os.environ if source is None else source)
+    env["NO_COLOR"] = "1"
     return {
         key: value
         for key, value in env.items()
@@ -146,7 +152,7 @@ def clean_environment(source: Mapping[str, str] | None = None) -> dict[str, str]
 
 
 class _RejectRedirect(HTTPRedirectHandler):
-    def redirect_request(
+    def redirect_request(  # noqa: PLR0917 - urllib's positional callback signature
         self,
         req: Request,
         fp: object,
@@ -626,6 +632,9 @@ class Stack:
             allowed_targets=frozenset({self.worker_dispatch_url}),
         )
         self._ingress_started = False
+        self._registering = False
+        self._closing = False
+        self._stop_signal: int | None = None
         # The bundled example is copied so SDK state (`.arco-flow/`) and bytecode
         # stay out of the source tree; a project of your own is served in place.
         self.copy_project = config.project_dir.resolve() == DEFAULT_PROJECT.resolve()
@@ -701,6 +710,7 @@ class Stack:
 
     def _scope_env(self) -> dict[str, str]:
         return {
+            **clean_environment(),
             "ARCO_TENANT_ID": self.config.tenant,
             "ARCO_WORKSPACE_ID": self.config.workspace,
             "ARCO_FLOW_BIND_IP": "127.0.0.1",
@@ -722,9 +732,8 @@ class Stack:
 
     def _controller_env(self, port: int, compactor_url: str) -> dict[str, str]:
         return {
-            **clean_environment(),
-            **self._storage_env(),
             **self._scope_env(),
+            **self._storage_env(),
             **self._task_token_env("ARCO_FLOW_TASK_TOKEN"),
             "ARCO_FLOW_PORT": str(port),
             "ARCO_FLOW_COMPACTOR_URL": compactor_url,
@@ -751,6 +760,25 @@ class Stack:
 
     # Processes -------------------------------------------------------------
 
+    def interrupt(self, signum: int, _frame: FrameType | None) -> None:
+        """Cancel startup or supervision without interrupting registration or cleanup."""
+        if self._closing or self._stop_signal is not None:
+            return
+        self._stop_signal = signum
+        if not self._registering:
+            raise StackInterruptedError(signum)
+
+    @contextmanager
+    def _register_component(self) -> Iterator[None]:
+        # Defer cancellation until close() can find the new child or ingress.
+        self._registering = True
+        try:
+            yield
+        finally:
+            self._registering = False
+        if self._stop_signal is not None:
+            raise StackInterruptedError(self._stop_signal)
+
     def _start(
         self,
         name: str,
@@ -766,19 +794,24 @@ class Stack:
         log = log_path.open("ab")
         log.write(f"--- {datetime.now(UTC).isoformat()} starting {name}\n".encode())
         log.flush()
-        popen = subprocess.Popen(  # noqa: S603 - argv is built by this script
-            list(argv),
-            env=dict(env),
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            # A terminal Ctrl-C reaches the launcher only; it stops children in order.
-            start_new_session=True,
-        )
-        process = ManagedProcess(name=name, popen=popen, log=log, log_path=log_path)
-        self.processes[name] = process
-        LOG.info("started %s (pid %d), log %s", name, popen.pid, log_path)
+        with self._register_component():
+            try:
+                popen = subprocess.Popen(  # noqa: S603 - argv is built by this script
+                    list(argv),
+                    env=dict(env),
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    # The launcher handles terminal Ctrl-C and stops children in order.
+                    start_new_session=True,
+                )
+            except OSError:
+                log.close()
+                raise
+            process = ManagedProcess(name=name, popen=popen, log=log, log_path=log_path)
+            self.processes[name] = process
+            LOG.info("started %s (pid %d), log %s", name, popen.pid, log_path)
         return process
 
     def stop_process(self, name: str, timeout: float = 35.0) -> int:
@@ -899,9 +932,8 @@ class Stack:
             "compactor",
             [str(bin_dir / "arco_flow_compactor")],
             {
-                **clean_environment(),
-                **self._storage_env(),
                 **self._scope_env(),
+                **self._storage_env(),
                 "ARCO_FLOW_PORT": str(self.ports.compactor),
                 "ARCO_INTERNAL_AUTH_ISSUER": API_ISSUER,
                 "ARCO_INTERNAL_AUTH_AUDIENCE": INTERNAL_AUDIENCE,
@@ -935,8 +967,9 @@ class Stack:
         )
         self._wait_ready("api", self.api_url + "/health")
 
-        self.ingress.start()
-        self._ingress_started = True
+        with self._register_component():
+            self.ingress.start()
+            self._ingress_started = True
         self._wait_ready("ingress", f"http://127.0.0.1:{self.ports.ingress}/health")
 
         for name, binary in (
@@ -947,9 +980,8 @@ class Stack:
             port = getattr(self.ports, name)
             if name == "automation":
                 env = {
-                    **clean_environment(),
-                    **self._storage_env(),
                     **self._scope_env(),
+                    **self._storage_env(),
                     "ARCO_FLOW_PORT": str(port),
                     "ARCO_FLOW_COMPACTOR_URL": compactor_url,
                 }
@@ -1056,6 +1088,7 @@ class Stack:
 
     def close(self) -> None:
         """Stop the driver first, then the worker, ingress and services."""
+        self._closing = True
         for name in ("driver", "worker"):
             if name in self.processes:
                 self.stop_process(name)
@@ -1191,63 +1224,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         s3_secret_access_key=args.s3_secret_access_key,
         s3_region=args.s3_region,
     )
-    stop = threading.Event()
-
-    def handle(signum: int, _frame: FrameType | None) -> None:
-        if stop.is_set():
-            raise SystemExit(1)
-        LOG.info("signal %d received; stopping the stack", signum)
-        stop.set()
-
-    signal.signal(signal.SIGTERM, handle)
-    signal.signal(signal.SIGINT, handle)
-    stack = None
     try:
         stack = Stack(config)
-        stack.start()
-        if not args.no_deploy:
-            stack.deploy()
-            LOG.info("deployed %s", stack.project_dir)
-        arco_flow = stack.executable("arco-flow")
-        print(
-            f"\n{LOCAL_ONLY_BANNER}\n"
-            f"  API          {stack.api_url}\n"
-            f"  S3           {stack.s3_url} (bucket {config.s3_bucket})\n"
-            f"  state, logs  {state_dir}\n"
-            f"  SDK env      source {state_dir / 'sdk.env'}\n"
-            "Run the example DAG (source -> downstream):\n"
-            f"  source {state_dir / 'sdk.env'} && cd {stack.project_dir} && \\\n"
-            f"    {arco_flow} run dogfood.summary --include-upstream --wait\n"
-            "Ctrl-C stops the stack.\n",
-            flush=True,
-        )
-        if args.run_dag:
-            code = _run_example_dag(stack)
-            LOG.log(
-                logging.INFO if code == 0 else logging.ERROR,
-                "example DAG run exited %d",
-                code,
+        with ExitStack() as cleanup:
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(signum, stack.interrupt)
+                cleanup.callback(signal.signal, signum, previous)
+            cleanup.callback(stack.close)
+            stack.start()
+            if not args.no_deploy:
+                stack.deploy()
+                LOG.info("deployed %s", stack.project_dir)
+            arco_flow = stack.executable("arco-flow")
+            print(
+                f"\n{LOCAL_ONLY_BANNER}\n"
+                f"  API          {stack.api_url}\n"
+                f"  S3           {stack.s3_url} (bucket {config.s3_bucket})\n"
+                f"  state, logs  {state_dir}\n"
+                f"  SDK env      source {state_dir / 'sdk.env'}\n"
+                "Run the example DAG (source -> downstream):\n"
+                f"  source {state_dir / 'sdk.env'} && cd {stack.project_dir} && \\\n"
+                f"    {arco_flow} run dogfood.summary --include-upstream --wait\n"
+                "Ctrl-C stops the stack.\n",
+                flush=True,
             )
-            if code != 0:
-                return code
-        while not stop.wait(1.0):
-            dead = stack.exited()
-            if dead:
-                for name in dead:
-                    LOG.error(
-                        "%s exited unexpectedly; last log lines:\n%s", name, stack.log_tail(name)
-                    )
-                return 1
+            if args.run_dag:
+                code = _run_example_dag(stack)
+                LOG.log(
+                    logging.INFO if code == 0 else logging.ERROR,
+                    "example DAG run exited %d",
+                    code,
+                )
+                if code != 0:
+                    return code
+            while True:
+                time.sleep(1.0)
+                dead = stack.exited()
+                if dead:
+                    for name in dead:
+                        LOG.error(
+                            "%s exited unexpectedly; last log lines:\n%s",
+                            name,
+                            stack.log_tail(name),
+                        )
+                    return 1
+    except StackInterruptedError as interruption:
+        LOG.info("signal %d received; stopping the stack", interruption.args[0])
         return 0
     except (StackError, subprocess.CalledProcessError) as error:
         LOG.error("%s", error)
         return 1
-    finally:
-        try:
-            if stack is not None:
-                stack.close()
-        except Exception:
-            LOG.exception("stopping the stack failed; check for leftover processes")
 
 
 if __name__ == "__main__":

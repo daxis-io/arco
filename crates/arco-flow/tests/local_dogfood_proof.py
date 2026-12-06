@@ -12,9 +12,10 @@ operator HTTP ingress, the Python SDK worker and the resident driver
 ``dogfood.events`` -> ``dogfood.summary`` and ``arco-flow run --wait``
 triggers the downstream with its upstream.
 
-This script never calls a controller: every request it makes is a GET to
-``arco-api``, and the helper refuses anything else. The driver does all the
-ticking.
+The proof reads ``arco-api`` and Moto, and checks TCP listener placement.
+Its API client counts and rejects controller requests. The resident driver
+does all the ticking during the run. A separate post-run ``--once`` driver
+invocation records its own request attempts.
 
 Cases:
 - ``drivenRunSucceeds``: the run reaches ``SUCCEEDED`` and ``run --wait``
@@ -28,8 +29,9 @@ Cases:
   stored Parquet objects match their descriptors and expected rows.
 - ``driverOnceAgainstControllers``: ``flow_local_driver.py --once`` against
   the live controllers exits 0.
-- ``controllerListenersAreLocal``: all four Flow service listeners bind to
-  127.0.0.1. The three /run endpoints rely on placement, not bearer auth.
+- ``stackListenerProbes``: all nine listeners accept loopback TCP connections
+  and reject connections to a non-loopback address on this host, when available.
+- ``driverRunLoggedNoErrors``: both resident driver lifetimes logged no errors.
 
 The representative DAG (two sources, a join and a partitioned aggregate)
 replaces this two-step DAG once SDK asset inputs and the publication gate merge.
@@ -44,6 +46,7 @@ import hashlib
 import io
 import json
 import logging
+import socket
 import subprocess
 import sys
 import time
@@ -53,7 +56,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
 
 import boto3  # type: ignore[import-untyped]
 import pyarrow.parquet as pq
@@ -61,6 +64,7 @@ from botocore.config import Config  # type: ignore[import-untyped]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from http.client import HTTPResponse
 
 if sys.flags.optimize:
     raise SystemExit("proof requires unoptimized Python for its evidence assertions")
@@ -91,20 +95,38 @@ cases: dict[str, str] = {}
 receipt: dict[str, object] = {
     "status": "failed",
     "cases": cases,
-    "testIssuedControllerCalls": 0,
     "labels": ["local-only", "not-zero-idle", "not-a-durable-wake"],
 }
-urlopen = build_opener(ProxyHandler({})).open
 T = TypeVar("T")
 
 
+class ProofHttp(HTTPHandler):
+    """Allow only observational HTTP requests to the API and audit controller attempts."""
+
+    controller_calls = 0
+    api_reads = 0
+
+    def http_open(self, req: Request) -> HTTPResponse:
+        """Record and reject any attempt by the proof itself to call a controller."""
+        target = urlparse(req.full_url)
+        ports = dogfood.Ports.from_base(PORT_BASE)
+        if target.port in (ports.automation, ports.sweeper, ports.dispatcher, ports.compactor):
+            self.controller_calls += 1
+            msg = "the proof must not call controllers"
+            raise AssertionError(msg)
+        assert req.get_method() == "GET" and target.hostname == "127.0.0.1", req.full_url
+        assert target.port == ports.api and not target.path.rstrip("/").endswith("/run")
+        self.api_reads += 1
+        return super().http_open(req)
+
+
+proof_http = ProofHttp()
+urlopen = build_opener(ProxyHandler({}), dogfood._RejectRedirect(), proof_http).open
+
+
 def api_get(stack: dogfood.Stack, path: str, token: str) -> dict[str, Any]:
-    """GET an arco-api route. The proof never POSTs and never calls a controller."""
+    """GET an arco-api route through the audited client."""
     url = stack.api_url + path
-    parsed = urlparse(url)
-    assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1", url
-    assert parsed.port == stack.ports.api, url
-    assert not parsed.path.rstrip("/").endswith("/run"), "the proof must not tick a controller"
     request = Request(url, headers={"Authorization": "Bearer " + token})  # noqa: S310
     try:
         with urlopen(request, timeout=30) as response:
@@ -114,6 +136,35 @@ def api_get(stack: dogfood.Stack, path: str, token: str) -> dict[str, Any]:
             status, data = error.code, error.read()
     assert status == HTTPStatus.OK, (path, status, data.decode()[:2000])
     return cast("dict[str, Any]", json.loads(data))
+
+
+def probe_listeners(ports: dogfood.Ports) -> dict[str, object]:
+    """Observe loopback reachability and reject wildcard binds without parsing logs."""
+    # A UDP connect to a documentation address picks our default local IPv4
+    # address without sending packets. The actual TCP probes stay on this host.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("192.0.2.1", 9))
+            non_loopback = route.getsockname()[0]
+    except OSError:
+        non_loopback = None
+    if non_loopback is not None and non_loopback.startswith("127."):
+        non_loopback = None
+
+    listeners = {}
+    for name, port in vars(ports).items():
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+        outside = "not-tested (no non-loopback IPv4 route)"
+        if non_loopback is not None:
+            try:
+                with socket.create_connection((non_loopback, port), timeout=2):
+                    msg = f"{name}:{port} accepted non-loopback TCP on {non_loopback}"
+                    raise AssertionError(msg)
+            except ConnectionRefusedError:
+                outside = "refused"
+        listeners[name] = {"port": port, "loopback": "accepted", "nonLoopback": outside}
+    return {"nonLoopbackAddress": non_loopback, "listeners": listeners}
 
 
 def wait_for(
@@ -196,10 +247,8 @@ try:
     stack.start()
     assert stack.exited() == [], stack.exited()
     receipt["components"] = [*sorted(stack.processes), "ingress"]
-    for name in ("automation", "sweeper", "dispatcher", "compactor"):
-        bound = f"address: 127.0.0.1:{getattr(stack.ports, name)}"
-        assert bound in stack.log_tail(name), stack.log_tail(name)
-    cases["controllerListenersAreLocal"] = "passed"
+    receipt["listenerProbes"] = probe_listeners(stack.ports)
+    cases["stackListenerProbes"] = "passed"
     deployed = stack.deploy()
     receipt["deploy"] = deployed.strip().splitlines()[-1:]
     token = stack.user_token()
@@ -331,8 +380,17 @@ try:
     receipt["outputs"] = outputs
     cases["verifiedOutputs"] = "passed"
 
+    assert stack.stop_process("driver") == 0, stack.log_tail("driver")
+    driver_log = (stack.log_dir / "driver.log").read_text()
+    assert driver_log.count("starting driver") == EXPECTED_DRIVER_STARTS
+    assert "not zero-idle" in driver_log
+    errors = [line for line in driver_log.splitlines() if " ERROR flow-local-driver:" in line]
+    receipt["driverErrorLines"] = len(errors)
+    assert not errors, errors
+    cases["driverRunLoggedNoErrors"] = "passed"
+
     once = subprocess.run(  # noqa: S603 - invoke the same driver entry point
-        stack.driver_argv("--once"),
+        stack.driver_argv("--once", "--verbose"),
         env=dogfood.clean_environment(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -341,13 +399,20 @@ try:
         check=False,
     )
     (stack.log_dir / "driver-once.log").write_text(once.stdout)
+    attempts = [
+        line.split(" POST ", 1)[1].split()[0]
+        for line in once.stdout.splitlines()
+        if " DEBUG flow-local-driver: POST " in line
+    ]
+    receipt["postRunDriverOnceCalls"] = len(attempts)
     assert once.returncode == 0, once.stdout
     assert "LOCAL ONLY" in once.stdout, once.stdout
+    assert attempts == [
+        stack.controller_url(name) + "/run" for name in ("automation", "sweeper", "dispatcher")
+    ], attempts
     cases["driverOnceAgainstControllers"] = "passed"
 
-    driver_log = (stack.log_dir / "driver.log").read_text()
-    assert driver_log.count("starting driver") == EXPECTED_DRIVER_STARTS
-    assert "not zero-idle" in driver_log
+    assert proof_http.api_reads > 0 and proof_http.controller_calls == 0
     receipt["driverStarts"] = EXPECTED_DRIVER_STARTS
     receipt["status"] = "passed"
 finally:
@@ -361,6 +426,8 @@ finally:
             logging.exception("stopping the stack failed")
             receipt["status"] = "failed"
             receipt["closeError"] = repr(error)
+    receipt["testIssuedControllerCalls"] = proof_http.controller_calls
+    receipt["testApiReads"] = proof_http.api_reads
     (ROOT / "receipt.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     print(json.dumps(receipt, indent=2, sort_keys=True))
 if receipt["status"] != "passed":

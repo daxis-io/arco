@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing controller endpoints with bounded retries. The driver is local
   only, not zero-idle, and not a durable wake. The stack opts in to the new
   `ARCO_FLOW_BIND_IP` listener setting to keep the Flow endpoints on loopback.
+  Ctrl-C cancels startup and lets the launcher finish stopping its children.
   Existing deployments keep their current bind address and need no migration.
 
 - `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume` resumes supported paused backfills and rejects unsupported legacy shapes.

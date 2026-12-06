@@ -13,7 +13,7 @@ use arco_storage_object_store::{ObjectStoreBackend, no_automatic_request_retries
 use async_trait::async_trait;
 use bytes::Bytes;
 use object_store::DynObjectStore;
-use object_store::azure::MicrosoftAzureBuilder;
+use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::signer::Signer as ObjectStoreSigner;
 
 /// Azure Blob Storage implementation of the Arco storage contract.
@@ -34,42 +34,62 @@ impl AzureStorageBackend {
     /// Returns an error for an empty container or invalid Azure configuration.
     pub fn new(container: &str) -> Result<Self> {
         let container = normalize_container(container)?;
-        let azure = Arc::new(
-            configured_azure_builder(&container)
-                .build()
-                .map_err(|error| {
-                    Error::storage_with_source(
-                        format!("failed to configure Azure container '{container}'"),
-                        error,
-                    )
-                })?,
-        );
-        let conditional_azure = Arc::new(
-            configured_azure_builder(&container)
-                .with_retry(no_automatic_request_retries())
-                .build()
-                .map_err(|error| {
-                    Error::storage_with_source(
-                        format!("failed to configure conditional Azure container '{container}'"),
-                        error,
-                    )
-                })?,
-        );
+        let (azure, conditional_azure) = build_azure_clients(
+            configured_azure_builder(&container),
+            configured_azure_builder(&container),
+            &container,
+        )?;
+        Ok(Self::from_clients(azure, conditional_azure))
+    }
+
+    /// Wires the adapter over a retrying client and a single-attempt
+    /// conditional-write client.
+    ///
+    /// Azure answers a lost `If-Match` race with 412. A 409 on a write means
+    /// that the blob or container refuses writes, for example under a lease,
+    /// an immutability policy or a pending copy, so the adapter keeps it a
+    /// storage error with the provider's error code.
+    fn from_clients(azure: Arc<MicrosoftAzure>, conditional_azure: Arc<MicrosoftAzure>) -> Self {
         let store: Arc<DynObjectStore> = azure.clone();
         let conditional_write_store: Arc<DynObjectStore> = conditional_azure;
         let signer: Arc<dyn ObjectStoreSigner> = azure;
-        Ok(Self {
+        Self {
             inner: ObjectStoreBackend::new_with_conditional_write_store(
                 store,
                 conditional_write_store,
                 Some(signer),
             ),
-        })
+        }
     }
 }
 
 fn configured_azure_builder(container: &str) -> MicrosoftAzureBuilder {
     MicrosoftAzureBuilder::from_env().with_container_name(container)
+}
+
+fn build_azure_clients(
+    normal_builder: MicrosoftAzureBuilder,
+    conditional_builder: MicrosoftAzureBuilder,
+    container: &str,
+) -> Result<(Arc<MicrosoftAzure>, Arc<MicrosoftAzure>)> {
+    let normal = Arc::new(normal_builder.build().map_err(|error| {
+        Error::storage_with_source(
+            format!("failed to configure Azure container '{container}'"),
+            error,
+        )
+    })?);
+    let conditional = Arc::new(
+        conditional_builder
+            .with_retry(no_automatic_request_retries())
+            .build()
+            .map_err(|error| {
+                Error::storage_with_source(
+                    format!("failed to configure conditional Azure container '{container}'"),
+                    error,
+                )
+            })?,
+    );
+    Ok((normal, conditional))
 }
 
 fn normalize_container(raw: &str) -> Result<String> {
@@ -137,11 +157,144 @@ impl StorageBackend for AzureStorageBackend {
 
 #[cfg(test)]
 mod tests {
-    use arco_core::storage::StorageBackend;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use super::{AzureStorageBackend, normalize_container};
+    use arco_core::storage::{StorageBackend, WritePrecondition};
+    use bytes::Bytes;
+    use object_store::azure::MicrosoftAzureBuilder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    use super::{AzureStorageBackend, build_azure_clients, normalize_container};
+
+    /// The blob's `ETag`, unchanged by the refused write.
+    const ETAG: &str = "\"0x8D000000000001\"";
 
     fn assert_storage_backend<T: StorageBackend>() {}
+
+    /// Renders an error and every source below it.
+    fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+        std::iter::successors(Some(error), |error| error.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" <- ")
+    }
+
+    /// Reads one request: its headers and a `Content-Length` body.
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut buffer = Vec::new();
+        while let Ok(read) = socket.read_buf(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                let length = String::from_utf8_lossy(&buffer[..end])
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    /// Answers every PUT with a 409 carrying Azure's error `code`, as Azure
+    /// does when the blob refuses writes, and every HEAD with the unchanged
+    /// blob, recording each request's method and `If-Match` value.
+    async fn serve_blob_conflict(
+        listener: TcpListener,
+        code: &'static str,
+        requests: Arc<Mutex<Vec<String>>>,
+    ) {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let request = read_request(&mut socket).await;
+            let method = request.split(' ').next().unwrap_or_default().to_string();
+            let if_match = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("if-match"))
+                .map(|(_, value)| value.trim().to_string());
+            requests.lock().unwrap().push(if_match.map_or_else(
+                || method.clone(),
+                |etag| format!("{method} If-Match {etag}"),
+            ));
+            let response = match method.as_str() {
+                "PUT" => {
+                    let body = format!(
+                        "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>{code}</Code><Message>The blob refuses writes.</Message></Error>"
+                    );
+                    format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/xml\r\nx-ms-error-code: {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                "HEAD" => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: {ETAG}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n"
+                ),
+                _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_state_conflicts_on_if_match_puts_stay_storage_errors() {
+        for code in ["LeaseIdMissing", "BlobImmutableDueToPolicy"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let server = tokio::spawn(serve_blob_conflict(listener, code, requests.clone()));
+            let builder = || {
+                MicrosoftAzureBuilder::new()
+                    .with_account("conflictprobe")
+                    .with_container_name("authority")
+                    .with_endpoint(endpoint.clone())
+                    .with_allow_http(true)
+                    .with_skip_signature(true)
+            };
+            let (azure, conditional_azure) =
+                build_azure_clients(builder(), builder(), "authority").unwrap();
+            let backend = AzureStorageBackend::from_clients(azure, conditional_azure);
+            let write = timeout(
+                Duration::from_secs(5),
+                backend.put(
+                    "head.json",
+                    Bytes::from_static(b"candidate"),
+                    WritePrecondition::MatchesVersion(
+                        r#"{"e_tag":"\"0x8D000000000001\"","version":null}"#.to_string(),
+                    ),
+                ),
+            )
+            .await
+            .expect("conditional PUT probe timed out");
+            server.abort();
+            let sent = requests.lock().unwrap().clone();
+            let cause = match &write {
+                Err(error) => error_chain(error),
+                Ok(result) => panic!(
+                    "a 409 {code} means the blob refuses writes, not a lost race; it must stay \
+                     a storage error: {result:?} after {sent:?}"
+                ),
+            };
+            assert!(
+                cause.contains("409") && cause.contains(code),
+                "the storage error must keep the provider's cause: {cause}"
+            );
+            assert_eq!(
+                sent,
+                [format!("PUT If-Match {ETAG}")],
+                "the refused PUT is sent once and nothing is read back"
+            );
+        }
+    }
 
     #[test]
     fn azure_backend_implements_storage_contract() {

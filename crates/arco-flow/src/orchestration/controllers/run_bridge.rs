@@ -112,27 +112,35 @@ impl RunRequestLookup {
         }
 
         for chunk in state.backfill_chunks.values() {
-            let request_fingerprint = compute_backfill_request_fingerprint(&chunk.partition_keys);
             let assets = state
                 .backfills
                 .get(&chunk.backfill_id)
                 .map_or_else(Vec::new, |row| row.asset_selection.clone());
-
-            let request = ResolvedRunRequest {
-                trigger: TriggerInfo::Manual {
-                    user_id: format!("backfill:{}", chunk.backfill_id),
-                },
-                asset_selection: assets,
-                partition_selection: Some(chunk.partition_keys.clone()),
-            };
-
-            Self::upsert_latest(
-                &mut lookup.backfill,
-                &chunk.run_key,
-                &request_fingerprint,
-                &chunk.row_version,
-                request,
-            );
+            for (index, run_key) in chunk.run_keys().into_iter().enumerate() {
+                let partition_keys = if chunk.is_partitioned_run_format() {
+                    let Some(partition) = chunk.partition_keys.get(index) else {
+                        continue;
+                    };
+                    vec![partition.clone()]
+                } else {
+                    chunk.partition_keys.clone()
+                };
+                let request_fingerprint = compute_backfill_request_fingerprint(&partition_keys);
+                let request = ResolvedRunRequest {
+                    trigger: TriggerInfo::Manual {
+                        user_id: format!("backfill:{}", chunk.backfill_id),
+                    },
+                    asset_selection: assets.clone(),
+                    partition_selection: Some(partition_keys),
+                };
+                Self::upsert_latest(
+                    &mut lookup.backfill,
+                    &run_key,
+                    &request_fingerprint,
+                    &chunk.row_version,
+                    request,
+                );
+            }
         }
 
         lookup

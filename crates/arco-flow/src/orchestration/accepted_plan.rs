@@ -77,7 +77,7 @@ pub struct AcceptedRunPlan {
     pub task_payloads: BTreeMap<String, Value>,
 }
 
-fn plan_path(plan_id: &str) -> Result<String> {
+pub(super) fn plan_path(plan_id: &str) -> Result<String> {
     if plan_id.is_empty()
         || !plan_id
             .bytes()
@@ -269,7 +269,7 @@ pub async fn load_accepted_run_plan(
     Ok(plan)
 }
 
-async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
+pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
     let meta = storage
         .head_raw(path)
         .await?

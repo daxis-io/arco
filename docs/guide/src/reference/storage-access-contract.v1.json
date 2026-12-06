@@ -2510,7 +2510,7 @@
       "root": "workspace",
       "prefix": "outputs/",
       "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
-      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
       "conditions": {
         "create": [
           "if-absent"
@@ -2547,6 +2547,13 @@
         {
           "file": "crates/arco-flow/src/orchestration/callbacks/output_upload.rs",
           "item": "fn stored_output_matches",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/input_read.rs",
+          "item": "fn read",
           "shows": [
             "read"
           ]
@@ -2837,7 +2844,7 @@
       "root": "workspace",
       "prefix": "logs/",
       "key_template": "logs/{run_id}/{task_key}/attempt-{attempt}.log",
-      "description": "task log upload stores each attempt's log create-only; log reads page through a run's logs by listing",
+      "description": "the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing",
       "conditions": {
         "create": [
           "if-absent"
@@ -2860,9 +2867,22 @@
       "code": [
         {
           "file": "crates/arco-api/src/routes/orchestration.rs",
+          "item": "fn prepare_run_log",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/orchestration.rs",
           "item": "fn upload_run_logs",
           "shows": [
-            "key",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/tasks.rs",
+          "item": "fn upload_task_logs",
+          "shows": [
             "create"
           ]
         },

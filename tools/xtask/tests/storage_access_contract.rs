@@ -110,6 +110,7 @@ const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compact
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
 const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/output_upload.rs";
+const FLOW_INPUT_READ: &str = "crates/arco-flow/src/orchestration/callbacks/input_read.rs";
 const FLOW_PATHS: &str = "crates/arco-core/src/flow_paths.rs";
 const FLOW_RECONCILER: &str = "crates/arco-flow/src/orchestration/compactor/reconciler.rs";
 const FLOW_SERVICE: &str = "crates/arco-flow/src/orchestration/flow_service.rs";
@@ -2517,8 +2518,14 @@ fn delta_families() -> Vec<Family> {
                     Item::Fn("stored_output_matches"),
                     ".get_range_with_ownership(path, offset..end)",
                 ),
+                does(
+                    Read,
+                    FLOW_INPUT_READ,
+                    Item::Fn("read"),
+                    ".get_range_with_ownership(path, offset..end)",
+                ),
             ],
-            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
         },
     ]
 }
@@ -2732,14 +2739,20 @@ fn orchestration_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     ORCHESTRATION_ROUTES,
-                    Item::Fn("upload_run_logs"),
-                    r#""logs/{}/{}/attempt-{}.log","#,
+                    Item::Fn("prepare_run_log"),
+                    r#""logs/{run_id}/{task_key}/attempt-{attempt}.log""#,
                 ),
                 does(
                     Create,
                     ORCHESTRATION_ROUTES,
                     Item::Fn("upload_run_logs"),
-                    ".put_raw(&path, Bytes::from(body), WritePrecondition::DoesNotExist)",
+                    ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
+                ),
+                does(
+                    Create,
+                    "crates/arco-api/src/routes/tasks.rs",
+                    Item::Fn("upload_task_logs"),
+                    ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
                 ),
                 does(
                     List,
@@ -2748,7 +2761,7 @@ fn orchestration_families() -> Vec<Family> {
                     ".list_page_meta(prefix, start_after, limit)",
                 ),
             ],
-            note: "task log upload stores each attempt's log create-only; log reads page through a run's logs by listing",
+            note: "the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing",
         },
         Family {
             id: "orchestration-state-artifacts",

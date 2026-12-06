@@ -20,12 +20,17 @@ Representative variables include:
   the limit as `limitBytes` (see the
   [Publication Contract](./publication-contract-030.md) and
   [request size limits](../operations/deploying.md#request-size-limits)).
+- Task input reads: `ARCO_FLOW_TASK_INPUT_MAX_BYTES`, the largest verified
+  upstream output `GET /api/v1/tasks/{taskId}/inputs/{inputName}` serves, from
+  1 byte to 268435456 (256 MiB). The default is 4194304 (4 MiB). Larger inputs
+  get 413 with the limit as `limitBytes`, before any of the object is read.
 - `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` bounds the task output
-  uploads one API process serves at once, from 1 to 1024 (default 8).
-  Further uploads get 503 with `Retry-After`. Plan for roughly
-  `(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES + 8 MiB)` times this value of memory per
-  API process (96 MiB at the defaults). This is an approximate bound that
-  buffers and adapter allocations add to.
+  uploads and task input reads one API process serves at once, together,
+  from 1 to 1024 (default 8). Further requests get 503 with `Retry-After`.
+  Plan for roughly `(max(ARCO_FLOW_TASK_OUTPUT_MAX_BYTES,
+  ARCO_FLOW_TASK_INPUT_MAX_BYTES) + 8 MiB)` times this value of memory per API process
+  (96 MiB at the defaults). This is an approximate bound that buffers and
+  adapter allocations add to.
 - `ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS` bounds concurrent task log uploads
   independently of task output uploads, from 1 to 32 (default 2). Further
   log uploads get 503 with `Retry-After`. See

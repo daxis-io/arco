@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use arco_proto::arco::orchestration::v1::{
     WorkerCallbackError, WorkerDispatchEnvelope, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
     WorkerOutcome, WorkerTaskCompletedRequest, WorkerTaskCompletedResponse, WorkerTaskError,
-    WorkerTaskMetrics, WorkerTaskOutput, WorkerTaskStartedRequest, WorkerTaskStartedResponse,
+    WorkerTaskInputBinding, WorkerTaskInputs, WorkerTaskMetrics, WorkerTaskOutput,
+    WorkerTaskStartedRequest, WorkerTaskStartedResponse,
 };
 use prost::Message;
 use prost_types::{Struct, Timestamp, Value, value};
@@ -45,6 +46,14 @@ fn worker_dispatch_envelope_proto_roundtrips_wire_format() {
         partition_key: Some("date=d:2026-01-01".to_string()),
         heartbeat_timeout_sec: Some(300),
         requires_visible_output: Some(true),
+        inputs: Some(WorkerTaskInputs {
+            version: 1,
+            bindings: vec![WorkerTaskInputBinding {
+                name: "raw.events".to_string(),
+                asset_key: "raw.events".to_string(),
+                task_key: "raw.events".to_string(),
+            }],
+        }),
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://callbacks.example".to_string(),
         task_token: "token".to_string(),
@@ -60,6 +69,7 @@ fn worker_dispatch_envelope_proto_roundtrips_wire_format() {
     assert_eq!(decoded.task_key, "analytics.daily_sales");
     assert_eq!(decoded.execution_location_id.as_deref(), Some("local-dev"));
     assert_eq!(decoded.requires_visible_output, Some(true));
+    assert_eq!(decoded.inputs, envelope.inputs);
     let partition = decoded
         .payload
         .and_then(|payload| payload.fields.get("partition").cloned())

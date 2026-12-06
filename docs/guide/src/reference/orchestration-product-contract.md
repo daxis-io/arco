@@ -118,7 +118,13 @@ whose execution is still non-terminal, using the same operation as cancelling
 that run directly. Children that have finished computing may finish publishing
 required outputs. Their chunks settle normally and the parent stays cancelled.
 A cancelled child's chunk shows `FAILED`. A requested chunk whose children never
-started stays `PLANNED`. Repeating pause or cancel returns the current backfill.
+started stays `PLANNED`. A multi-partition chunk whose children were partly
+started and cancelled and partly never started stays `RUNNING`: a chunk settles
+only once every partition has a run, and its never-started partitions get none
+after the cancel. A child that only awaits publication is not cancelled, even
+when its last task finishes while the cancel is in progress (see
+[Dependency release](#dependency-release)). Repeating pause or cancel returns the
+current backfill.
 If a child cancellation request fails, cancel returns HTTP 503 with the parent
 already `CANCELLED`. A repeat cancel or an automation activation retries
 outstanding requests.

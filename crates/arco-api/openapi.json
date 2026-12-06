@@ -3821,7 +3821,7 @@
           "Orchestration"
         ],
         "summary": "Cancel the backfill and stop new admissions.",
-        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nIf a child cancellation request fails, retry this endpoint to finish outstanding requests.",
+        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nA multi-partition chunk whose children were partly cancelled and partly never started stays\n`RUNNING`. If a child cancellation request fails, retry this endpoint to finish outstanding\nrequests.",
         "operationId": "cancel_backfill",
         "parameters": [
           {

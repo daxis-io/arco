@@ -675,7 +675,10 @@ impl OrchestrationStateService {
     /// A repeat request or automation activation picks up any unfinished cancellations.
     ///
     /// # Errors
-    /// Returns the first run cancellation error other than a race with execution completion.
+    /// Returns the first run cancellation error other than a child that is
+    /// already terminal or only awaits publication. `cancel_run` decides both
+    /// under the compaction lock, so a child that finishes after the snapshot
+    /// is skipped too.
     pub async fn cancel_backfill_children(
         &self,
         state: &FoldState,
@@ -738,7 +741,12 @@ impl OrchestrationStateService {
                     requested +=
                         usize::from(outcome.disposition == CancelRunDisposition::Requested);
                 }
-                Err(StateServiceError::TerminalRun { .. }) => {}
+                // A child that finished between the snapshot and the lock,
+                // or that only awaits publication, has nothing left to stop.
+                Err(
+                    StateServiceError::TerminalRun { .. }
+                    | StateServiceError::AwaitingPublication { .. },
+                ) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -2523,6 +2531,153 @@ mod tests {
                 Some(StalenessReason::CodeChanged)
             );
             assert!(!compute_staleness(row, &policy, Some("code-v1"), verified_at).is_stale);
+        }
+    }
+
+    /// A backfill cancel requests cancellation of children that still have
+    /// work to stop and skips children that only await publication. That holds
+    /// both for a child the sweep's snapshot already shows as finished and for
+    /// one whose last task finishes between the snapshot and the compaction
+    /// lock, which `cancel_run` refuses with `AwaitingPublication`.
+    #[tokio::test]
+    async fn backfill_cancel_skips_children_awaiting_publication() {
+        use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow};
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use crate::orchestration::events::{BackfillState, ChunkState, PartitionSelector};
+
+        let storage = test_storage();
+        let bound_run = |run_id: &str, offset: i64| {
+            let mut triggered = run_triggered_event(&storage, run_id, offset);
+            triggered
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let mut plan = plan_created_event(
+                &storage,
+                run_id,
+                vec![required_output_task_def("extract", vec![])],
+                offset + 1,
+            );
+            plan.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let attempt = attempt_id(run_id, "extract", 1);
+            vec![
+                triggered,
+                plan,
+                task_started_event(&storage, run_id, "extract", 1, &attempt, offset + 2),
+            ]
+        };
+        // `child-retry` awaits a retry; `child-published` finished computing
+        // and awaits publication; `child-racing` is still executing.
+        let mut events = bound_run("child-retry", 10);
+        events.push(task_finished_event_with_outcome(
+            &storage,
+            "child-retry",
+            "extract",
+            1,
+            &attempt_id("child-retry", "extract", 1),
+            TaskOutcome::Failed,
+            13,
+        ));
+        events.extend(bound_run("child-published", 20));
+        events.push(task_finished_event(
+            &storage,
+            "child-published",
+            "extract",
+            1,
+            &attempt_id("child-published", "extract", 1),
+            23,
+        ));
+        events.extend(bound_run("child-racing", 30));
+        seed_events(&storage, events).await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let (_, mut snapshot) = service.load_state().await.expect("load state");
+        assert_eq!(
+            snapshot.tasks[&("child-retry".to_string(), "extract".to_string())].state,
+            FoldTaskState::RetryWait
+        );
+        assert!(snapshot.run_awaits_publication("child-published"));
+        assert_eq!(
+            snapshot.tasks[&("child-racing".to_string(), "extract".to_string())].state,
+            FoldTaskState::Running
+        );
+
+        // The sweep's snapshot: a cancelled backfill with one chunk per child.
+        snapshot.backfills.insert(
+            "bf".to_string(),
+            BackfillRow {
+                tenant_id: "tenant".to_string(),
+                workspace_id: "workspace".to_string(),
+                backfill_id: "bf".to_string(),
+                asset_selection: vec!["asset.extract".to_string()],
+                code_version: None,
+                partition_selector: PartitionSelector::Explicit {
+                    partition_keys: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                },
+                chunk_size: 1,
+                max_concurrent_runs: 3,
+                state: BackfillState::Cancelled,
+                state_version: 2,
+                total_partitions: 3,
+                planned_chunks: 3,
+                completed_chunks: 0,
+                failed_chunks: 0,
+                parent_backfill_id: None,
+                created_at: ts(10_000),
+                row_version: "bf".to_string(),
+            },
+        );
+        for (index, child) in ["child-retry", "child-published", "child-racing"]
+            .into_iter()
+            .enumerate()
+        {
+            let index = u32::try_from(index).expect("index");
+            snapshot.backfill_chunks.insert(
+                format!("bf:{index}"),
+                BackfillChunkRow {
+                    tenant_id: "tenant".to_string(),
+                    workspace_id: "workspace".to_string(),
+                    chunk_id: format!("bf:{index}"),
+                    backfill_id: "bf".to_string(),
+                    chunk_index: index,
+                    partition_keys: vec![format!("p{index}")],
+                    run_key: format!("backfill:bf:chunk:{index}"),
+                    run_id: Some(child.to_string()),
+                    state: ChunkState::Running,
+                    row_version: format!("chunk-{index}"),
+                },
+            );
+        }
+
+        // Between the snapshot and the lock, the racing child's last task
+        // finishes; its output now awaits publication.
+        seed_events(
+            &storage,
+            vec![task_finished_event(
+                &storage,
+                "child-racing",
+                "extract",
+                1,
+                &attempt_id("child-racing", "extract", 1),
+                33,
+            )],
+        )
+        .await;
+        let before = ledger_event_count(&storage).await;
+
+        let requested = service
+            .cancel_backfill_children(&snapshot, Some("bf"), "operator@example.com")
+            .await
+            .expect("children awaiting publication are skipped, not errors");
+
+        assert_eq!(requested, 1);
+        assert_eq!(ledger_event_count(&storage).await, before + 1);
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert!(folded.runs["child-retry"].cancel_requested);
+        assert_eq!(folded.runs["child-retry"].state, FoldRunState::Cancelled);
+        for child in ["child-published", "child-racing"] {
+            assert!(!folded.runs[child].cancel_requested, "{child}");
+            assert_eq!(folded.runs[child].state, FoldRunState::Running, "{child}");
+            assert!(folded.run_awaits_publication(child), "{child}");
         }
     }
 

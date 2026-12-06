@@ -19,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests cancellation of children still executing. Children that have finished
   computing may finish publication, and their chunks then settle normally.
   Cancelled children leave their chunks `FAILED`. Requested chunks with no started
-  child stay `PLANNED`. If a child cancellation request fails, HTTP 503 means
+  child stay `PLANNED`. A multi-partition chunk whose children were partly
+  started and cancelled and partly never started stays `RUNNING`, because its
+  never-started partitions get no run after the cancel. A child that only awaits
+  publication is skipped, including one whose last task finishes while the cancel
+  is in progress. If a child cancellation request fails, HTTP 503 means
   the parent is already cancelled and repeating cancel retries outstanding requests.
 
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`

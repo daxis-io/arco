@@ -6656,7 +6656,9 @@ pub(crate) async fn pause_backfill(
 /// The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.
 /// Children awaiting publication may finish publishing and their chunks settle normally.
 /// A cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.
-/// If a child cancellation request fails, retry this endpoint to finish outstanding requests.
+/// A multi-partition chunk whose children were partly cancelled and partly never started stays
+/// `RUNNING`. If a child cancellation request fails, retry this endpoint to finish outstanding
+/// requests.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel",

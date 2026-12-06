@@ -70,8 +70,9 @@ the self-check) and 5 remained ignored. The ignored run (`-- --ignored`) gave
 5 failed, each at the assertion its ignore reason names. The remaining
 ignored cases are two entry-point limitations and three proposed-requirement
 cases covering `G0-PROPOSED-PUB-GATE` and `G0-PROPOSED-PARTITION-SET`.
-That run predates the publication gate; with both changes merged, the default
-run gives 15 passed and 3 ignored (section 4).
+That run predates the publication gate; with both changes and the
+backfill-control case merged, the default run gives 16 passed and 3 ignored
+(section 4).
 
 ## 1. Pins and toolchains
 
@@ -239,6 +240,12 @@ the upstream-partition case, and the two `G0-PUB-GATE` cases. The ignored run
 gives **3 failed**, each at its case assertion:
 - 2 entry-point limitations;
 - 1 proposed-requirement case, `G0-PROPOSED-PARTITION-SET`.
+
+PR #575 adds the backfill-control case
+`g0_backfill_cancel_while_one_child_is_awaiting_publication`, which runs by
+default. With it merged, the target collects 19 test cases from 19 test
+functions. The default run gives **16 passed (15 G0 cases plus the
+self-check), 3 ignored**, and the ignored run gives the same **3 failed**.
 
 **Evidence boundary for these figures.**
 

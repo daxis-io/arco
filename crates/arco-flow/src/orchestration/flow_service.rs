@@ -288,9 +288,12 @@ async fn append_with_guard(
                 )));
             }
         } else {
-            let result = local_compactor
-                .compact_events_fenced(event_paths, guard.fencing_token().sequence(), lock_path)
-                .await?;
+            let result = Box::pin(local_compactor.compact_events_fenced(
+                event_paths,
+                guard.fencing_token().sequence(),
+                lock_path,
+            ))
+            .await?;
             if result.visibility_status.as_str() != arco_core::VisibilityStatus::Visible.as_str() {
                 return Err(crate::error::Error::dispatch(format!(
                     "orchestration compaction did not become visible: {}",

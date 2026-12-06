@@ -549,7 +549,7 @@ impl Gate {
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
                 Item::Fn("append_with_guard"),
-                ".compact_events_fenced(event_paths, guard.fencing_token().sequence(), lock_path)",
+                "local_compactor.compact_events_fenced(",
             ),
             Self::UnityCatalog => (
                 API_CONFIG,

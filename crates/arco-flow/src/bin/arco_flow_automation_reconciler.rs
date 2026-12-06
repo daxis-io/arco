@@ -495,8 +495,7 @@ async fn run_handler(
             Some(&run_manifest),
         )
         .await
-        .map(|()| count)
-        .unwrap_or_else(defer_backfill_error);
+        .map_or_else(defer_backfill_error, |()| count);
     }
     published += summary.run_request_events;
     summary.total_events = published;
@@ -956,12 +955,11 @@ mod tests {
             path: &str,
             range: std::ops::Range<u64>,
         ) -> arco_core::Result<Bytes> {
-            if path.ends_with(arco_core::ApiPaths::manifest_latest_index_path()) {
-                if let Some((barrier, readers)) = &self.admission_readers {
-                    if readers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
-                        barrier.wait().await;
-                    }
-                }
+            if path.ends_with(arco_core::ApiPaths::manifest_latest_index_path())
+                && let Some((barrier, readers)) = &self.admission_readers
+                && readers.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+            {
+                barrier.wait().await;
             }
             self.inner.get_range(path, range).await
         }

@@ -8,7 +8,7 @@
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}` - Get run by ID
 //! - `GET    /workspaces/{workspace_id}/runs` - List runs
 //! - `POST   /workspaces/{workspace_id}/runs/{run_id}/cancel` - Cancel a run
-//! - `POST   /workspaces/{workspace_id}/runs/{run_id}/logs` - Upload task logs
+//! - `POST   /workspaces/{workspace_id}/runs/{run_id}/logs` - Retired task log upload (410)
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}/logs` - Get run logs
 //! - `POST   /workspaces/{workspace_id}/sensors/{sensor_id}/evaluate` - Manual sensor evaluate
 //!
@@ -603,7 +603,7 @@ pub struct CancelRunResponse {
     pub cancelled_at: DateTime<Utc>,
 }
 
-/// Request to upload logs for a task run.
+/// Legacy request format for the retired workspace log upload endpoint.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLogsRequest {
@@ -5288,7 +5288,7 @@ pub(crate) async fn cancel_run(
     Ok(Json(cancel_run_response_from_flow(outcome, Utc::now())))
 }
 
-/// Upload task logs for a run.
+/// Retired. Upload attempt logs to `POST /api/v1/tasks/{task_id}/logs` using a task token before completing the attempt.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/runs/{run_id}/logs",
@@ -5296,64 +5296,25 @@ pub(crate) async fn cancel_run(
         ("workspace_id" = String, Path, description = "Workspace ID"),
         ("run_id" = String, Path, description = "Run ID")
     ),
-    request_body = RunLogsRequest,
     responses(
-        (status = 200, description = "Logs stored", body = RunLogsResponse),
-        (status = 400, description = "Invalid request", body = ApiErrorBody),
+        (status = 401, description = "Invalid or missing bearer token", body = ApiErrorBody),
         (status = 404, description = "Workspace not found", body = ApiErrorBody),
-        (status = 409, description = "Log already exists", body = ApiErrorBody),
+        (status = 410, description = "Workspace log uploads are retired for all attempts", body = ApiErrorBody),
     ),
     tag = "Orchestration",
     security(
         ("bearerAuth" = [])
     )
 )]
+#[deprecated]
 pub(crate) async fn upload_run_logs(
-    State(state): State<Arc<AppState>>,
     ctx: RequestContext,
-    Path((workspace_id, run_id)): Path<(String, String)>,
-    Json(request): Json<RunLogsRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+    Path((workspace_id, _run_id)): Path<(String, String)>,
+) -> Result<(), ApiError> {
     ensure_workspace(&ctx, &workspace_id)?;
-    require_legacy_flow_writes(&state.config)?;
-
-    if request.attempt == 0 {
-        return Err(ApiError::bad_request("attempt must be >= 1"));
-    }
-    if !is_valid_task_key(&request.task_key) {
-        return Err(ApiError::bad_request("invalid task_key"));
-    }
-
-    let stdout_bytes = request.stdout.len();
-    let stderr_bytes = request.stderr.len();
-    let total_bytes = stdout_bytes + stderr_bytes;
-    if total_bytes > MAX_LOG_BYTES {
-        return Err(ApiError::bad_request(format!(
-            "logs exceed {MAX_LOG_BYTES} bytes"
-        )));
-    }
-
-    let (response, body) = prepare_run_log(
-        &run_id,
-        &request.task_key,
-        request.attempt,
-        &request.stdout,
-        &request.stderr,
-    );
-
-    let backend = state.storage_backend()?;
-    let storage = ctx.scoped_storage(backend)?;
-    let result = storage
-        .put_raw(&response.path, body, WritePrecondition::DoesNotExist)
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to store logs: {e}")))?;
-
-    match result {
-        WriteResult::Success { .. } => Ok(Json(response)),
-        WriteResult::PreconditionFailed { .. } => Err(ApiError::conflict(
-            "logs already exist for task attempt".to_string(),
-        )),
-    }
+    Err(ApiError::gone(
+        "Workspace log uploads are retired. Use POST /api/v1/tasks/{task_id}/logs with the active attempt's task token before completion.",
+    ))
 }
 
 pub(super) const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
@@ -6757,6 +6718,10 @@ pub(crate) async fn get_asset_partition_summary(
 // ============================================================================
 
 /// Creates the orchestration routes.
+#[expect(
+    deprecated,
+    reason = "Keep the retired upload route mounted to return 410"
+)]
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs

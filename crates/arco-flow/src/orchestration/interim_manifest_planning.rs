@@ -1969,12 +1969,21 @@ mod tests {
         }
         record_published_rejections(&[stale_loser, integrity]);
         let rendered = handle.render();
-        assert!(rendered.contains(
-            r#"arco_flow_run_requests_rejected_total{controller="backfill",kind="rejected",reason="InvalidAssetKey"} 1"#
-        ));
-        assert!(rendered.contains(
-            r#"arco_flow_run_requests_rejected_total{controller="backfill",kind="integrity",reason="FrozenPlanCorrupt"} 1"#
-        ));
+        for (kind, reason) in [
+            ("rejected", "InvalidAssetKey"),
+            ("integrity", "FrozenPlanCorrupt"),
+        ] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with("arco_flow_run_requests_rejected_total{")
+                        && line.contains(r#"controller="backfill""#)
+                        && line.contains(&format!(r#"kind="{kind}""#))
+                        && line.contains(&format!(r#"reason="{reason}""#))
+                        && line.ends_with("} 1")
+                }),
+                "{rendered}"
+            );
+        }
     }
 
     #[tokio::test]

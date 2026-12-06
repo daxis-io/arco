@@ -438,6 +438,21 @@ impl MicroCompactor {
         self.lease_expiry_fold_supported
     }
 
+    /// Returns whether this compactor may first enable `capability` on the
+    /// selected manifest (ADR-046, "Fold capability barrier").
+    ///
+    /// `lease_expiry.v1` is enabled only by compactors configured as ready.
+    /// `dependency_release.verified_output.v1` is enabled when its writer
+    /// requests the barrier or bound work is folded. A marker the manifest
+    /// already carries is never subject to this check.
+    fn fold_capability_ready(&self, capability: &str) -> bool {
+        match capability {
+            fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
+            fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            _ => false,
+        }
+    }
+
     /// Loads the current manifest and fold state (base snapshot + L0 deltas).
     ///
     /// This is intended for read-only consumers (API/controllers) that need a
@@ -799,12 +814,14 @@ impl MicroCompactor {
             let previous_manifest = manifest.clone();
             let has_lease_expiry =
                 super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
-            let task_acceptance_ordered = has_lease_expiry || self.lease_expiry_fold_supported;
+            // Compactors configured as ready publish the lease-expiry marker.
+            // Once published, it is never removed.
+            let lease_expiry_enabled = has_lease_expiry || self.lease_expiry_fold_supported;
 
             // A capability-only request still publishes, so the barrier exists
             // before any work that depends on it is written.
             if pull.is_none()
-                && has_lease_expiry == task_acceptance_ordered
+                && has_lease_expiry == lease_expiry_enabled
                 && event_paths.is_empty()
                 && fencing_token.is_none()
                 && requested_capabilities.is_subset(&manifest.fold_capabilities)
@@ -931,6 +948,32 @@ impl MicroCompactor {
                     ),
                 }));
             }
+            // Each capability is first enabled only under its own readiness
+            // rule (ADR-046). A marker the selected manifest already carries is
+            // kept whatever this compactor's configuration.
+            if let Some(capability) = required_capabilities.iter().find(|capability| {
+                !manifest.fold_capabilities.contains(*capability)
+                    && !self.fold_capability_ready(capability)
+            }) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "fold capability '{capability}' is not ready on this compactor; \
+                         refusing to enable it{}",
+                        fold_capability_readiness_hint(capability)
+                    ),
+                }));
+            }
+            // Deltas keep acceptance (chain) order in every workspace whose
+            // selected manifest carries the fold-capability barrier, whether or
+            // not lease expiry is enabled. Only readers that implement the
+            // barrier can read such a manifest, and they all merge ordered
+            // deltas, so a later accepted row survives a reload even when its
+            // event ID sorts below the row it replaced. Workspaces without a
+            // capability keep the original merge rule, so their histories
+            // reload unchanged.
+            let task_acceptance_ordered = lease_expiry_enabled
+                || !manifest.fold_capabilities.is_empty()
+                || !required_capabilities.is_empty();
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1136,7 +1179,7 @@ impl MicroCompactor {
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
-            let feature_changed = !has_lease_expiry && task_acceptance_ordered;
+            let feature_changed = !has_lease_expiry && lease_expiry_enabled;
             // Work that depends on a fold capability enables it on the same
             // barrier as every other capability.
             let requirements_changed = required_capabilities
@@ -1170,7 +1213,7 @@ impl MicroCompactor {
                         .map_err(|message| Error::Serialization { message })?,
                 );
             }
-            if task_acceptance_ordered {
+            if lease_expiry_enabled {
                 manifest.enable_fold_capability(super::manifest::LEASE_EXPIRY_V1);
             }
 
@@ -2171,6 +2214,15 @@ fn parse_root_read_token(read_token: &str) -> Result<&str> {
             "invalid root read token '{read_token}'"
         )))
     })
+}
+
+/// Explains how to make `capability` ready, for a refused enabling request.
+fn fold_capability_readiness_hint(capability: &str) -> &'static str {
+    if capability == fold_capabilities::LEASE_EXPIRY_V1 {
+        ". Only compactors with ARCO_FLOW_LEASE_EXPIRY_FOLD_READY set enable it"
+    } else {
+        ""
+    }
 }
 
 /// Merges selected deltas, preserving checked expiry effects in chain order.
@@ -3325,6 +3377,67 @@ mod tests {
             super::super::manifest::LEASE_EXPIRY_V1
         ));
         assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        Ok(())
+    }
+
+    /// B2 (review r4): a generic compaction request cannot first enable
+    /// `lease_expiry.v1` on a compactor that is not configured as ready, and it
+    /// refuses the whole request. Once a ready compactor has published the
+    /// marker, a readiness-off compactor keeps it.
+    #[tokio::test]
+    async fn lease_marker_is_first_enabled_only_by_a_ready_compactor() -> Result<()> {
+        use super::super::manifest::{LEASE_EXPIRY_V1, manifest_supports};
+        use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let (_, storage) = create_test_compactor().await?;
+        let lease = BTreeSet::from([LEASE_EXPIRY_V1.to_string()]);
+        let dependency_release =
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
+        let off = || MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        off().compact_events(vec![]).await?;
+
+        for requested in [lease.clone(), &lease | &dependency_release] {
+            let error = off()
+                .require_fold_capabilities(&requested)
+                .await
+                .expect_err("an unready capability is refused");
+            assert!(
+                error.to_string().contains(LEASE_EXPIRY_V1)
+                    && error.to_string().contains("not ready"),
+                "{error}"
+            );
+            let (manifest, _) = off().load_state().await?;
+            assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+            assert!(
+                !manifest_supports(&manifest, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1),
+                "a refused request enables nothing"
+            );
+        }
+
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(true)
+            .require_fold_capabilities(&lease)
+            .await?;
+        assert!(manifest_supports(
+            &off().load_state().await?.0,
+            LEASE_EXPIRY_V1
+        ));
+
+        // Rollback to a readiness-off compactor: requests naming the published
+        // marker succeed, and no compaction removes it.
+        off().require_fold_capabilities(&lease).await?;
+        off()
+            .require_fold_capabilities(&(&lease | &dependency_release))
+            .await?;
+        off()
+            .compact_events(write_events(&storage, vec![make_run_triggered_event()]).await?)
+            .await?;
+        let (manifest, _) = off().load_state().await?;
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
         Ok(())
     }
 

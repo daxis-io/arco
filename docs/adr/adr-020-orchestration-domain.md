@@ -163,7 +163,9 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   canonical bytes and is persisted on the run row (`runs.fold_capabilities`).
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it
-  cannot, the plan keeps the legacy rule.
+  cannot, the plan keeps the legacy rule. Once the capability is enabled, every
+  projection delta keeps acceptance order (ADR-046), so a bound claim survives
+  a reload whatever its event ID.
 - For a bound run, an upstream task with `requires_visible_output = true`
   satisfies its downstream edges only when its output becomes `Visible`. That
   happens in the completion that records it as `Visible`, or in a later

@@ -172,7 +172,13 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   cannot be published, the run keeps the old rule. Remote compaction requests
   for the barrier and for bound runs carry `required_fold_capabilities`, which
   older compactors reject. Workers that report success before publishing now
-  delay their dependents until they publish.
+  delay their dependents until they publish. In a workspace with any fold
+  capability enabled, orchestration projection deltas keep acceptance order, so
+  a late publication claim stays bound across a reload even when its event ID
+  sorts below the completion it follows. A compaction request naming
+  `lease_expiry.v1` is refused (400) by a compactor without
+  `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`, and a published capability is never
+  removed.
 - Owner verification of a publication claim now separates a definitive
   rejection from an unavailable owner. A storage read error or a verification
   timeout no longer records `Failed`. The output stays `Pending`, and the

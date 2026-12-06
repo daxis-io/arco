@@ -42,6 +42,15 @@ older row versions. Existing deltas retain their original merge rules. Without
 this distinction, a reconstructed projection could discard an accepted
 heartbeat, completion, or expiry while retaining its idempotency key.
 
+Manifest order also holds, whether or not lease expiry is enabled, for every new
+delta in a workspace whose selected manifest carries any fold capability, and
+for a delta whose batch requires one. Only readers that implement the
+fold-capability barrier can read such a manifest, and they all merge ordered
+deltas. Without this, a late publication claim accepted after a completion, but
+minted with a lower event ID by another API replica, could be dropped on reload
+while its idempotency key blocks the retry. Workspaces without a capability keep
+the original merge rule.
+
 The deadline is the later of attempt start and the last accepted heartbeat,
 plus the configured timeout and 30 seconds of grace. Only the reaper clock being
 ahead of the heartbeat receiver consumes the skew budget. Wake and activation
@@ -97,7 +106,10 @@ capabilities are enabled through the same path, which adds the name to
 enabling:
 
 - Compactors configured as ready (`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`) enable
-  `lease_expiry.v1`, and writers refresh it through the compactor.
+  `lease_expiry.v1`, and writers refresh it through the compactor. No other path
+  enables it: a compaction request, local or a remote fenced `/compact`, that
+  names `lease_expiry.v1` while the marker is absent is refused (400) by a
+  compactor that is not ready, and nothing is folded or published.
 - The writer that binds the first run enables
   `dependency_release.verified_output.v1`. Before it writes any bound event, it
   requests a capability-only fenced compaction, either locally or as a remote
@@ -110,6 +122,11 @@ released before it reject the request as an unknown field. A compaction that
 folds an event naming a capability in its server-authored envelope also enables
 that capability, and it refuses capabilities this build does not implement.
 
-A new capability adds its name to the registry, binds new work only through a
-server-authored field, and establishes the barrier before its first dependent
-fact.
+Each capability is first enabled only under its own readiness rule. A marker
+the selected manifest already carries is never removed: a compactor rolled back
+to a configuration that would not enable it keeps it on every manifest it
+publishes.
+
+A new capability adds its name to the registry, defines its readiness rule,
+binds new work only through a server-authored field, and establishes the
+barrier before its first dependent fact.

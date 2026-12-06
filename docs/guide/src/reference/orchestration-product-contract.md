@@ -178,10 +178,16 @@ barrier:
 - Writers enable new semantics for new work only when the selected manifest
   supports the capability.
 - The barrier is published before the first capability-dependent work.
-  Compactors configured as ready publish `lease_expiry.v1`. The writer that
-  binds the first run publishes `dependency_release.verified_output.v1` through
-  the fenced compaction path and checks that it is visible. If it cannot, the
-  work keeps the old rules.
+  Only compactors configured as ready publish `lease_expiry.v1`, and a
+  compaction request naming it is refused by any other compactor. The writer
+  that binds the first run publishes `dependency_release.verified_output.v1`
+  through the fenced compaction path and checks that it is visible. If it
+  cannot, the work keeps the old rules.
+- A published capability is never removed.
+- In a workspace with any capability enabled, projection deltas keep the order
+  in which the compactor accepted their facts. A late publication claim
+  therefore stays bound across a reload even if its event ID sorts below the
+  completion it follows.
 
 Deploy compactors, and every binary that compacts in process, before the API
 and controllers. Rolling a compactor back after a barrier exists halts

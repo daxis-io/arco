@@ -544,6 +544,107 @@ async fn bound_history_releases_dependents_only_after_verification_across_compac
     );
 }
 
+/// Appends `events` and compacts exactly them, as one callback's commit does.
+async fn commit(
+    ledger: &LedgerWriter,
+    compactor: &MicroCompactor,
+    events: Vec<OrchestrationEvent>,
+) {
+    let paths = events.iter().map(LedgerWriter::event_path).collect();
+    ledger.append_all(events).await.unwrap();
+    compactor.compact_events(paths).await.unwrap();
+}
+
+/// B1 (review r4): a late claim accepted after the completion, but minted with
+/// a lower event ID by another API replica, stays bound when the projection is
+/// reloaded from its L0 deltas. Lease-expiry readiness is off, so only the
+/// dependency-release barrier makes these deltas keep acceptance order.
+#[tokio::test]
+async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readiness() {
+    use arco_flow::orchestration::fold_capabilities::LEASE_EXPIRY_V1;
+
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let ledger = LedgerWriter::new(storage.clone());
+    // The writer establishes the barrier before the bound run.
+    compactor
+        .require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()
+        ]))
+        .await
+        .unwrap();
+    let plan = old_shape_plan().with_verified_output_release().unwrap();
+    let sha256 = plan.persist(&storage, RUN, PLAN).await.unwrap();
+    let mut first = plan.publication_events(&sha256);
+    first.extend([
+        dispatched(10, UP, 1),
+        dispatched(11, SIDE, 1),
+        started(12, UP, 1),
+        started(13, SIDE, 1),
+        completed(14, SIDE, 1, TaskOutcome::Succeeded, None, false),
+        // Replica A accepts the completion with no claim; its clock is ahead.
+        completed(40, UP, 1, TaskOutcome::Succeeded, None, true),
+    ]);
+    commit(&ledger, &compactor, first).await;
+    // Replica B then accepts the late claim, pending, with a lower event ID.
+    commit(
+        &ledger,
+        &compactor,
+        vec![visibility(20, UP, 1, OutputVisibilityState::Pending, None)],
+    )
+    .await;
+
+    let reloaded = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let (manifest, state) = reloaded.load_state().await.unwrap();
+    let up = &state.tasks[&(RUN.to_string(), UP.to_string())];
+    assert_eq!(
+        up.publication,
+        Some(descriptor(UP)),
+        "the late claim stays bound"
+    );
+    assert_eq!(
+        up.output_visibility_state,
+        Some(OutputVisibilityState::Pending)
+    );
+    assert_eq!(
+        state.tasks[&(RUN.to_string(), DOWN.to_string())].state,
+        TaskState::Blocked
+    );
+    assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+    assert!(manifest.l0_deltas.len() >= 2, "{:?}", manifest.l0_deltas);
+    assert!(
+        manifest
+            .l0_deltas
+            .iter()
+            .all(|delta| delta.task_acceptance_ordered),
+        "dependency-release deltas keep acceptance order"
+    );
+
+    // Verification, again with an event ID below the completion's, releases
+    // the dependent after another reload.
+    commit(
+        &ledger,
+        &reloaded,
+        vec![visibility(30, UP, 1, OutputVisibilityState::Visible, None)],
+    )
+    .await;
+    let (_, state) = MicroCompactor::new(storage.clone())
+        .with_lease_expiry_fold_support(false)
+        .load_state()
+        .await
+        .unwrap();
+    let up = &state.tasks[&(RUN.to_string(), UP.to_string())];
+    assert_eq!(up.publication, Some(descriptor(UP)));
+    assert_eq!(
+        up.output_visibility_state,
+        Some(OutputVisibilityState::Visible)
+    );
+    assert_eq!(
+        state.tasks[&(RUN.to_string(), DOWN.to_string())].state,
+        TaskState::Ready
+    );
+}
+
 /// Writes the barrier, then appends bound ledger events without compacting
 /// them, as a writer does before its own compaction request.
 async fn barrier_then_bound_ledger_events(storage: &ScopedStorage) -> LedgerRebuildManifest {

@@ -282,15 +282,17 @@ pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result
     let meta = storage
         .head_raw(path)
         .await?
-        .ok_or_else(|| Error::configuration("accepted metadata is missing"))?;
+        .ok_or_else(|| Error::storage("accepted metadata is temporarily unavailable"))?;
     if meta.size == 0 || meta.size > MAX_ACCEPTED_METADATA_BYTES {
         return Err(Error::configuration(
             "accepted metadata exceeds its size limit",
         ));
     }
-    let bytes = storage.get_range(path, 0..meta.size).await?;
+    // One extra byte detects growth between HEAD and GET without reading an unbounded object.
+    let read_limit = meta.size + 1;
+    let bytes = storage.get_range(path, 0..read_limit).await?;
     if bytes.len() as u64 != meta.size {
-        return Err(Error::configuration("accepted metadata size mismatch"));
+        return Err(Error::storage("accepted metadata changed during read"));
     }
     Ok(bytes)
 }

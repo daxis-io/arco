@@ -152,10 +152,40 @@ pub async fn append_events_and_compact(
     }
 
     let storage = ledger.storage();
-    let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(&storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
+    append_with_guard(ledger, orch_compactor_url, events, guard).await
+}
+
+/// Publishes proposals only if no acquisition followed the projection used to plan them.
+/// Returns false on contention, leaving the winning writer's epoch intact.
+///
+/// # Errors
+/// Returns storage or compaction failures.
+pub async fn append_events_at_epoch(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    epoch: u64,
+) -> Result<bool> {
+    let Some(guard) = orchestration_compaction_lock(&ledger.storage())
+        .try_acquire_after(DEFAULT_LOCK_TTL, epoch)
+        .await?
+    else {
+        return Ok(false);
+    };
+    append_with_guard(ledger, orch_compactor_url, events, guard).await?;
+    Ok(true)
+}
+
+async fn append_with_guard(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    guard: arco_core::lock::LockGuard<dyn StorageBackend>,
+) -> Result<()> {
+    let lock_path = orchestration_compaction_lock_path();
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
     ledger.append_all(events).await?;
 
@@ -175,7 +205,7 @@ pub async fn append_events_and_compact(
             )));
         }
     } else {
-        let compactor = MicroCompactor::new(storage.clone());
+        let compactor = MicroCompactor::new(ledger.storage());
         let result = compactor
             .compact_events_fenced(event_paths, guard.fencing_token().sequence(), lock_path)
             .await?;
@@ -226,8 +256,8 @@ pub async fn append_events_and_compact(
 ///
 /// # When it reports Stale
 ///
-/// Every other case reports [`LedgerFreshness::Stale`], which keeps the
-/// wall-clock compaction-lag guard in force:
+/// Every other case reports [`LedgerFreshness::Stale`]. Backfill planning waits
+/// for a current cut, and the sweeper applies its freshness rules:
 ///
 /// - the manifest's committed and visible watermarks differ (a persisted-only
 ///   publish);
@@ -304,14 +334,14 @@ pub async fn orchestration_ledger_freshness(
                     lock_sequence = gap.lock_sequence(),
                     published_epoch = gap.published_epoch(),
                     error = gap.error(),
-                    "orchestration ledger freshness witness is unavailable; keeping the compaction-lag guard"
+                    "orchestration ledger freshness witness is unavailable"
                 );
             } else {
                 tracing::debug!(
                     reason = gap.reason(),
                     lock_sequence = gap.lock_sequence(),
                     published_epoch = gap.published_epoch(),
-                    "orchestration ledger freshness is stale; keeping the compaction-lag guard"
+                    "orchestration ledger freshness is stale"
                 );
             }
             LedgerFreshness::Stale
@@ -808,6 +838,28 @@ mod tests {
             .acquire(DEFAULT_LOCK_TTL, 1)
             .await
             .expect("acquire the orchestration compaction lock")
+    }
+
+    #[tokio::test]
+    async fn competing_admissions_from_one_cut_publish_only_one_batch() {
+        let storage = memory_storage();
+        let manifest = publish(&storage, "seed").await;
+        let ledger = LedgerWriter::new(storage.clone());
+        let (left, right) = tokio::join!(
+            append_events_at_epoch(&ledger, None, vec![sample_event("left")], manifest.epoch),
+            append_events_at_epoch(&ledger, None, vec![sample_event("right")], manifest.epoch),
+        );
+        assert_ne!(left.unwrap(), right.unwrap());
+        let (current, state) = MicroCompactor::new(storage.clone())
+            .load_state()
+            .await
+            .unwrap();
+        assert_eq!(current.epoch, manifest.epoch + 1);
+        assert_eq!(state.runs.len(), 2);
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &current).await,
+            LedgerFreshness::Current
+        );
     }
 
     #[tokio::test]

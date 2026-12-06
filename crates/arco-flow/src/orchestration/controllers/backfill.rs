@@ -33,14 +33,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use metrics::{counter, histogram};
 use tracing::warn;
 
+use super::LedgerFreshness;
 use crate::metrics::{TimingGuard, labels as metrics_labels, names as metrics_names};
 use crate::orchestration::compactor::FoldState;
 use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow, RunRow};
-use crate::orchestration::compactor::manifest::Watermarks;
 use crate::orchestration::events::{
     BackfillState, ChunkState, OrchestrationEvent, OrchestrationEventData, PartitionSelector,
     SourceRef,
@@ -151,8 +151,6 @@ pub struct BackfillController {
     default_chunk_size: u32,
     /// Default max concurrent runs if not specified.
     default_max_concurrent: u32,
-    /// Maximum acceptable compaction lag for reconcile actions.
-    max_compaction_lag: Duration,
     /// Partition resolver for counting and listing partitions.
     partition_resolver: Arc<dyn PartitionResolver>,
 }
@@ -161,12 +159,7 @@ impl BackfillController {
     /// Creates a new backfill controller with the given partition resolver.
     #[must_use]
     pub fn new(partition_resolver: Arc<dyn PartitionResolver>) -> Self {
-        Self {
-            default_chunk_size: 10,
-            default_max_concurrent: 2,
-            max_compaction_lag: Duration::seconds(30),
-            partition_resolver,
-        }
+        Self::with_defaults(partition_resolver, 10, 2)
     }
 
     /// Creates a new backfill controller with custom defaults.
@@ -175,12 +168,10 @@ impl BackfillController {
         partition_resolver: Arc<dyn PartitionResolver>,
         default_chunk_size: u32,
         default_max_concurrent: u32,
-        max_compaction_lag: Duration,
     ) -> Self {
         Self {
             default_chunk_size,
             default_max_concurrent,
-            max_compaction_lag,
             partition_resolver,
         }
     }
@@ -300,14 +291,13 @@ impl BackfillController {
     /// Returns events for chunks that should be planned, respecting concurrency limits.
     /// Each `BackfillChunkPlanned` is emitted with its `RunRequested` events.
     ///
-    /// Checks watermark freshness before planning - if compaction is lagging, returns
-    /// empty to avoid making decisions on stale state.
+    /// Plans only when the lock epoch matches the visible projection.
     #[must_use]
     #[allow(clippy::cognitive_complexity)]
     #[allow(clippy::too_many_lines)]
     pub fn reconcile(
         &self,
-        watermarks: &Watermarks,
+        freshness: LedgerFreshness,
         backfills: &HashMap<String, BackfillRow>,
         chunks: &HashMap<String, BackfillChunkRow>,
         runs: &HashMap<String, RunRow>,
@@ -320,8 +310,7 @@ impl BackfillController {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness - critical guard!
-        if !watermarks.is_fresh(self.max_compaction_lag) {
+        if freshness != LedgerFreshness::Current {
             return Vec::new();
         }
 
@@ -1084,7 +1073,6 @@ pub(super) fn compute_request_fingerprint(partition_keys: &[String]) -> String {
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod tests {
     use super::*;
-    use crate::paths::orchestration_event_path;
     use chrono::{Duration, NaiveDate, Utc};
 
     /// Test partition resolver that generates daily partitions.
@@ -1145,26 +1133,6 @@ mod tests {
             parent_backfill_id: None,
             created_at: Utc::now(),
             row_version: "row_01HQ".into(),
-        }
-    }
-
-    fn fresh_watermarks() -> Watermarks {
-        Watermarks {
-            last_committed_event_id: Some("01HQ123".into()),
-            last_visible_event_id: Some("01HQ123".into()),
-            events_processed_through: Some("01HQ123".into()),
-            last_processed_file: Some(orchestration_event_path("2025-01-15", "01HQ123")),
-            last_processed_at: Utc::now() - Duration::seconds(5),
-        }
-    }
-
-    fn stale_watermarks() -> Watermarks {
-        Watermarks {
-            last_committed_event_id: Some("01HQ100".into()),
-            last_visible_event_id: Some("01HQ100".into()),
-            events_processed_through: Some("01HQ100".into()),
-            last_processed_file: Some(orchestration_event_path("2025-01-15", "01HQ100")),
-            last_processed_at: Utc::now() - Duration::seconds(120), // 2 minutes stale
         }
     }
 
@@ -1370,9 +1338,8 @@ mod tests {
 
         let chunks = HashMap::new();
         let runs = HashMap::new();
-        let watermarks = fresh_watermarks();
 
-        let events = controller.reconcile(&watermarks, &backfills, &chunks, &runs);
+        let events = controller.reconcile(LedgerFreshness::Current, &backfills, &chunks, &runs);
 
         // Should plan 2 chunks (max_concurrent) with 2 events each (chunk + run)
         let chunk_events: Vec<_> = events
@@ -1775,9 +1742,12 @@ mod tests {
             },
         );
 
-        let watermarks = fresh_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
+        let events = controller.reconcile(
+            LedgerFreshness::Current,
+            &backfills,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
 
         assert!(
             events.is_empty(),
@@ -1786,15 +1756,18 @@ mod tests {
     }
 
     #[test]
-    fn test_backfill_reconcile_skips_on_stale_watermarks() {
+    fn test_backfill_reconcile_skips_on_stale_ledger() {
         let controller = BackfillController::new(test_partition_resolver());
 
         let mut backfills = HashMap::new();
         backfills.insert("bf_001".into(), default_backfill_row());
 
-        let watermarks = stale_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
+        let events = controller.reconcile(
+            LedgerFreshness::Stale,
+            &backfills,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
 
         assert!(
             events.is_empty(),
@@ -1819,9 +1792,12 @@ mod tests {
             },
         );
 
-        let watermarks = fresh_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
+        let events = controller.reconcile(
+            LedgerFreshness::Current,
+            &backfills,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
 
         assert!(
             events.is_empty(),
@@ -1850,9 +1826,12 @@ mod tests {
             },
         );
 
-        let watermarks = fresh_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
+        let events = controller.reconcile(
+            LedgerFreshness::Current,
+            &backfills,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
 
         assert_eq!(
             events.len(),
@@ -1895,9 +1874,12 @@ mod tests {
             },
         );
 
-        let watermarks = fresh_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
+        let events = controller.reconcile(
+            LedgerFreshness::Current,
+            &backfills,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
 
         assert!(
             events.is_empty(),

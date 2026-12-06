@@ -548,8 +548,8 @@ impl Gate {
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_events_and_compact"),
-                "let compactor = MicroCompactor::new(storage.clone());",
+                Item::Fn("append_with_guard"),
+                "let compactor = MicroCompactor::new(ledger.storage());",
             ),
             Self::UnityCatalog => (
                 API_CONFIG,
@@ -680,7 +680,7 @@ fn lock_protocol() -> [Anchor; 2] {
         does(
             Op::Overwrite,
             LOCK,
-            Item::Fn("try_acquire"),
+            Item::Fn("take_over_expired"),
             "WritePrecondition::MatchesVersion(meta.version),",
         ),
     ]
@@ -1367,6 +1367,16 @@ fn lock_families() -> Vec<Family> {
                     "let record = match lock.read_lock_info().await {",
                 ),
                 caller(
+                    FLOW_AUTOMATION_RECONCILER,
+                    Item::Fn("run_handler"),
+                    "orchestration_ledger_freshness(&storage, &manifest)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("append_events_at_epoch"),
+                    ".try_acquire_after(DEFAULT_LOCK_TTL, epoch)",
+                ),
+                caller(
                     FLOW_SWEEPER_SERVICE,
                     Item::Fn("run_handler"),
                     "orchestration_ledger_freshness(&state.storage, &manifest)",
@@ -1388,7 +1398,7 @@ fn lock_families() -> Vec<Family> {
                     "let lock = DistributedLock::new(self.storage.backend().clone(), lock_path);",
                 ),
             ]),
-            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+            note: "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper and backfill planner read it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
         },
         Family {
             id: "control-plane-root-lock",

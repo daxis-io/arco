@@ -311,6 +311,36 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
             }
         }
 
+        self.take_over_expired(ttl, operation, observer, None).await
+    }
+
+    /// Acquires a released lock only if its fencing sequence still matches the observed cut.
+    /// A missing, held or changed lock returns `None` without advancing its sequence.
+    ///
+    /// # Errors
+    /// Returns an error if the lock record cannot be read or written.
+    pub async fn try_acquire_after(
+        &self,
+        ttl: Duration,
+        sequence: u64,
+    ) -> Result<Option<LockGuard<S>>> {
+        match self
+            .take_over_expired(ttl, None, &mut None, Some(sequence))
+            .await
+        {
+            Ok(guard) => Ok(Some(guard)),
+            Err(LockError::AlreadyHeld(_)) => Ok(None),
+            Err(LockError::Storage(error)) => Err(error),
+        }
+    }
+
+    async fn take_over_expired(
+        &self,
+        ttl: Duration,
+        operation: Option<String>,
+        observer: &mut Option<&mut MetadataObserver<'_>>,
+        expected_sequence: Option<u64>,
+    ) -> std::result::Result<LockGuard<S>, LockError> {
         // Lock exists, check if we can take it over.
         // CRITICAL: Get version FIRST, then read contents. This ensures the
         // expiry decision is bound to the same version used for CAS.
@@ -334,7 +364,11 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
         let existing = self.read_lock().await.map_err(LockError::Storage)?;
 
         match existing {
-            Some(info) if info.is_expired() => {
+            Some(info)
+                if info.is_expired()
+                    && expected_sequence
+                        .is_none_or(|seq| seq == info.sequence_number && seq < u64::MAX) =>
+            {
                 // Expired lock - try to take it over using version from HEAD above.
                 // Increment the sequence number for distributed fencing.
                 let new_sequence = info.sequence_number.saturating_add(1);

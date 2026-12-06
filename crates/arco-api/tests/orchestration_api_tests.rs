@@ -273,6 +273,18 @@ async fn create_backfill_reports_invalid_deployed_manifest_as_bad_request() -> R
         )
         .await?;
 
+    let (status, response): (_, ApiErrorResponse) = helpers::post_json_with_headers(
+        router.clone(),
+        "/api/v1/workspaces/test-workspace/backfills",
+        serde_json::json!({"assetSelection": ["analytics.daily_sales"], "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-01-02"}, "clientRequestId": "missing_manifest"}),
+        &[],
+    ).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.message,
+        "deployed manifest temporarily unavailable"
+    );
+
     for (bytes, expected) in [
         ("{", "invalid deployed manifest"),
         (

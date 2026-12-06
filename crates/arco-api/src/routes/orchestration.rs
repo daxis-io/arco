@@ -3879,8 +3879,7 @@ fn backfill_failure_reason(state: &FoldState, backfill_id: &str) -> Option<Strin
             chunks.sort_by_key(|chunk| chunk.chunk_index);
             chunks
                 .into_iter()
-                .flat_map(BackfillChunkRow::run_keys)
-                .find_map(|key| partition_rejection_reason(state, &key))
+                .find_map(|chunk| chunk_failure_reason(chunk, state))
         })
 }
 
@@ -3896,6 +3895,22 @@ fn map_chunk_state(state: ChunkState) -> ChunkStateResponse {
         ChunkState::Succeeded => ChunkStateResponse::Succeeded,
         ChunkState::Failed => ChunkStateResponse::Failed,
     }
+}
+
+fn chunk_failure_reason(row: &BackfillChunkRow, state: &FoldState) -> Option<String> {
+    let reason = row
+        .run_keys()
+        .iter()
+        .find_map(|key| partition_rejection_reason(state, key))?;
+    if reason == "legacy_shape_unsupported"
+        && !state
+            .backfills
+            .get(&row.backfill_id)
+            .is_some_and(|parent| parent.state == BackfillState::Failed)
+    {
+        return None;
+    }
+    Some(reason)
 }
 
 fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChunkResponse {
@@ -3926,10 +3941,7 @@ fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChun
         } else {
             Vec::new()
         },
-        failure_reason: row
-            .run_keys()
-            .iter()
-            .find_map(|key| partition_rejection_reason(state, key)),
+        failure_reason: chunk_failure_reason(row, state),
         state: map_chunk_state(row.state),
     }
 }
@@ -6949,6 +6961,53 @@ mod tests {
         assert_eq!(response.partition_runs[0].run_id.as_deref(), Some("run-a"));
         assert_eq!(response.partition_runs[1].partition_key, "b");
         assert!(response.partition_runs[1].run_id.is_none());
+    }
+
+    #[test]
+    fn legacy_chunk_reports_rejection_only_after_parent_fails() {
+        let mut state = FoldState::new();
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        state.fold_event(&event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "req".into(),
+            asset_selection: vec!["a.x".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: vec!["a".into()],
+            },
+            total_partitions: 1,
+            chunk_size: 1,
+            max_concurrent_runs: 1,
+            parent_backfill_id: None,
+        }));
+        let chunk = BackfillChunkRow {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            chunk_id: "bf:0".into(),
+            backfill_id: "bf".into(),
+            chunk_index: 0,
+            partition_keys: vec!["a".into()],
+            run_key: "legacy".into(),
+            run_id: None,
+            state: ChunkState::Planned,
+            row_version: "event".into(),
+        };
+        state.fold_event(&event(OrchestrationEventData::RunRequestRejected {
+            run_key: "legacy".into(),
+            reason: "legacy_shape_unsupported".into(),
+            message: "recreate".into(),
+            manifest_sha256: None,
+            planner_version: 1,
+        }));
+        assert_eq!(map_backfill_chunk(&chunk, &state).failure_reason, None);
+        state.fold_event(&event(OrchestrationEventData::BackfillLegacyRejected {
+            backfill_id: "bf".into(),
+            reason: "legacy_shape_unsupported/legacy_chunk_started".into(),
+        }));
+        assert_eq!(
+            map_backfill_chunk(&chunk, &state).failure_reason.as_deref(),
+            Some("legacy_shape_unsupported")
+        );
     }
 
     struct FailLedgerPutsBackend {

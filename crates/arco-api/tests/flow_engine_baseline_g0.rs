@@ -79,7 +79,9 @@ use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
 };
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
-use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::orchestration::flow_service::{
+    append_events_and_compact, orchestration_ledger_freshness,
+};
 use arco_flow::orchestration::sweeper_service::{self, SweeperServiceConfig, SweeperServiceState};
 use arco_worker_contract::{
     ErrorCategory, PublicationDescriptor, TaskCompletedRequest, TaskError, TaskOutput,
@@ -620,6 +622,7 @@ impl Harness {
         let definitions: Vec<_> = fold.schedule_definitions.values().cloned().collect();
         let schedule_state: Vec<_> = fold.schedule_state.values().cloned().collect();
         events.extend(ScheduleController::new().reconcile(&definitions, &schedule_state, now));
+        let freshness = orchestration_ledger_freshness(&self.storage, &manifest).await;
         for (id, row) in &fold.backfills {
             let backfills = HashMap::from([(id.clone(), row.clone())]);
             let resolver = arco_flow::orchestration::interim_manifest_planning::partition_resolver(
@@ -629,7 +632,7 @@ impl Harness {
             .await
             .expect("partition resolver");
             events.extend(BackfillController::new(Arc::new(resolver)).reconcile(
-                &manifest.watermarks,
+                freshness,
                 &backfills,
                 &fold.backfill_chunks,
                 &fold.runs,

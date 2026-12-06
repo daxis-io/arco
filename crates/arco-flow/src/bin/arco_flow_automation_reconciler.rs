@@ -3,7 +3,7 @@
 //! Drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose `/metrics`
 //! on the internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -25,18 +25,19 @@ use arco_flow::orchestration::compactor::fold::{
 };
 use arco_flow::orchestration::compactor::manifest::Watermarks;
 use arco_flow::orchestration::controllers::{
-    BackfillController, HeartbeatAction, HeartbeatHandler, PollSensorController, RetryAction,
-    RetryHandler, RunRequestProcessor, ScheduleController,
+    BackfillController, HeartbeatAction, HeartbeatHandler, LedgerFreshness, PollSensorController,
+    RetryAction, RetryHandler, RunRequestProcessor, ScheduleController,
 };
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::{
-    append_events_and_compact, refresh_lease_expiry_support,
+    append_events_and_compact, append_events_at_epoch, orchestration_ledger_freshness,
+    refresh_lease_expiry_support,
 };
 use arco_flow::orchestration::interim_manifest_planning::{
     PartitionResolutionError, ProjectionPartitionResolver, freeze_rejection, legacy_backfill_shape,
-    load_backfill_manifest,
+    load_backfill_manifest, load_deployed_manifest,
 };
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
@@ -195,8 +196,21 @@ async fn run_handler(
     let mut backfill_events = Vec::new();
     let mut global_error = None;
     let storage = state.ledger.storage();
+    // Earlier phases may have published a newer epoch in this activation.
+    if published > 0 && !fold_state.backfills.is_empty() {
+        (manifest, fold_state) = state.compactor.load_state().await?;
+    }
+    let freshness = if fold_state.backfills.is_empty() {
+        LedgerFreshness::Unchecked
+    } else {
+        orchestration_ledger_freshness(&storage, &manifest).await
+    };
+    let deployed = tokio::sync::OnceCell::new();
+    let mut admissible = HashMap::new();
     for (id, backfill) in &fold_state.backfills {
-        if backfill.state != arco_flow::orchestration::events::BackfillState::Running {
+        if freshness != LedgerFreshness::Current
+            || backfill.state != arco_flow::orchestration::events::BackfillState::Running
+        {
             continue;
         }
         let pin = match &backfill.partition_selector {
@@ -320,52 +334,98 @@ async fn run_handler(
                 }
             };
         let controller = BackfillController::new(Arc::new(resolver));
-        backfill_events.extend(controller.reconcile(
-            &manifest.watermarks,
+        let planned = controller.reconcile(
+            freshness,
             &backfills,
             &fold_state.backfill_chunks,
             &fold_state.runs,
-        ));
+        );
+        let mut partition_pin = match pin
+            .as_ref()
+            .map(|pin| pin.backfill_partition_pin(backfill))
+            .transpose()
+        {
+            Ok(pin) => pin,
+            Err(error) => {
+                global_error.get_or_insert_with(|| Error::configuration(error.message));
+                continue;
+            }
+        };
+        if planned.iter().any(|event| {
+            matches!(
+                event.data,
+                OrchestrationEventData::BackfillChunkPlanned { .. }
+            )
+        }) {
+            if let Some(pin) = partition_pin.take() {
+                let current = match deployed
+                    .get_or_try_init(|| load_deployed_manifest(&storage))
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(error) => {
+                        global_error.get_or_insert(error);
+                        continue;
+                    }
+                };
+                if let Err(error) = pin.check(current) {
+                    match error.freeze_backfill_rejection(&storage, backfill).await {
+                        Ok(event) => backfill_events.push(event),
+                        Err(error) => {
+                            global_error.get_or_insert(error);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        admissible.insert(id.as_str(), partition_pin);
+        backfill_events.extend(planned);
         backfill_events.extend(recovered);
     }
-    summary.backfill_events = backfill_events.len();
-    pending.extend(backfill_events);
-    published += pending.len();
-    if !pending.is_empty() {
-        append_events_and_compact(
-            &state.ledger,
-            state
-                .orch_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-            std::mem::take(&mut pending),
-        )
-        .await?;
+    let url = state
+        .orch_compactor_url
+        .as_ref()
+        .map(arco_core::Redacted::expose_str);
+    let count = backfill_events.len();
+    if count > 0
+        && append_events_at_epoch(&state.ledger, url, backfill_events, manifest.epoch).await?
+    {
+        summary.backfill_events = count;
+        published += count;
     }
 
-    let (_, refreshed) = state.compactor.load_state().await?;
-    let run_request_processor = RunRequestProcessor::new()
+    let (cut, refreshed) = state.compactor.load_state().await?;
+    let freshness = if refreshed.backfills.is_empty() {
+        LedgerFreshness::Unchecked
+    } else {
+        orchestration_ledger_freshness(&storage, &cut).await
+    };
+    if freshness != LedgerFreshness::Current {
+        admissible.clear();
+    }
+    let run_request_events = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
-        .with_orphan_request_grace(state.orphan_request_grace);
-    let run_request_events = run_request_processor
-        .reconcile_accepted(&state.ledger.storage(), &refreshed)
+        .with_orphan_request_grace(state.orphan_request_grace)
+        .reconcile_checked(&storage, &refreshed, &deployed, Some(&admissible))
         .await?;
-    summary.run_request_events = run_request_events.len();
-    pending.extend(run_request_events);
-
-    published += pending.len();
-    summary.total_events = published;
-    if !pending.is_empty() {
-        append_events_and_compact(
-            &state.ledger,
-            state
-                .orch_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-            pending,
-        )
-        .await?;
+    let count = run_request_events.len();
+    if count > 0 {
+        let admits_backfill = run_request_events.iter().any(|event| matches!(
+            &event.data, OrchestrationEventData::RunTriggered { labels, .. } if labels.contains_key("arco.backfill_id")
+        ));
+        let applied = if admits_backfill {
+            append_events_at_epoch(&state.ledger, url, run_request_events, cut.epoch).await?
+        } else {
+            append_events_and_compact(&state.ledger, url, run_request_events).await?;
+            true
+        };
+        if applied {
+            summary.run_request_events = count;
+            published += count;
+        }
     }
+    summary.total_events = published;
 
     if let Some(error) = global_error {
         return Err(error.into());
@@ -388,7 +448,7 @@ fn process_fired_timers(
     let mut emitted = 0usize;
     let mut events = Vec::new();
     let mut reaps = 0;
-    let mut reaped_tasks = std::collections::HashSet::new();
+    let mut reaped_tasks = HashSet::new();
 
     let mut timers: Vec<_> = fold_state
         .timers
@@ -613,20 +673,23 @@ async fn main() -> Result<()> {
     exit.finish(serve_after_startup(&lifecycle, async { start() }).await)
 }
 
-fn orphan_request_grace_from_env() -> Result<TimeDelta> {
-    const KEY: &str = "ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS";
-    match std::env::var(KEY) {
+const ORPHAN_GRACE_ENV: &str = "ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS";
+
+fn orphan_request_grace_from_env(
+    value: std::result::Result<String, std::env::VarError>,
+) -> Result<TimeDelta> {
+    match value {
         Ok(value) => value
             .parse::<i64>()
             .ok()
             .filter(|seconds| *seconds >= 0)
             .and_then(TimeDelta::try_seconds)
-            .ok_or_else(|| Error::configuration(format!("invalid {KEY}"))),
+            .ok_or_else(|| Error::configuration(format!("invalid {ORPHAN_GRACE_ENV}"))),
         Err(std::env::VarError::NotPresent) => {
             Ok(RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE)
         }
         Err(std::env::VarError::NotUnicode(_)) => {
-            Err(Error::configuration(format!("invalid {KEY}")))
+            Err(Error::configuration(format!("invalid {ORPHAN_GRACE_ENV}")))
         }
     }
 }
@@ -666,7 +729,7 @@ fn start() -> Result<FlowService> {
         orch_compactor_url,
         max_reaps,
         partition_time_string_cutoff,
-        orphan_request_grace: orphan_request_grace_from_env()?,
+        orphan_request_grace: orphan_request_grace_from_env(std::env::var(ORPHAN_GRACE_ENV))?,
     };
 
     let app = Router::new()
@@ -691,9 +754,24 @@ mod tests {
     use arco_flow::orchestration::controllers::PartitionResolver;
     use arco_flow::orchestration::events::{BackfillState, PartitionSelector};
     use arco_flow::orchestration::interim_manifest_planning::{
-        load_deployed_manifest, partition_resolver, pin_backfill_manifest,
+        partition_resolver, pin_backfill_manifest,
     };
     use bytes::Bytes;
+
+    #[test]
+    fn orphan_request_grace_defaults_and_rejects_invalid_values() {
+        assert_eq!(
+            orphan_request_grace_from_env(Err(std::env::VarError::NotPresent)).unwrap(),
+            RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE
+        );
+        assert_eq!(
+            orphan_request_grace_from_env(Ok("0".into())).unwrap(),
+            TimeDelta::zero()
+        );
+        for value in ["-1", "later"] {
+            assert!(orphan_request_grace_from_env(Ok(value.into())).is_err());
+        }
+    }
 
     struct FailBackfillPinReads {
         inner: MemoryBackend,
@@ -784,6 +862,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_activations_admit_one_run_at_capacity_one() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let state = AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage.clone()),
+            ledger: LedgerWriter::new(storage.clone()),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+        };
+        deploy_test_manifest(
+            &storage,
+            "m1",
+            &serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+            "partitioning":{"dimensions":[{"name":"region","kind":"static","values":["a","b"]}]}}]),
+        )
+        .await;
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![OrchestrationEvent::new(
+                "tenant",
+                "workspace",
+                OrchestrationEventData::BackfillCreated {
+                    backfill_id: "bf".into(),
+                    client_request_id: "req".into(),
+                    asset_selection: vec!["a.x".into()],
+                    code_version: None,
+                    partition_selector: PartitionSelector::Explicit {
+                        partition_keys: vec!["region=s:YQ".into(), "region=s:Yg".into()],
+                    },
+                    total_partitions: 2,
+                    chunk_size: 2,
+                    max_concurrent_runs: 1,
+                    parent_backfill_id: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        let (first, second) = tokio::join!(
+            Box::pin(run_handler(State(state.clone()))),
+            Box::pin(run_handler(State(state.clone())))
+        );
+        let _ = (first.unwrap(), second.unwrap());
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
+        let (_, fold) = state.compactor.load_state().await.unwrap();
+        assert_eq!(fold.backfill_chunks.len(), 1);
+        assert_eq!(fold.run_key_index.len(), 2);
+        assert_eq!(fold.runs.len(), 1);
+        let events = ledger_events(&storage).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.data, OrchestrationEventData::RunTriggered { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn large_range_fails_once_if_redeploy_drops_or_repartitions_asset() {
         for (assets, expected) in [
@@ -823,7 +972,7 @@ mod tests {
             ])).await;
             let pin = load_deployed_manifest(&storage).await.unwrap();
             let total_partitions = u32::try_from(
-                pin.partition_range("a.x", "2000-01-02", "2030-01-01")
+                pin.partition_range("a.x", "2000-01-01", "2030-01-01")
                     .unwrap()
                     .len(),
             )
@@ -844,7 +993,7 @@ mod tests {
                         asset_selection: vec!["a.x".into()],
                         code_version: None,
                         partition_selector: PartitionSelector::Range {
-                            start: "2000-01-02".into(),
+                            start: "2000-01-01".into(),
                             end: "2030-01-01".into(),
                         },
                         total_partitions,
@@ -858,7 +1007,13 @@ mod tests {
             .unwrap();
 
             deploy_test_manifest(&storage, "redeployed", &assets).await;
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _recorder = metrics::set_default_local_recorder(&recorder);
             let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+            assert!(handle.render().contains(
+                r#"arco_flow_backfill_planning_failures_total{class="manifest_rejected"}"#
+            ));
             let (_, folded) = state.compactor.load_state().await.unwrap();
             assert_eq!(
                 folded.backfills["large"].state,
@@ -866,6 +1021,7 @@ mod tests {
                 "{expected}"
             );
             assert!(folded.runs.is_empty());
+            assert!(folded.backfill_chunks.is_empty());
             assert_eq!(
                 Box::pin(run_handler(State(state)))
                     .await
@@ -891,6 +1047,68 @@ mod tests {
                 OrchestrationEventData::RunRequestRejected { .. }
             )));
         }
+    }
+
+    #[tokio::test]
+    async fn static_to_time_redeploy_rejects_invalid_values_per_key() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let ledger = LedgerWriter::new(storage.clone());
+        let state = AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage.clone()),
+            ledger: ledger.clone(),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+        };
+        deploy_test_manifest(&storage, "original", &serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+            "partitioning":{"dimensions":[{"name":"date","kind":"static","values":["east","west"]}]}}])).await;
+        let pin = load_deployed_manifest(&storage).await.unwrap();
+        pin_backfill_manifest(&storage, "bf", &pin.manifest)
+            .await
+            .unwrap();
+        append_events_and_compact(
+            &ledger,
+            None,
+            vec![OrchestrationEvent::new(
+                "tenant",
+                "workspace",
+                OrchestrationEventData::BackfillCreated {
+                    backfill_id: "bf".into(),
+                    client_request_id: "req".into(),
+                    asset_selection: vec!["a.x".into()],
+                    code_version: None,
+                    partition_selector: PartitionSelector::Range {
+                        start: "east".into(),
+                        end: "west".into(),
+                    },
+                    total_partitions: 2,
+                    chunk_size: 2,
+                    max_concurrent_runs: 1,
+                    parent_backfill_id: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        deploy_test_manifest(
+            &storage,
+            "redeployed",
+            &serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+            "partitioning":{"dimensions":[{"name":"date","kind":"time","granularity":"day"}]}}]),
+        )
+        .await;
+        let _ = Box::pin(run_handler(State(state))).await.unwrap();
+        let events = ledger_events(&storage).await;
+        assert_eq!(events.iter().filter(|event| matches!(&event.data, OrchestrationEventData::RunRequestRejected { reason, .. } if reason == "InvalidPartitionKey")).count(), 2);
+        assert!(!events.iter().any(|event| matches!(
+            event.data,
+            OrchestrationEventData::BackfillPlanningFailed { .. }
+                | OrchestrationEventData::RunTriggered { .. }
+        )));
     }
 
     #[tokio::test]

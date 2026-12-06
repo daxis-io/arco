@@ -1895,6 +1895,8 @@ impl FoldState {
                 if applied {
                     let class = if reason.starts_with("integrity/") {
                         "integrity"
+                    } else if reason.starts_with("manifest_rejected/") {
+                        "manifest_rejected"
                     } else {
                         "invalid_selector"
                     };
@@ -7568,12 +7570,8 @@ mod tests {
         let controller = crate::orchestration::controllers::BackfillController::new(
             std::sync::Arc::new(Resolver),
         );
-        let watermarks = Watermarks {
-            last_processed_at: Utc::now(),
-            ..Default::default()
-        };
         let completion = controller.reconcile(
-            &watermarks,
+            crate::orchestration::controllers::LedgerFreshness::Current,
             &state.backfills,
             &state.backfill_chunks,
             &state.runs,

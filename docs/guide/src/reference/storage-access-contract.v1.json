@@ -713,7 +713,13 @@
           "file": "crates/arco-core/src/lock.rs",
           "item": "fn try_acquire",
           "shows": [
-            "create",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn take_over_expired",
+          "shows": [
             "overwrite"
           ]
         }
@@ -790,7 +796,13 @@
           "file": "crates/arco-core/src/lock.rs",
           "item": "fn try_acquire",
           "shows": [
-            "create",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn take_over_expired",
+          "shows": [
             "overwrite"
           ]
         }
@@ -868,7 +880,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper reads it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+      "description": "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper and backfill planner read it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
       "conditions": {
         "create": [
           "if-absent"
@@ -963,6 +975,20 @@
           ]
         },
         {
+          "file": "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs",
+          "item": "fn run_handler",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn append_events_at_epoch",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
           "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
           "item": "fn run_handler",
           "shows": [
@@ -994,7 +1020,13 @@
           "file": "crates/arco-core/src/lock.rs",
           "item": "fn try_acquire",
           "shows": [
-            "create",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn take_over_expired",
+          "shows": [
             "overwrite"
           ]
         }
@@ -1053,7 +1085,13 @@
           "file": "crates/arco-core/src/lock.rs",
           "item": "fn try_acquire",
           "shows": [
-            "create",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn take_over_expired",
+          "shows": [
             "overwrite"
           ]
         }
@@ -1113,7 +1151,13 @@
           "file": "crates/arco-core/src/lock.rs",
           "item": "fn try_acquire",
           "shows": [
-            "create",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-core/src/lock.rs",
+          "item": "fn take_over_expired",
+          "shows": [
             "overwrite"
           ]
         }

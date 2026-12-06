@@ -89,8 +89,9 @@ version is created. Assets publish output by default.
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
-Unavailable manifest storage prevents acceptance and can be retried. Backfill
-creation rejects malformed or mismatched manifest metadata with HTTP 400.
+A corrupt deployed manifest blocks new automation acceptance until repaired.
+Backfill creation returns HTTP 503 when manifest storage is temporarily
+unavailable and HTTP 400 for malformed or mismatched manifest metadata.
 Backfill chunks group work for progress tracking; each partition key has a
 separate run. Each run's key is scoped to its tasks as described in
 [Partition scope](#partition-scope). Range and filter backfills bind the manifest used
@@ -104,9 +105,10 @@ unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
 A partition planning rejection fails its chunk and causes the backfill to fail
-once its chunks have settled. If a redeploy removes the selected asset or makes
-the pinned range or filter incompatible with its partitioning, planning fails
-the entire backfill once instead of rejecting each partition.
+once its chunks have settled. A removed asset, renamed dimension, or changed
+time granularity fails a pinned range or filter once, before accepting a run
+under the new declaration. For explicit keys and static-to-time changes,
+automation rejects each invalid key separately.
 
 Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
 in-flight runs without starting any more legacy chunk runs, then fail once with

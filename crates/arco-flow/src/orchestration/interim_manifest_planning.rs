@@ -295,6 +295,64 @@ fn partitioning_signature(spec: &PartitioningSpec) -> BTreeMap<String, Dimension
         .collect()
 }
 
+/// The selected asset and dimension from a range or filter backfill's immutable manifest.
+pub struct BackfillPartitionPin {
+    asset: String,
+    name: String,
+    kind: String,
+    granularity: Option<String>,
+}
+
+// A range has exactly one dimension. Static value membership is checked for each key.
+fn range_dimension(declaration: &Value) -> Option<(&str, &str, Option<&str>)> {
+    let [dimension] = declaration.get("dimensions")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some((
+        dimension.get("name")?.as_str()?,
+        dimension.get("kind")?.as_str()?,
+        dimension.get("granularity").and_then(Value::as_str),
+    ))
+}
+
+impl BackfillPartitionPin {
+    /// Checks structural incompatibilities before planning a key. Static values are checked per key.
+    ///
+    /// # Errors
+    /// Returns the manifest rejection reason for the backfill.
+    pub fn check(&self, deployed: &ManifestSnapshot) -> std::result::Result<(), PartitionKeyError> {
+        let declaration = deployed.partitioning.get(&self.asset).ok_or_else(|| {
+            PartitionKeyError::new(
+                "AssetNotInManifest",
+                format!("asset {} is absent from the deployed manifest", self.asset),
+            )
+        })?;
+        let reason = match range_dimension(declaration) {
+            Some((name, kind, granularity)) if name == self.name => {
+                match (self.kind.as_str(), kind) {
+                    ("time", "time")
+                        if self.granularity.as_deref().unwrap_or("day")
+                            != granularity.unwrap_or("day") =>
+                    {
+                        "GranularityMismatch"
+                    }
+                    ("static", "time") => return Ok(()),
+                    (before, after) if before == after => return Ok(()),
+                    _ => "PartitionValueTypeMismatch",
+                }
+            }
+            _ => "DimensionMismatch",
+        };
+        Err(PartitionKeyError::new(
+            reason,
+            format!(
+                "deployed partitioning for {} differs from the pinned backfill",
+                self.asset
+            ),
+        ))
+    }
+}
+
 /// A partition validation failure shared by API and automation acceptance.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -312,6 +370,26 @@ impl PartitionKeyError {
             message: message.into(),
         }
     }
+    /// Reserves the single structural manifest rejection for a pinned backfill.
+    ///
+    /// # Errors
+    /// Returns a storage or integrity error if the rejection cannot be reserved.
+    pub async fn freeze_backfill_rejection(
+        &self,
+        storage: &ScopedStorage,
+        backfill: &BackfillRow,
+    ) -> Result<OrchestrationEvent> {
+        let event = OrchestrationEvent::new(
+            &backfill.tenant_id,
+            &backfill.workspace_id,
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id: backfill.backfill_id.clone(),
+                reason: format!("manifest_rejected/{}: {}", self.reason, self.message),
+            },
+        );
+        freeze_rejection(storage, &event).await
+    }
+
     fn invalid(message: impl Into<String>) -> Self {
         Self::new("InvalidPartitionKey", message)
     }
@@ -1037,6 +1115,40 @@ impl ManifestSnapshot {
             code_version_id: document.code_version_id,
             task_payloads,
             partitioning,
+        })
+    }
+
+    /// Reads the single dimension whose values were used to expand the pinned selector.
+    ///
+    /// # Errors
+    /// Rejects a missing asset or a selector without exactly one dimension.
+    pub fn backfill_partition_pin(
+        &self,
+        backfill: &BackfillRow,
+    ) -> std::result::Result<BackfillPartitionPin, PartitionKeyError> {
+        let [asset] = backfill.asset_selection.as_slice() else {
+            return Err(PartitionKeyError::new(
+                "InvalidSelection",
+                "a pinned range requires one asset",
+            ));
+        };
+        let asset = canonicalize_asset_key(asset)
+            .map_err(|message| PartitionKeyError::new("InvalidAssetKey", message))?;
+        let (name, kind, granularity) = self
+            .partitioning
+            .get(&asset)
+            .and_then(range_dimension)
+            .ok_or_else(|| {
+                PartitionKeyError::new(
+                    "DimensionMismatch",
+                    format!("pinned asset {asset} must have one partition dimension"),
+                )
+            })?;
+        Ok(BackfillPartitionPin {
+            asset,
+            name: name.into(),
+            kind: kind.into(),
+            granularity: granularity.map(str::to_owned),
         })
     }
 

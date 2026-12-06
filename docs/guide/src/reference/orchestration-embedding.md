@@ -92,6 +92,11 @@ oversized streams and marks truncation. Log delivery is best-effort and does
 not change the task outcome. The existing authenticated
 `GET /api/v1/workspaces/{workspaceId}/runs/{runId}/logs` reads the stored logs.
 
+The former user-authenticated `POST /api/v1/workspaces/{workspaceId}/runs/{runId}/logs`
+returns `410 Gone` for every attempt, including terminal attempts. Workers must
+use the task-token callback above before completion. Previously stored logs
+remain readable through the same GET endpoint.
+
 ## Boundaries
 
 Embedders should keep these rules:

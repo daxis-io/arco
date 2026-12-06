@@ -1956,7 +1956,7 @@ mod orchestration {
     use chrono::Utc;
 
     use arco_core::ScopedStorage;
-    use arco_core::storage::{MemoryBackend, StorageBackend};
+    use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
     use arco_flow::orchestration::LedgerWriter;
     use arco_flow::orchestration::compactor::MicroCompactor;
     use arco_flow::orchestration::controllers::ReadyDispatchController;
@@ -1996,13 +1996,6 @@ mod orchestration {
     #[serde(rename_all = "camelCase")]
     struct TaskCallbackResponse {
         acknowledged: bool,
-    }
-
-    #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct RunLogsResponse {
-        path: String,
-        size_bytes: u64,
     }
 
     #[derive(Debug, Deserialize)]
@@ -2232,24 +2225,17 @@ mod orchestration {
         assert_eq!(status, StatusCode::OK);
         assert!(started.acknowledged);
 
-        let logs_request = serde_json::json!({
-            "taskKey": task_key.clone(),
-            "attempt": attempt,
-            "stdout": "hello stdout",
-            "stderr": "hello stderr",
-        });
-        let (status, logs): (_, RunLogsResponse) = helpers::post_json(
-            router.clone(),
-            &format!(
-                "/api/v1/workspaces/test-workspace/runs/{}/logs",
-                trigger.run_id
-            ),
-            logs_request,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(logs.path.contains("attempt-1.log"));
-        assert!(logs.size_bytes > 0);
+        // Logs written before the legacy upload route was retired remain readable.
+        let put = storage
+            .put_raw(
+                &format!("logs/{}/{task_key}/attempt-{attempt}.log", trigger.run_id),
+                bytes::Bytes::from_static(
+                    b"=== stdout ===\nhello stdout\n=== stderr ===\nhello stderr\n",
+                ),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        assert!(matches!(put, WriteResult::Success { .. }));
 
         let completed_request = serde_json::json!({
             "attempt": attempt,

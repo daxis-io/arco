@@ -271,7 +271,7 @@ mod tests {
 
     fn make_task_row(run_id: &str, task_key: &str, state: TaskState, attempt: u32) -> TaskRow {
         TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

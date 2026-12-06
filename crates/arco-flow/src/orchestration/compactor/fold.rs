@@ -3039,15 +3039,17 @@ impl FoldState {
     /// `RunTriggered` has not folded yet, by its frozen plan, which carries the
     /// same binding. Runs without it fold as before.
     fn releases_on_verified_output(&self, run_id: &str) -> bool {
-        match self.runs.get(run_id) {
-            Some(run) => dependency_release::releases_on_verified_output(run),
-            None => self.tasks.values().any(|task| {
-                task.run_id == run_id
-                    && task
-                        .fold_capabilities
-                        .contains(dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
-            }),
-        }
+        self.runs.get(run_id).map_or_else(
+            || {
+                self.tasks.values().any(|task| {
+                    task.run_id == run_id
+                        && task
+                            .fold_capabilities
+                            .contains(dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+                })
+            },
+            dependency_release::releases_on_verified_output,
+        )
     }
 
     /// Settles the state of a run bound to the verified-output rule.
@@ -6480,7 +6482,7 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, row_version: &str) -> TaskRow {
         TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: BTreeSet::default(),
             run_id: "run1".into(),
             task_key: task_key.into(),
             state,

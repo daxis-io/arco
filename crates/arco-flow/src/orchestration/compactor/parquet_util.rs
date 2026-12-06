@@ -4018,7 +4018,7 @@ mod tests {
     #[test]
     fn test_tasks_roundtrip() {
         let rows = vec![TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: "run_01HQXYZ123".to_string(),
             task_key: "extract".to_string(),
             state: TaskState::Ready,
@@ -4118,7 +4118,7 @@ mod tests {
         let published_at = Utc.with_ymd_and_hms(2026, 3, 24, 12, 0, 0).unwrap();
         let rows = vec![
             TaskRow {
-                fold_capabilities: Default::default(),
+                fold_capabilities: std::collections::BTreeSet::default(),
                 run_id: "run_visible".to_string(),
                 task_key: "visible_task".to_string(),
                 state: TaskState::Succeeded,
@@ -4149,7 +4149,7 @@ mod tests {
                 row_version: "01HQXYZ901".to_string(),
             },
             TaskRow {
-                fold_capabilities: Default::default(),
+                fold_capabilities: std::collections::BTreeSet::default(),
                 run_id: "run_failed".to_string(),
                 task_key: "failed_task".to_string(),
                 state: TaskState::Succeeded,

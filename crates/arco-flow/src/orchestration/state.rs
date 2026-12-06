@@ -2629,7 +2629,7 @@ mod tests {
     fn task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,
@@ -2667,7 +2667,7 @@ mod tests {
         visibility_state: OutputVisibilityState,
     ) -> TaskRow {
         TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: std::collections::BTreeSet::default(),
             requires_visible_output: true,
             output_visibility_state: Some(visibility_state),
             ..task_row(run_id, task_key, FoldTaskState::Succeeded, 1)

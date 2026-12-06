@@ -27,7 +27,7 @@ use arco_proto::arco::orchestration::v1::{
 
 fn base_task_row(state: FoldTaskState) -> TaskRow {
     TaskRow {
-        fold_capabilities: Default::default(),
+        fold_capabilities: std::collections::BTreeSet::default(),
         run_id: "run-01".to_string(),
         task_key: "extract".to_string(),
         state,

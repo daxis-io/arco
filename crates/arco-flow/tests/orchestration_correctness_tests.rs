@@ -369,7 +369,7 @@ fn test_anti_entropy_recovers_orphaned_tasks() -> Result<()> {
     let sweeper = AntiEntropySweeper::with_defaults();
 
     let task = TaskRow {
-        fold_capabilities: Default::default(),
+        fold_capabilities: std::collections::BTreeSet::default(),
         run_id: "run-orphan".to_string(),
         task_key: "extract".to_string(),
         state: TaskState::Ready,

@@ -322,7 +322,7 @@ mod tests {
         last_heartbeat: Option<DateTime<Utc>>,
     ) -> TaskRow {
         TaskRow {
-            fold_capabilities: Default::default(),
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: "run1".to_string(),
             task_key: "extract".to_string(),
             state,

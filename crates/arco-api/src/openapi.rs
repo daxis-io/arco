@@ -135,7 +135,6 @@ use utoipa::{Modify, OpenApi};
             crate::routes::orchestration::RunListItem,
             crate::routes::orchestration::CancelRunRequest,
             crate::routes::orchestration::CancelRunResponse,
-            crate::routes::orchestration::RunLogsRequest,
             crate::routes::orchestration::RunLogsResponse,
             crate::routes::orchestration::RunLogsQuery,
             crate::routes::orchestration::ManualSensorEvaluateRequest,

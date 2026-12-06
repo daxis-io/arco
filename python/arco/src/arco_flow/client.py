@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
@@ -355,6 +356,13 @@ class ArcoFlowApiClient:
         task_token: str | None = None,
         callback_base_url: str | None = None,
     ) -> ApiResponse:
+        """Upload logs to a legacy server that still accepts workspace uploads."""
+        warnings.warn(
+            "upload_logs is deprecated. New servers return 410. Use upload_task_logs "
+            "with the dispatched attempt's task token before completing the task.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         headers = self._build_headers(workspace_id=workspace_id, task_token=task_token)
         payload = {
             "taskKey": task_key,

@@ -164,6 +164,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom image builds:** the repository `Dockerfile` builds one distroless image with every service binary and all storage providers, instead of one Debian image per `BIN`. `arco-api` runs by default; select another service by naming its binary as the command. The `BIN` and `FEATURES` build arguments are gone; `ARCO_BINARIES` selects a subset that must include `arco-api`. The image runs as uid 65532 with no shell or package manager, pins every base image by digest, carries OCI labels and the license, and its `HEALTHCHECK` runs `arco-api healthcheck`.
 - `Dockerfile.local-uat` runs the local pipeline UAT as the unprivileged user 10001 instead of root, and the `Container Image` workflow runs that UAT in it. `release-sbom.yml` declares permissions per job instead of for the whole workflow.
 
+- **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
+
 ### Fixed
 - The Flow dispatcher stops worker enqueue calls on a full queue and bounds all
   enqueue attempts, including failures, with `ARCO_FLOW_DISPATCH_ATTEMPT_CAP`

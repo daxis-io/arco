@@ -420,17 +420,19 @@ impl<S: StorageBackend> TransactionStoreImpl<S> {
         }
     }
 
-    /// Loads the record at exactly `expected_version`, or `None` when it no
-    /// longer is at that version.
+    /// Loads the record at exactly `expected_version`, or the version it is
+    /// at now: empty when it is missing, as the backend's own conditional
+    /// write reports it.
     async fn load_at(
         &self,
         tx_id: &str,
         expected_version: &ObjectVersion,
-    ) -> IcebergResult<Option<(TransactionRecord, ObjectVersion)>> {
-        Ok(self
-            .load(tx_id)
-            .await?
-            .filter(|(_, version)| version == expected_version))
+    ) -> IcebergResult<Result<TransactionRecord, ObjectVersion>> {
+        Ok(match self.load(tx_id).await? {
+            Some((record, version)) if &version == expected_version => Ok(record),
+            Some((_, version)) => Err(version),
+            None => Err(ObjectVersion::new(String::new())),
+        })
     }
 
     /// Aborts a stale `Preparing` transaction, the one permit-free rewrite
@@ -454,10 +456,9 @@ impl<S: StorageBackend> TransactionStoreImpl<S> {
         timeout: Duration,
         reason: &str,
     ) -> IcebergResult<TransactionCasResult> {
-        let Some((predecessor, _)) = self.load_at(tx_id, expected_version).await? else {
-            return Ok(TransactionCasResult::Conflict {
-                current_version: expected_version.clone(),
-            });
+        let predecessor = match self.load_at(tx_id, expected_version).await? {
+            Ok(predecessor) => predecessor,
+            Err(current_version) => return Ok(TransactionCasResult::Conflict { current_version }),
         };
         if !predecessor.is_stale(timeout) {
             return Err(IcebergError::Conflict {
@@ -597,10 +598,9 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
         record: &TransactionRecord,
         expected_version: &ObjectVersion,
     ) -> IcebergResult<TransactionCasResult> {
-        let Some((predecessor, _)) = self.load_at(&record.tx_id, expected_version).await? else {
-            return Ok(TransactionCasResult::Conflict {
-                current_version: expected_version.clone(),
-            });
+        let predecessor = match self.load_at(&record.tx_id, expected_version).await? {
+            Ok(predecessor) => predecessor,
+            Err(current_version) => return Ok(TransactionCasResult::Conflict { current_version }),
         };
         self.admit_replacement(&predecessor, record)?;
         self.put_cas(record, expected_version).await
@@ -1023,5 +1023,58 @@ mod tests {
             .await
             .expect("cas");
         assert!(matches!(result, TransactionCasResult::Conflict { .. }));
+    }
+
+    /// ADR-045 P2a review round 6 (blocker 4): a version-matched write that
+    /// loses its race reports the winner's version, as the backend's own
+    /// conditional write did before the store checked replacements, both
+    /// through the generic CAS and the store's stale abort; a missing record
+    /// reports the backend's empty version.
+    #[tokio::test]
+    async fn a_stale_cas_reports_the_winners_version() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = TransactionStoreImpl::new(storage);
+        let mut record =
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        record.started_at = Utc::now() - Duration::hours(1);
+        let CreateTransactionResult::Success { version: created } =
+            store.create(&record).await.expect("create")
+        else {
+            panic!("created");
+        };
+        let TransactionCasResult::Success { version: winner } = store
+            .compare_and_swap(&record.clone().commit(), &created)
+            .await
+            .expect("cas")
+        else {
+            panic!("the winner commits");
+        };
+        assert_ne!(winner, created);
+        let losers = [
+            store
+                .compare_and_swap(&record.clone().commit(), &created)
+                .await
+                .expect("cas"),
+            store
+                .abort_stale_preparing(&record.tx_id, &created, Duration::minutes(15), "stale")
+                .await
+                .expect("abort"),
+        ];
+        for result in losers {
+            let TransactionCasResult::Conflict { current_version } = result else {
+                panic!("conflict, got {result:?}");
+            };
+            assert_eq!(current_version, winner);
+        }
+
+        let missing = TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        let result = store
+            .compare_and_swap(&missing.commit(), &created)
+            .await
+            .expect("cas");
+        let TransactionCasResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, ObjectVersion::new(String::new()));
     }
 }

@@ -12,6 +12,13 @@
 //!
 //! Ledger payloads are wrapped in the [`arco_core::CatalogEvent`] envelope (ADR-004) to
 //! support schema evolution and deduplication during compaction.
+//!
+//! Every append goes through the same ADR-045 format admission as the Tier-1
+//! writer (section 14.3), before anything is written or a sequence position
+//! is allocated: a Tier-1 DDL event type is classified from its typed fields
+//! and admitted at its format level, so an owned payload needs a
+//! `NewFormatPermit` for the storage's scope; any other event type is a
+//! Tier-2 event, written only to the Tier-2 executions domain.
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -117,6 +124,8 @@ impl EventWriter {
         event: &T,
         event_id: &EventId,
     ) -> Result<()> {
+        self.admit(domain, event).await?;
+
         // CRITICAL: Use event_id ONLY (no timestamp prefix) for idempotent writes
         // ULID's embedded timestamp ensures lexicographic = chronological ordering
         let path = CatalogPaths::ledger_event(domain, &event_id.to_string());
@@ -193,6 +202,42 @@ impl EventWriter {
                 Ok(())
             }
         }
+    }
+
+    /// The ADR-045 format admission of an append (section 14.3), the Tier-1
+    /// writer's own: a Tier-1 DDL event type is decoded by its type and
+    /// version into the payload type that classifies it, an unclassified
+    /// field is refused, and the payload is admitted at its level by
+    /// [`crate::authz::formats::admit_write_level`], so a level 1 payload
+    /// (an owner) needs a `NewFormatPermit` for this storage's scope. Any
+    /// other event type carries no catalog format and is written only to the
+    /// Tier-2 executions domain; the Tier-1 domains refuse it.
+    async fn admit<T: CatalogEventPayload + Serialize + Sync>(
+        &self,
+        domain: CatalogDomain,
+        event: &T,
+    ) -> Result<()> {
+        let Some(classify) = crate::tier1_events::typed_classifier(T::EVENT_TYPE, T::EVENT_VERSION)
+        else {
+            return match domain {
+                CatalogDomain::Executions => Ok(()),
+                CatalogDomain::Catalog | CatalogDomain::Lineage | CatalogDomain::Search => {
+                    Err(CatalogError::UnsupportedAuthorityFormat {
+                        message: format!(
+                            "ledger event {} version {} is not classified by this binary, so it is not appended to the {} domain",
+                            T::EVENT_TYPE,
+                            T::EVENT_VERSION,
+                            domain.as_str()
+                        ),
+                    })
+                }
+            };
+        };
+        let payload = serde_json::to_value(event).map_err(|e| CatalogError::Serialization {
+            message: format!("failed to serialize event: {e}"),
+        })?;
+        let level = classify(&payload)?;
+        crate::authz::formats::admit_write_level(&self.storage, level).await
     }
 
     /// Lists all event files in a domain.
@@ -356,6 +401,123 @@ mod tests {
     impl CatalogEventPayload for TestEvent {
         const EVENT_TYPE: &'static str = "test.event";
         const EVENT_VERSION: u32 = 1;
+    }
+
+    fn catalog_created(owner: Option<&str>) -> crate::tier1_events::CatalogDdlEventV2 {
+        crate::tier1_events::CatalogDdlEventV2::CatalogCreated {
+            catalog: crate::parquet_util::CatalogRecord {
+                id: "cat-1".into(),
+                name: "sales".into(),
+                description: None,
+                created_at: 1,
+                updated_at: 1,
+                properties_json: None,
+                storage_root: None,
+                owner_principal_id: owner.map(Into::into),
+            },
+        }
+    }
+
+    /// A payload with the event type and version of `CatalogDdlEventV2` and
+    /// a field the typed payload does not have.
+    #[derive(Serialize)]
+    struct BoundCatalogCreated {
+        kind: &'static str,
+        catalog: crate::parquet_util::CatalogRecord,
+        binding: &'static str,
+    }
+
+    impl CatalogEventPayload for BoundCatalogCreated {
+        const EVENT_TYPE: &'static str = "catalog.ddl";
+        const EVENT_VERSION: u32 = 2;
+    }
+
+    /// ADR-045 P2a review round 6 (blocker 3), on this writer-level-1
+    /// binary: `EventWriter` appends go through the Tier-1 writer's typed
+    /// format admission. Without the scope's marker there is no permit, so
+    /// an owner-bearing `CatalogDdlEventV2` is refused, as are a look-alike
+    /// carrying a field the typed payload does not have and an unclassified
+    /// event type in a Tier-1 domain; nothing is written and no sequence
+    /// position is allocated. The unowned event is appended, and under the
+    /// marker the owned one is too.
+    #[tokio::test]
+    async fn an_owned_ledger_payload_is_appended_only_under_the_marker() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage =
+            ScopedStorage::new(backend.clone(), "acme", "production").expect("valid storage");
+        let writer = EventWriter::new(storage.clone());
+        assert_eq!(
+            crate::authz::formats::BINARY_FORMAT_CAPABILITIES.writer,
+            crate::authz::formats::ADR045_FORMAT_LEVEL_1
+        );
+
+        let refused = [
+            writer
+                .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
+                .await,
+            writer
+                .append(CatalogDomain::Executions, &catalog_created(Some("alice")))
+                .await,
+            writer
+                .append(
+                    CatalogDomain::Catalog,
+                    &BoundCatalogCreated {
+                        kind: "catalog_created",
+                        catalog: match catalog_created(None) {
+                            crate::tier1_events::CatalogDdlEventV2::CatalogCreated { catalog } => {
+                                catalog
+                            }
+                        },
+                        binding: "alice",
+                    },
+                )
+                .await,
+            writer
+                .append(CatalogDomain::Catalog, &TestEvent { value: 1 })
+                .await,
+        ];
+        for result in refused {
+            assert!(
+                matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { .. })),
+                "{result:?}"
+            );
+        }
+        assert!(
+            storage.list("").await.expect("list").is_empty(),
+            "nothing is written and no sequence position is allocated"
+        );
+
+        writer
+            .append(CatalogDomain::Catalog, &catalog_created(None))
+            .await
+            .expect("an unowned event needs no permit");
+
+        // Under the scope's marker this writer holds the permit.
+        let mut marker = crate::authz::formats::FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            crate::authz::formats::MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = crate::authz::formats::FormatCapabilities::new(1, 0);
+        crate::authz::formats::publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+        writer
+            .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
+            .await
+            .expect("an owned event under the marker");
+        assert_eq!(
+            writer
+                .list_events(CatalogDomain::Catalog)
+                .await
+                .expect("list")
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

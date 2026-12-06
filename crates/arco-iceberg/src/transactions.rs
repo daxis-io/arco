@@ -580,7 +580,10 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
         value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
         value["status"] = "PREPARING".into();
-        value.as_object_mut().expect("object").remove("committed_at");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("committed_at");
         let record: TransactionRecord = serde_json::from_value(value.clone()).expect("decode");
         assert!(store.create(&record).await.is_err());
         assert!(storage.list("").await.expect("list").is_empty());

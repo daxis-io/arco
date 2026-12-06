@@ -16,7 +16,7 @@ manual `/run` call.
 
 ## Start the stack
 
-You need Rust 1.88+, `protoc` and [uv](https://docs.astral.sh/uv/). No Docker,
+You need Rust 1.95+, `protoc` and [uv](https://docs.astral.sh/uv/). No Docker,
 cloud account or credentials are required.
 
 ```bash

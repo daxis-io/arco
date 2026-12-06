@@ -439,12 +439,12 @@ impl WorkerTaskStartedRequest {
 impl WorkerHeartbeatRequest {
     pub fn validate_contract(&self) -> Result<(), WorkerCallbackContractError> {
         validate_worker_attempt(self.attempt)?;
-        if let Some(progress_pct) = self.progress_pct {
-            if progress_pct > 100 {
-                return Err(WorkerCallbackContractError::ProgressPctOutOfRange(
-                    progress_pct,
-                ));
-            }
+        if let Some(progress_pct) = self.progress_pct
+            && progress_pct > 100
+        {
+            return Err(WorkerCallbackContractError::ProgressPctOutOfRange(
+                progress_pct,
+            ));
         }
         Ok(())
     }

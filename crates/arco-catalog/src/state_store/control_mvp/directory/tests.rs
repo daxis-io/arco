@@ -100,7 +100,7 @@ async fn publication_v2_wire_vector() {
         hex::encode(key.digest),
         "77b2eef3140db37ec4d71463a97cce6534760045258e023d7c3c0e112de0b19d"
     );
-    assert_eq!(key.bytes, KEY_V2_FLAG | 200);
+    assert_eq!(key.bytes, KEY_V2_FLAG | 0xc8);
 }
 
 #[tokio::test]
@@ -844,10 +844,10 @@ impl arco_core::storage::StorageBackend for PutFaultBackend {
     ) -> arco_core::Result<WriteResult> {
         use std::sync::atomic::Ordering::SeqCst;
         let ordinal = self.puts.fetch_add(1, SeqCst);
-        if ordinal < 2 {
-            if let Some(gate) = &self.gate {
-                gate.wait().await;
-            }
+        if ordinal < 2
+            && let Some(gate) = &self.gate
+        {
+            gate.wait().await;
         }
         let mut result = self.inner.put(path, bytes, condition).await?;
         let version = match &mut result {

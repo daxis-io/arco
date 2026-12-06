@@ -390,7 +390,7 @@ fn make_test_jwt(tenant: &str, workspace: &str) -> Result<String> {
     }
 
     let exp = SystemTime::now()
-        .checked_add(Duration::from_secs(60 * 60))
+        .checked_add(Duration::from_hours(1))
         .context("compute JWT expiry")?
         .duration_since(UNIX_EPOCH)
         .context("system time before unix epoch")?

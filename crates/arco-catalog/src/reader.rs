@@ -1045,7 +1045,7 @@ impl CatalogReader {
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
         // Cap TTL at 1 hour for security
-        let capped_ttl = ttl.min(Duration::from_secs(3600));
+        let capped_ttl = ttl.min(Duration::from_hours(1));
 
         // Get all mintable paths across all domains
         let mut allowed: HashSet<String> = HashSet::new();
@@ -1080,7 +1080,7 @@ impl CatalogReader {
         allowlist: &HashSet<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        let capped_ttl = ttl.min(Duration::from_secs(3600));
+        let capped_ttl = ttl.min(Duration::from_hours(1));
 
         // Validate all requested paths are in allowlist
         for path in &paths {
@@ -1645,7 +1645,7 @@ mod tests {
         let result = reader
             .mint_signed_urls(
                 vec!["ledger/executions/event.json".to_string()],
-                Duration::from_secs(300),
+                Duration::from_mins(5),
             )
             .await;
         // Should error because no manifest exists
@@ -1697,7 +1697,7 @@ mod tests {
 
         assert!(
             reader
-                .mint_signed_urls(vec![commits_path.clone()], Duration::from_secs(300))
+                .mint_signed_urls(vec![commits_path.clone()], Duration::from_mins(5))
                 .await
                 .is_err(),
             "minting the raw commit artifact must be refused"
@@ -1708,11 +1708,7 @@ mod tests {
         let mut allowlist = HashSet::new();
         allowlist.insert(commits_path.clone());
         let error = reader
-            .mint_signed_urls_with_allowlist(
-                vec![commits_path],
-                &allowlist,
-                Duration::from_secs(300),
-            )
+            .mint_signed_urls_with_allowlist(vec![commits_path], &allowlist, Duration::from_mins(5))
             .await
             .expect_err("a caller-supplied allowlist must not re-expose the artifact");
         assert!(

@@ -809,10 +809,10 @@ where
     D: Deserializer<'de>,
 {
     let value = Option::<u8>::deserialize(deserializer)?;
-    if let Some(progress) = value {
-        if progress > 100 {
-            return Err(de::Error::custom("progressPct must be between 0 and 100"));
-        }
+    if let Some(progress) = value
+        && progress > 100
+    {
+        return Err(de::Error::custom("progressPct must be between 0 and 100"));
     }
     Ok(value)
 }

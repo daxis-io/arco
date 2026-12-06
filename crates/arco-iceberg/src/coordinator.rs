@@ -379,20 +379,20 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             TransactionCasResult::Success { .. } => {}
             TransactionCasResult::Conflict { .. } => {
                 // CAS failed - check if someone else committed it
-                if let Some((current, _)) = self.tx_store.load(&tx_id).await? {
-                    if current.status == TransactionStatus::Committed {
-                        // Already committed - return success
-                        return Ok(MultiTableCommitResult {
-                            tx_id,
-                            tables: prepared
-                                .iter()
-                                .map(|p| TableCommitOutput {
-                                    table_uuid: p.table_uuid,
-                                    metadata_location: p.new_metadata_location.clone(),
-                                })
-                                .collect(),
-                        });
-                    }
+                if let Some((current, _)) = self.tx_store.load(&tx_id).await?
+                    && current.status == TransactionStatus::Committed
+                {
+                    // Already committed - return success
+                    return Ok(MultiTableCommitResult {
+                        tx_id,
+                        tables: prepared
+                            .iter()
+                            .map(|p| TableCommitOutput {
+                                table_uuid: p.table_uuid,
+                                metadata_location: p.new_metadata_location.clone(),
+                            })
+                            .collect(),
+                    });
                 }
                 return Err(MultiTableCommitError::RetryAfter { seconds: 5 });
             }
@@ -679,18 +679,17 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Best-effort clear pending from pointers
         for prep in prepared {
-            if let Ok(Some((pointer, ver))) = self.pointer_store.load(&prep.table_uuid).await {
-                if pointer
+            if let Ok(Some((pointer, ver))) = self.pointer_store.load(&prep.table_uuid).await
+                && pointer
                     .pending
                     .as_ref()
                     .is_some_and(|p| p.tx_id == record.tx_id)
-                {
-                    let cleared = pointer.clone().without_pending();
-                    let _ = self
-                        .pointer_store
-                        .compare_and_swap(&prep.table_uuid, &ver, &cleared)
-                        .await;
-                }
+            {
+                let cleared = pointer.clone().without_pending();
+                let _ = self
+                    .pointer_store
+                    .compare_and_swap(&prep.table_uuid, &ver, &cleared)
+                    .await;
             }
         }
     }
@@ -702,14 +701,14 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         source: &UpdateSource,
     ) {
         for prep in prepared {
-            if let Ok(Some((pointer, version))) = self.pointer_store.load(&prep.table_uuid).await {
-                if pointer.pending.as_ref().is_some_and(|p| p.tx_id == tx_id) {
-                    let finalized = pointer.finalize_pending_with_source(source.clone());
-                    let _ = self
-                        .pointer_store
-                        .compare_and_swap(&prep.table_uuid, &version, &finalized)
-                        .await;
-                }
+            if let Ok(Some((pointer, version))) = self.pointer_store.load(&prep.table_uuid).await
+                && pointer.pending.as_ref().is_some_and(|p| p.tx_id == tx_id)
+            {
+                let finalized = pointer.finalize_pending_with_source(source.clone());
+                let _ = self
+                    .pointer_store
+                    .compare_and_swap(&prep.table_uuid, &version, &finalized)
+                    .await;
             }
         }
     }

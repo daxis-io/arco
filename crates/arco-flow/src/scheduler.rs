@@ -64,7 +64,7 @@ impl Default for RetryPolicy {
         Self {
             enabled: true,
             base_backoff: Duration::from_secs(5),
-            max_backoff: Duration::from_secs(5 * 60),
+            max_backoff: Duration::from_mins(5),
         }
     }
 }
@@ -331,7 +331,6 @@ impl Scheduler {
             let enqueue_result = match enqueue_result {
                 Ok(result) => result,
                 Err(err) => {
-                    report.errors += 1;
                     metrics.record_dispatch("failure");
                     let _ = quota.record_completion(&run.tenant_id, 1).await;
                     return Err(err);
@@ -361,7 +360,6 @@ impl Scheduler {
                 }
                 Some(TaskState::Pending | TaskState::Ready) => {
                     if let Err(err) = self.queue_task(run, &task_id, outbox) {
-                        report.errors += 1;
                         let _ = quota.record_completion(&run.tenant_id, 1).await;
                         return Err(err);
                     }
@@ -438,13 +436,13 @@ impl Scheduler {
                     continue;
                 }
 
-                if let Some(exec) = run.get_task_mut(&task.task_id) {
-                    if exec.state == TaskState::Pending {
-                        let from_state = exec.state;
-                        let _ = exec.skip();
-                        record_transition(&metrics, from_state, TaskState::Skipped);
-                        skipped_in_order.push(task.task_id);
-                    }
+                if let Some(exec) = run.get_task_mut(&task.task_id)
+                    && exec.state == TaskState::Pending
+                {
+                    let from_state = exec.state;
+                    let _ = exec.skip();
+                    record_transition(&metrics, from_state, TaskState::Skipped);
+                    skipped_in_order.push(task.task_id);
                 }
 
                 frontier.push(task.task_id);

@@ -290,14 +290,13 @@ impl RunRequestProcessor {
                         })?;
                         freeze_plan(storage, &key.run_id, &plan_id, plan).await?
                     };
-                    if let Some(run) = state.runs.get(&key.run_id) {
-                        if run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256) {
-                            return Err(PlanningError::Integrity {
-                                reason: "FrozenPlanMismatch",
-                                message: "existing automation run has a mismatched frozen plan"
-                                    .into(),
-                            });
-                        }
+                    if let Some(run) = state.runs.get(&key.run_id)
+                        && run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256)
+                    {
+                        return Err(PlanningError::Integrity {
+                            reason: "FrozenPlanMismatch",
+                            message: "existing automation run has a mismatched frozen plan".into(),
+                        });
                     }
                     let Some(OrchestrationEvent {
                         data:

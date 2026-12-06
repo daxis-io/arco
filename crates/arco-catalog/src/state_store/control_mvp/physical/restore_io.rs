@@ -57,8 +57,7 @@ impl RestoreOwnershipReport {
     fn owned_live_upper_bound(self) -> usize {
         // An unrepresentable upper bound cannot wrap into an admitted amount.
         self.request_owned_live_bytes
-            .checked_add(self.working_live_bytes)
-            .unwrap_or(usize::MAX)
+            .saturating_add(self.working_live_bytes)
     }
     const fn passing(self) -> bool {
         self.request_owned_live_bytes == 0
@@ -1453,9 +1452,8 @@ impl<'a> FinalMicrochunk<'a> {
                 .checked_add(1)
                 .ok_or_else(|| physical_backpressure("final microchunk count overflow"))?;
             let report = checked_ownership_ledger(&io.ledger)?.report();
-            chunk.starting_owned_carry_bytes = external_owned_carry_bytes
-                .checked_add(report.owned_live_upper_bound())
-                .unwrap_or(usize::MAX);
+            chunk.starting_owned_carry_bytes =
+                external_owned_carry_bytes.saturating_add(report.owned_live_upper_bound());
             chunk.totals.peak_request_owned_live_bytes = chunk
                 .totals
                 .peak_request_owned_live_bytes
@@ -1680,10 +1678,7 @@ fn account_physical_storage_error(
             let _ = workspace.charge_error(&error);
         }
         RestorePhysicalRoute::FinalMicrochunk(chunk) => {
-            let _ = chunk.charge_returned_request_owned(
-                owned,
-                previous_live.checked_add(owned).unwrap_or(usize::MAX),
-            );
+            let _ = chunk.charge_returned_request_owned(owned, previous_live.saturating_add(owned));
         }
     }
     if let Ok(response) = admit_response(
@@ -1726,21 +1721,22 @@ async fn read_declared_physical_range_inner(
             "restore physical I/O stopped after prior failure",
         ));
     }
-    if declared.payload && !emit_collision {
-        if let Some(bytes) = io.singleton_payload {
-            let admissible = io.work.payload_reads == 0
-                && !declared.final_stream
-                && matches!(route, RestorePhysicalRoute::OrdinaryUnit { .. })
-                && declared.reservation_bytes == bytes;
-            drop(decode_with_reservation(io, route, Some(64 * 1024), || {
-                if !admissible {
-                    return Err(physical_backpressure(
-                        "singleton payload allowance already used or differs",
-                    ));
-                }
-                Ok(())
-            })?);
-        }
+    if declared.payload
+        && !emit_collision
+        && let Some(bytes) = io.singleton_payload
+    {
+        let admissible = io.work.payload_reads == 0
+            && !declared.final_stream
+            && matches!(route, RestorePhysicalRoute::OrdinaryUnit { .. })
+            && declared.reservation_bytes == bytes;
+        drop(decode_with_reservation(io, route, Some(64 * 1024), || {
+            if !admissible {
+                return Err(physical_backpressure(
+                    "singleton payload allowance already used or differs",
+                ));
+            }
+            Ok(())
+        })?);
     }
     let mut attempt = RestoreReadAttempt::new(&mut io.stopped, route);
     validate_declared_read(io.store, &io.ledger, attempt.route, declared)?;
@@ -1779,16 +1775,14 @@ async fn read_declared_physical_range_inner(
         Err(poisoned) => poisoned.into_inner().report().owned_live_upper_bound(),
     };
     let admitted = admit_classified_response(io.ledger.clone(), response, class);
-    if let (RestorePhysicalRoute::FinalMicrochunk(chunk), Ok(class)) = (&mut attempt.route, class) {
-        if class.is_request_owned() {
-            // Snapshot before admission includes an allocation rejected by the
-            // ledger, without charging historical peaks from released steps.
-            // A concurrent handle drop can only make this bound conservative.
-            let arrival_live = previous_live
-                .checked_add(class.amount())
-                .unwrap_or(usize::MAX);
-            chunk.charge_returned_request_owned(class.amount(), arrival_live)?;
-        }
+    if let (RestorePhysicalRoute::FinalMicrochunk(chunk), Ok(class)) = (&mut attempt.route, class)
+        && class.is_request_owned()
+    {
+        // Snapshot before admission includes an allocation rejected by the
+        // ledger, without charging historical peaks from released steps.
+        // A concurrent handle drop can only make this bound conservative.
+        let arrival_live = previous_live.saturating_add(class.amount());
+        chunk.charge_returned_request_owned(class.amount(), arrival_live)?;
     }
     work_result?;
     let bytes = admitted.map_err(ownership_failure)?;
@@ -1926,10 +1920,9 @@ async fn put_restore_conditional(
         };
         let invoice = match &mut attempt.route {
             RestorePhysicalRoute::OrdinaryUnit { workspace, .. } => workspace.charge_write(&result),
-            RestorePhysicalRoute::FinalMicrochunk(chunk) => chunk.charge_returned_request_owned(
-                owned,
-                previous_live.checked_add(owned).unwrap_or(usize::MAX),
-            ),
+            RestorePhysicalRoute::FinalMicrochunk(chunk) => {
+                chunk.charge_returned_request_owned(owned, previous_live.saturating_add(owned))
+            }
         };
         let admitted = admit_response(
             io.ledger.clone(),
@@ -2107,10 +2100,9 @@ async fn head_optional_declared_physical(
     // rejects it. Propagate errors only after both diagnostics are retained.
     let invoice = match &mut attempt.route {
         RestorePhysicalRoute::OrdinaryUnit { workspace, .. } => workspace.charge_head(&meta),
-        RestorePhysicalRoute::FinalMicrochunk(chunk) => chunk.charge_returned_request_owned(
-            owned,
-            previous_live.checked_add(owned).unwrap_or(usize::MAX),
-        ),
+        RestorePhysicalRoute::FinalMicrochunk(chunk) => {
+            chunk.charge_returned_request_owned(owned, previous_live.saturating_add(owned))
+        }
     };
     let admitted = admit_response(
         io.ledger.clone(),
@@ -2716,12 +2708,11 @@ mod range_tests {
     }
     impl Backend {
         async fn window_boundary(&self) {
-            if let Response::WindowPending(remaining) = &self.response {
-                if remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            if let Response::WindowPending(remaining) = &self.response
+                && remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     == Ok(1)
-                {
-                    pending::<()>().await;
-                }
+            {
+                pending::<()>().await;
             }
         }
     }
@@ -2739,18 +2730,17 @@ mod range_tests {
             range: Range<u64>,
         ) -> arco_core::Result<ClassifiedBytes> {
             self.window_boundary().await;
-            if let Response::FenceHead(armed) = &self.response {
-                if let Some(prefix) = path.strip_suffix("external-restore-fence.json") {
-                    if armed.swap(0, Ordering::SeqCst) != 0 {
-                        self.inner
-                            .put(
-                                &format!("{prefix}head/current.json"),
-                                Bytes::from_static(b"{}"),
-                                arco_core::WritePrecondition::DoesNotExist,
-                            )
-                            .await?;
-                    }
-                }
+            if let Response::FenceHead(armed) = &self.response
+                && let Some(prefix) = path.strip_suffix("external-restore-fence.json")
+                && armed.swap(0, Ordering::SeqCst) != 0
+            {
+                self.inner
+                    .put(
+                        &format!("{prefix}head/current.json"),
+                        Bytes::from_static(b"{}"),
+                        arco_core::WritePrecondition::DoesNotExist,
+                    )
+                    .await?;
             }
             let ordinal = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if matches!(self.response, Response::CollisionPending(at) if at % 3 == 2 && ordinal == at / 3 + 1)
@@ -2828,12 +2818,11 @@ mod range_tests {
             if matches!(self.response, Response::WritePending) {
                 return pending().await;
             }
-            if let Response::SelectorBarrier(ref barrier) = self.response {
-                if path.ends_with("/selector.json")
-                    && matches!(condition, arco_core::WritePrecondition::MatchesVersion(_))
-                {
-                    barrier.wait().await;
-                }
+            if let Response::SelectorBarrier(ref barrier) = self.response
+                && path.ends_with("/selector.json")
+                && matches!(condition, arco_core::WritePrecondition::MatchesVersion(_))
+            {
+                barrier.wait().await;
             }
             let fault = match &self.response {
                 Response::PublicationFault { at, after, pending } => {
@@ -6995,10 +6984,10 @@ fn allocate_with_reservation<T>(
     });
     // Preserve every slot even if subsequent ownership bookkeeping fails.
     io.work.native.merge(native);
-    if io.work.native.overflow {
-        if let Ok(mut ledger) = io.ledger.lock() {
-            ledger.report.counter_overflow = true;
-        }
+    if io.work.native.overflow
+        && let Ok(mut ledger) = io.ledger.lock()
+    {
+        ledger.report.counter_overflow = true;
     }
     let checked = (|| {
         let bytes = usize::try_from(allocations.bytes_total)
@@ -7008,7 +6997,7 @@ fn allocate_with_reservation<T>(
         if let RestorePhysicalRoute::FinalMicrochunk(chunk) = &mut attempt.route {
             // Include an observed underestimate even when the ownership ledger
             // rejected it. A concurrent release can only make this conservative.
-            let observed_live = previous_owned.checked_add(bytes).unwrap_or(usize::MAX);
+            let observed_live = previous_owned.saturating_add(bytes);
             chunk.record_allocated_owned(bytes);
             chunk.charge_returned_request_owned(0, observed_live)?;
         }
@@ -7033,10 +7022,10 @@ fn allocate_with_reservation<T>(
             let extra = u64::try_from(extra).unwrap_or(u64::MAX);
             let counter = allocated_bytes.checked_add(extra);
             *allocated_bytes = counter.unwrap_or(u64::MAX);
-            if counter.is_none() {
-                if let Ok(mut ledger) = io.ledger.lock() {
-                    ledger.report.counter_overflow = true;
-                }
+            if counter.is_none()
+                && let Ok(mut ledger) = io.ledger.lock()
+            {
+                ledger.report.counter_overflow = true;
             }
             let _ = working.retain_allocation_bound(total);
             if let RestorePhysicalRoute::FinalMicrochunk(chunk) = &mut attempt.route {
@@ -7469,9 +7458,8 @@ pub(in super::super) async fn splice_restore_notice_role(
             let mut rows = inherited
                 .as_ref()
                 .map_or_else(Vec::new, |prior| prior.value().clone());
-            let at = match rows.binary_search_by(|prior| prior.key.cmp(&row.value().key)) {
-                Ok(_) => return Err(physical_backpressure("restore notice row already exists")),
-                Err(at) => at,
+            let Err(at) = rows.binary_search_by(|prior| prior.key.cmp(&row.value().key)) else {
+                return Err(physical_backpressure("restore notice row already exists"));
             };
             rows.insert(at, row.value().clone());
             for prior in &mut rows {

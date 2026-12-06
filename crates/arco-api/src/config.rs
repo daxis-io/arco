@@ -16,8 +16,10 @@ use crate::rate_limit::RateLimitConfig;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 /// Deployment posture for runtime guardrails.
+#[derive(Default)]
 pub enum Posture {
     /// Local development posture (debug allowed).
+    #[default]
     Dev,
     /// Internal deployment posture (debug forbidden).
     Private,
@@ -39,28 +41,18 @@ impl Posture {
     }
 }
 
-impl Default for Posture {
-    fn default() -> Self {
-        Self::Dev
-    }
-}
-
 /// Compactor auth mode for sync compaction calls.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum CompactorAuthMode {
     /// Do not attach authorization headers.
+    #[default]
     None,
     /// Attach a static bearer token configured via environment.
     StaticBearer,
     /// Fetch a GCP identity token from metadata server.
     GcpIdToken,
-}
-
-impl Default for CompactorAuthMode {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// Compactor auth configuration.

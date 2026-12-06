@@ -450,8 +450,8 @@ impl Default for TaskTimeoutConfig {
     fn default() -> Self {
         Self {
             dispatch_ack_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(60),
-            max_execution_time: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_mins(1),
+            max_execution_time: Duration::from_hours(1),
         }
     }
 }
@@ -783,9 +783,9 @@ impl TaskExecution {
                 // Record initial heartbeat when task starts
                 self.last_heartbeat = Some(now);
             }
-            TaskState::Ready => {
+            TaskState::Ready
                 // On retry, increment attempt counter
-                if self.state == TaskState::RetryWait {
+                if self.state == TaskState::RetryWait => {
                     self.attempt += 1;
                     self.queued_at = None;
                     self.dispatched_at = None;
@@ -798,7 +798,6 @@ impl TaskExecution {
                     self.metrics = TaskMetrics::default();
                     self.retry_at = None;
                 }
-            }
             TaskState::Succeeded
             | TaskState::Failed
             | TaskState::Skipped
@@ -1006,8 +1005,8 @@ mod tests {
         let mut exec = TaskExecution::new(task_id);
         let config = TaskTimeoutConfig {
             dispatch_ack_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(60),
-            max_execution_time: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_mins(1),
+            max_execution_time: Duration::from_hours(1),
         };
 
         // Progress to dispatched state
@@ -1033,8 +1032,8 @@ mod tests {
         let mut exec = TaskExecution::new(task_id);
         let config = TaskTimeoutConfig {
             dispatch_ack_timeout: Duration::from_secs(30),
-            heartbeat_timeout: Duration::from_secs(60),
-            max_execution_time: Duration::from_secs(3600),
+            heartbeat_timeout: Duration::from_mins(1),
+            max_execution_time: Duration::from_hours(1),
         };
 
         // Progress to running state
@@ -1209,7 +1208,7 @@ mod tests {
     fn task_timeout_config_default_values() {
         let config = TaskTimeoutConfig::default();
         assert_eq!(config.dispatch_ack_timeout, Duration::from_secs(30));
-        assert_eq!(config.heartbeat_timeout, Duration::from_secs(60));
-        assert_eq!(config.max_execution_time, Duration::from_secs(3600));
+        assert_eq!(config.heartbeat_timeout, Duration::from_mins(1));
+        assert_eq!(config.max_execution_time, Duration::from_hours(1));
     }
 }

@@ -174,14 +174,13 @@ impl RateLimitState {
         }
 
         let max_tenant_entries = max_tenant_entries.max(1);
-        if write_guard.len() >= max_tenant_entries {
-            if let Some(oldest_tenant) = write_guard
+        if write_guard.len() >= max_tenant_entries
+            && let Some(oldest_tenant) = write_guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_seen)
                 .map(|(tenant_id, _)| tenant_id.clone())
-            {
-                write_guard.remove(&oldest_tenant);
-            }
+        {
+            write_guard.remove(&oldest_tenant);
         }
 
         // Create quota: X requests per minute with burst capacity

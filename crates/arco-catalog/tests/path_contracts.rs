@@ -30,7 +30,7 @@ impl CatalogEventPayload for TestEvent {
     const EVENT_VERSION: u32 = 1;
 }
 
-/// Verifies that EventWriter ledger paths match CatalogPaths format.
+/// Verifies that `EventWriter` ledger paths match `CatalogPaths` format.
 #[tokio::test]
 async fn contract_event_writer_path_format() {
     let backend = Arc::new(MemoryBackend::new());

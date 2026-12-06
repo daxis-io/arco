@@ -104,3 +104,23 @@ fn task_log_contract_documents_framing_auth_and_errors() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn task_upload_contracts_document_one_indexed_attempts() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    for (route, method) in [("logs", "post"), ("output", "put")] {
+        let parameters =
+            spec["paths"][format!("/api/v1/tasks/{{task_id}}/{route}")][method]["parameters"]
+                .as_array()
+                .context("query parameters")?;
+        let attempt = parameters
+            .iter()
+            .find(|p| p["name"] == "attempt" && p["in"] == "query")
+            .context("attempt query parameter")?;
+        anyhow::ensure!(
+            attempt["schema"]["minimum"] == 1,
+            "{route} attempt must start at 1"
+        );
+    }
+    Ok(())
+}

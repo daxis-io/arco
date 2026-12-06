@@ -999,7 +999,7 @@ pub struct TaskLogUploadBody(pub Vec<u8>);
     path = "/api/v1/tasks/{task_id}/logs",
     params(
         ("task_id" = String, Path, description = "Task ID from dispatch"),
-        ("attempt" = u32, Query, description = "Current one-indexed attempt number"),
+        ("attempt" = u32, Query, minimum = 1, description = "Current one-indexed attempt number"),
         ("attemptId" = String, Query, description = "Current attempt identifier"),
     ),
     request_body(
@@ -1138,7 +1138,7 @@ pub struct TaskOutputParquetBody(pub Vec<u8>);
     path = "/api/v1/tasks/{task_id}/output",
     params(
         ("task_id" = String, Path, description = "Opaque task ID from the dispatch envelope"),
-        ("attempt" = u32, Query, description = "Current one-indexed attempt number"),
+        ("attempt" = u32, Query, minimum = 1, description = "Current one-indexed attempt number"),
         ("attemptId" = String, Query, description = "Current attempt identifier"),
     ),
     request_body(

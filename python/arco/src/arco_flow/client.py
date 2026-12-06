@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -13,6 +16,9 @@ from arco_flow.cli.config import ArcoFlowConfig
 
 PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
 _TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
+_TASK_LOG_UPLOAD_ATTEMPTS = 3
+_TASK_LOG_RETRY_STATUSES = frozenset({429, 503})
+_TASK_LOG_RETRY_WAIT_SECONDS = 15.0
 _LOG_TRUNCATION_MARKER = b"[... log truncated ...]\n"
 
 
@@ -24,6 +30,20 @@ def _log_tail(data: bytes, budget: int) -> bytes:
     while data[start] in range(0x80, 0xC0):
         start += 1
     return _LOG_TRUNCATION_MARKER + data[start:]
+
+
+def _task_log_retry_delay(retry_after: str) -> float:
+    try:
+        delay = float(retry_after)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(retry_after)
+        except ValueError:
+            return 1.0
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, retry_at.timestamp() - time.time())
+    return delay if delay >= 0 else 1.0
 
 
 class ApiError(RuntimeError):
@@ -359,13 +379,28 @@ class ArcoFlowApiClient:
             out, err = _log_tail(out, out_budget), _log_tail(err, err_budget)
         headers = self._build_headers(task_token=task_token)
         headers["Content-Type"] = "application/octet-stream"
-        response = self._client.request(
-            "POST",
-            self._url(f"/tasks/{task_id}/logs", base_url=callback_base_url),
-            params={"attempt": attempt, "attemptId": attempt_id},
-            content=b"".join((len(out).to_bytes(4, "big"), out, err)),
-            headers=headers,
-        )
+        url = self._url(f"/tasks/{task_id}/logs", base_url=callback_base_url)
+        content = b"".join((len(out).to_bytes(4, "big"), out, err))
+        remaining_wait = _TASK_LOG_RETRY_WAIT_SECONDS
+        for upload_attempt in range(1, _TASK_LOG_UPLOAD_ATTEMPTS + 1):
+            response = self._client.request(
+                "POST",
+                url,
+                params={"attempt": attempt, "attemptId": attempt_id},
+                content=content,
+                headers=headers,
+            )
+            if (
+                response.status_code not in _TASK_LOG_RETRY_STATUSES
+                or upload_attempt == _TASK_LOG_UPLOAD_ATTEMPTS
+            ):
+                break
+            delay = _task_log_retry_delay(response.headers.get("Retry-After", ""))
+            # Give up rather than retry before the server's requested time.
+            if delay > remaining_wait:
+                break
+            time.sleep(delay)
+            remaining_wait -= delay
         self._raise_for_status(response)
         return ApiResponse(payload=response.json())
 

@@ -479,6 +479,7 @@ def test_owner_that_never_reports_terminal_leaves_the_work_redeliverable() -> No
     "error",
     [
         ApiError(500, "storage unavailable"),
+        ApiError(503, "log upload retries exhausted"),
         httpx.ConnectError("offline"),
         ValueError("bad response"),
     ],

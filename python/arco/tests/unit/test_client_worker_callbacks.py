@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from email.utils import formatdate
 from typing import Any
 
 import httpx
 import pytest
 
 from arco_flow.cli.config import ArcoFlowConfig
-from arco_flow.client import ArcoFlowApiClient
+from arco_flow.client import ApiError, ArcoFlowApiClient
 
 
 def _client_with_capture(
@@ -162,6 +163,7 @@ def test_upload_task_logs_uses_attempt_scoped_callback(mode: str) -> None:
     stdout = "hello 🦀" if mode == "raw" else "drop this" + "🦀" * (cap // 4) + "keep this 🦀"
     stderr = "\x00" * cap + "stderr stays" if mode == "both-truncated" else "stderr stays"
     with ArcoFlowApiClient(ArcoFlowConfig(api_url="https://api.example")) as client:
+        client.close()
         client._client = httpx.Client(transport=httpx.MockTransport(handler))
         client.upload_task_logs(
             task_id="ct1_task",
@@ -172,3 +174,82 @@ def test_upload_task_logs_uses_attempt_scoped_callback(mode: str) -> None:
             task_token=task_token,
             callback_base_url="https://callbacks.example",
         )
+
+
+def _upload_with_responses(
+    monkeypatch: pytest.MonkeyPatch,
+    replies: list[tuple[int, str | None]],
+    expected_waits: list[float],
+    expected_status: int | None = None,
+) -> None:
+    waits: list[float] = []
+    bodies: list[bytes] = []
+    responses = iter(replies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        status, retry_after = next(responses)
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        return httpx.Response(status, headers=headers, json={"path": "logs/example"})
+
+    monkeypatch.setattr("time.sleep", waits.append)
+    with ArcoFlowApiClient(ArcoFlowConfig(api_url="https://api.example")) as client:
+        client.close()
+        client._client = httpx.Client(transport=httpx.MockTransport(handler))
+        task_token = "-".join(("task", "token"))
+
+        def send() -> None:
+            client.upload_task_logs(
+                task_id="ct1_task",
+                attempt=1,
+                attempt_id="attempt-1",
+                stdout="log tail",
+                stderr="",
+                task_token=task_token,
+            )
+
+        if expected_status is None:
+            send()
+        else:
+            with pytest.raises(ApiError) as error:
+                send()
+            assert error.value.status_code == expected_status
+
+    assert waits == expected_waits
+    assert bodies == [b"\x00\x00\x00\x08log tail"] * len(replies)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_log_upload_honors_retry_after(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    _upload_with_responses(monkeypatch, [(status, "2"), (200, None)], [2.0])
+
+
+def test_log_upload_honors_http_date_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1_900_000_000
+    monkeypatch.setattr("time.time", lambda: now)
+    retry_at = formatdate(now + 3, usegmt=True)
+    _upload_with_responses(monkeypatch, [(429, retry_at), (200, None)], [3.0])
+
+
+@pytest.mark.parametrize(
+    ("replies", "waits"),
+    [
+        ([(503, None), (503, None), (503, None)], [1.0, 1.0]),
+        ([(503, "8"), (503, "8")], [8.0]),
+        ([(503, "16")], []),
+    ],
+    ids=["attempt-cap", "total-wait-cap", "first-wait-over-cap"],
+)
+def test_log_upload_gives_up_at_retry_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    replies: list[tuple[int, str | None]],
+    waits: list[float],
+) -> None:
+    _upload_with_responses(monkeypatch, replies, waits, expected_status=503)
+
+
+@pytest.mark.parametrize("status", [409, 413])
+def test_log_upload_does_not_retry_permanent_rejection(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    _upload_with_responses(monkeypatch, [(status, "1")], [], expected_status=status)

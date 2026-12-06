@@ -2707,19 +2707,19 @@ fn orchestration_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     r#""automation_rejections/{digest}.json""#,
                 ),
                 does(
                     Create,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Read,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     "read_metadata(storage, &path)",
                 ),
             ],
@@ -2744,12 +2744,6 @@ fn orchestration_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    ORCHESTRATION_ROUTES,
-                    Item::Fn("upload_run_logs"),
-                    ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
-                ),
-                does(
-                    Create,
                     "crates/arco-api/src/routes/tasks.rs",
                     Item::Fn("upload_task_logs"),
                     ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
@@ -2761,7 +2755,7 @@ fn orchestration_families() -> Vec<Family> {
                     ".list_page_meta(prefix, start_after, limit)",
                 ),
             ],
-            note: "the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing",
+            note: "only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing",
         },
         Family {
             id: "orchestration-state-artifacts",

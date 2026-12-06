@@ -3221,3 +3221,7 @@ async fn driver_continues_past_a_horizon_superseded_by_a_rewritten_purged_key() 
         Some(Bytes::from_static(b"value"))
     );
 }
+
+/// Opt-in Moraine same-path GC ordering proof over this target's scheduled backend.
+#[path = "support/moraine_gc_order.rs"]
+mod moraine_gc_order;

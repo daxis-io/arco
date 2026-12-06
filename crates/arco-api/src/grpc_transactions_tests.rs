@@ -35,9 +35,12 @@ use arco_proto::arco::controlplane::v1::{
     domain_mutation,
 };
 use arco_proto::arco::orchestration::v1::{
-    ManualTrigger, OrchestrationEventEnvelope, RunTriggered, TaskError, TaskErrorCategory,
-    TaskFinished, TaskOutcome, TriggerInfo, orchestration_event_envelope, trigger_info,
+    OrchestrationEventEnvelope, RunCancelRequested, TaskError, TaskErrorCategory, TaskFinished,
+    TaskOutcome, orchestration_event_envelope,
 };
+
+#[path = "../tests/support/transaction_runs.rs"]
+mod transaction_runs;
 
 const TENANT: &str = "test-tenant";
 const WORKSPACE: &str = "test-workspace";
@@ -143,34 +146,34 @@ fn orchestration_request(
     request_id: &str,
     run_id: &str,
 ) -> CommitOrchestrationBatchRequest {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     let _ = idempotency_key;
     let _ = request_id;
     CommitOrchestrationBatchRequest {
         events: vec![OrchestrationEventEnvelope {
-            event_id: "01JTXORCH000000000000000001".to_string(),
+            event_id: IDS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .expect("fixture event IDs")
+                .entry(run_id.to_string())
+                .or_insert_with(|| ulid::Ulid::new().to_string())
+                .clone(),
             event_version: 1,
             timestamp: Some(prost_types::Timestamp {
                 seconds: 1_776_000_000,
                 nanos: 0,
             }),
             source: format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            idempotency_key: format!("event:{run_id}"),
+            idempotency_key: format!("cancel_req:{run_id}"),
             correlation_id: Some(run_id.to_string()),
             causation_id: None,
-            event: Some(orchestration_event_envelope::Event::RunTriggered(
-                RunTriggered {
+            event: Some(orchestration_event_envelope::Event::RunCancelRequested(
+                RunCancelRequested {
                     run_id: run_id.to_string(),
-                    plan_id: format!("plan-{run_id}"),
-                    trigger: Some(TriggerInfo {
-                        trigger: Some(trigger_info::Trigger::Manual(ManualTrigger {
-                            user_id: "tester".to_string(),
-                            request_id: None,
-                        })),
-                    }),
-                    root_assets: Vec::new(),
-                    run_key: Some(format!("manual:{run_id}")),
-                    labels: Default::default(),
-                    code_version: None,
+                    reason: None,
+                    requested_by: "client-placeholder".into(),
                 },
             )),
         }],
@@ -537,6 +540,8 @@ async fn grpc_apply_catalog_ddl_supports_create_catalog_and_rename_table() -> Re
 #[tokio::test]
 async fn grpc_commit_orchestration_batch_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    transaction_runs::seed_runs(&storage, &["run-grpc-orch-01"]).await?;
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request =
         orchestration_request("idem-grpc-orch-01", "req-grpc-orch-01", "run-grpc-orch-01");
@@ -576,7 +581,7 @@ async fn grpc_commit_orchestration_batch_and_lookup_round_trip() -> Result<()> {
 }
 
 #[tokio::test]
-async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() -> Result<()> {
+async fn grpc_commit_orchestration_batch_rejects_task_finished_failure_events() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request = orchestration_failure_request(
@@ -585,7 +590,7 @@ async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() 
         "run-grpc-orch-failure-01",
     );
 
-    let response = client
+    let error = client
         .commit_orchestration_batch(attach_transport_metadata(
             request,
             TENANT,
@@ -593,28 +598,10 @@ async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() 
             "idem-grpc-orch-failure-01",
             "req-grpc-orch-failure-01",
         ))
-        .await?
-        .into_inner();
-    let receipt = response
-        .receipt
-        .context("grpc orchestration failure receipt missing")?;
-
-    let lookup = GetOrchestrationTransactionRequest {
-        tx_id: receipt.tx_id,
-    };
-    let lookup = client
-        .get_orchestration_transaction(attach_lookup_metadata(
-            lookup,
-            TENANT,
-            WORKSPACE,
-            "req-grpc-orch-failure-lookup-01",
-        ))
-        .await?
-        .into_inner();
-    let status = lookup
-        .status
-        .context("grpc orchestration failure status missing")?;
-    assert_eq!(status.status, TransactionStatus::Visible as i32);
+        .await
+        .expect_err("task facts require callbacks");
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("TaskFinished"));
 
     handle.abort();
     Ok(())
@@ -623,6 +610,8 @@ async fn grpc_commit_orchestration_batch_accepts_task_finished_failure_events() 
 #[tokio::test]
 async fn grpc_commit_root_transaction_and_lookup_round_trip() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)?;
+    transaction_runs::seed_runs(&storage, &["run-grpc-root-01"]).await?;
     let (mut client, handle) = spawn_grpc_client(backend).await?;
     let request = root_request(
         "idem-grpc-root-01",

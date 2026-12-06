@@ -253,6 +253,53 @@ async fn test_create_backfill_requires_deployed_manifest() -> Result<()> {
 }
 
 #[tokio::test]
+async fn create_backfill_reports_invalid_deployed_manifest_as_bad_request() -> Result<()> {
+    use arco_core::{ApiPaths, ScopedStorage, WritePrecondition, storage::MemoryBackend};
+    use std::sync::Arc;
+    let backend = Arc::new(MemoryBackend::new());
+    let router = ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+    storage
+        .put_raw(
+            ApiPaths::manifest_latest_index_path(),
+            axum::body::Bytes::from_static(
+                br#"{"latestManifestId":"stored","deployedAt":"2025-01-01T00:00:00Z"}"#,
+            ),
+            WritePrecondition::None,
+        )
+        .await?;
+
+    for (bytes, expected) in [
+        ("{", "invalid deployed manifest"),
+        (
+            r#"{"manifestId":"other","tenantId":"test-tenant","workspaceId":"test-workspace","codeVersionId":"v1","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[]}"#,
+            "deployed manifest identity or scope mismatch",
+        ),
+    ] {
+        storage
+            .put_raw(
+                &ApiPaths::manifest_path("stored"),
+                axum::body::Bytes::from_static(bytes.as_bytes()),
+                WritePrecondition::None,
+            )
+            .await?;
+        let (status, response): (_, ApiErrorResponse) = helpers::post_json_with_headers(
+            router.clone(),
+            "/api/v1/workspaces/test-workspace/backfills",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"], "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-01-02"}, "clientRequestId": "invalid_manifest"}),
+            &[],
+        ).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", response.message);
+        assert!(response.message.contains(expected), "{}", response.message);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_create_backfill_accepts_range_selector() -> Result<()> {
     let router = test_router();
     deploy_partitioned_manifest(router.clone()).await?;

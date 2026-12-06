@@ -106,6 +106,15 @@ pub enum CatalogError {
         message: String,
     },
 
+    /// The scope's format-capability marker could not be read (ADR-045
+    /// section 14.3). The activation check fails closed: a marker that cannot
+    /// be read is never treated as absent.
+    #[error("format_marker_unreadable: read access to {path} is required")]
+    FormatMarkerUnreadable {
+        /// The scope-relative marker key the component needs read access to.
+        path: String,
+    },
+
     /// Replayed terminal request failure with a preserved HTTP status code.
     #[error("{message}")]
     RequestFailed {
@@ -158,7 +167,8 @@ impl CatalogError {
             | Self::InvariantViolation { .. }
             | Self::AmbiguousAuthorityOutcome { .. }
             | Self::MaintenanceBackpressure { .. }
-            | Self::UnsupportedAuthorityFormat { .. } => None,
+            | Self::UnsupportedAuthorityFormat { .. }
+            | Self::FormatMarkerUnreadable { .. } => None,
         }
     }
 }

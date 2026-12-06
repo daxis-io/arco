@@ -283,7 +283,24 @@ impl From<CatalogError> for IcebergError {
                 map_authority_unavailable("catalog_authority_maintenance_backpressure", &message, 5)
             }
             CatalogError::UnsupportedAuthorityFormat { message } => {
-                map_authority_unavailable("catalog_authority_unsupported_format", &message, 5)
+                tracing::warn!(internal_error = %message, "unsupported Iceberg catalog authority format");
+                // Iceberg clients read `type` and the HTTP status; the stable
+                // Arco code leads the message (ADR-045 section 14.3).
+                Self::ServiceUnavailable {
+                    message: format!(
+                        "{CATALOG_AUTHORITY_UNSUPPORTED_FORMAT}: catalog authority format is not supported by this server"
+                    ),
+                    retry_after_seconds: Some(5),
+                }
+            }
+            CatalogError::FormatMarkerUnreadable { path } => {
+                tracing::warn!(path = %path, "format-capability marker is unreadable");
+                Self::ServiceUnavailable {
+                    message: format!(
+                        "{FORMAT_MARKER_UNREADABLE}: this server needs read access to the scope's format-capability marker at {path} (relative to the workspace root)"
+                    ),
+                    retry_after_seconds: Some(5),
+                }
             }
             CatalogError::RequestFailed {
                 http_status,
@@ -304,6 +321,16 @@ impl From<CatalogError> for IcebergError {
         }
     }
 }
+
+/// Stable Arco code for a request the format activation check refuses.
+///
+/// ADR-045 section 14.3: the code leads the error `message`, while the `type`
+/// stays the Iceberg-spec `ServiceUnavailableException` with HTTP 503.
+pub const CATALOG_AUTHORITY_UNSUPPORTED_FORMAT: &str = "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT";
+
+/// Stable Arco code of an Iceberg error when the scope's format-capability
+/// marker cannot be read. It leads the error `message`.
+pub const FORMAT_MARKER_UNREADABLE: &str = "FORMAT_MARKER_UNREADABLE";
 
 fn map_authority_unavailable(code: &str, internal_message: &str, retry_after: u32) -> IcebergError {
     tracing::warn!(internal_error = %internal_message, authority_code = %code, "redacted Iceberg catalog authority error");

@@ -3,8 +3,9 @@
 //! The ADR-045 model library: typed securables ([`securable`]), the V2
 //! privilege model ([`privileges`]), the typed index ([`compiler`]), principal
 //! admission and the chain rule ([`decision`]), visibility and classification
-//! ([`visibility`]), operation requirements ([`access`]) and the authorizer
-//! ([`enforce`]). The legacy compiler and decision stay for the release 1
+//! ([`visibility`]), operation requirements ([`access`]), the authorizer
+//! ([`enforce`]) and the format-capability marker with its activation check
+//! ([`formats`]). The legacy compiler and decision stay for the release 1
 //! legacy arm.
 
 pub mod access;
@@ -12,6 +13,7 @@ pub mod compiler;
 pub mod decision;
 pub mod enforce;
 pub mod explain;
+pub mod formats;
 pub mod grants;
 pub mod privileges;
 pub mod securable;

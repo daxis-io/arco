@@ -187,6 +187,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `control-plane-transactions` | `workspace` | `transactions/{idempotency/{domain}/{hash_prefix}/{key_hash}\|{domain}/{tx_id}\|root/{tx_id}.manifest\|handles/{handle_id}/...\|catalog/{intent_id}.intent}.json` | if-absent | if-match | transaction claims, records, root super-manifests, durable handles and legacy catalog intents are created once, then advanced by version match |
 | `workspace-restore-journal` | `workspace` | `transactions/restores/{restore_id}/journal.json` | - | - | control-store GC lists restore journals and refuses to collect while one protects the workspace |
 | `control-state-kernel` | `workspace` | `control/{v1/domains/{domain}/...\|directory/v1/domains/{domain}/...\|v1/projections/...}` | if-absent | if-match | the state kernel publishes immutable objects and advances its head by version match; only the control-store worker deletes (garbage collection, audit expiry) and lists (maintenance inventory, GC planning) |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | - | - | the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | unconditional | unconditional | every legacy catalog write re-publishes the root manifest without a precondition |
 | `catalog-domain-pointers` | `workspace` | `manifests/{domain}.pointer.json` | if-absent | if-match | the legacy writer creates missing pointers and repairs the catalog pointer's history; each Tier-1 compaction publishes its pointer by version match |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | if-absent | if-match | the legacy writer creates the executions manifest if absent; the executions compactor advances it by version match |
@@ -272,11 +273,12 @@ empty prefix covers the whole root.
 | `catalog-idempotency-markers` | `workspace` | `_catalog/idempotency/` | list | `control-store-operator-endpoints` |
 | `control-plane-transactions` | `workspace` | `transactions/` | read, create, overwrite | always |
 | `control-state-kernel` | `workspace` | `control/` | read, create, overwrite | `control-v1` or `control-store-operator-endpoints` |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read, create, overwrite | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | create | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
-| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
+| `orchestration-deploy-manifests` | `workspace` | `manifests/` | read, create, list; no write to `manifests/format-capability-marker.json` | always |
 | `orchestration-deploy-idempotency` | `workspace` | `manifests/idempotency/` | read, create | always |
 | `orchestration-deploy-manifest-index` | `workspace` | `manifests/_index.json` | read, create, overwrite | always |
 | `delta-coordinator-state` | `workspace` | `delta/coordinator/` | read, create, overwrite | always |
@@ -336,10 +338,11 @@ empty prefix covers the whole root.
 | `catalog-ledger-events` | `workspace` | `ledger/` | read, list | always |
 | `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | read, create, overwrite | `catalog-repair` |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | read | always |
 | `catalog-root-manifest` | `workspace` | `manifests/root.manifest.json` | read | always |
-| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite | always |
+| `catalog-domain-pointers` | `workspace` | `manifests/` | read, create, overwrite; no write to `manifests/format-capability-marker.json` | always |
 | `catalog-executions-manifest` | `workspace` | `manifests/executions.manifest.json` | read, overwrite | always |
-| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create | always |
+| `catalog-manifest-snapshots` | `workspace` | `manifests/` | read, create; no write to `manifests/format-capability-marker.json` | always |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | read, create, overwrite | `catalog-repair` |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/` | read, list | `catalog-repair` |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | read | `catalog-repair` |
@@ -505,6 +508,7 @@ builders outside the files that own the unreached writer.
 | Family | Root | Prefix | Why no deployed component writes it |
 |---|---|---|---|
 | `workspace-restore-journal` | `workspace` | `transactions/restores/` | workspace restore has no caller in the deployed binaries |
+| `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | the workspace snapshot service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `workspace-export-records` | `workspace` | `retention/exports/` | the workspace export service has no caller in the deployed binaries; retention only reads the records a pin targets |
 | `tier2-sequence-counters` | `workspace` | `sequence/` | EventWriter, the only writer, is constructed only by tests |
@@ -517,6 +521,36 @@ builders outside the files that own the unreached writer.
 
 <!-- generated:storage-access-contract:unreached:end -->
 
+## Protected keys
+
+A protected key sits under a prefix that some runtime component may write, yet
+no runtime component may create, overwrite or delete it: only the named
+offline tooling writes it. Every grant whose prefix covers a protected key says
+so in its Operations cell ("no write to ..."), and the contract test fails when
+a grant that can write under such a prefix does not exclude the key.
+
+<!-- generated:storage-access-contract:write-exclusions:begin -->
+
+| Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
+|---|---|---|---|---|---|
+| `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+
+<!-- generated:storage-access-contract:write-exclusions:end -->
+
+Express each exclusion as a write deny on the exact key in your object store's
+access policy: deny the create, overwrite and delete permissions of the
+runtime components' identities on that one object key, or give their write
+grants a condition on the object name that leaves the key out. Read access
+stays as granted, because runtime components read the key on every catalog
+request.
+
+If your provider cannot deny a single key under a granted prefix, the runtime
+components keep write access to it, and that is a residual risk. Arco limits
+it in code: no runtime binary's normal build contains a code path that writes
+a protected key (the format-capability marker writer is compiled only with a
+feature that the normal build of no binary target selects, which a test
+checks), so only a compromised component could use that access.
+
 ## Deriving least-privilege access
 
 1. Give each component its own identity.
@@ -525,7 +559,8 @@ builders outside the files that own the unreached writer.
    gates your deployment enables.
 3. Turn each row into a grant on keys that start with the root template
    followed by the prefix. For the workspace and table roots, the grant covers
-   the tenants and workspaces the component serves.
+   the tenants and workspaces the component serves. Leave out the write
+   operations on every key in [Protected keys](#protected-keys).
 4. Allow listing only for the rows in [Listing](#listing), restricted to the
    prefix where your provider supports that.
 5. Add read access to every root and prefix the component uses, because read

@@ -1,7 +1,8 @@
 //! Owners, bound records and the principal actor of catalog writes
 //! (ADR-045 sections 4, 7.1 and 14.3).
 //!
-//! A write's identity is its verified caller ([`WriteOptions::with_caller`])
+//! A write's identity is its verified caller
+//! ([`WriteOptions::with_caller`](crate::write_options::WriteOptions::with_caller))
 //! and the scope's format gate. Together they decide what the write records:
 //!
 //! | Caller | Format gate | Create | Receipts and claims | Actor |

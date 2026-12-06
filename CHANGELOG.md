@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Cancel immediately marks the parent `CANCELLED`, stops new admissions and
   requests cancellation of children still executing. Children that have finished
   computing may finish publication, and their chunks then settle normally.
+  Cancelled children leave their chunks `FAILED`. Requested chunks with no started
+  child stay `PLANNED`. If a child cancellation request fails, HTTP 503 means
+  the parent is already cancelled and repeating cancel retries outstanding requests.
 
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
   starts an emulator, the packaged API and Flow controllers, and the SDK

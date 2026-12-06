@@ -6515,16 +6515,18 @@ pub(crate) async fn pause_backfill(
 
 /// Cancel the backfill and stop new admissions.
 ///
-/// The backfill becomes `CANCELLED` immediately. Cancellation is requested for
-/// child runs whose execution is non-terminal. Children
-/// that have finished computing may finish publication and their chunks settle normally.
+/// The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.
+/// Children awaiting publication may finish publishing and their chunks settle normally.
+/// A cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.
+/// If a child cancellation request fails, retry this endpoint to finish outstanding requests.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel",
     params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
     responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
               (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
-              (status = 409, description = "Backfill cannot be cancelled", body = ApiErrorBody)),
+              (status = 409, description = "Backfill cannot be cancelled", body = ApiErrorBody),
+              (status = 503, description = "Backfill is cancelled; retry outstanding child cancellations", body = ApiErrorBody)),
     tag = "Orchestration", security(("bearerAuth" = []))
 )]
 pub(crate) async fn cancel_backfill(
@@ -6625,7 +6627,15 @@ async fn change_backfill_state(
     if target == BackfillState::Running {
         validate_backfill_resume(&storage, &projection, row).await?;
     }
+    let invalid_transition = |from| {
+        ApiError::conflict(format!(
+            "cannot change backfill from {from:?} to {target:?}"
+        ))
+    };
     if row.state != target {
+        if !BackfillState::is_valid_transition(row.state, target) {
+            return Err(invalid_transition(row.state));
+        }
         let event = OrchestrationEvent::new(
             &ctx.tenant,
             workspace_id,
@@ -6643,16 +6653,19 @@ async fn change_backfill_state(
     }
     let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
     if row.state != target {
-        return Err(ApiError::conflict(format!(
-            "cannot change backfill from {:?} to {target:?}",
-            row.state
-        )));
+        return Err(invalid_transition(row.state));
     }
     if target == BackfillState::Cancelled {
         let requested = state_service_for_cancel(ctx, state)?
             .cancel_backfill_children(&projection, Some(backfill_id), &user_id_for_events(ctx))
             .await
-            .map_err(api_error_from_state_service_error)?;
+            .map_err(|error| {
+                tracing::warn!(%error, backfill_id, "child cancellation still pending");
+                ApiError::from_status_and_message(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    "Backfill is cancelled. Retry to finish outstanding child cancellations.",
+                )
+            })?;
         if requested > 0 {
             projection = load_orchestration_state(ctx, state).await?;
         }
@@ -7000,6 +7013,100 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[tokio::test]
+    async fn repeated_backfill_cancel_retries_outstanding_children() -> Result<()> {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let backend = Arc::new(FailLedgerPutsBackend::new());
+        let router = crate::server::ServerBuilder::new()
+            .debug(true)
+            .storage_backend(backend.clone())
+            .build()
+            .test_router();
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        let compactor = MicroCompactor::new(storage.clone());
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        let keys = vec!["a".to_string(), "b".to_string()];
+        let mut events = vec![event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "bf".into(),
+            asset_selection: vec!["analytics.daily".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: keys.clone(),
+            },
+            total_partitions: 2,
+            chunk_size: 1,
+            max_concurrent_runs: 2,
+            parent_backfill_id: None,
+        })];
+        for (index, key) in (0_u32..).zip(keys) {
+            let run_key = format!("backfill:bf:chunk:{index}");
+            events.push(event(OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: "bf".into(),
+                chunk_id: format!("bf:{index}"),
+                chunk_index: index,
+                partition_keys: vec![key.clone()],
+                run_key: run_key.clone(),
+                request_fingerprint: key.clone(),
+            }));
+            events.push(event(OrchestrationEventData::RunTriggered {
+                run_id: key,
+                plan_id: format!("plan-{index}"),
+                trigger: TriggerInfo::Manual {
+                    user_id: "operator".into(),
+                },
+                root_assets: vec![],
+                run_key: Some(run_key),
+                labels: HashMap::new(),
+                code_version: None,
+            }));
+        }
+        arco_flow::orchestration::flow_service::append_events_and_compact(
+            &LedgerWriter::new(storage),
+            None,
+            events,
+        )
+        .await?;
+        let post = |action: &str| {
+            router.clone().oneshot(
+                Request::post(format!(
+                    "/api/v1/workspaces/workspace/backfills/bf/{action}"
+                ))
+                .header("X-Tenant-Id", "tenant")
+                .header("X-Workspace-Id", "workspace")
+                .body(Body::empty())
+                .expect("request"),
+            )
+        };
+        backend.fail_next_child_cancel.store(true, Ordering::SeqCst);
+        assert_eq!(
+            post("cancel").await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (_, partial) = compactor.load_state().await?;
+        assert_eq!(partial.backfills["bf"].state, BackfillState::Cancelled);
+        assert_eq!(
+            partial.runs.values().filter(|r| r.cancel_requested).count(),
+            1
+        );
+
+        assert_eq!(post("cancel").await?.status(), StatusCode::OK);
+        let (repaired, done) = compactor.load_state().await?;
+        assert!(done.runs.values().all(|r| r.cancel_requested));
+        assert_eq!(
+            done.backfills["bf"].state_version,
+            partial.backfills["bf"].state_version
+        );
+        assert_eq!(post("pause").await?.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            compactor.load_current_manifest_only().await?.revision_ulid,
+            repaired.revision_ulid
+        );
+        Ok(())
+    }
+
     #[test]
     fn partitioned_backfill_chunk_exposes_each_run_key() {
         use arco_flow::orchestration::compactor::fold::RunKeyIndexRow;
@@ -7059,6 +7166,7 @@ mod tests {
     struct FailLedgerPutsBackend {
         inner: MemoryBackend,
         fail_ledger_puts: AtomicBool,
+        fail_next_child_cancel: AtomicBool,
     }
 
     #[derive(Debug, Default)]
@@ -7272,6 +7380,7 @@ mod tests {
             Self {
                 inner: MemoryBackend::new(),
                 fail_ledger_puts: AtomicBool::new(false),
+                fail_next_child_cancel: AtomicBool::new(false),
             }
         }
 
@@ -7355,6 +7464,17 @@ mod tests {
             data: Bytes,
             precondition: WritePrecondition,
         ) -> arco_core::Result<WriteResult> {
+            if self.fail_next_child_cancel.load(Ordering::SeqCst)
+                && serde_json::from_slice::<OrchestrationEvent>(&data).is_ok_and(|event| {
+                    matches!(
+                        event.data,
+                        OrchestrationEventData::RunCancelRequested { .. }
+                    )
+                })
+                && self.fail_next_child_cancel.swap(false, Ordering::SeqCst)
+            {
+                return Err(CoreError::storage("injected run cancellation failure"));
+            }
             if self.fail_ledger_puts.load(Ordering::SeqCst)
                 && (path.contains("/ledger/orchestration/")
                     || path.starts_with("ledger/orchestration/"))

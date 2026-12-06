@@ -3821,7 +3821,7 @@
           "Orchestration"
         ],
         "summary": "Cancel the backfill and stop new admissions.",
-        "description": "The backfill becomes `CANCELLED` immediately. Cancellation is requested for\nchild runs whose execution is non-terminal. Children\nthat have finished computing may finish publication and their chunks settle normally.",
+        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nIf a child cancellation request fails, retry this endpoint to finish outstanding requests.",
         "operationId": "cancel_backfill",
         "parameters": [
           {
@@ -3864,6 +3864,16 @@
           },
           "409": {
             "description": "Backfill cannot be cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Backfill is cancelled; retry outstanding child cancellations",
             "content": {
               "application/json": {
                 "schema": {

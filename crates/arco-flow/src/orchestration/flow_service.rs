@@ -221,7 +221,7 @@ async fn check_backfill_admissions(
     planned_from: &OrchestrationManifest,
     events: &[OrchestrationEvent],
 ) -> Result<()> {
-    use crate::orchestration::events::{BackfillState, OrchestrationEventData, SourceRef};
+    use crate::orchestration::events::{OrchestrationEventData, SourceRef};
     fn admission(event: &OrchestrationEvent) -> Option<(&str, Option<&str>)> {
         match &event.data {
             OrchestrationEventData::BackfillChunkPlanned { backfill_id, .. }
@@ -245,12 +245,11 @@ async fn check_backfill_admissions(
     }
     let state = compactor.load_manifest_projection(&current).await?;
     for (id, run_id) in events.iter().filter_map(admission) {
-        // An existing child may still need the rest of its accepted plan while paused.
-        let allowed = state.backfills.get(id).is_some_and(|row| {
-            row.state == BackfillState::Running
-                || (row.state == BackfillState::Paused
-                    && run_id.is_some_and(|id| state.runs.contains_key(id)))
-        });
+        let run_exists = run_id.is_some_and(|id| state.runs.contains_key(id));
+        let allowed = state
+            .backfills
+            .get(id)
+            .map_or(run_exists, |row| row.state.admits_child(run_exists));
         if !allowed {
             return Err(crate::error::Error::dispatch(format!(
                 "backfill {id} stopped before admission; retry reconciliation"

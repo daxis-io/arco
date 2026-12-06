@@ -115,8 +115,11 @@ the backfill `CANCELLED` immediately and requests cancellation of each child
 whose execution is still non-terminal, using the same operation as cancelling
 that run directly. Children that have finished computing may finish publishing
 required outputs. Their chunks settle normally and the parent stays cancelled.
-Repeating pause or cancel in the requested state returns the current backfill.
-Repeating cancel also retries any outstanding child cancellations.
+A cancelled child's chunk shows `FAILED`. A requested chunk whose children never
+started stays `PLANNED`. Repeating pause or cancel returns the current backfill.
+If a child cancellation request fails, cancel returns HTTP 503 with the parent
+already `CANCELLED`. A repeat cancel or an automation activation retries
+outstanding requests.
 
 The first terminal transition folded wins. Invalid transitions return HTTP 409.
 A missing backfill or a foreign workspace returns HTTP 404. Pre-upgrade backfills

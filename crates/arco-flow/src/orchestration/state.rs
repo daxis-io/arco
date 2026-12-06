@@ -707,11 +707,14 @@ impl OrchestrationStateService {
             );
         }
         let mut requested = 0;
+        let mut first_error = None;
         for id in run_ids {
             let Some(run) = state.runs.get(id) else {
                 continue;
             };
-            if run.state.is_terminal() || run.cancel_requested {
+            if (run.tasks_total > 0 && run.tasks_completed == run.tasks_total)
+                || run.cancel_requested
+            {
                 continue;
             }
             let result = self
@@ -727,10 +730,12 @@ impl OrchestrationStateService {
                         usize::from(outcome.disposition == CancelRunDisposition::Requested);
                 }
                 Err(StateServiceError::TerminalRun { .. }) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(requested)
+        first_error.map_or(Ok(requested), Err)
     }
 
     async fn load_state(&self) -> StateServiceResult<(OrchestrationManifest, FoldState)> {

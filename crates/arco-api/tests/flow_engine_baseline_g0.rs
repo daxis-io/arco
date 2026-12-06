@@ -13,7 +13,8 @@
 //!
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
-//! The harness composes controllers itself and does not run the reconciler binary.
+//! The harness composes the controllers itself. The packaged reconciler also sweeps
+//! cancelled backfills for executing children and rechecks admissions under the append lock.
 //! A deterministic in-process worker receives dispatch envelopes from the
 //! queue seam, records the definition identity and code entry point named by
 //! each envelope's payload into its Parquet output, and answers through the
@@ -607,11 +608,9 @@ impl Harness {
         state.delivered[before..].to_vec()
     }
 
-    /// One automation activation. The automation reconciler's request handler
-    /// is private to its binary, so this composes the same controllers and
-    /// shared manifest resolver against one loaded state: schedules, backfills, then run
-    /// requests. Sensors are omitted (every packaged evaluator is a no-op) and
-    /// no timers fire in these cases.
+    /// Drives schedules, backfills and run requests against one snapshot using the
+    /// shared manifest resolver. The reconciler binary tests cover the child-cancel
+    /// sweep and the admission recheck, both outside this controller harness.
     async fn automation_activation(&self) -> usize {
         let compactor = MicroCompactor::new(self.storage.clone());
         let (manifest, fold) = compactor.load_state().await.expect("load state");

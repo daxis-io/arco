@@ -817,11 +817,8 @@ struct PlannedBackfill {
     keys: Vec<String>,
 }
 
-fn backfill_preview_router() -> (
-    axum::Router,
-    std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
-) {
-    let backend = std::sync::Arc::new(arco_test_utils::TracingMemoryBackend::new());
+fn backfill_preview_router() -> (axum::Router, Arc<TracingMemoryBackend>) {
+    let backend = Arc::new(TracingMemoryBackend::new());
     let router = ServerBuilder::new()
         .debug(true)
         .storage_backend(backend.clone())
@@ -834,7 +831,7 @@ fn backfill_preview_router() -> (
 /// Returns the manifest ID and the SHA-256 of its stored bytes.
 async fn deploy_backfill_preview_manifest(
     router: axum::Router,
-    backend: std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+    backend: Arc<TracingMemoryBackend>,
 ) -> Result<(String, String)> {
     use sha2::Digest as _;
 
@@ -886,13 +883,12 @@ fn daily_keys(start: chrono::NaiveDate, days: usize) -> Vec<String> {
 }
 
 /// Storage writes recorded since the last clear.
-fn recorded_writes(backend: &arco_test_utils::TracingMemoryBackend) -> Vec<String> {
+fn recorded_writes(backend: &TracingMemoryBackend) -> Vec<String> {
     backend
         .operations()
         .into_iter()
         .filter_map(|op| match op {
-            arco_test_utils::StorageOp::Put { path, .. }
-            | arco_test_utils::StorageOp::Delete { path } => Some(path),
+            StorageOp::Put { path, .. } | StorageOp::Delete { path } => Some(path),
             _ => None,
         })
         .collect()
@@ -900,7 +896,7 @@ fn recorded_writes(backend: &arco_test_utils::TracingMemoryBackend) -> Vec<Strin
 
 /// Runs the production backfill planner once against a created backfill.
 async fn plan_created_backfill(
-    backend: std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+    backend: Arc<TracingMemoryBackend>,
     backfill_id: &str,
 ) -> Result<PlannedBackfill> {
     use arco_flow::orchestration::compactor::MicroCompactor;
@@ -921,7 +917,7 @@ async fn plan_created_backfill(
     let resolver = partition_resolver(&storage, &backfills).await?;
     let mut watermarks = manifest.watermarks.clone();
     watermarks.last_processed_at = chrono::Utc::now();
-    let events = BackfillController::new(std::sync::Arc::new(resolver)).reconcile(
+    let events = BackfillController::new(Arc::new(resolver)).reconcile(
         &watermarks,
         &backfills,
         &fold.backfill_chunks,
@@ -1079,7 +1075,7 @@ fn backfill_preview_parity_cases() -> Result<Vec<PreviewParityCase>> {
 /// Previews a case without writing and checks the response literally.
 async fn assert_preview_without_writing(
     router: &axum::Router,
-    backend: &arco_test_utils::TracingMemoryBackend,
+    backend: &TracingMemoryBackend,
     manifest: &(String, String),
     case: &PreviewParityCase,
 ) -> Result<BackfillPreview> {
@@ -1128,7 +1124,7 @@ async fn assert_preview_without_writing(
 /// planner plans for the created backfill.
 async fn assert_created_plan_matches_preview(
     router: &axum::Router,
-    backend: &std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+    backend: &Arc<TracingMemoryBackend>,
     manifest: &(String, String),
     index: usize,
     case: PreviewParityCase,
@@ -1353,7 +1349,7 @@ async fn backfill_preview_rejects_like_create_without_writing() -> Result<()> {
 /// message, and that the preview wrote nothing.
 async fn assert_preview_rejects_like_create(
     router: &axum::Router,
-    backend: &arco_test_utils::TracingMemoryBackend,
+    backend: &TracingMemoryBackend,
     name: &str,
     request: serde_json::Value,
     message: &str,

@@ -105,6 +105,11 @@ pub enum OrchestrationProtoError {
 pub fn event_to_proto_envelope(
     event: &OrchestrationEvent,
 ) -> Result<proto::OrchestrationEventEnvelope, OrchestrationProtoError> {
+    if event.server_heartbeat_version.is_some() {
+        return Err(OrchestrationProtoError::UnsupportedEventKind {
+            kind: "server-versioned TaskHeartbeat",
+        });
+    }
     Ok(proto::OrchestrationEventEnvelope {
         event_id: event.event_id.clone(),
         event_version: event.event_version,
@@ -142,6 +147,7 @@ pub fn event_from_proto_envelope(
         event_id: envelope.event_id.clone(),
         event_type: data.event_type().to_string(),
         event_version: envelope.event_version,
+        server_heartbeat_version: None,
         timestamp: protobuf_to_chrono(
             envelope.timestamp.as_ref(),
             "orchestration_event_envelope.timestamp",
@@ -648,6 +654,37 @@ fn event_data_to_proto(
             labels: hash_to_btree(labels),
             code_version: code_version.clone(),
         }),
+        OrchestrationEventData::RunRequestRejected {
+            run_key,
+            reason,
+            message,
+            manifest_sha256,
+            planner_version,
+        } => orchestration_event_envelope::Event::RunRequestRejected(proto::RunRequestRejected {
+            run_key: run_key.clone(),
+            reason: reason.clone(),
+            message: message.clone(),
+            manifest_sha256: manifest_sha256.clone(),
+            planner_version: *planner_version,
+        }),
+        OrchestrationEventData::BackfillLegacyRejected {
+            backfill_id,
+            reason,
+        } => orchestration_event_envelope::Event::BackfillLegacyRejected(
+            proto::BackfillLegacyRejected {
+                backfill_id: backfill_id.clone(),
+                reason: reason.clone(),
+            },
+        ),
+        OrchestrationEventData::BackfillPlanningFailed {
+            backfill_id,
+            reason,
+        } => orchestration_event_envelope::Event::BackfillPlanningFailed(
+            proto::BackfillPlanningFailed {
+                backfill_id: backfill_id.clone(),
+                reason: reason.clone(),
+            },
+        ),
         OrchestrationEventData::BackfillCreated {
             backfill_id,
             client_request_id,
@@ -700,6 +737,11 @@ fn event_data_to_proto(
                 state_version: *state_version,
                 changed_by: changed_by.clone(),
             })
+        }
+        OrchestrationEventData::TaskLeaseExpired { .. } => {
+            return Err(OrchestrationProtoError::UnsupportedEventKind {
+                kind: "TaskLeaseExpired",
+            });
         }
         OrchestrationEventData::Unknown => {
             return Err(OrchestrationProtoError::UnsupportedEventKind { kind: "Unknown" });
@@ -969,6 +1011,27 @@ fn proto_event_to_runtime(
                 )?,
                 labels: btree_to_hash(&event.labels),
                 code_version: event.code_version.clone(),
+            }
+        }
+        orchestration_event_envelope::Event::RunRequestRejected(event) => {
+            OrchestrationEventData::RunRequestRejected {
+                run_key: event.run_key.clone(),
+                reason: event.reason.clone(),
+                message: event.message.clone(),
+                manifest_sha256: event.manifest_sha256.clone(),
+                planner_version: event.planner_version,
+            }
+        }
+        orchestration_event_envelope::Event::BackfillLegacyRejected(event) => {
+            OrchestrationEventData::BackfillLegacyRejected {
+                backfill_id: event.backfill_id.clone(),
+                reason: event.reason.clone(),
+            }
+        }
+        orchestration_event_envelope::Event::BackfillPlanningFailed(event) => {
+            OrchestrationEventData::BackfillPlanningFailed {
+                backfill_id: event.backfill_id.clone(),
+                reason: event.reason.clone(),
             }
         }
         orchestration_event_envelope::Event::BackfillCreated(event) => {

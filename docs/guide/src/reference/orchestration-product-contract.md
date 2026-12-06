@@ -79,22 +79,45 @@ published projection evidence, OpenAPI/proto contracts, or a runnable test.
 ## Computation-only assets
 
 A workspace manifest deployer may declare an asset with
-`publishes_output=False`. Manual runs and reruns freeze this choice in their
-accepted plans and may complete it without a verified output. A
-computation-only upstream releases its dependents as soon as its computation
-succeeds. An upstream that publishes output releases them only once that output
-is verified; see [Dependency release](#dependency-release).
+`publishes_output=False`. Manual, scheduled, sensor, and backfill runs and
+reruns freeze this choice in their accepted plans and may complete it without
+a verified output. A computation-only upstream releases its dependents as soon
+as its computation succeeds. An upstream that publishes output releases them
+only once that output is verified; see [Dependency release](#dependency-release).
 Computation-only partitions update `last_materialization_*` on computation
 success and appear materialized even though no verified data version is
-created. Scheduled, sensor, and backfill runs still require verified output
-until automation plans use the manifest. Assets publish output by default.
+created. Assets publish output by default.
+
+Automation binds the currently deployed workspace manifest when a run is
+accepted. Its frozen plan contains the manifest checksum, task declarations,
+and dependency graph; recovery uses that plan rather than current definitions.
+Missing or unreadable manifest data prevents acceptance and can be retried.
+Backfill chunks group work for progress tracking; each partition key has a
+separate run. A partition key is applied to every selected task, matching the
+current manual-run planner. Range and filter backfills bind the manifest used
+to resolve their partition list when the backfill is accepted; each resulting
+run separately binds the deployed manifest when that run is accepted. Range
+selection supports a single static or time dimension. Multi-asset backfills
+and other range selectors are rejected. Static ranges compare values in string
+order. Schedules and backfills use the manual default: unselected upstream
+assets are not added. Select every desired asset in a schedule. Automation is
+unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
+new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
+Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+
+Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
+in-flight runs, then fail once with a reason and must be recreated. The API
+provides create, list, get, resume and chunks routes; it has no pause or cancel
+routes. Terminal states remain terminal. Projection merges select the greatest
+state version and then row version.
 
 ## Dependency release
 
-New manual runs and reruns are bound to the verified-output dependency-release
-rule when their plan is frozen, provided the workspace's visible orchestration
-manifest shows that the compactor implements it (fold capability
-`dependency_release.verified_output.v1`, see
+New runs are bound to the verified-output dependency-release rule when their
+plan is frozen. That covers manual runs, reruns, and runs created by schedules,
+sensors and backfills, which freeze their plans through the same path. Before
+the first bound run in a workspace, the writer establishes the shared
+fold-capability barrier for `dependency_release.verified_output.v1` (see
 [Fold-capability rollout](#fold-capability-rollout)). The binding is
 server-authored: it is recorded on the frozen run event and the run row, and no
 run label or other client input selects it. Under this rule:
@@ -128,11 +151,8 @@ fold.
 Runs accepted before this rule existed keep releasing dependencies on
 computation success, so their histories fold unchanged. So do:
 
-- runs planned by schedules, sensors and backfills, which have no accepted
-  plan yet;
-- runs accepted while the visible manifest did not advertise the capability,
-  for example the first run in a workspace that has no orchestration manifest
-  yet;
+- runs whose writer could not establish the barrier, for example because the
+  workspace's compactor does not implement the capability;
 - plans an operator freezes without the binding.
 
 `AcceptedRunPlan::with_verified_output_release` binds the rule for
@@ -146,18 +166,22 @@ terminal runs, so such a run is also retained until it is cancelled.
 ## Fold-capability rollout
 
 Fold changes that an older compactor would apply incorrectly are gated by named
-fold capabilities (ADR-020 addendum):
+fold capabilities. `docs/adr/adr-046-flow-acceptance-frontier.md` ("Fold
+capability barrier") describes the mechanism and its rollout procedure.
+Two capabilities exist, `lease_expiry.v1` (checked lease expiry) and
+`dependency_release.verified_output.v1` (the rule above), and they share one
+barrier:
 
-- Every compactor publication lists the capabilities its build implements.
-- Writers enable the new semantics for new work only when the visible manifest
-  lists the capability.
-- Before the first capability-dependent work in a workspace, the writer
-  publishes the rollout barrier through the fenced compaction path. The
-  barrier is a manifest that records the capability as required, at a schema
-  version older compactors refuse on every compaction and rebuild path. The
-  writer checks that the barrier is visible before writing any
-  capability-dependent event. If the barrier cannot be published, the work
-  keeps the old rules.
+- The selected orchestration manifest lists its enabled capabilities in
+  `fold_capabilities`. Enabling the first one raises the manifest to a schema
+  version that older compactors refuse on every compaction and rebuild path.
+- Writers enable new semantics for new work only when the selected manifest
+  supports the capability.
+- The barrier is published before the first capability-dependent work.
+  Compactors configured as ready publish `lease_expiry.v1`. The writer that
+  binds the first run publishes `dependency_release.verified_output.v1` through
+  the fenced compaction path and checks that it is visible. If it cannot, the
+  work keeps the old rules.
 
 Deploy compactors, and every binary that compacts in process, before the API
 and controllers. Rolling a compactor back after a barrier exists halts
@@ -172,11 +196,8 @@ identify the manifest `codeVersionId` used to plan the run. This is the
 pipeline definition or user-code revision, not the API service build identifier
 from `ARCO_CODE_VERSION`.
 
-Automation-created runs preserve source metadata when schedule, backfill, or
-sensor requests carry a manifest code version. Schedule definitions and
-backfills created through the API seed that metadata from the latest deployed
-manifest; sensor evaluators must provide the code version in the emitted run
-request before the resulting run can make the same code-version claim.
+Automation-created runs record the code version of the manifest bound at
+acceptance, even if their request was created under an earlier deployment.
 
 ## Callback Responses
 

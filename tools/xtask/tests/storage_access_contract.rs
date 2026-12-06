@@ -111,6 +111,8 @@ const FLOW_OUTPUT_UPLOAD: &str = "crates/arco-flow/src/orchestration/callbacks/o
 const FLOW_PATHS: &str = "crates/arco-core/src/flow_paths.rs";
 const FLOW_RECONCILER: &str = "crates/arco-flow/src/orchestration/compactor/reconciler.rs";
 const FLOW_SERVICE: &str = "crates/arco-flow/src/orchestration/flow_service.rs";
+const FLOW_INTERIM_PLANNING: &str =
+    "crates/arco-flow/src/orchestration/interim_manifest_planning.rs";
 const FLOW_STATE: &str = "crates/arco-flow/src/orchestration/state.rs";
 const FLOW_SWEEPER: &str = "crates/arco-flow/src/bin/arco_flow_sweeper.rs";
 const FLOW_SWEEPER_SERVICE: &str = "crates/arco-flow/src/orchestration/sweeper_service.rs";
@@ -1730,7 +1732,9 @@ fn state_kernel_families() -> Vec<Family> {
 
 #[allow(clippy::too_many_lines)]
 fn manifest_families() -> Vec<Family> {
-    use Component::{AntiEntropy, Api, Compactor, FlowDispatcher, FlowSweeper};
+    use Component::{
+        AntiEntropy, Api, Compactor, FlowAutomationReconciler, FlowDispatcher, FlowSweeper,
+    };
     use Op::{Create, List, Overwrite, Read};
     let tier1 = [
         CatalogDomain::Catalog,
@@ -1951,6 +1955,7 @@ fn manifest_families() -> Vec<Family> {
             samples: vec![ApiPaths::manifest_path(SAMPLE_ULID)],
             access: vec![
                 always(Api, &[Read, Create, List]),
+                always(FlowAutomationReconciler, &[Read]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
             ],
@@ -1986,6 +1991,12 @@ fn manifest_families() -> Vec<Family> {
                     Read,
                     ACCEPTED_PLAN,
                     Item::Fn("load_accepted_run_plan"),
+                    "ApiPaths::manifest_path(&manifest.manifest_id)",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_backfill_manifest"),
                     "ApiPaths::manifest_path(&manifest.manifest_id)",
                 ),
             ],
@@ -2029,7 +2040,10 @@ fn manifest_families() -> Vec<Family> {
             prefix: ApiPaths::MANIFEST_LATEST_INDEX_PATH.into(),
             key_template: "manifests/_index.json",
             samples: strings([ApiPaths::MANIFEST_LATEST_INDEX_PATH]),
-            access: vec![always(Api, &[Read, Create, Overwrite])],
+            access: vec![
+                always(Api, &[Read, Create, Overwrite]),
+                always(FlowAutomationReconciler, &[Read]),
+            ],
             create: UNCONDITIONAL,
             overwrite: UNCONDITIONAL,
             unreached: None,
@@ -2057,6 +2071,12 @@ fn manifest_families() -> Vec<Family> {
                     ORCHESTRATION_ROUTES,
                     Item::Fn("load_latest_manifest"),
                     "storage.get_raw(MANIFEST_LATEST_INDEX_PATH)",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_deployed_manifest"),
+                    "ApiPaths::manifest_latest_index_path()",
                 ),
             ],
             note: "deploy_manifest overwrites the latest-manifest index without a precondition",
@@ -2513,6 +2533,7 @@ fn orchestration_families() -> Vec<Family> {
             samples: strings(["accepted_plans/plan_01.json"]),
             access: vec![
                 always(Api, &[Read, Create]),
+                always(FlowAutomationReconciler, &[Read, Create]),
                 always(FlowDispatcher, &[Read]),
                 always(FlowSweeper, &[Read]),
             ],
@@ -2545,7 +2566,74 @@ fn orchestration_families() -> Vec<Family> {
                     "let bytes = read_metadata(storage, &plan_path(plan_id)?).await?;",
                 ),
             ],
-            note: "trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it",
+            note: "manual and automation runs freeze plans create-only; dispatch and sweep load them",
+        },
+        Family {
+            id: "orchestration-backfill-manifests",
+            root: Root::Workspace,
+            prefix: "backfill_planning/".into(),
+            key_template: "backfill_planning/{backfill_id}.json",
+            samples: strings(["backfill_planning/bf_01.json"]),
+            access: vec![
+                always(Api, &[Read, Create]),
+                always(FlowAutomationReconciler, &[Read]),
+            ],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("backfill_manifest_path"),
+                    r#""backfill_planning/{backfill_id}.json""#,
+                ),
+                does(
+                    Create,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("pin_backfill_manifest"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("load_backfill_manifest"),
+                    "read_metadata(storage, &path)",
+                ),
+            ],
+            note: "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
+        },
+        Family {
+            id: "orchestration-automation-rejections",
+            root: Root::Workspace,
+            prefix: "automation_rejections/".into(),
+            key_template: "automation_rejections/{request_digest}.json",
+            samples: strings(["automation_rejections/abcd.json"]),
+            access: vec![always(FlowAutomationReconciler, &[Read, Create])],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    r#""automation_rejections/{digest}.json""#,
+                ),
+                does(
+                    Create,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                does(
+                    Read,
+                    FLOW_INTERIM_PLANNING,
+                    Item::Fn("freeze_rejection"),
+                    "read_metadata(storage, &path)",
+                ),
+            ],
+            note: "automation reserves a stable event identity for each rejected request or legacy backfill",
         },
         Family {
             id: "orchestration-task-logs",

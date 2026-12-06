@@ -154,6 +154,11 @@ impl TaskState {
 ///
 /// This is implemented by the state store (Parquet-based or in-memory for tests).
 pub trait TaskStateLookup: Send + Sync {
+    /// Whether the selected manifest advertises the requested fold capability.
+    fn supports_fold_capability(&self, _capability: &str) -> bool {
+        false
+    }
+
     /// Looks up the current state of a task.
     ///
     /// Returns `None` if the task doesn't exist.
@@ -719,6 +724,9 @@ where
         },
     );
     event.timestamp = event_timestamp;
+    if lookup.supports_fold_capability(crate::orchestration::compactor::LEASE_EXPIRY_V1) {
+        event.server_heartbeat_version = Some(2);
+    }
 
     if let Err(e) = ctx.ledger.write_event(&event).await {
         return finish_callback(
@@ -1314,6 +1322,7 @@ mod tests {
         /// Binding current state reports after a handler's write; `None`
         /// models a store that does not track bindings.
         current: HashMap<String, BoundPublication>,
+        lease_expiry_supported: bool,
     }
 
     impl MockTaskLookup {
@@ -1322,6 +1331,7 @@ mod tests {
                 tasks: HashMap::new(),
                 publications: HashMap::new(),
                 current: HashMap::new(),
+                lease_expiry_supported: false,
             }
         }
 
@@ -1339,6 +1349,11 @@ mod tests {
     }
 
     impl TaskStateLookup for MockTaskLookup {
+        fn supports_fold_capability(&self, capability: &str) -> bool {
+            self.lease_expiry_supported
+                && capability == crate::orchestration::compactor::LEASE_EXPIRY_V1
+        }
+
         async fn get_task_state(&self, task_id: &str) -> Result<Option<TaskState>, String> {
             Ok(self.tasks.get(task_id).cloned())
         }
@@ -2138,15 +2153,19 @@ mod tests {
             message: None,
         };
 
+        let result = handle_heartbeat(&ctx, "task-1", "token", request.clone(), &lookup).await;
+        assert!(matches!(result, CallbackResult::Ok(_)));
+        assert_eq!(
+            ledger.events.lock().unwrap()[0].server_heartbeat_version,
+            None
+        );
+        lookup.lease_expiry_supported = true;
         let result = handle_heartbeat(&ctx, "task-1", "token", request, &lookup).await;
-
-        match result {
-            CallbackResult::Ok(_) => {}
-            other => panic!("Expected Ok, got {:?}", other),
-        }
+        assert!(matches!(result, CallbackResult::Ok(_)));
 
         let events = ledger.events.lock().unwrap();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].server_heartbeat_version, Some(2));
         if let OrchestrationEventData::TaskHeartbeat { heartbeat_at, .. } = &events[0].data {
             let heartbeat_at = heartbeat_at.expect("heartbeat_at should be set");
             assert_eq!(heartbeat_at, events[0].timestamp);

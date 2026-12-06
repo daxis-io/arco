@@ -46,17 +46,20 @@ pub const MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL: u32 = 2;
 /// Manifest schema version that makes the selected revision the worker-pull authority.
 pub const MANIFEST_SCHEMA_VERSION_WORKER_PULL: u32 = 3;
 
-/// Manifest schema version that records fold capabilities accepted work depends on.
+/// Required-understanding marker for capability-dependent folds.
 ///
-/// A manifest at this version lists [`OrchestrationManifest::required_fold_capabilities`]
-/// and keeps its delete-channel and worker-pull level in
-/// [`OrchestrationManifest::base_schema_version`]. Compactors released before this
-/// version refuse it, which is the fold-capability rollout barrier
-/// (see [`crate::orchestration::fold_capabilities`]).
+/// A manifest at this version lists its enabled
+/// [`OrchestrationManifest::fold_capabilities`] and keeps its delete-channel and
+/// worker-pull level in [`OrchestrationManifest::fold_capability_base_schema_version`].
+/// Compactors released before this version refuse it, which is the fold-capability
+/// rollout barrier (see [`crate::orchestration::fold_capabilities`]).
 pub const MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES: u32 = 4;
 
 /// Highest manifest schema version this build knows how to reconstruct.
 pub const MANIFEST_SCHEMA_VERSION_MAX: u32 = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
+
+/// Checked lease-expiry and versioned heartbeat folding.
+pub const LEASE_EXPIRY_V1: &str = "lease_expiry.v1";
 
 /// Delete-channel understanding level recorded on a base snapshot.
 ///
@@ -141,24 +144,13 @@ pub struct OrchestrationManifest {
     /// Schema version for forward compatibility.
     pub schema_version: u32,
 
-    /// Delete-channel and worker-pull level of a fold-capability manifest.
-    ///
-    /// Present only when `schema_version` is
-    /// [`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`]; it then carries the level
-    /// `schema_version` would otherwise hold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_schema_version: Option<u32>,
-
-    /// Fold capabilities implemented by the compactor that published this manifest.
+    /// Fold semantics supported by the selected manifest.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub fold_capabilities: BTreeSet<String>,
 
-    /// Fold capabilities that accepted work in this workspace depends on.
-    ///
-    /// Never shrinks. A non-empty set requires
-    /// [`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`].
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub required_fold_capabilities: BTreeSet<String>,
+    /// Original schema semantics retained under the capability barrier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_capability_base_schema_version: Option<u32>,
 
     /// Unique revision identifier (ULID) for CAS operations.
     pub revision_ulid: String,
@@ -189,6 +181,14 @@ pub struct OrchestrationManifest {
     pub(crate) worker_pull: Option<PullState>,
 }
 
+/// Returns whether the selected manifest advertises a fold capability.
+#[must_use]
+pub fn manifest_supports(manifest: &OrchestrationManifest, capability: &str) -> bool {
+    manifest.schema_version == MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+        && manifest.validate_delete_channel().is_ok()
+        && manifest.fold_capabilities.contains(capability)
+}
+
 impl OrchestrationManifest {
     /// Creates a new empty manifest.
     #[must_use]
@@ -198,9 +198,8 @@ impl OrchestrationManifest {
             epoch: 0,
             previous_manifest_path: None,
             schema_version: MANIFEST_SCHEMA_VERSION_LEGACY,
-            base_schema_version: None,
             fold_capabilities: BTreeSet::new(),
-            required_fold_capabilities: BTreeSet::new(),
+            fold_capability_base_schema_version: None,
             revision_ulid: revision_ulid.into(),
             published_at: Utc::now(),
             watermarks: Watermarks::default(),
@@ -213,94 +212,44 @@ impl OrchestrationManifest {
         }
     }
 
-    /// Returns the delete-channel and worker-pull level, whichever field holds it.
+    /// Returns true when only the worker-pull authority may mutate this scope.
     #[must_use]
-    pub const fn feature_schema_version(&self) -> u32 {
-        if self.schema_version >= MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
-            match self.base_schema_version {
-                Some(level) => level,
-                None => MANIFEST_SCHEMA_VERSION_LEGACY,
+    pub const fn uses_worker_pull(&self) -> bool {
+        self.base_schema_version() == MANIFEST_SCHEMA_VERSION_WORKER_PULL
+    }
+
+    const fn base_schema_version(&self) -> u32 {
+        if self.schema_version == MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
+            match self.fold_capability_base_schema_version {
+                Some(version) => version,
+                None => 0,
             }
         } else {
             self.schema_version
         }
     }
 
-    /// Sets the delete-channel and worker-pull level without dropping the
-    /// fold-capability barrier.
-    pub const fn set_feature_schema_version(&mut self, level: u32) {
-        if self.schema_version >= MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
-            self.base_schema_version = Some(level);
+    pub(crate) fn promote_base_schema(&mut self, version: u32) {
+        if self.schema_version == MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
+            self.fold_capability_base_schema_version =
+                Some(self.base_schema_version().max(version));
         } else {
-            self.schema_version = level;
+            self.schema_version = self.schema_version.max(version);
         }
     }
 
-    /// Raises the delete-channel and worker-pull level to at least `level`.
-    pub fn raise_feature_schema_version(&mut self, level: u32) {
-        self.set_feature_schema_version(self.feature_schema_version().max(level));
-    }
-
-    /// Records fold capabilities that accepted work depends on.
-    ///
-    /// The first requirement raises the manifest to
-    /// [`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`], which compactors released
-    /// before the barrier refuse. Returns whether the manifest changed.
-    pub fn require_fold_capabilities(&mut self, capabilities: &BTreeSet<String>) -> bool {
-        if capabilities.is_subset(&self.required_fold_capabilities) {
-            return false;
-        }
-        if self.schema_version < MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
-            self.base_schema_version = Some(self.schema_version);
+    pub(crate) fn enable_fold_capability(&mut self, capability: &str) {
+        if self.schema_version != MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
+            self.fold_capability_base_schema_version = Some(self.schema_version);
             self.schema_version = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
         }
-        self.required_fold_capabilities
-            .extend(capabilities.iter().cloned());
-        true
-    }
-
-    /// Returns true when only the worker-pull authority may mutate this scope.
-    #[must_use]
-    pub const fn uses_worker_pull(&self) -> bool {
-        self.feature_schema_version() == MANIFEST_SCHEMA_VERSION_WORKER_PULL
+        self.fold_capabilities.insert(capability.to_owned());
     }
 
     /// Returns true when this manifest declares the delta delete channel.
     #[must_use]
     pub const fn declares_delete_channel(&self) -> bool {
-        self.feature_schema_version() >= MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
-    }
-
-    /// Fails closed when this manifest records fold capabilities this build
-    /// cannot honour, or carries an inconsistent fold-capability marker.
-    ///
-    /// # Errors
-    ///
-    /// Returns a description of the unsupported or inconsistent requirement.
-    pub fn validate_fold_capabilities(&self) -> Result<(), String> {
-        let barrier = self.schema_version >= MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
-        if barrier == self.required_fold_capabilities.is_empty()
-            || barrier != self.base_schema_version.is_some()
-            || self.base_schema_version.is_some_and(|level| {
-                level == 0 || level >= MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
-            })
-        {
-            return Err(
-                "orchestration manifest fold-capability marker is inconsistent; refusing to \
-                 fold forward"
-                    .to_string(),
-            );
-        }
-        if let Some(capability) = crate::orchestration::fold_capabilities::first_unsupported(
-            &self.required_fold_capabilities,
-        ) {
-            return Err(format!(
-                "orchestration manifest requires fold capability '{capability}', which this \
-                 build does not implement; refusing to fold forward. Deploy a compactor that \
-                 implements it."
-            ));
-        }
-        Ok(())
+        self.base_schema_version() >= MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
     }
 
     /// Returns true when every artifact the delete channel requires is present.
@@ -361,7 +310,26 @@ impl OrchestrationManifest {
                 self.schema_version
             ));
         }
-        self.validate_fold_capabilities()?;
+        if self.schema_version == MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES {
+            if !(MANIFEST_SCHEMA_VERSION_LEGACY..=MANIFEST_SCHEMA_VERSION_WORKER_PULL)
+                .contains(&self.base_schema_version())
+                || self.fold_capabilities.is_empty()
+            {
+                return Err("invalid fold capability manifest barrier".to_string());
+            }
+            if let Some(capability) =
+                crate::orchestration::fold_capabilities::first_unsupported(&self.fold_capabilities)
+            {
+                return Err(format!(
+                    "manifest requires an unsupported fold capability '{capability}'; refusing \
+                     to fold forward. Deploy a compactor that implements it."
+                ));
+            }
+        } else if !self.fold_capabilities.is_empty()
+            || self.fold_capability_base_schema_version.is_some()
+        {
+            return Err("fold capabilities require the manifest schema barrier".to_string());
+        }
         if self.uses_worker_pull() != self.worker_pull.is_some() {
             return Err("worker-pull manifest authority marker is inconsistent".to_string());
         }
@@ -406,8 +374,8 @@ impl OrchestrationManifest {
 
     pub(crate) fn shares_projection(&self, other: &Self) -> bool {
         self.schema_version == other.schema_version
-            && self.base_schema_version == other.base_schema_version
-            && self.required_fold_capabilities == other.required_fold_capabilities
+            && self.fold_capability_base_schema_version == other.fold_capability_base_schema_version
+            && self.fold_capabilities == other.fold_capabilities
             && self.base_snapshot.snapshot_id == other.base_snapshot.snapshot_id
             && self.base_snapshot.delete_channel_version
                 == other.base_snapshot.delete_channel_version
@@ -924,6 +892,15 @@ pub struct L0Delta {
     /// Number of deleted keys recorded in the deletions artifact.
     #[serde(default)]
     pub deletion_count: u32,
+
+    /// Whether task-related rows in this delta follow selected-chain order.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub task_acceptance_ordered: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde's skip predicate takes a reference.
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Event range covered by a delta or snapshot.
@@ -1235,6 +1212,61 @@ mod tests {
     use chrono::Duration;
 
     #[test]
+    fn capability_barrier_roundtrips_and_older_compactors_refuse_it() {
+        let mut manifest = OrchestrationManifest::new("revision");
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        manifest.enable_fold_capability(LEASE_EXPIRY_V1);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let decoded: OrchestrationManifest = serde_json::from_slice(&bytes).unwrap();
+        assert!(manifest_supports(&decoded, LEASE_EXPIRY_V1));
+        assert_eq!(
+            decoded.fold_capabilities.iter().collect::<Vec<_>>(),
+            vec![LEASE_EXPIRY_V1]
+        );
+        // Reproduce the deployed reader's schema check against the published bytes.
+        let old_schema_version: u32 = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            ["schema_version"]
+            .as_u64()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let old_validate = |version| {
+            if version > MANIFEST_SCHEMA_VERSION_WORKER_PULL {
+                Err("newer than this build supports; refusing to fold forward")
+            } else {
+                Ok(())
+            }
+        };
+        assert!(old_validate(old_schema_version).is_err());
+        assert_eq!(
+            decoded.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_LEGACY)
+        );
+    }
+
+    #[test]
+    fn capability_barrier_preserves_base_schema_and_rejects_unknown_capabilities() {
+        for base in MANIFEST_SCHEMA_VERSION_LEGACY..=MANIFEST_SCHEMA_VERSION_WORKER_PULL {
+            let mut manifest = OrchestrationManifest::new("revision");
+            manifest.schema_version = base;
+            manifest.enable_fold_capability(LEASE_EXPIRY_V1);
+            assert_eq!(
+                manifest.uses_worker_pull(),
+                base == MANIFEST_SCHEMA_VERSION_WORKER_PULL
+            );
+            assert_eq!(
+                manifest.declares_delete_channel(),
+                base >= MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
+            );
+        }
+        // Every registered capability is supported; an unregistered one fails closed.
+        let mut manifest = OrchestrationManifest::new("revision");
+        manifest.enable_fold_capability("future_area.feature.v9");
+        assert!(!manifest_supports(&manifest, "future_area.feature.v9"));
+        let error = manifest.validate_delete_channel().unwrap_err();
+        assert!(error.contains("future_area.feature.v9"), "{error}");
+    }
+    #[test]
     fn test_manifest_serialization() {
         let manifest = OrchestrationManifest::new("01HQXYZ123REV");
 
@@ -1302,6 +1334,7 @@ mod tests {
             },
             deletions: None,
             deletion_count: 0,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
 
@@ -1433,6 +1466,7 @@ mod tests {
             },
             deletions: None,
             deletion_count: 0,
+            task_acceptance_ordered: false,
         };
 
         manifest.l0_deltas.push(delta);
@@ -1466,6 +1500,7 @@ mod tests {
             row_counts: RowCounts::default(),
             deletions: Some(TableArtifact::legacy("l0/delta-01/deletions.json")),
             deletion_count: 3,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
         manifest
@@ -1529,6 +1564,7 @@ mod tests {
         let delta: L0Delta = serde_json::from_str(json).expect("legacy delta parses");
         assert!(delta.deletions.is_none());
         assert_eq!(delta.deletion_count, 0);
+        assert!(!delta.task_acceptance_ordered);
 
         // A legacy manifest that never declared the channel folds forward.
         let mut legacy_manifest = OrchestrationManifest::new("01HQXYZ123REV");
@@ -1615,67 +1651,57 @@ mod tests {
     }
 
     #[test]
-    fn fold_capability_barrier_keeps_feature_level_and_fails_closed() {
+    fn dependency_release_shares_the_capability_barrier_with_lease_expiry() {
         use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
-        let required = BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
 
         let mut manifest = tombstone_bearing_manifest();
-        assert_eq!(
-            manifest.schema_version,
-            MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
-        );
-        assert!(manifest.require_fold_capabilities(&required));
-        assert!(!manifest.require_fold_capabilities(&required));
+        manifest.enable_fold_capability(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1);
         // Compactors released before the barrier accepted at most version 3.
-        assert!(manifest.schema_version > MANIFEST_SCHEMA_VERSION_WORKER_PULL);
         assert_eq!(
             manifest.schema_version,
             MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
         );
         assert_eq!(
-            manifest.base_schema_version,
+            manifest.fold_capability_base_schema_version,
             Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
         );
         assert!(manifest.declares_delete_channel());
-        assert!(!manifest.uses_worker_pull());
-        manifest
-            .validate_delete_channel()
-            .expect("consistent barrier");
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
 
-        manifest.raise_feature_schema_version(MANIFEST_SCHEMA_VERSION_LEGACY);
+        // Both capabilities share one barrier and one base schema level.
+        manifest.enable_fold_capability(LEASE_EXPIRY_V1);
+        manifest.promote_base_schema(MANIFEST_SCHEMA_VERSION_LEGACY);
         assert_eq!(
-            manifest.feature_schema_version(),
-            MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
+            manifest.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
         );
-        assert_eq!(
-            manifest.schema_version,
-            MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
-        );
-
         let round_trip: OrchestrationManifest =
             serde_json::from_slice(&serde_json::to_vec(&manifest).expect("serialize"))
                 .expect("deserialize");
-        assert_eq!(round_trip.required_fold_capabilities, required);
-        assert_eq!(
-            round_trip.feature_schema_version(),
-            MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
-        );
+        assert!(manifest_supports(
+            &round_trip,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(manifest_supports(&round_trip, LEASE_EXPIRY_V1));
 
-        let mut future = manifest.clone();
-        future
-            .required_fold_capabilities
-            .insert("future_area.feature.v9".to_string());
-        let error = future
-            .validate_delete_channel()
-            .expect_err("an unimplemented required capability must fail closed");
-        assert!(error.contains("future_area.feature.v9"), "{error}");
-
+        // A barrier stripped of its capabilities, or capabilities without the
+        // barrier, fail closed.
         let mut stripped = manifest.clone();
-        stripped.required_fold_capabilities.clear();
+        stripped.fold_capabilities.clear();
         assert!(stripped.validate_delete_channel().is_err());
         let mut unmarked = OrchestrationManifest::new("01HQXYZ123REV");
-        unmarked.required_fold_capabilities = required;
+        unmarked
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
         assert!(unmarked.validate_delete_channel().is_err());
+        assert!(!manifest_supports(
+            &unmarked,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
     }
 
     #[test]
@@ -1740,6 +1766,7 @@ mod tests {
             row_counts: RowCounts::default(),
             deletions: None,
             deletion_count: 6,
+            task_acceptance_ordered: false,
         });
         manifest.l0_count = 1;
 

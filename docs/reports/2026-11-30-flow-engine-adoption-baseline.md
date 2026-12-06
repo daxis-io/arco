@@ -32,6 +32,22 @@ below are unchanged from `551f1c49`.
   requirement and the observed behaviour for an owner decision; ignored.
   Section 6 gives the arguments for and against each.
 
+## Follow-up: automation planning in PR #535
+
+The original observations below are retained at their original pin. The
+PR #535 follow-up changes three known gaps to passing cases:
+`G0-AUTO-DEPS`, `G0-AUTO-PLAN`, and `G0-BACKFILL-PARTITIONS`. The schedule
+case selects all four assets explicitly; automation uses the manual default
+and does not add unselected upstream assets. The backfill case selects one
+asset and verifies one run per canonical partition key. The harness uses the
+shared manifest-backed range resolver and request-recovery path. The focused
+`cargo test -j 1 -p arco-api --all-features --test flow_engine_baseline_g0 g0_f_ -- --nocapture`
+run passed four collected cases, including all three listed above; two separate
+entry-point limitation cases remained ignored. On PR #535's merged validation
+head `0fb6dd6cdf27c397605c2235bc4b940e4184ed29`, the complete default G0
+harness collected 18 cases: 12 passed and 6 remained ignored. The three known
+gaps listed above flipped to passing in this PR.
+
 ## 1. Pins and toolchains
 
 | Item | Value |
@@ -179,11 +195,16 @@ after #530 landed (`b025d200`), and after touching every changed source file
 and `arco-worker-contract`. The two `G0-PUB-GATE` rows in the table below
 record that post-change run; every other row is the `551f1c49` baseline.
 
-The same change adds one harness step. After deploying the definition,
-`Harness::deploy` publishes the workspace's initial orchestration manifest with
-one empty compaction, as an upgraded compactor does. New runs bind the rule
-only when the visible manifest advertises the fold capability, and a fresh
-in-memory workspace has no manifest before its first compaction.
+With PR #535's three automation flips also merged, the same target still
+collects 18 test cases from 18 test functions. The default run gives **14
+passed (13 G0 cases plus the self-check), 4 ignored**. The ignored run gives
+**4 failed**, each at its case assertion:
+- 2 entry-point limitations;
+- 2 proposed-requirement cases, covering 2 ids.
+
+Automation-created runs freeze their plans through the same path as manual
+runs, so they bind the same dependency-release rule. The scheduled-run
+`G0-AUTO-DEPS` case therefore runs under the gate, and it passes.
 
 **Evidence boundary for these figures.**
 
@@ -397,11 +418,11 @@ owner adopted the requirement, with these terms:
   There is no publication deadline yet; that is backlog (section 10).
 - **Versioning.** The rule is bound per run by the server-authored fold
   capability `dependency_release.verified_output.v1` on the frozen run event.
-  The API binds it only when the visible orchestration manifest advertises the
-  capability, and the first bound fold raises the manifest to the
-  fold-capability barrier (ADR-020 addenda). Runs accepted earlier, and
-  automation-planned runs, which have no accepted plan, keep releasing
-  dependencies on computation success.
+  Before the first bound run, the writer publishes the shared fold-capability
+  barrier (ADR-046) and checks that the selected manifest supports the
+  capability. Manual, rerun and automation-created plans are frozen through the
+  same path (decision D-9). Runs accepted earlier keep releasing dependencies
+  on computation success.
 
 The publication contract and the orchestration product contract
 (`docs/guide/src/reference/orchestration-product-contract.md`, "Dependency
@@ -569,7 +590,7 @@ otherwise.
 | Retry (push) | Legacy fold policy plus sweeper | Same | (d) PASS |
 | Retry (worker-pull) | Vendored Rivers profile | Not available in the pilot | UNTESTED |
 | Required verified output | Supported | Same callbacks | (e) PASS |
-| Downstream gating on verified output | Gated for new manual runs and reruns (owner decision 2026-11-30) | Not gated; automation runs have no accepted plan and no edges (`G0-AUTO-PLAN`, `G0-AUTO-DEPS`) | (e) PASS `G0-PUB-GATE` |
+| Downstream gating on verified output | Gated for new manual runs and reruns (owner decision 2026-11-30) | Gated: automation plans are frozen through the same path and bind the same rule (decision D-9) | (e) PASS `G0-PUB-GATE` |
 | Accepted-plan immutability | Supported | No accepted plan | (g) PASS; `G0-AUTO-PLAN` |
 | Multi-asset backfill | n/a | Refused; nothing recorded | (f) PASS (invariant); `G0-LIMIT-BACKFILL-ASSETS` |
 | Range and filter backfill | n/a | Packaged resolver returns none | UNTESTED |
@@ -612,8 +633,8 @@ otherwise.
   `RUNNING` until the run is cancelled; retention, which expires only
   terminal runs, keeps it until then. A deadline would need a durable,
   replay-stable expiry that fails the output, plus the same propagation.
-- When automation runs gain accepted plans (`G0-AUTO-PLAN`), they should bind
-  the same dependency-release rule.
+- Automation runs gained accepted plans in PR #535. Decision D-9 binds them to
+  the same dependency-release rule through the shared freeze path.
 - A replacement engine must keep every PASS case passing. The multi-asset
   backfill invariant must hold either way: refuse with nothing recorded, or
   plan every selected asset.

@@ -22,7 +22,7 @@
 //! 1. **Stateless**: Can be scaled horizontally
 //! 2. **Idempotent**: Same input produces same output (deterministic `dispatch_id`)
 //! 3. **Parquet-only reads**: Never reads from the ledger
-//! 4. **Watermark guard**: Skips when compaction is lagging
+//! 4. **Bounded**: Limits dispatch requests per activation
 
 use chrono::Duration;
 use metrics::{counter, histogram};
@@ -96,8 +96,7 @@ impl ReadyDispatchAction {
 /// 2. For each READY task without a pending dispatch, emit `DispatchRequested`
 /// 3. Events are written to ledger and compacted into `dispatch_outbox`
 pub struct ReadyDispatchController {
-    /// Maximum compaction lag before skipping dispatch.
-    max_compaction_lag: Duration,
+    burst_cap: usize,
     /// Default worker queue for dispatch requests.
     worker_queue: String,
 }
@@ -105,11 +104,12 @@ pub struct ReadyDispatchController {
 const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
 
 impl ReadyDispatchController {
-    /// Creates a new ready dispatch controller.
+    /// Creates a controller. The lag argument is retained for compatibility
+    /// and no longer suppresses dispatch.
     #[must_use]
-    pub fn new(max_compaction_lag: Duration) -> Self {
+    pub fn new(_max_compaction_lag: Duration) -> Self {
         Self {
-            max_compaction_lag,
+            burst_cap: 100,
             worker_queue: "default-queue".to_string(),
         }
     }
@@ -118,6 +118,13 @@ impl ReadyDispatchController {
     #[must_use]
     pub fn with_defaults() -> Self {
         Self::new(DEFAULT_MAX_COMPACTION_LAG)
+    }
+
+    /// Limits new dispatch requests in one reconciliation.
+    #[must_use]
+    pub const fn with_burst_cap(mut self, burst_cap: usize) -> Self {
+        self.burst_cap = burst_cap;
+        self
     }
 
     /// Sets the default worker queue for dispatch requests.
@@ -140,7 +147,7 @@ impl ReadyDispatchController {
     #[must_use]
     pub fn reconcile(
         &self,
-        manifest: &OrchestrationManifest,
+        _manifest: &OrchestrationManifest,
         state: &FoldState,
     ) -> Vec<ReadyDispatchAction> {
         let _guard = TimingGuard::new(|duration| {
@@ -151,26 +158,29 @@ impl ReadyDispatchController {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness
-        let actions: Vec<ReadyDispatchAction> =
-            if manifest.watermarks.is_fresh(self.max_compaction_lag) {
-                state
-                    .tasks
-                    .values()
-                    .filter_map(|task| self.reconcile_task(task, state))
-                    .collect()
-            } else {
-                state
-                    .tasks
-                    .values()
-                    .filter(|task| task.state == TaskState::Ready)
-                    .map(|task| ReadyDispatchAction::Skip {
-                        run_id: task.run_id.clone(),
-                        task_key: task.task_key.clone(),
-                        reason: "compaction_lag".to_string(),
-                    })
-                    .collect()
-            };
+        let mut tasks: Vec<_> = state.tasks.values().collect();
+        tasks.sort_by(|left, right| {
+            (&left.run_id, &left.task_key).cmp(&(&right.run_id, &right.task_key))
+        });
+        let mut emitted = 0;
+        let actions: Vec<ReadyDispatchAction> = tasks
+            .into_iter()
+            .filter_map(|task| self.reconcile_task(task, state))
+            .map(|action| match action {
+                ReadyDispatchAction::EmitDispatchRequested {
+                    run_id, task_key, ..
+                } if emitted >= self.burst_cap => ReadyDispatchAction::Skip {
+                    run_id,
+                    task_key,
+                    reason: "burst_cap".to_string(),
+                },
+                ReadyDispatchAction::EmitDispatchRequested { .. } => {
+                    emitted += 1;
+                    action
+                }
+                ReadyDispatchAction::Skip { .. } => action,
+            })
+            .collect();
 
         let count = u64::try_from(actions.len()).unwrap_or(0);
         counter!(
@@ -465,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ready_dispatch_guards_against_compaction_lag() {
+    fn ready_dispatch_dispatches_after_idle() {
         let controller = ReadyDispatchController::with_defaults();
         let manifest = stale_manifest();
 
@@ -478,12 +488,35 @@ mod tests {
         let actions = controller.reconcile(&manifest, &state);
 
         assert_eq!(actions.len(), 1);
-        match &actions[0] {
-            ReadyDispatchAction::Skip { reason, .. } => {
-                assert_eq!(reason, "compaction_lag");
-            }
-            _ => panic!("Expected Skip action due to compaction lag"),
+        assert!(matches!(
+            actions[0],
+            ReadyDispatchAction::EmitDispatchRequested { .. }
+        ));
+    }
+
+    #[test]
+    fn ready_dispatch_honors_the_configured_burst_cap() {
+        let mut state = FoldState::new();
+        for index in 0..3 {
+            let task_key = format!("task{index}");
+            state.tasks.insert(
+                ("run1".into(), task_key.clone()),
+                make_task_row("run1", &task_key, TaskState::Ready, 0),
+            );
         }
+        let actions = ReadyDispatchController::with_defaults()
+            .with_burst_cap(2)
+            .reconcile(&stale_manifest(), &state);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| matches!(
+                    action,
+                    ReadyDispatchAction::EmitDispatchRequested { .. }
+                ))
+                .count(),
+            2
+        );
     }
 
     #[test]

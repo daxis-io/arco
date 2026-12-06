@@ -1,0 +1,130 @@
+{
+  "base": "7185fa02",
+  "events": [
+    {
+      "correlation_id": "run1",
+      "data": {
+        "plan_id": "plan-01",
+        "root_assets": [],
+        "run_id": "run1",
+        "trigger": {
+          "type": "manual",
+          "user_id": "user@test.com"
+        },
+        "type": "run_triggered"
+      },
+      "event_id": "01M8R665HAC721V44W2MRVJTPB",
+      "event_type": "RunTriggered",
+      "event_version": 1,
+      "idempotency_key": "run:run1",
+      "source": "arco-flow/tenant-test/workspace-test",
+      "tenant_id": "tenant-test",
+      "timestamp": "2026-12-01T06:55:29.833881Z",
+      "workspace_id": "workspace-test"
+    },
+    {
+      "correlation_id": "run1",
+      "data": {
+        "plan_id": "plan-01",
+        "run_id": "run1",
+        "tasks": [
+          {
+            "depends_on": [],
+            "heartbeat_timeout_sec": 300,
+            "key": "extract",
+            "max_attempts": 3,
+            "requires_visible_output": false
+          }
+        ],
+        "type": "plan_created"
+      },
+      "event_id": "01M8R665HAC721V44W2MRVJTPC",
+      "event_type": "PlanCreated",
+      "event_version": 1,
+      "idempotency_key": "plan:run1",
+      "source": "arco-flow/tenant-test/workspace-test",
+      "tenant_id": "tenant-test",
+      "timestamp": "2026-12-01T06:55:29.834344Z",
+      "workspace_id": "workspace-test"
+    },
+    {
+      "correlation_id": "run1",
+      "data": {
+        "attempt": 1,
+        "attempt_id": "attempt1",
+        "run_id": "run1",
+        "task_key": "extract",
+        "type": "task_started",
+        "worker_id": "worker-01"
+      },
+      "event_id": "01M8R665HAC721V44W2MRVJTPD",
+      "event_type": "TaskStarted",
+      "event_version": 1,
+      "idempotency_key": "started:run1:extract:1",
+      "source": "arco-flow/tenant-test/workspace-test",
+      "tenant_id": "tenant-test",
+      "timestamp": "2026-12-01T06:55:29.834346Z",
+      "workspace_id": "workspace-test"
+    },
+    {
+      "correlation_id": "run1",
+      "data": {
+        "attempt": 1,
+        "attempt_id": "attempt1",
+        "heartbeat_at": "2026-01-01T00:02:00Z",
+        "message": "halfway",
+        "progress_pct": 50,
+        "run_id": "run1",
+        "task_key": "extract",
+        "type": "task_heartbeat",
+        "worker_id": "worker-01"
+      },
+      "event_id": "01M8R665HAC721V44W2MRVJTPE",
+      "event_type": "TaskHeartbeat",
+      "event_version": 1,
+      "idempotency_key": "heartbeat:run1:extract:1:attempt1:1767225720000",
+      "source": "arco-flow/tenant-test/workspace-test",
+      "tenant_id": "tenant-test",
+      "timestamp": "2026-12-01T06:55:29.834379Z",
+      "workspace_id": "workspace-test"
+    },
+    {
+      "correlation_id": "run1",
+      "data": {
+        "attempt": 1,
+        "attempt_id": "attempt1",
+        "heartbeat_at": "2026-01-01T00:01:00Z",
+        "message": "halfway",
+        "progress_pct": 50,
+        "run_id": "run1",
+        "task_key": "extract",
+        "type": "task_heartbeat",
+        "worker_id": "worker-01"
+      },
+      "event_id": "01M8R665HAC721V44W2MRVJTPF",
+      "event_type": "TaskHeartbeat",
+      "event_version": 1,
+      "idempotency_key": "heartbeat:run1:extract:1:attempt1:1767225660000",
+      "source": "arco-flow/tenant-test/workspace-test",
+      "tenant_id": "tenant-test",
+      "timestamp": "2026-12-01T06:55:29.834422Z",
+      "workspace_id": "workspace-test"
+    }
+  ],
+  "task": {
+    "attempt": 1,
+    "attempt_id": "attempt1",
+    "deps_satisfied_count": 0,
+    "deps_total": 0,
+    "heartbeat_timeout_sec": 300,
+    "last_heartbeat_at": "2026-01-01T00:01:00Z",
+    "max_attempts": 3,
+    "ready_at": "2026-12-01T06:55:29.834344Z",
+    "requires_visible_output": false,
+    "row_version": "01M8R665HAC721V44W2MRVJTPF",
+    "run_id": "run1",
+    "started_at": "2026-12-01T06:55:29.834346Z",
+    "state": "RUNNING",
+    "task_key": "extract"
+  }
+}

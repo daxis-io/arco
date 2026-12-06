@@ -270,8 +270,8 @@ impl Harness {
         h
     }
 
-    /// Publishes the workspace's first orchestration manifest, as an
-    /// upgraded compactor does, so it advertises its fold capabilities.
+    /// Publishes the workspace's first orchestration manifest with an empty
+    /// compaction, so the workspace starts below the fold-capability barrier.
     async fn publish_initial_manifest(&self) {
         MicroCompactor::new(self.storage.clone())
             .compact_events(Vec::new())
@@ -729,51 +729,26 @@ async fn downstream_dispatches_only_after_late_upstream_publication_is_verified(
     assert_eq!(h.fold().await.runs[&run_id].state, RunState::Succeeded);
 }
 
-/// The writer selects the rule only when the visible manifest shows that the
-/// compactor implements it. Without a visible manifest, or with one an older
-/// compactor republished without its advertisement, new runs keep the legacy
-/// rule: dependents are released on computation success.
+/// A run whose writer cannot establish the fold-capability barrier keeps the
+/// legacy rule: its dependents are released on computation success. Once the
+/// barrier can be published, the next run is bound, and the earlier run stays
+/// legacy.
 #[tokio::test]
-async fn writer_keeps_the_legacy_rule_until_the_visible_manifest_advertises_it() {
+async fn run_keeps_the_legacy_rule_until_its_writer_establishes_the_barrier() {
     let h = Harness::new().await;
-    let first = h.trigger(&[REPORT], "gate-no-manifest").await;
-    assert!(!h.bound(&first).await, "no visible manifest yet");
-
-    // An older compactor drops the advertisement when it republishes.
-    let pointer: Value = serde_json::from_slice(
-        &h.storage
-            .get_raw(arco_flow::orchestration_manifest_pointer_path())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
-    let mut manifest: Value =
-        serde_json::from_slice(&h.storage.get_raw(&manifest_path).await.unwrap()).unwrap();
-    assert!(manifest["fold_capabilities"].is_array(), "{manifest}");
-    manifest
-        .as_object_mut()
-        .unwrap()
-        .remove("fold_capabilities");
-    h.storage
-        .put_raw(
-            &manifest_path,
-            Bytes::from(serde_json::to_vec(&manifest).unwrap()),
-            WritePrecondition::None,
-        )
-        .await
-        .unwrap();
-    let second = h.trigger(&[REPORT], "gate-old-compactor").await;
-    assert!(
-        !h.bound(&second).await,
-        "the visible manifest lacks the capability"
-    );
+    // The first manifest publication fails, so this writer cannot publish the
+    // barrier; the run's own compaction afterwards succeeds.
+    h.backend.failing_manifest_writes.store(1, Ordering::SeqCst);
+    let legacy = h.trigger(&[REPORT], "gate-barrier-unavailable").await;
+    assert_eq!(h.backend.failing_manifest_writes.load(Ordering::SeqCst), 0);
+    assert!(!h.bound(&legacy).await);
+    assert!(h.bound_ledger_paths(&legacy).await.is_empty());
 
     // Legacy: raw's pending output does not hold report.
     let handed = h.dispatch_pass().await;
     let raw = handed
         .iter()
-        .find(|envelope| envelope.run_id == second && envelope.task_key == RAW)
+        .find(|envelope| envelope.run_id == legacy && envelope.task_key == RAW)
         .unwrap();
     h.start(raw).await;
     assert_eq!(h.complete(raw, None).await, StatusCode::OK);
@@ -781,13 +756,16 @@ async fn writer_keeps_the_legacy_rule_until_the_visible_manifest_advertises_it()
     assert!(
         handed
             .iter()
-            .any(|envelope| envelope.run_id == second && envelope.task_key == REPORT),
+            .any(|envelope| envelope.run_id == legacy && envelope.task_key == REPORT),
         "legacy runs release on computation success"
     );
 
-    // Once the visible manifest advertises the capability again, new runs bind it.
-    let third = h.trigger(&[REPORT], "gate-upgraded").await;
-    assert!(h.bound(&third).await);
+    // With the compactor reachable again, the next writer establishes the
+    // barrier and binds its run; the legacy run is unchanged.
+    let bound = h.trigger(&[REPORT], "gate-barrier-available").await;
+    assert!(h.bound(&bound).await);
+    assert!(h.manifest_chain().await.iter().any(requires_gate));
+    assert!(!h.bound(&legacy).await);
 }
 
 /// A failed verification fails the upstream task, so the run row, the
@@ -912,7 +890,7 @@ async fn definitive_verification_failure_is_final() {
 }
 
 fn requires_gate(manifest: &Value) -> bool {
-    manifest["required_fold_capabilities"]
+    manifest["fold_capabilities"]
         .as_array()
         .is_some_and(|required| {
             required

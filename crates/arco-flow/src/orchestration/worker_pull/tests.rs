@@ -1581,7 +1581,7 @@ async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers
         MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES, MANIFEST_SCHEMA_VERSION_WORKER_PULL,
     };
     use crate::orchestration::fold_capabilities::{
-        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_requires, manifest_supports,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
     };
     let bound = plan("run", 1).with_verified_output_release().unwrap();
     assert_eq!(bound.version, 1);
@@ -1607,16 +1607,12 @@ async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers
         &selected,
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
     ));
-    assert!(manifest_requires(
-        &selected,
-        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
-    ));
     assert_eq!(
         selected.schema_version,
         MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
     );
     assert_eq!(
-        selected.base_schema_version,
+        selected.fold_capability_base_schema_version,
         Some(MANIFEST_SCHEMA_VERSION_WORKER_PULL)
     );
     assert!(selected.uses_worker_pull());

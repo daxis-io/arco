@@ -10,10 +10,11 @@ Before reserving the key, Arco writes canonical immutable metadata at
 events, a SHA-256 reference to the deployed manifest, and each task's exact
 asset declaration. Its SHA-256 is the plan fingerprint. The reservation stores
 `acceptedPlanSha256`; the run projection carries the server-owned
-`arco.accepted_plan_sha256` label. Clients cannot supply that label. When the
-compactor advertises it, the frozen run event of a new manual run or rerun also
-carries the server-authored fold capability
-`dependency_release.verified_output.v1` in its envelope's `fold_capabilities`.
+`arco.accepted_plan_sha256` label. Clients cannot supply that label. Once its
+writer has established the shared fold-capability barrier, the frozen run event
+of a new manual run, rerun or automation-created run also carries the
+server-authored fold capability `dependency_release.verified_output.v1` in its
+envelope's `fold_capabilities`.
 That capability binds the verified-output
 [dependency-release rule](./orchestration-product-contract.md#dependency-release).
 No run label selects fold semantics.

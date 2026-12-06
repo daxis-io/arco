@@ -3166,6 +3166,7 @@ const LEGACY_IDEMPOTENCY_EVENT_TYPES: &[(&str, &str)] = &[
     ("cancel_req", "RunCancelRequested"),
     ("started", "TaskStarted"),
     ("heartbeat", "TaskHeartbeat"),
+    ("lease_expired", "TaskLeaseExpired"),
     ("finished", "TaskFinished"),
     ("dispatch_req", "DispatchRequested"),
     ("timer_req", "TimerRequested"),
@@ -3750,6 +3751,14 @@ mod tests {
     use super::*;
     use crate::orchestration::events::OutputVisibilityState;
     use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn legacy_idempotency_shape_recovers_lease_expiry_event_type() {
+        assert_eq!(
+            infer_legacy_idempotency_event_type("lease_expired:run:task:1:attempt:version"),
+            "TaskLeaseExpired"
+        );
+    }
     use std::io;
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;

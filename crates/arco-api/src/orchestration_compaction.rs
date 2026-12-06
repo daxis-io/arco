@@ -255,53 +255,6 @@ pub async fn compact_event_paths_with_result(
     })
 }
 
-/// Publishes, through the fenced compaction path, a manifest that records
-/// `capabilities` as required, before the caller writes any work that depends
-/// on them (the ADR-020 fold-capability rollout barrier).
-///
-/// The published manifest is at schema version 4, which every compactor
-/// released before the barrier refuses on its compaction and rebuild paths. A
-/// remote compactor released before the barrier rejects the request itself,
-/// as an unknown field.
-///
-/// # Errors
-///
-/// Returns an error if the lock cannot be acquired or the compactor does not
-/// publish the barrier visibly. Callers then keep the legacy fold semantics.
-pub async fn establish_fold_capability_barrier(
-    config: &Config,
-    storage: ScopedStorage,
-    capabilities: &BTreeSet<String>,
-    request_id: Option<&str>,
-) -> Result<(), ApiError> {
-    crate::worker_pull_pilot::require_legacy_flow_writes(config)?;
-    let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.map_err(|e| {
-        ApiError::conflict(format!(
-            "failed to acquire orchestration compaction lock: {e}"
-        ))
-    })?;
-    let fencing_token = guard.fencing_token().sequence();
-    let result = compact_orchestration_events_requiring(
-        config,
-        storage,
-        Vec::new(),
-        fencing_token,
-        lock_path,
-        request_id,
-        capabilities,
-    )
-    .await;
-    if let Err(error) = guard.release().await {
-        tracing::warn!(
-            error = %error,
-            "failed to release orchestration compaction lock after the fold-capability barrier; relying on TTL cleanup"
-        );
-    }
-    result.map(|_| ())
-}
-
 /// Reads the fold capabilities that already-appended events depend on, when a
 /// remote compactor will fold them. The in-process compactor reads them itself.
 async fn repaired_fold_capabilities(
@@ -867,11 +820,16 @@ mod tests {
         let capabilities =
             BTreeSet::from([fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
 
-        let result = establish_fold_capability_barrier(
-            &config,
-            sample_storage(),
+        let storage = sample_storage();
+        let url = config
+            .orchestration_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str);
+        let result = arco_flow::orchestration::flow_service::establish_fold_capability_barrier(
+            &storage,
+            &MicroCompactor::new(storage.clone()),
+            url,
             &capabilities,
-            Some("req_barrier"),
         )
         .await;
         assert!(

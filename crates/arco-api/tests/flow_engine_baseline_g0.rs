@@ -13,6 +13,7 @@
 //!
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
+//! The harness composes controllers itself and does not run the reconciler binary.
 //! A deterministic in-process worker receives dispatch envelopes from the
 //! queue seam, records the definition identity and code entry point named by
 //! each envelope's payload into its Parquet output, and answers through the
@@ -76,7 +77,7 @@ use arco_flow::orchestration::accepted_plan::{
 };
 use arco_flow::orchestration::compactor::{FoldState, MicroCompactor, TaskState};
 use arco_flow::orchestration::controllers::{
-    BackfillController, PartitionResolver, RunRequestProcessor, ScheduleController,
+    BackfillController, RunRequestProcessor, ScheduleController,
 };
 use arco_flow::orchestration::dispatcher_service::{
     self, DispatcherServiceConfig, DispatcherServiceState,
@@ -392,28 +393,6 @@ struct Harness {
     script: Mutex<WorkerScript>,
 }
 
-/// Mirrors the resolver packaged with the automation reconciler, which
-/// resolves explicit partition lists only.
-#[derive(Debug)]
-struct NoRangeResolver;
-
-impl PartitionResolver for NoRangeResolver {
-    fn count_range(&self, _asset_key: &str, _start: &str, _end: &str) -> u32 {
-        0
-    }
-
-    fn list_range_chunk(
-        &self,
-        _asset_key: &str,
-        _start: &str,
-        _end: &str,
-        _offset: u32,
-        _limit: u32,
-    ) -> Vec<String> {
-        Vec::new()
-    }
-}
-
 fn task_token_config() -> TaskTokenConfig {
     TaskTokenConfig {
         hs256_secret: "g0-task-token-secret-at-least-32-bytes".into(),
@@ -494,13 +473,6 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "deploy manifest: {body}");
-        // The workspace's orchestration projection is published by an
-        // upgraded compactor before the first run, so new runs see the fold
-        // capabilities it advertises (the ADR-020 fold-capability barrier).
-        MicroCompactor::new(self.storage.clone())
-            .compact_events(Vec::new())
-            .await
-            .expect("publish the initial orchestration manifest");
         body["manifestId"]
             .as_str()
             .expect("manifest id")
@@ -640,8 +612,8 @@ impl Harness {
     }
 
     /// One automation activation. The automation reconciler's request handler
-    /// is private to its binary, so this composes the same controllers in the
-    /// same order against one loaded state: schedules, backfills, then run
+    /// is private to its binary, so this composes the same controllers and
+    /// shared manifest resolver against one loaded state: schedules, backfills, then run
     /// requests. Sensors are omitted (every packaged evaluator is a no-op) and
     /// no timers fire in these cases.
     async fn automation_activation(&self) -> usize {
@@ -652,15 +624,30 @@ impl Harness {
         let definitions: Vec<_> = fold.schedule_definitions.values().cloned().collect();
         let schedule_state: Vec<_> = fold.schedule_state.values().cloned().collect();
         events.extend(ScheduleController::new().reconcile(&definitions, &schedule_state, now));
-        events.extend(
-            BackfillController::new(Arc::new(NoRangeResolver)).reconcile(
+        for (id, row) in &fold.backfills {
+            let backfills = HashMap::from([(id.clone(), row.clone())]);
+            let resolver = arco_flow::orchestration::interim_manifest_planning::partition_resolver(
+                &self.storage,
+                &backfills,
+            )
+            .await
+            .expect("partition resolver");
+            events.extend(BackfillController::new(Arc::new(resolver)).reconcile(
                 &manifest.watermarks,
-                &fold.backfills,
+                &backfills,
                 &fold.backfill_chunks,
                 &fold.runs,
-            ),
+            ));
+        }
+        events.extend(
+            BackfillController::recover_missing_requests(&fold).expect("backfill request recovery"),
         );
-        events.extend(RunRequestProcessor::new().reconcile(&fold));
+        events.extend(
+            RunRequestProcessor::new()
+                .reconcile_accepted(&self.storage, &fold)
+                .await
+                .expect("plan automation requests"),
+        );
         let emitted = events.len();
         if emitted > 0 {
             append_events_and_compact(&LedgerWriter::new(self.storage.clone()), None, events)
@@ -674,14 +661,14 @@ impl Harness {
     /// automation controllers emit nothing. Used for backfills only: a
     /// schedule would keep draining its catch-up window.
     async fn run_automation(&self) {
-        for _ in 0..8 {
+        for _ in 0..32 {
             let emitted = self.automation_activation().await;
             self.drive().await;
             if emitted == 0 {
                 return;
             }
         }
-        panic!("automation did not quiesce within eight activations");
+        panic!("automation did not quiesce within 32 activations");
     }
 
     /// Runs automation activations until the first schedule tick becomes one
@@ -2092,7 +2079,6 @@ async fn g0_f_schedule_tick_runs_the_representative_workflow() {
 /// plans the dependency graph of the manual partitioned baseline and
 /// executes in that order to success.
 #[tokio::test]
-#[ignore = "G0 known gap G0-AUTO-DEPS: automation-planned runs have no dependency edges"]
 async fn g0_f_schedule_tick_plans_and_runs_the_representative_graph() {
     let h = Harness::new();
     h.deploy(Definition::A, true).await;
@@ -2125,7 +2111,6 @@ async fn g0_f_schedule_tick_plans_and_runs_the_representative_graph() {
 /// A schedule-created run is bound to an accepted plan over the deployed
 /// manifest, so its workers receive the accepted execution declaration.
 #[tokio::test]
-#[ignore = "G0 known gap G0-AUTO-PLAN: automation-planned runs bind no accepted plan or manifest"]
 async fn g0_f_schedule_tick_run_binds_an_accepted_plan() {
     let h = Harness::new();
     let manifest_id = h.deploy(Definition::A, true).await;
@@ -2194,7 +2179,6 @@ async fn g0_f_backfill_runs_the_representative_workflow() {
 /// aggregate task per selected key. Dependency parity is the entry-point
 /// limitation case above.
 #[tokio::test]
-#[ignore = "G0 known gap G0-BACKFILL-PARTITIONS: a multi-partition backfill chunk plans one task with no partition key"]
 async fn g0_f_backfill_plans_and_runs_one_aggregate_task_per_partition() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;

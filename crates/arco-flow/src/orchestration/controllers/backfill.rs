@@ -1,4 +1,4 @@
-//! Backfill controller for run-per-chunk backfill with pause/resume/cancel.
+//! Backfill controller for partition runs with pause/resume/cancel.
 //!
 //! This controller manages the backfill lifecycle:
 //! - **Preview**: Calculate partition count and chunks before creating
@@ -18,7 +18,7 @@
 //!                       ↓
 //!                 BackfillController.reconcile()
 //!                       ↓
-//!                 BackfillChunkPlanned + RunRequested (atomic batch)
+//!                 BackfillChunkPlanned + RunRequested (recoverable batch)
 //!                       ↓
 //!                 Compactor → backfill_chunks, runs
 //! ```
@@ -26,9 +26,9 @@
 //! ## Design Principles
 //!
 //! 1. **Compact payloads**: `BackfillCreated` uses `PartitionSelector`, not full partition list (P0-6)
-//! 2. **Run-per-chunk**: Each chunk is a separate run for granular progress tracking
-//! 3. **Concurrency control**: `max_concurrent_runs` limits active chunks
-//! 4. **Atomic emission**: `BackfillChunkPlanned` and `RunRequested` in same batch (P0-1)
+//! 2. **Run-per-partition**: Each chunk tracks one run for every selected partition
+//! 3. **Concurrency control**: `max_concurrent_runs` limits active partition runs
+//! 4. **Recovery**: Missing `RunRequested` events are reconstructed from a planned chunk
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -38,6 +38,7 @@ use metrics::{counter, histogram};
 use tracing::warn;
 
 use crate::metrics::{TimingGuard, labels as metrics_labels, names as metrics_names};
+use crate::orchestration::compactor::FoldState;
 use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow, RunRow};
 use crate::orchestration::compactor::manifest::Watermarks;
 use crate::orchestration::events::{
@@ -70,7 +71,7 @@ pub struct BackfillPreview {
     pub total_chunks: u32,
     /// First chunk partition keys (for preview).
     pub first_chunk_partitions: Vec<String>,
-    /// Estimated number of runs (equals `total_chunks`).
+    /// Estimated number of runs (equals `total_partitions`).
     pub estimated_runs: u32,
 }
 
@@ -91,7 +92,7 @@ pub struct CreateBackfillRequest<'a> {
     pub partition_end: &'a str,
     /// Number of partitions per chunk (0 = use default).
     pub chunk_size: u32,
-    /// Maximum concurrent chunk runs (0 = use default).
+    /// Maximum concurrent partition runs (0 = use default).
     pub max_concurrent_runs: u32,
     /// Client request ID for idempotency.
     pub client_request_id: &'a str,
@@ -106,7 +107,7 @@ pub struct PlanBackfillChunkRequest<'a> {
     pub chunk_index: u32,
     /// Partition keys included in the chunk.
     pub partition_keys: &'a [String],
-    /// Assets to materialize for the chunk run.
+    /// Assets to materialize for each partition run.
     pub asset_selection: &'a [String],
     /// Code version captured when the parent backfill was created.
     pub code_version: Option<&'a str>,
@@ -228,7 +229,7 @@ impl BackfillController {
             total_partitions,
             total_chunks,
             first_chunk_partitions: first_chunk,
-            estimated_runs: total_chunks,
+            estimated_runs: total_partitions,
         })
     }
 
@@ -297,12 +298,13 @@ impl BackfillController {
     /// Reconcile backfills and plan next chunks.
     ///
     /// Returns events for chunks that should be planned, respecting concurrency limits.
-    /// Per P0-1, each `BackfillChunkPlanned` is emitted with its `RunRequested` atomically.
+    /// Each `BackfillChunkPlanned` is emitted with its `RunRequested` events.
     ///
     /// Checks watermark freshness before planning - if compaction is lagging, returns
     /// empty to avoid making decisions on stale state.
     #[must_use]
     #[allow(clippy::cognitive_complexity)]
+    #[allow(clippy::too_many_lines)]
     pub fn reconcile(
         &self,
         watermarks: &Watermarks,
@@ -347,6 +349,31 @@ impl BackfillController {
             // Plan more chunks if below concurrency limit
             let chunks_to_plan = backfill.max_concurrent_runs.saturating_sub(active_chunks);
             let total_chunks = self.total_chunks(backfill);
+
+            if total_chunks > 0
+                && backfill.planned_chunks >= total_chunks
+                && backfill
+                    .completed_chunks
+                    .saturating_add(backfill.failed_chunks)
+                    >= total_chunks
+            {
+                events.push(OrchestrationEvent::new(
+                    &backfill.tenant_id,
+                    &backfill.workspace_id,
+                    OrchestrationEventData::BackfillStateChanged {
+                        backfill_id: backfill_id.clone(),
+                        from_state: BackfillState::Running,
+                        to_state: if backfill.failed_chunks > 0 {
+                            BackfillState::Failed
+                        } else {
+                            BackfillState::Succeeded
+                        },
+                        state_version: backfill.state_version.saturating_add(1),
+                        changed_by: None,
+                    },
+                ));
+                continue;
+            }
 
             if total_chunks == 0 || chunks_to_plan == 0 {
                 continue;
@@ -428,9 +455,93 @@ impl BackfillController {
         events
     }
 
+    /// Recovers partition requests missing after a partial chunk publication.
+    ///
+    /// # Errors
+    /// Rejects a chunk whose recorded request fingerprint conflicts with its partition.
+    pub fn recover_missing_requests(
+        state: &FoldState,
+    ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
+        Self::recover_missing_requests_inner(state, None)
+    }
+
+    /// Recovers missing requests for a single backfill.
+    ///
+    /// # Errors
+    /// Rejects a conflicting request fingerprint or missing run index.
+    pub fn recover_missing_requests_for_backfill(
+        state: &FoldState,
+        backfill_id: &str,
+    ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
+        Self::recover_missing_requests_inner(state, Some(backfill_id))
+    }
+
+    fn recover_missing_requests_inner(
+        state: &FoldState,
+        backfill_id: Option<&str>,
+    ) -> Result<Vec<OrchestrationEvent>, BackfillError> {
+        let mut chunks: Vec<_> = state
+            .backfill_chunks
+            .values()
+            .filter(|chunk| {
+                backfill_id.is_none_or(|id| id == chunk.backfill_id)
+                    && chunk.is_partitioned_run_format()
+                    && matches!(chunk.state, ChunkState::Planned | ChunkState::Running)
+            })
+            .collect();
+        chunks.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
+        let mut events = Vec::new();
+        for chunk in chunks {
+            let Some(backfill) = state.backfills.get(&chunk.backfill_id) else {
+                continue;
+            };
+            if backfill.state != BackfillState::Running {
+                continue;
+            }
+            for (key, partition) in chunk.run_keys().into_iter().zip(&chunk.partition_keys) {
+                let partitions = vec![partition.clone()];
+                let fingerprint = compute_request_fingerprint(&partitions);
+                if let Some(existing) = state.run_key_index.get(&key) {
+                    if existing.request_fingerprint != fingerprint {
+                        return Err(BackfillError::InvalidRequest(format!(
+                            "backfill partition run key {key} has a conflicting request"
+                        )));
+                    }
+                    continue;
+                }
+                if state
+                    .runs
+                    .values()
+                    .any(|run| run.run_key.as_deref() == Some(key.as_str()))
+                {
+                    return Err(BackfillError::InvalidRequest(format!(
+                        "backfill partition run {key} exists without its run key index"
+                    )));
+                }
+                events.push(OrchestrationEvent::new(
+                    &chunk.tenant_id,
+                    &chunk.workspace_id,
+                    OrchestrationEventData::RunRequested {
+                        run_key: key,
+                        request_fingerprint: fingerprint,
+                        asset_selection: backfill.asset_selection.clone(),
+                        partition_selection: Some(partitions),
+                        trigger_source_ref: SourceRef::Backfill {
+                            backfill_id: chunk.backfill_id.clone(),
+                            chunk_id: chunk.chunk_id.clone(),
+                        },
+                        labels: HashMap::new(),
+                        code_version: backfill.code_version.clone(),
+                    },
+                ));
+            }
+        }
+        Ok(events)
+    }
+
     /// Plan a single chunk.
     ///
-    /// Returns `BackfillChunkPlanned` and `RunRequested` events for atomic emission.
+    /// Returns `BackfillChunkPlanned` and `RunRequested` events for batch emission.
     #[must_use]
     pub fn plan_chunk(&self, request: PlanBackfillChunkRequest<'_>) -> Vec<OrchestrationEvent> {
         let PlanBackfillChunkRequest {
@@ -448,43 +559,45 @@ impl BackfillController {
         }
 
         let chunk_id = format!("{backfill_id}:{chunk_index}");
-        let run_key = format!("backfill:{backfill_id}:chunk:{chunk_index}");
+        let run_key = format!("backfill:{backfill_id}:chunk:{chunk_index}:v2");
         let fingerprint = compute_request_fingerprint(partition_keys);
         let emitted_at = Utc::now();
 
-        // Emit BackfillChunkPlanned + RunRequested atomically (P0-1)
-        vec![
-            OrchestrationEvent::new_with_timestamp(
-                tenant_id,
-                workspace_id,
-                OrchestrationEventData::BackfillChunkPlanned {
-                    backfill_id: backfill_id.to_string(),
-                    chunk_id: chunk_id.clone(),
-                    chunk_index,
-                    partition_keys: partition_keys.to_vec(),
-                    run_key: run_key.clone(),
-                    request_fingerprint: fingerprint.clone(),
-                },
-                emitted_at,
-            ),
-            OrchestrationEvent::new_with_timestamp(
+        // Missing requests are reconstructed if the batch is only partially published.
+        let mut events = vec![OrchestrationEvent::new_with_timestamp(
+            tenant_id,
+            workspace_id,
+            OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: backfill_id.to_string(),
+                chunk_id: chunk_id.clone(),
+                chunk_index,
+                partition_keys: partition_keys.to_vec(),
+                run_key: run_key.clone(),
+                request_fingerprint: fingerprint,
+            },
+            emitted_at,
+        )];
+        for (index, partition_key) in partition_keys.iter().enumerate() {
+            let partition_keys = vec![partition_key.clone()];
+            events.push(OrchestrationEvent::new_with_timestamp(
                 tenant_id,
                 workspace_id,
                 OrchestrationEventData::RunRequested {
-                    run_key,
-                    request_fingerprint: fingerprint,
+                    run_key: format!("{run_key}:part:{index}"),
+                    request_fingerprint: compute_request_fingerprint(&partition_keys),
                     asset_selection: asset_selection.to_vec(),
-                    partition_selection: Some(partition_keys.to_vec()),
+                    partition_selection: Some(partition_keys),
                     trigger_source_ref: SourceRef::Backfill {
                         backfill_id: backfill_id.to_string(),
-                        chunk_id,
+                        chunk_id: chunk_id.clone(),
                     },
                     labels: HashMap::new(),
                     code_version: code_version.map(ToString::to_string),
                 },
                 emitted_at,
-            ),
-        ]
+            ));
+        }
+        events
     }
 
     /// Pause a running backfill.
@@ -880,7 +993,9 @@ impl BackfillController {
         total_partitions.div_ceil(backfill.chunk_size)
     }
 
-    fn filter_start_end(filters: &HashMap<String, String>) -> Option<(&str, &str)> {
+    /// Returns the bounds of a supported filter selector.
+    #[must_use]
+    pub fn filter_start_end(filters: &HashMap<String, String>) -> Option<(&str, &str)> {
         if filters.keys().any(|key| {
             !matches!(
                 key.as_str(),
@@ -895,6 +1010,15 @@ impl BackfillController {
         let end = filters
             .get("end")
             .or_else(|| filters.get("partition_end"))?;
+        if filters
+            .get("partition_start")
+            .is_some_and(|alias| alias != start)
+            || filters
+                .get("partition_end")
+                .is_some_and(|alias| alias != end)
+        {
+            return None;
+        }
         Some((start.as_str(), end.as_str()))
     }
 
@@ -937,7 +1061,7 @@ impl BackfillController {
 }
 
 /// Compute a fingerprint for request deduplication.
-fn compute_request_fingerprint(partition_keys: &[String]) -> String {
+pub(super) fn compute_request_fingerprint(partition_keys: &[String]) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
@@ -1059,7 +1183,7 @@ mod tests {
         assert_eq!(preview.total_partitions, 31);
         assert_eq!(preview.total_chunks, 4); // ceil(31/10)
         assert_eq!(preview.first_chunk_partitions.len(), 10);
-        assert_eq!(preview.estimated_runs, 4);
+        assert_eq!(preview.estimated_runs, 31);
     }
 
     #[test]
@@ -1196,6 +1320,45 @@ mod tests {
 
     // ========================================================================
     // Task 4.3: Backfill Chunk Planning Tests
+
+    #[test]
+    fn backfill_chunk_emits_one_keyed_request_per_partition() {
+        let controller = BackfillController::new(test_partition_resolver());
+        let partitions = [
+            "date=d:2025-01-01".into(),
+            "date=d:2025-01-02".into(),
+            "date=d:2025-01-03".into(),
+        ];
+        let assets = ["analytics.daily".into()];
+        let events = controller.plan_chunk(PlanBackfillChunkRequest {
+            backfill_id: "bf_001",
+            chunk_index: 0,
+            partition_keys: &partitions,
+            asset_selection: &assets,
+            code_version: None,
+            tenant_id: "tenant-abc",
+            workspace_id: "workspace-prod",
+        });
+        let requests: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &event.data {
+                OrchestrationEventData::RunRequested {
+                    run_key,
+                    partition_selection: Some(keys),
+                    ..
+                } => Some((run_key, keys)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), partitions.len());
+        for (index, (run_key, keys)) in requests.iter().enumerate() {
+            assert_eq!(keys.as_slice(), [partitions[index].clone()]);
+            assert_eq!(
+                run_key.as_str(),
+                format!("backfill:bf_001:chunk:0:v2:part:{index}")
+            );
+        }
+    }
     // ========================================================================
 
     #[test]
@@ -1246,12 +1409,12 @@ mod tests {
         } = &chunk_event.data
         {
             assert_eq!(chunk_id, "bf_001:0");
-            assert_eq!(run_key, "backfill:bf_001:chunk:0");
+            assert_eq!(run_key, "backfill:bf_001:chunk:0:v2");
         }
     }
 
     #[test]
-    fn test_backfill_chunk_emits_run_requested_atomically() {
+    fn test_backfill_chunk_emits_run_requested_in_same_batch() {
         let controller = BackfillController::new(test_partition_resolver());
 
         let partition_keys = ["2025-01-01".into()];
@@ -1266,7 +1429,7 @@ mod tests {
             workspace_id: "workspace-prod",
         });
 
-        // Per P0-1: Both events should be in the same batch
+        // Both events should be in the same batch.
         let has_chunk = events
             .iter()
             .any(|e| matches!(&e.data, OrchestrationEventData::BackfillChunkPlanned { .. }));
@@ -1693,8 +1856,8 @@ mod tests {
 
         assert_eq!(
             events.len(),
-            2,
-            "Expected BackfillChunkPlanned + RunRequested"
+            3,
+            "Expected BackfillChunkPlanned + two RunRequested events"
         );
         assert!(
             events

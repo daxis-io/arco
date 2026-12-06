@@ -32,24 +32,24 @@ readable output retain their existing computation-only completion behavior.
 An asset definition may declare `publishes_output=False` in the Python SDK
 (`publishesOutput: false` in the manifest). The workspace-scoped manifest
 deployer chooses this declaration. It defaults to true when absent. For manual
-runs and reruns, the accepted plan freezes the declaration: a successful
-computation-only task completes without a verified publication and releases its
-dependents on computation success. Computation-only partitions update
-`last_materialization_*` and appear materialized even though no verified data
-version is created. A native publication destination conflicts with a
-computation-only declaration and is rejected.
+runs, automation-created runs, and reruns, the accepted plan freezes the
+declaration: a successful computation-only task completes without a verified
+publication and releases its dependents on computation success. Computation-only
+partitions update `last_materialization_*` and appear materialized even though no
+verified data version is created. A native publication destination conflicts
+with a computation-only declaration and is rejected.
 
-For runs bound to the verified-output dependency-release rule, which the API
-binds for new manual runs and reruns once the compactor advertises it, an
-upstream that requires a readable output releases its dependents only once
-verification marks that output `Visible`. A completion replay that verifies the
-output later releases them at that point. A definitive `Failed` verification
-fails the upstream task, skips the dependents with an
-`upstream_output_unverified` reason and fails the run, and it is final for the
-attempt. A pending verification holds them, and no publication deadline exists
-yet. Only a `Visible` output records `last_materialization_*` for its partition.
-Runs accepted before this rule existed release dependencies on computation
-success. The
+For runs bound to the verified-output dependency-release rule, an upstream that
+requires a readable output releases its dependents only once verification marks
+that output `Visible`. Writers bind the rule for new manual runs, reruns and
+automation-created runs once the shared fold-capability barrier is established.
+A completion replay that verifies the output later releases them at that point.
+A definitive `Failed` verification fails the upstream task, skips the dependents
+with an `upstream_output_unverified` reason and fails the run, and it is final
+for the attempt. A pending verification holds them, and no publication deadline
+exists yet. Only a `Visible` output records `last_materialization_*` for its
+partition. Runs accepted before this rule existed release dependencies on
+computation success. The
 [orchestration product contract](./orchestration-product-contract.md#dependency-release)
 defines the rule.
 
@@ -75,9 +75,6 @@ its claim is the one bound before it verifies or acknowledges anything. The
 losing claim gets a 409 with no verdict, so its worker never sees success for
 an output that is not bound. Concurrent callbacks with the same claim both
 succeed.
-
-Scheduled, sensor, and backfill runs still require verified output, even for
-assets that opt out, until automation runs are planned from the manifest.
 
 A callback replay for the same successful attempt may finish publication
 verification without rerunning computation. Once an attempt has a descriptor,

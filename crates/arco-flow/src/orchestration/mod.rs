@@ -46,6 +46,7 @@ pub mod events;
 pub mod flow_service;
 pub mod fold_capabilities;
 pub mod ids;
+pub mod interim_manifest_planning;
 pub mod ledger;
 pub mod proto;
 mod retry_policy;

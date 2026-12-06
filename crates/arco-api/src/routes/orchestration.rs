@@ -31,7 +31,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use chrono::{DateTime, NaiveDate, SecondsFormat, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::{IntoParams, ToSchema};
@@ -983,7 +983,7 @@ pub struct CreateBackfillRequest {
     /// Number of partitions per chunk (0 uses default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u32>,
-    /// Maximum concurrent chunk runs (0 uses default).
+    /// Maximum concurrent partition runs (0 uses default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_runs: Option<u32>,
 }
@@ -1035,12 +1035,15 @@ pub struct BackfillResponse {
     pub partition_selector: PartitionSelectorResponse,
     /// Number of partitions per chunk.
     pub chunk_size: u32,
-    /// Maximum concurrent chunk runs.
+    /// Maximum concurrent partition runs.
     pub max_concurrent_runs: u32,
     /// Current state.
     pub state: BackfillStateResponse,
     /// State version (for CAS).
     pub state_version: u32,
+    /// Stable reason when a legacy backfill cannot be planned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     /// When the backfill was created.
     pub created_at: DateTime<Utc>,
     /// Chunk counts by state.
@@ -1127,13 +1130,35 @@ pub struct BackfillChunkResponse {
     pub chunk_index: u32,
     /// Partition keys in this chunk.
     pub partition_keys: Vec<String>,
-    /// Run key for this chunk.
+    /// Legacy run key, or a versioned prefix for per-partition run keys.
     pub run_key: String,
-    /// Run ID if resolved.
+    /// Legacy chunk run ID if resolved; omitted for run-per-partition chunks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Per-partition run keys and their resolved IDs for run-per-partition chunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_runs: Vec<BackfillPartitionRunResponse>,
+    /// First partition planning failure, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     /// Chunk state.
     pub state: ChunkStateResponse,
+}
+
+/// Run associated with one partition in a backfill chunk.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackfillPartitionRunResponse {
+    /// Partition key included in this run.
+    pub partition_key: String,
+    /// Deterministic run key.
+    pub run_key: String,
+    /// Run ID once the request has been folded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Planning rejection reason, when the request was rejected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Chunk state values.
@@ -1300,122 +1325,9 @@ struct LatestManifestIndex {
     deployed_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct PartitioningSpec {
-    is_partitioned: bool,
-    dimensions: Vec<DimensionSpec>,
-}
-
-impl PartitioningSpec {
-    fn from_value(value: &serde_json::Value) -> Self {
-        let Some(obj) = value.as_object() else {
-            return Self::default();
-        };
-
-        let dimensions: Vec<DimensionSpec> = obj
-            .get("dimensions")
-            .and_then(|dims| dims.as_array())
-            .map(|dims| dims.iter().filter_map(DimensionSpec::from_value).collect())
-            .unwrap_or_default();
-
-        let is_partitioned_value = obj
-            .get("is_partitioned")
-            .or_else(|| obj.get("isPartitioned"))
-            .and_then(serde_json::Value::as_bool);
-        let is_partitioned = if is_partitioned_value == Some(false) && !dimensions.is_empty() {
-            let dimension_names = dimensions
-                .iter()
-                .map(|dim| dim.name.clone())
-                .collect::<Vec<_>>();
-            tracing::warn!(
-                dimensions = ?dimension_names,
-                "manifest partitioning marked unpartitioned despite dimensions; treating as partitioned"
-            );
-            true
-        } else {
-            is_partitioned_value.unwrap_or(!dimensions.is_empty())
-        };
-
-        Self {
-            is_partitioned,
-            dimensions,
-        }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        if self.is_partitioned != other.is_partitioned {
-            return false;
-        }
-        if !self.is_partitioned {
-            return true;
-        }
-        partitioning_signature(self) == partitioning_signature(other)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct DimensionSignature {
-    kind: String,
-    granularity: Option<String>,
-    values: Option<BTreeSet<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DimensionSpec {
-    name: String,
-    kind: String,
-    granularity: Option<String>,
-    values: Option<Vec<String>>,
-}
-
-impl DimensionSpec {
-    fn from_value(value: &serde_json::Value) -> Option<Self> {
-        let obj = value.as_object()?;
-        let name = obj.get("name")?.as_str()?.to_string();
-        let kind = obj.get("kind")?.as_str()?.to_string();
-        let granularity = obj
-            .get("granularity")
-            .and_then(|value| value.as_str())
-            .map(str::to_string);
-        let values = obj
-            .get("values")
-            .and_then(|value| value.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            });
-
-        Some(Self {
-            name,
-            kind,
-            granularity,
-            values,
-        })
-    }
-
-    fn signature(&self) -> DimensionSignature {
-        let values = self
-            .values
-            .as_ref()
-            .filter(|values| !values.is_empty())
-            .map(|values| values.iter().cloned().collect::<BTreeSet<_>>());
-
-        DimensionSignature {
-            kind: self.kind.clone(),
-            granularity: self.granularity.clone(),
-            values,
-        }
-    }
-}
-
-fn partitioning_signature(spec: &PartitioningSpec) -> BTreeMap<String, DimensionSignature> {
-    spec.dimensions
-        .iter()
-        .map(|dim| (dim.name.clone(), dim.signature()))
-        .collect()
-}
+#[cfg(test)]
+use arco_flow::orchestration::interim_manifest_planning::DimensionSpec;
+use arco_flow::orchestration::interim_manifest_planning::PartitioningSpec;
 
 #[derive(Debug, Clone)]
 struct ResolvedPartitionKey {
@@ -1430,7 +1342,6 @@ impl ResolvedPartitionKey {
 }
 
 struct ManifestContext {
-    graph: arco_flow::orchestration::AssetGraph,
     known_assets: HashSet<String>,
     partitioning_specs: HashMap<String, PartitioningSpec>,
 }
@@ -1541,7 +1452,6 @@ async fn load_latest_manifest(storage: &ScopedStorage) -> Result<Option<StoredMa
 
 fn build_manifest_context(stored: &StoredManifest) -> Result<ManifestContext, ApiError> {
     let mut known_assets = HashSet::new();
-    let mut manifest_assets = Vec::with_capacity(stored.assets.len());
     let mut partitioning_specs = HashMap::with_capacity(stored.assets.len());
 
     for asset in &stored.assets {
@@ -1557,48 +1467,10 @@ fn build_manifest_context(stored: &StoredManifest) -> Result<ManifestContext, Ap
         })?;
 
         known_assets.insert(key.clone());
-        manifest_assets.push((
-            key.clone(),
-            asset.dependencies.as_slice(),
-            asset.publishes_output,
-        ));
         partitioning_specs.insert(key, PartitioningSpec::from_value(&asset.partitioning));
     }
 
-    let mut graph = arco_flow::orchestration::AssetGraph::new();
-    for (asset_key, deps, publishes_output) in manifest_assets {
-        let mut upstream = Vec::new();
-        for dep in deps {
-            let upstream_key = arco_flow::orchestration::canonicalize_asset_key(&format!(
-                "{}/{}",
-                dep.upstream_key.namespace, dep.upstream_key.name
-            ))
-            .map_err(|err| {
-                ApiError::internal(format!(
-                    "invalid asset dependency key in manifest {}: {err}",
-                    stored.manifest_id
-                ))
-            })?;
-
-            if known_assets.contains(&upstream_key) {
-                upstream.push(upstream_key);
-            } else {
-                tracing::warn!(
-                    asset_key = %asset_key,
-                    upstream_key = %upstream_key,
-                    manifest_id = %stored.manifest_id,
-                    "dropping dependency edge to unknown upstream"
-                );
-            }
-        }
-        if !publishes_output {
-            graph.set_computation_only(asset_key.clone());
-        }
-        graph.insert_asset(asset_key, upstream);
-    }
-
     Ok(ManifestContext {
-        graph,
         known_assets,
         partitioning_specs,
     })
@@ -1695,6 +1567,17 @@ fn run_plan_context_from_manifest(
     request: &TriggerRunRequest,
 ) -> Result<RunPlanContext, ApiError> {
     let manifest_context = build_manifest_context(stored)?;
+    let snapshot =
+        arco_flow::orchestration::interim_manifest_planning::ManifestSnapshot::from_bytes(
+            &stored.tenant_id,
+            &stored.workspace_id,
+            &stored.manifest_id,
+            bytes,
+        )
+        .map_err(|error| match error {
+            arco_flow::error::Error::Configuration { message } => ApiError::internal(message),
+            other => ApiError::internal(format!("invalid accepted manifest: {other}")),
+        })?;
     let root_assets = resolve_root_assets(request, &manifest_context.known_assets)?;
     let has_partition_request = request.partition_key.is_some() || !request.partitions.is_empty();
     let partitioning_spec = derive_run_partitioning_spec(
@@ -1702,27 +1585,11 @@ fn run_plan_context_from_manifest(
         &manifest_context.partitioning_specs,
         has_partition_request,
     )?;
-    let accepted_manifest = arco_flow::orchestration::accepted_plan::AcceptedManifestRef {
-        manifest_id: stored.manifest_id.clone(),
-        sha256: hex::encode(Sha256::digest(bytes)),
-    };
-    let mut task_payloads = BTreeMap::new();
-    for asset in &stored.assets {
-        let key = arco_flow::orchestration::canonicalize_asset_key(&format!(
-            "{}/{}",
-            asset.key.namespace, asset.key.name
-        ))
-        .map_err(ApiError::bad_request)?;
-        task_payloads.insert(
-            key,
-            serde_json::json!({"version": 1, "manifest": accepted_manifest, "asset": asset}),
-        );
-    }
     Ok(RunPlanContext {
-        accepted_manifest,
-        task_payloads,
-        code_version_id: stored.code_version_id.clone(),
-        graph: manifest_context.graph,
+        accepted_manifest: snapshot.manifest,
+        task_payloads: snapshot.task_payloads,
+        code_version_id: snapshot.code_version_id,
+        graph: snapshot.graph,
         root_assets,
         partitioning_spec,
     })
@@ -2151,6 +2018,8 @@ struct BackfillCreateInput {
     total_partitions: u32,
     chunk_size: u32,
     max_concurrent_runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partition_manifest: Option<arco_flow::orchestration::accepted_plan::AcceptedManifestRef>,
 }
 
 fn compute_backfill_fingerprint(
@@ -2379,17 +2248,16 @@ fn parse_partition_bound_date(raw: &str) -> Result<NaiveDate, ApiError> {
 }
 
 fn normalize_partition_bounds(start: &str, end: &str) -> Result<(String, String), ApiError> {
-    let start_date = parse_partition_bound_date(start)?;
-    let end_date = parse_partition_bound_date(end)?;
-    if start_date > end_date {
+    if let (Ok(start_date), Ok(end_date)) = (
+        parse_partition_bound_date(start),
+        parse_partition_bound_date(end),
+    ) && start_date > end_date
+    {
         return Err(ApiError::bad_request(
             "partition selector start must be less than or equal to end",
         ));
     }
-    Ok((
-        start_date.format("%Y-%m-%d").to_string(),
-        end_date.format("%Y-%m-%d").to_string(),
-    ))
+    Ok((start.to_string(), end.to_string()))
 }
 
 fn inclusive_partition_bound_count(start: &str, end: &str) -> Result<u32, ApiError> {
@@ -2475,7 +2343,7 @@ fn parse_partition_selector(
                 ));
             }
             let (start, end) = normalize_partition_bounds(start.trim(), end.trim())?;
-            let total_partitions = inclusive_partition_bound_count(&start, &end)?;
+            let total_partitions = inclusive_partition_bound_count(&start, &end).unwrap_or(0);
             Ok((PartitionSelector::Range { start, end }, total_partitions))
         }
         PartitionSelectorRequest::Filter { filters } => {
@@ -2491,11 +2359,32 @@ fn parse_partition_selector(
                 ));
             }
             let (start, end) = normalize_filter_bounds(&filters)?;
-            let total_partitions = inclusive_partition_bound_count(&start, &end)?;
+            let total_partitions = inclusive_partition_bound_count(&start, &end).unwrap_or(0);
             let filters = HashMap::from([("start".to_string(), start), ("end".to_string(), end)]);
             Ok((PartitionSelector::Filter { filters }, total_partitions))
         }
     }
+}
+
+fn validate_explicit_partition_keys(partitions: &[String]) -> Result<(), ApiError> {
+    for raw in partitions {
+        if raw.len() > MAX_PARTITION_KEY_LEN {
+            return Err(ApiError::bad_request(format!(
+                "partitionKey exceeds max length ({MAX_PARTITION_KEY_LEN})"
+            )));
+        }
+        let key = arco_core::partition::PartitionKey::parse(raw)
+            .map_err(|error| ApiError::bad_request(format!("invalid partition key: {error}")))?;
+        if key.is_empty() || key.canonical_string() != *raw {
+            return Err(ApiError::bad_request("partition key must be canonical"));
+        }
+    }
+    if partitions.iter().collect::<HashSet<_>>().len() != partitions.len() {
+        return Err(ApiError::bad_request(
+            "partition selector contains duplicate keys",
+        ));
+    }
+    Ok(())
 }
 
 async fn resolve_backfill_idempotency(
@@ -2611,6 +2500,25 @@ async fn append_backfill_created_event(
             )
         }
     };
+
+    if let Some(manifest) = record
+        .input
+        .as_ref()
+        .and_then(|input| input.partition_manifest.as_ref())
+    {
+        let pinned = arco_flow::orchestration::interim_manifest_planning::pin_backfill_manifest(
+            storage,
+            &record.backfill_id,
+            manifest,
+        )
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("failed to freeze backfill manifest: {error}"))
+        })?;
+        if pinned.manifest_id != manifest.manifest_id || pinned.sha256 != manifest.sha256 {
+            return Err(ApiError::conflict("backfill manifest reference mismatch"));
+        }
+    }
 
     append_event_and_compact(
         &state.config,
@@ -3013,69 +2921,27 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
     }
 }
 
-/// Binds the verified-output dependency-release rule to a new run's plan.
-///
-/// The visible orchestration manifest must show that the compactor implements
-/// the fold capability. Before the first bound plan in a workspace, the
-/// rollout barrier must also be in place: a published manifest that records
-/// the capability as required, which compactors released before it refuse on
-/// every compaction and rebuild path. This writes the barrier through the
-/// fenced compaction path and checks that it is visible, so no bound event can
-/// be written against a manifest an older compactor would still fold. In the
-/// worker-pull pilot, accepting the plan records the requirement in the same
-/// publication as its events, so `atomic_barrier` skips the separate step.
-///
-/// Fails closed: with no visible manifest, an unreadable one, one published by
-/// a compactor without the capability, or a barrier that cannot be
-/// established, the run keeps the legacy rule.
-async fn bind_verified_output_release(
-    config: &crate::config::Config,
-    ctx: &RequestContext,
-    accepted: arco_flow::orchestration::accepted_plan::AcceptedRunPlan,
-    storage: &ScopedStorage,
-    atomic_barrier: bool,
-) -> Result<arco_flow::orchestration::accepted_plan::AcceptedRunPlan, ApiError> {
-    use arco_flow::orchestration::fold_capabilities::{
-        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_requires, manifest_supports,
-        visible_manifest,
-    };
-    let Some(manifest) = visible_manifest(storage).await else {
-        return Ok(accepted);
-    };
-    if !manifest_supports(&manifest, CAPABILITY) {
-        return Ok(accepted);
-    }
-    if !atomic_barrier && !manifest_requires(&manifest, CAPABILITY) {
-        let capabilities = BTreeSet::from([CAPABILITY.to_string()]);
-        if let Err(error) = crate::orchestration_compaction::establish_fold_capability_barrier(
-            config,
-            storage.clone(),
-            &capabilities,
-            Some(ctx.request_id.as_str()),
-        )
-        .await
-        {
-            tracing::warn!(
-                error = ?error,
-                capability = CAPABILITY,
-                "fold-capability barrier was not established; the run keeps the legacy rule"
-            );
-            return Ok(accepted);
-        }
-        let established = visible_manifest(storage)
-            .await
-            .is_some_and(|manifest| manifest_requires(&manifest, CAPABILITY));
-        if !established {
-            tracing::warn!(
-                capability = CAPABILITY,
-                "fold-capability barrier is not visible; the run keeps the legacy rule"
-            );
-            return Ok(accepted);
+/// How a plan frozen by this API selects the verified-output dependency
+/// release. The worker-pull pilot accepts a plan by publishing its events and
+/// the capability together; other runs establish the shared fold-capability
+/// barrier through the compactor this API uses, as every writer does.
+fn dependency_release<'a>(
+    config: &'a crate::config::Config,
+    compactor: &'a MicroCompactor,
+    pilot: bool,
+) -> arco_flow::orchestration::interim_manifest_planning::DependencyRelease<'a> {
+    use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
+    if pilot {
+        DependencyRelease::Atomic
+    } else {
+        DependencyRelease::Barrier {
+            compactor,
+            orch_compactor_url: config
+                .orchestration_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
         }
     }
-    accepted
-        .with_verified_output_release()
-        .map_err(|e| ApiError::internal(format!("failed to bind dependency release: {e}")))
 }
 
 fn reject_reserved_lineage_labels(labels: &HashMap<String, String>) -> Result<(), ApiError> {
@@ -3238,6 +3104,7 @@ fn resolve_partition_key(
     partitioning: &PartitioningSpec,
     cutoff: Option<DateTime<Utc>>,
 ) -> Result<ResolvedPartitionKey, ApiError> {
+    let evaluation_time = Utc::now();
     if request.partition_key.is_some() && !request.partitions.is_empty() {
         return Err(ApiError::bad_request(
             "use either partitionKey or partitions, not both",
@@ -3270,7 +3137,7 @@ fn resolve_partition_key(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<HashMap<_, _>>();
         let (normalized_key, normalized) =
-            normalize_partition_key(&raw_dimensions, partitioning, cutoff)?;
+            normalize_partition_key(&raw_dimensions, partitioning, cutoff, evaluation_time)?;
         let normalized_canonical = normalized_key.canonical_string();
 
         // Validate that normalization produced a fully canonical, ADR-011 compliant key.
@@ -3313,7 +3180,7 @@ fn resolve_partition_key(
         })
         .collect::<HashMap<_, _>>();
     let (normalized_key, normalized) =
-        normalize_partition_key(&raw_dimensions, partitioning, cutoff)?;
+        normalize_partition_key(&raw_dimensions, partitioning, cutoff, evaluation_time)?;
     let normalized_canonical = normalized_key.canonical_string();
 
     // Validate that normalization produced a fully canonical, ADR-011 compliant key.
@@ -3364,232 +3231,15 @@ fn normalize_partition_key(
     raw_dimensions: &HashMap<String, arco_core::partition::ScalarValue>,
     partitioning: &PartitioningSpec,
     cutoff: Option<DateTime<Utc>>,
+    evaluation_time: DateTime<Utc>,
 ) -> Result<(arco_core::partition::PartitionKey, bool), ApiError> {
-    let provided_keys: HashSet<&str> = raw_dimensions.keys().map(String::as_str).collect();
-    let expected_keys: HashSet<&str> = partitioning
-        .dimensions
-        .iter()
-        .map(|dim| dim.name.as_str())
-        .collect();
-
-    if partitioning.is_partitioned && provided_keys != expected_keys {
-        let expected = partitioning
-            .dimensions
-            .iter()
-            .map(|dim| dim.name.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
-        let provided = provided_keys
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(ApiError::bad_request(format!(
-            "partitionKey dimensions must match manifest dimensions: expected [{expected}], got [{provided}]"
-        )));
-    }
-
-    let cutoff_active = cutoff.is_some_and(|cutoff| Utc::now() >= cutoff);
-    let mut normalized = arco_core::partition::PartitionKey::new();
-    let mut normalized_time_string = false;
-
-    for dim in &partitioning.dimensions {
-        let Some(value) = raw_dimensions.get(&dim.name) else {
-            continue;
-        };
-
-        let (normalized_value, did_normalize) = match dim.kind.as_str() {
-            "time" => normalize_time_dimension_value(dim, value, cutoff_active)?,
-            "static" => normalize_static_dimension_value(dim, value)?,
-            "tenant" => normalize_tenant_dimension_value(dim, value)?,
-            _ => {
-                return Err(ApiError::bad_request(format!(
-                    "unsupported partition dimension kind '{}' for '{}'",
-                    dim.kind, dim.name
-                )));
-            }
-        };
-
-        if did_normalize {
-            normalized_time_string = true;
-        }
-
-        normalized.insert(dim.name.clone(), normalized_value);
-    }
-
-    Ok((normalized, normalized_time_string))
-}
-
-fn normalize_time_dimension_value(
-    dim: &DimensionSpec,
-    value: &arco_core::partition::ScalarValue,
-    cutoff_active: bool,
-) -> Result<(arco_core::partition::ScalarValue, bool), ApiError> {
-    match value {
-        arco_core::partition::ScalarValue::Date(date) => {
-            enforce_time_granularity(dim, "day")?;
-            Ok((arco_core::partition::ScalarValue::Date(date.clone()), false))
-        }
-        arco_core::partition::ScalarValue::Timestamp(timestamp) => {
-            enforce_time_granularity(dim, "hour")?;
-
-            if dim.granularity.as_deref() == Some("hour") {
-                // Hour-partitioned dimensions must be aligned to the hour.
-                let parsed = DateTime::parse_from_rfc3339(timestamp).map_err(|_| {
-                    ApiError::bad_request(format!(
-                        "time dimension '{}' must use canonical UTC timestamp",
-                        dim.name
-                    ))
-                })?;
-                let utc = parsed.with_timezone(&Utc);
-                if utc.minute() != 0 || utc.second() != 0 || utc.nanosecond() != 0 {
-                    return Err(ApiError::bad_request(format!(
-                        "time dimension '{}' must be aligned to the hour",
-                        dim.name
-                    )));
-                }
-            }
-
-            Ok((
-                arco_core::partition::ScalarValue::Timestamp(timestamp.clone()),
-                false,
-            ))
-        }
-        arco_core::partition::ScalarValue::String(raw) => {
-            if cutoff_active {
-                return Err(ApiError::bad_request(format!(
-                    "time partition values must use d:/t: tags for '{}'",
-                    dim.name
-                )));
-            }
-
-            let normalized = match dim.granularity.as_deref() {
-                Some("day") => {
-                    let parsed = parse_date(raw).ok_or_else(|| {
-                        ApiError::bad_request(format!(
-                            "time dimension '{}' expects YYYY-MM-DD",
-                            dim.name
-                        ))
-                    })?;
-                    arco_core::partition::ScalarValue::Date(parsed)
-                }
-                Some("hour") => {
-                    let parsed = parse_rfc3339_timestamp(raw, true).ok_or_else(|| {
-                        ApiError::bad_request(format!(
-                            "time dimension '{}' expects RFC3339 timestamp",
-                            dim.name
-                        ))
-                    })?;
-                    arco_core::partition::ScalarValue::Timestamp(parsed)
-                }
-                Some(granularity) => {
-                    return Err(ApiError::bad_request(format!(
-                        "unsupported time granularity '{}' for '{}'",
-                        granularity, dim.name
-                    )));
-                }
-                None => {
-                    if let Some(parsed) = parse_date(raw) {
-                        arco_core::partition::ScalarValue::Date(parsed)
-                    } else if let Some(parsed) = parse_rfc3339_timestamp(raw, false) {
-                        arco_core::partition::ScalarValue::Timestamp(parsed)
-                    } else {
-                        return Err(ApiError::bad_request(format!(
-                            "time dimension '{}' expects YYYY-MM-DD or RFC3339 timestamp",
-                            dim.name
-                        )));
-                    }
-                }
-            };
-
-            tracing::warn!(
-                dimension = %dim.name,
-                value = %raw,
-                "normalized time partition string to tagged value"
-            );
-
-            Ok((normalized, true))
-        }
-        _ => Err(ApiError::bad_request(format!(
-            "time dimension '{}' must use d:/t: or s: value",
-            dim.name
-        ))),
-    }
-}
-
-fn normalize_static_dimension_value(
-    dim: &DimensionSpec,
-    value: &arco_core::partition::ScalarValue,
-) -> Result<(arco_core::partition::ScalarValue, bool), ApiError> {
-    let arco_core::partition::ScalarValue::String(raw) = value else {
-        return Err(ApiError::bad_request(format!(
-            "dimension '{}' must use string values",
-            dim.name
-        )));
-    };
-
-    if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty()) {
-        if !values.contains(raw) {
-            return Err(ApiError::bad_request(format!(
-                "dimension '{}' value '{}' is not allowed",
-                dim.name, raw
-            )));
-        }
-    }
-
-    Ok((
-        arco_core::partition::ScalarValue::String(raw.clone()),
-        false,
-    ))
-}
-
-fn normalize_tenant_dimension_value(
-    dim: &DimensionSpec,
-    value: &arco_core::partition::ScalarValue,
-) -> Result<(arco_core::partition::ScalarValue, bool), ApiError> {
-    let arco_core::partition::ScalarValue::String(raw) = value else {
-        return Err(ApiError::bad_request(format!(
-            "dimension '{}' must use string values",
-            dim.name
-        )));
-    };
-
-    Ok((
-        arco_core::partition::ScalarValue::String(raw.clone()),
-        false,
-    ))
-}
-
-fn enforce_time_granularity(dim: &DimensionSpec, expected: &str) -> Result<(), ApiError> {
-    match dim.granularity.as_deref() {
-        Some(granularity) if granularity == expected => Ok(()),
-        Some(_granularity) => Err(ApiError::bad_request(format!(
-            "time dimension '{}' expects {} granularity",
-            dim.name, expected
-        ))),
-        None => Ok(()),
-    }
-}
-
-fn parse_date(value: &str) -> Option<String> {
-    NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .ok()
-        .map(|date| date.format("%Y-%m-%d").to_string())
-}
-
-fn parse_rfc3339_timestamp(value: &str, require_hour_boundary: bool) -> Option<String> {
-    let parsed = DateTime::parse_from_rfc3339(value).ok()?;
-    let utc = parsed.with_timezone(&Utc);
-
-    if require_hour_boundary && (utc.minute() != 0 || utc.second() != 0 || utc.nanosecond() != 0) {
-        return None;
-    }
-
-    Some(utc.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+    arco_flow::orchestration::interim_manifest_planning::normalize_partition_key(
+        raw_dimensions,
+        partitioning,
+        cutoff,
+        evaluation_time,
+    )
+    .map_err(|error| ApiError::bad_request(error.message))
 }
 
 fn is_valid_partition_key(key: &str) -> bool {
@@ -4201,9 +3851,45 @@ fn map_backfill_with_counts(row: &BackfillRow, counts: ChunkCounts) -> BackfillR
         max_concurrent_runs: row.max_concurrent_runs,
         state: map_backfill_state(row.state),
         state_version: row.state_version,
+        failure_reason: None,
         created_at: row.created_at,
         chunk_counts: counts,
     }
+}
+
+fn partition_rejection_reason(state: &FoldState, run_key: &str) -> Option<String> {
+    state
+        .idempotency_keys
+        .get(&format!("run_request_rejected:{run_key}"))
+        .and_then(|row| row.event_type.strip_prefix("RunRequestRejected:"))
+        .map(str::to_string)
+}
+
+fn backfill_failure_reason(state: &FoldState, backfill_id: &str) -> Option<String> {
+    state
+        .idempotency_keys
+        .get(&format!("backfill_legacy_rejected:{backfill_id}"))
+        .and_then(|row| row.event_type.strip_prefix("BackfillLegacyRejected:"))
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .idempotency_keys
+                .get(&format!("backfill_planning_failed:{backfill_id}"))
+                .and_then(|row| row.event_type.strip_prefix("BackfillPlanningFailed:"))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let mut chunks: Vec<_> = state
+                .backfill_chunks
+                .values()
+                .filter(|chunk| chunk.backfill_id == backfill_id)
+                .collect();
+            chunks.sort_by_key(|chunk| chunk.chunk_index);
+            chunks
+                .into_iter()
+                .flat_map(BackfillChunkRow::run_keys)
+                .find_map(|key| partition_rejection_reason(state, &key))
+        })
 }
 
 fn map_backfill(row: &BackfillRow, chunks: &[&BackfillChunkRow]) -> BackfillResponse {
@@ -4220,7 +3906,7 @@ fn map_chunk_state(state: ChunkState) -> ChunkStateResponse {
     }
 }
 
-fn map_backfill_chunk(row: &BackfillChunkRow) -> BackfillChunkResponse {
+fn map_backfill_chunk(row: &BackfillChunkRow, state: &FoldState) -> BackfillChunkResponse {
     BackfillChunkResponse {
         chunk_id: row.chunk_id.clone(),
         backfill_id: row.backfill_id.clone(),
@@ -4228,6 +3914,30 @@ fn map_backfill_chunk(row: &BackfillChunkRow) -> BackfillChunkResponse {
         partition_keys: row.partition_keys.clone(),
         run_key: row.run_key.clone(),
         run_id: row.run_id.clone(),
+        partition_runs: if row.is_partitioned_run_format() {
+            row.partition_keys
+                .iter()
+                .zip(row.run_keys())
+                .map(|(partition_key, run_key)| {
+                    let run_id = state
+                        .run_key_index
+                        .get(&run_key)
+                        .map(|index| index.run_id.clone());
+                    BackfillPartitionRunResponse {
+                        partition_key: partition_key.clone(),
+                        failure_reason: partition_rejection_reason(state, &run_key),
+                        run_key,
+                        run_id,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        failure_reason: row
+            .run_keys()
+            .iter()
+            .find_map(|key| partition_rejection_reason(state, key)),
         state: map_chunk_state(row.state),
     }
 }
@@ -4416,7 +4126,7 @@ async fn publish_accepted_plan(
     append_events_and_compact(
         &state.config,
         storage.clone(),
-        plan.publication_events(sha256),
+        arco_flow::orchestration::interim_manifest_planning::publication_events(plan, sha256),
         Some(&ctx.request_id),
     )
     .await
@@ -4747,9 +4457,7 @@ pub(crate) async fn trigger_run(
             }),
         ),
     };
-    let accepted =
-        bind_verified_output_release(&state.config, &ctx, accepted, &storage, pilot).await?;
-    let accepted = if pilot {
+    let mut accepted = if pilot {
         let plan = accepted
             .with_rivers_retry_policy()
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -4759,15 +4467,26 @@ pub(crate) async fn trigger_run(
     } else {
         accepted
     };
+    if accepted.events.len() != 2 {
+        return Err(ApiError::internal(
+            "execution plan must have two accepted events",
+        ));
+    }
+    let compactor = MicroCompactor::new(storage.clone());
+    let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
+        &storage,
+        &run_id,
+        &plan_id,
+        &mut accepted,
+        dependency_release(&state.config, &compactor, pilot),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("failed to freeze execution plan: {e}")))?;
     let [run_event, plan_event] = accepted.events.as_slice() else {
         return Err(ApiError::internal(
             "execution plan must have two accepted events",
         ));
     };
-    let sha256 = accepted
-        .persist(&storage, &run_id, &plan_id)
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to freeze execution plan: {e}")))?;
     if let Some(run_key) = &request.run_key {
         let reservation = RunKeyReservation {
             run_key: run_key.clone(),
@@ -5034,7 +4753,7 @@ pub(crate) async fn rerun_run(
             Ok((task.key.clone(), payload))
         })
         .collect::<Result<BTreeMap<_, _>, ApiError>>()?;
-    let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+    let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
         version: 1,
         manifest: parent_plan.and_then(|p| p.manifest),
         native_delta: None,
@@ -5057,12 +4776,16 @@ pub(crate) async fn rerun_run(
             }),
         ),
     };
-    let accepted =
-        bind_verified_output_release(&state.config, &ctx, accepted, &storage, false).await?;
-    let sha256 = accepted
-        .persist(&storage, &run_id, &plan_id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let compactor = MicroCompactor::new(storage.clone());
+    let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
+        &storage,
+        &run_id,
+        &plan_id,
+        &mut accepted,
+        dependency_release(&state.config, &compactor, false),
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let reservation = RunKeyReservation {
         run_key: run_key.clone(),
         run_id: run_id.clone(),
@@ -5109,7 +4832,7 @@ pub(crate) async fn rerun_run(
     append_events_and_compact(
         &state.config,
         storage,
-        accepted.publication_events(&sha256),
+        arco_flow::orchestration::interim_manifest_planning::publication_events(&accepted, &sha256),
         Some(ctx.request_id.as_str()),
     )
     .await?;
@@ -6428,6 +6151,7 @@ pub(crate) async fn list_sensor_evals(
     tag = "Orchestration",
     security(("bearerAuth" = []))
 )]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn create_backfill(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
@@ -6476,6 +6200,7 @@ pub(crate) async fn create_backfill(
         total_partitions,
         chunk_size,
         max_concurrent_runs,
+        partition_manifest: None,
     };
 
     let fingerprint = compute_backfill_fingerprint(
@@ -6507,9 +6232,98 @@ pub(crate) async fn create_backfill(
         return Ok((StatusCode::OK, Json(existing)).into_response());
     }
 
-    input.code_version = load_latest_manifest(&storage)
+    let previous_input = load_backfill_idempotency_record_with_version(&storage, &idempotency_key)
         .await?
-        .map(|manifest| manifest.code_version_id);
+        .and_then(|record| record.record.input);
+    if let Some(previous_input) = previous_input {
+        input = previous_input;
+    } else {
+        if storage
+            .head_raw(MANIFEST_LATEST_INDEX_PATH)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::bad_request(
+                "no manifest deployed for workspace; deploy a manifest before triggering a run",
+            ));
+        }
+        let snapshot =
+            arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(&storage)
+                .await
+                .map_err(|_| {
+                    ApiError::from_status_and_message(
+                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                        "deployed manifest temporarily unavailable",
+                    )
+                })?;
+        let asset = input
+            .asset_selection
+            .first()
+            .ok_or_else(|| ApiError::bad_request("assetSelection cannot be empty"))?;
+        let canonical = arco_flow::orchestration::canonicalize_asset_key(asset)
+            .map_err(ApiError::bad_request)?;
+        if !snapshot.task_payloads.contains_key(&canonical) {
+            return Err(ApiError::bad_request(format!(
+                "unknown asset key: {canonical}"
+            )));
+        }
+        match &mut input.partition_selector {
+            PartitionSelector::Explicit { partition_keys } => {
+                validate_explicit_partition_keys(partition_keys)?;
+                let roots = [canonical];
+                let evaluation_time = Utc::now();
+                let normalized = partition_keys
+                    .iter()
+                    .map(|key| {
+                        snapshot
+                            .validate_partition_key(
+                                &roots,
+                                key,
+                                state.config.partition_time_string_cutoff,
+                                evaluation_time,
+                            )
+                            .map_err(|error| ApiError::bad_request(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                validate_explicit_partition_keys(&normalized)?;
+                *partition_keys = normalized;
+            }
+            selector => {
+                let (start, end) = match selector {
+                    PartitionSelector::Range { start, end } => (start.as_str(), end.as_str()),
+                    PartitionSelector::Filter { filters } => {
+                        arco_flow::orchestration::controllers::BackfillController::filter_start_end(
+                            filters,
+                        )
+                        .ok_or_else(|| {
+                            ApiError::bad_request("unsupported backfill filter selector")
+                        })?
+                    }
+                    PartitionSelector::Explicit { .. } => {
+                        return Err(ApiError::internal("invalid range selector"));
+                    }
+                };
+                let keys =
+                    snapshot
+                        .partition_range(asset, start, end)
+                        .map_err(|error| match error {
+                            arco_flow::error::Error::Configuration { message } => {
+                                ApiError::bad_request(message)
+                            }
+                            other => ApiError::internal(other.to_string()),
+                        })?;
+                if keys.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "partition range resolves to zero partitions",
+                    ));
+                }
+                input.total_partitions = u32::try_from(keys.len())
+                    .map_err(|_| ApiError::bad_request("too many partitions"))?;
+                input.partition_manifest = Some(snapshot.manifest);
+            }
+        }
+        input.code_version = Some(snapshot.code_version_id);
+    }
 
     let response = Box::pin(append_backfill_created_event(
         state.as_ref(),
@@ -6563,7 +6377,9 @@ pub(crate) async fn list_backfills(
                 .get(&b.backfill_id)
                 .cloned()
                 .unwrap_or_default();
-            map_backfill_with_counts(b, counts)
+            let mut response = map_backfill_with_counts(b, counts);
+            response.failure_reason = backfill_failure_reason(&fold_state, &b.backfill_id);
+            response
         })
         .collect();
 
@@ -6630,7 +6446,92 @@ pub(crate) async fn get_backfill(
         .filter(|c| c.backfill_id == backfill_id)
         .collect();
 
-    Ok(Json(map_backfill(backfill, &chunks)))
+    let mut response = map_backfill(backfill, &chunks);
+    response.failure_reason = backfill_failure_reason(&fold_state, &backfill_id);
+    Ok(Json(response))
+}
+
+/// Resume a paused backfill if its persisted shape remains supported.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume",
+    params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
+    responses((status = 200, description = "Backfill resumed", body = BackfillResponse),
+              (status = 409, description = "Backfill cannot be resumed", body = ApiErrorBody)),
+    tag = "Orchestration", security(("bearerAuth" = []))
+)]
+pub(crate) async fn resume_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path((workspace_id, backfill_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_workspace(&ctx, &workspace_id)?;
+    require_legacy_flow_writes(&state.config)?;
+    let fold_state = load_orchestration_state(&ctx, &state).await?;
+    let backfill = fold_state
+        .backfills
+        .get(&backfill_id)
+        .ok_or_else(|| ApiError::not_found(format!("backfill not found: {backfill_id}")))?;
+    if let Some(reason) = backfill_failure_reason(&fold_state, &backfill_id) {
+        return Err(ApiError::conflict(reason));
+    }
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let pin = match &backfill.partition_selector {
+        PartitionSelector::Range { .. } | PartitionSelector::Filter { .. } => {
+            arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest(
+                &storage,
+                &backfill_id,
+            )
+            .await
+            .map_err(|error| {
+                ApiError::from_status_and_message(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    error.to_string(),
+                )
+            })?
+        }
+        PartitionSelector::Explicit { .. } => None,
+    };
+    if let Some(reason) = arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
+        backfill,
+        &fold_state,
+        pin.is_some(),
+    ) {
+        return Err(ApiError::conflict(format!(
+            "legacy_shape_unsupported/{reason}"
+        )));
+    }
+    if backfill.state != BackfillState::Paused {
+        return Err(ApiError::conflict("backfill is not paused"));
+    }
+    let event = OrchestrationEvent::new(
+        &ctx.tenant,
+        &workspace_id,
+        OrchestrationEventData::BackfillStateChanged {
+            backfill_id: backfill_id.clone(),
+            from_state: BackfillState::Paused,
+            to_state: BackfillState::Running,
+            state_version: backfill.state_version.saturating_add(1),
+            changed_by: ctx.user_id.clone(),
+        },
+    );
+    append_event_and_compact(&state.config, storage, event, Some(ctx.request_id.as_str())).await?;
+    let updated = load_orchestration_state(&ctx, &state).await?;
+    let row = updated
+        .backfills
+        .get(&backfill_id)
+        .ok_or_else(|| ApiError::not_found("backfill not found"))?;
+    if row.state != BackfillState::Running {
+        return Err(ApiError::conflict(
+            "backfill resume lost to a concurrent state change",
+        ));
+    }
+    let chunks: Vec<&BackfillChunkRow> = updated
+        .backfill_chunks
+        .values()
+        .filter(|chunk| chunk.backfill_id == backfill_id)
+        .collect();
+    Ok(Json(map_backfill(row, &chunks)))
 }
 
 /// List backfill chunks.
@@ -6675,7 +6576,7 @@ pub(crate) async fn list_backfill_chunks(
         .backfill_chunks
         .values()
         .filter(|c| c.backfill_id == backfill_id)
-        .map(map_backfill_chunk)
+        .map(|chunk| map_backfill_chunk(chunk, &fold_state))
         .collect();
 
     if let Some(state_filter) = query.state {
@@ -6911,6 +6812,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(get_backfill),
         )
         .route(
+            "/workspaces/:workspace_id/backfills/:backfill_id/resume",
+            post(resume_backfill),
+        )
+        .route(
             "/workspaces/:workspace_id/backfills/:backfill_id/chunks",
             get(list_backfill_chunks),
         )
@@ -6941,6 +6846,62 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn partitioned_backfill_chunk_exposes_each_run_key() {
+        use arco_flow::orchestration::compactor::fold::RunKeyIndexRow;
+        let chunk = BackfillChunkRow {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            chunk_id: "bf:0".into(),
+            backfill_id: "bf".into(),
+            chunk_index: 0,
+            partition_keys: vec!["a".into(), "b".into()],
+            run_key: "backfill:bf:chunk:0:v2".into(),
+            run_id: None,
+            state: ChunkState::Planned,
+            row_version: "event".into(),
+        };
+        let mut state = FoldState::new();
+        let first = chunk.run_keys()[0].clone();
+        state.run_key_index.insert(
+            first.clone(),
+            RunKeyIndexRow {
+                tenant_id: "tenant".into(),
+                workspace_id: "workspace".into(),
+                run_key: first,
+                run_id: "run-a".into(),
+                request_fingerprint: "fp".into(),
+                code_version: None,
+                created_at: Utc::now(),
+                row_version: "event".into(),
+            },
+        );
+        state.fold_event(&OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunRequestRejected {
+                run_key: chunk.run_keys()[1].clone(),
+                reason: "AssetNotInManifest".into(),
+                message: "asset removed".into(),
+                manifest_sha256: None,
+                planner_version: 1,
+            },
+        ));
+        let response = map_backfill_chunk(&chunk, &state);
+        assert_eq!(
+            response.failure_reason.as_deref(),
+            Some("AssetNotInManifest")
+        );
+        assert_eq!(
+            response.partition_runs[1].failure_reason.as_deref(),
+            Some("AssetNotInManifest")
+        );
+        assert_eq!(response.partition_runs.len(), 2);
+        assert_eq!(response.partition_runs[0].run_id.as_deref(), Some("run-a"));
+        assert_eq!(response.partition_runs[1].partition_key, "b");
+        assert!(response.partition_runs[1].run_id.is_none());
+    }
 
     struct FailLedgerPutsBackend {
         inner: MemoryBackend,
@@ -7351,6 +7312,42 @@ mod tests {
             kind: "tenant".to_string(),
             granularity: None,
             values: None,
+        }
+    }
+
+    #[test]
+    fn manual_and_automation_partition_normalization_match() {
+        use arco_flow::orchestration::interim_manifest_planning::ManifestSnapshot;
+        let bytes = br#"{"manifestId":"m1","tenantId":"tenant","workspaceId":"workspace","codeVersionId":"v1","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[{"key":{"namespace":"a","name":"monthly"},"id":"m","partitioning":{"dimensions":[{"name":"month","kind":"time","granularity":"month"}]}},{"key":{"namespace":"a","name":"daily"},"id":"d","partitioning":{"dimensions":[{"name":"date","kind":"time","granularity":"day"}]}}]}"#;
+        let snapshot = ManifestSnapshot::from_bytes("tenant", "workspace", "m1", bytes).unwrap();
+        let stored: StoredManifest = serde_json::from_slice(bytes).unwrap();
+        for asset in &stored.assets {
+            let key = format!("{}.{}", asset.key.namespace, asset.key.name);
+            assert_eq!(
+                snapshot.task_payloads[&key]["asset"],
+                serde_json::to_value(asset).unwrap()
+            );
+        }
+        for (root, name, granularity, raw, cutoff) in [
+            ("a.monthly", "month", "month", "month=s:MjAyNS0wMQ", None),
+            ("a.daily", "date", "day", "date=s:MjAyNS0wMS0wMQ", None),
+            (
+                "a.daily",
+                "date",
+                "day",
+                "date=s:MjAyNS0wMS0wMQ",
+                Some(Utc::now()),
+            ),
+            ("a.daily", "date", "day", "date=d:2025-01-01", None),
+        ] {
+            let key = PartitionKey::parse(raw).unwrap();
+            let values = key.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let spec = partitioning_spec(vec![time_dimension(name, Some(granularity))]);
+            let manual = normalize_partition_key(&values, &spec, cutoff, Utc::now())
+                .map(|(key, _)| key.canonical_string());
+            let automated =
+                snapshot.validate_partition_key(&[root.into()], raw, cutoff, Utc::now());
+            assert_eq!(manual.ok(), automated.ok(), "{raw}");
         }
     }
 
@@ -8303,17 +8300,29 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_partition_selector_rejects_invalid_range_date_format() {
-        let err = parse_partition_selector(PartitionSelectorRequest::Range {
-            start: "2025/01/01".to_string(),
-            end: "2025-01-03".to_string(),
+    fn test_parse_partition_selector_rejects_duplicate_partition_keys() {
+        let error = validate_explicit_partition_keys(&["region=s:YQ".into(), "region=s:YQ".into()])
+            .expect_err("duplicate partition keys must not create duplicate runs");
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(validate_explicit_partition_keys(&["2025-01-01".into()]).is_err());
+        assert!(validate_explicit_partition_keys(&["date=d:2025-01-01".into()]).is_ok());
+    }
+
+    #[test]
+    fn test_parse_partition_selector_preserves_static_range_bounds() {
+        let (selector, count) = parse_partition_selector(PartitionSelectorRequest::Range {
+            start: "east".to_string(),
+            end: "west".to_string(),
         })
-        .expect_err("expected invalid date format");
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        .expect("static bounds are resolved against the manifest");
         assert_eq!(
-            err.message(),
-            "partition selector bounds must use YYYY-MM-DD"
+            selector,
+            PartitionSelector::Range {
+                start: "east".into(),
+                end: "west".into()
+            }
         );
+        assert_eq!(count, 0);
     }
 
     #[test]
@@ -8489,6 +8498,41 @@ mod tests {
         Ok(())
     }
 
+    async fn seed_daily_backfill_manifest(state: &AppState, ctx: &RequestContext) -> Result<()> {
+        let storage = ctx
+            .scoped_storage(
+                state
+                    .storage_backend()
+                    .map_err(|error| anyhow!("{error:?}"))?,
+            )
+            .map_err(|error| anyhow!("{error:?}"))?;
+        let now = Utc::now();
+        let manifest = json!({
+            "manifestId": "m1", "tenantId": ctx.tenant, "workspaceId": ctx.workspace,
+            "manifestVersion": "1.0", "codeVersionId": "v1", "fingerprint": "fp", "git": {},
+            "assets": [{"key": {"namespace": "analytics", "name": "daily"}, "id": "daily",
+                "partitioning": {"is_partitioned": true, "dimensions": [{"name": "date", "kind": "time", "granularity": "day"}]}}],
+            "schedules": [], "deployedAt": now, "deployedBy": "test", "metadata": null,
+        });
+        storage
+            .put_raw(
+                &crate::paths::manifest_path("m1"),
+                Bytes::from(serde_json::to_vec(&manifest)?),
+                WritePrecondition::None,
+            )
+            .await?;
+        storage
+            .put_raw(
+                MANIFEST_LATEST_INDEX_PATH,
+                Bytes::from(serde_json::to_vec(
+                    &json!({"latestManifestId": "m1", "deployedAt": now}),
+                )?),
+                WritePrecondition::None,
+            )
+            .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_create_backfill_accepts_range_selector() -> Result<()> {
         let config = crate::config::Config {
@@ -8505,6 +8549,7 @@ mod tests {
             request_id: "req_01".to_string(),
             idempotency_key: None,
         };
+        seed_daily_backfill_manifest(&state, &ctx).await?;
 
         let request = CreateBackfillRequest {
             asset_selection: vec!["analytics.daily".to_string()],
@@ -8546,6 +8591,7 @@ mod tests {
             request_id: "req_01".to_string(),
             idempotency_key: None,
         };
+        seed_daily_backfill_manifest(&state, &ctx).await?;
 
         let mut filters = HashMap::new();
         filters.insert("start".to_string(), "2025-01-01".to_string());
@@ -8605,6 +8651,7 @@ mod tests {
             chunk_size: 2,
             max_concurrent_runs: 1,
             code_version: None,
+            partition_manifest: None,
         };
         let fingerprint =
             compute_backfill_fingerprint(&input.asset_selection, &partition_selector, 2, 1)
@@ -8686,7 +8733,7 @@ mod tests {
         let storage = ctx
             .scoped_storage(state.storage_backend().map_err(|err| anyhow!("{err:?}"))?)
             .map_err(|err| anyhow!("{err:?}"))?;
-        seed_latest_manifest_code_version(&storage, &ctx, "code-v1").await?;
+        seed_daily_backfill_manifest(&state, &ctx).await?;
 
         backend.set_fail_ledger_puts(true);
         let first = create_backfill(
@@ -8729,7 +8776,7 @@ mod tests {
             .backfills
             .get(&payload.backfill_id)
             .expect("visible backfill");
-        assert_eq!(row.code_version.as_deref(), Some("code-v1"));
+        assert_eq!(row.code_version.as_deref(), Some("v1"));
         Ok(())
     }
 

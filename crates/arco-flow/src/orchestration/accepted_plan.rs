@@ -78,7 +78,7 @@ pub struct AcceptedRunPlan {
     pub task_payloads: BTreeMap<String, Value>,
 }
 
-fn plan_path(plan_id: &str) -> Result<String> {
+pub(super) fn plan_path(plan_id: &str) -> Result<String> {
     if plan_id.is_empty()
         || !plan_id
             .bytes()
@@ -95,12 +95,22 @@ impl AcceptedRunPlan {
     /// The rule is recorded as the server-authored fold capability
     /// [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] on the frozen run event, which
     /// is part of the plan's canonical bytes. Plans persisted without it keep
-    /// releasing dependencies on computation success. Callers bind it only when
-    /// the visible orchestration manifest advertises the capability.
+    /// releasing dependencies on computation success. Writers bind it through
+    /// `interim_manifest_planning::persist_plan`, which first establishes the
+    /// rollout barrier.
     ///
     /// # Errors
     /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
     pub fn with_verified_output_release(mut self) -> Result<Self> {
+        self.bind_verified_output_release()?;
+        Ok(self)
+    }
+
+    /// In-place form of [`Self::with_verified_output_release`].
+    ///
+    /// # Errors
+    /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
+    pub fn bind_verified_output_release(&mut self) -> Result<()> {
         let Some(OrchestrationEvent {
             data: OrchestrationEventData::RunTriggered { labels, .. },
             fold_capabilities,
@@ -115,7 +125,18 @@ impl AcceptedRunPlan {
             ));
         }
         fold_capabilities.insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
-        Ok(self)
+        Ok(())
+    }
+
+    /// Returns whether the plan's frozen run event binds the verified-output
+    /// dependency-release rule.
+    #[must_use]
+    pub fn binds_verified_output_release(&self) -> bool {
+        self.events.first().is_some_and(|event| {
+            event
+                .fold_capabilities
+                .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+        })
     }
 
     /// Binds the pinned Rivers compatibility policy and final event order before acceptance.
@@ -307,7 +328,7 @@ pub async fn load_accepted_run_plan(
     Ok(plan)
 }
 
-async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
+pub(super) async fn read_metadata(storage: &ScopedStorage, path: &str) -> Result<Bytes> {
     let meta = storage
         .head_raw(path)
         .await?

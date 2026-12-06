@@ -52,9 +52,16 @@ pub enum WriteResult {
         /// The new version token after the write.
         version: String,
     },
-    /// Precondition failed, returns current version token.
+    /// Precondition failed: the write was not applied.
     PreconditionFailed {
-        /// The current version that caused the precondition to fail.
+        /// The object's version read back after the write was not applied,
+        /// or an empty string when the object does not exist.
+        ///
+        /// It is usually the version that made the precondition fail. It can
+        /// also equal the expected version, when the store refused the write
+        /// without a competing write landing, for example S3's
+        /// `409 ConditionalRequestConflict` to concurrent `If-Match` writes.
+        /// It therefore does not prove that another writer advanced the object.
         current_version: String,
     },
 }

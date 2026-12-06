@@ -155,6 +155,7 @@ struct ParquetTaskStateLookup {
     /// Workspace storage to reload the visible projection from; `None` only in
     /// unit tests over a fixed snapshot.
     storage: Option<arco_core::ScopedStorage>,
+    manifest: Option<arco_flow::orchestration::compactor::OrchestrationManifest>,
 }
 
 impl ParquetTaskStateLookup {
@@ -163,7 +164,7 @@ impl ParquetTaskStateLookup {
         run_id_scope: Option<String>,
     ) -> Result<Self, ApiError> {
         let compactor = MicroCompactor::new(storage.clone());
-        let (_, state) = compactor
+        let (manifest, state) = compactor
             .load_state()
             .await
             .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
@@ -171,6 +172,7 @@ impl ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope,
             storage: Some(storage),
+            manifest: Some(manifest),
         })
     }
 
@@ -208,6 +210,12 @@ impl ParquetTaskStateLookup {
 }
 
 impl TaskStateLookup for ParquetTaskStateLookup {
+    fn supports_fold_capability(&self, capability: &str) -> bool {
+        self.manifest.as_ref().is_some_and(|manifest| {
+            arco_flow::orchestration::compactor::manifest_supports(manifest, capability)
+        })
+    }
+
     fn get_task_state(
         &self,
         task_id: &str,
@@ -1178,7 +1186,28 @@ mod tests {
             state: Arc::new(state),
             run_id_scope: None,
             storage: None,
+            manifest: None,
         }
+    }
+
+    #[test]
+    fn heartbeat_capability_requires_the_selected_manifest_barrier() {
+        use arco_flow::orchestration::compactor::{
+            LEASE_EXPIRY_V1, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES,
+            MANIFEST_SCHEMA_VERSION_LEGACY, OrchestrationManifest,
+        };
+        let mut lookup = lookup_with_rows(vec![]);
+        assert!(!lookup.supports_fold_capability(LEASE_EXPIRY_V1));
+        let mut manifest = OrchestrationManifest::new("revision");
+        manifest
+            .fold_capabilities
+            .insert(LEASE_EXPIRY_V1.to_string());
+        lookup.manifest = Some(manifest.clone());
+        assert!(!lookup.supports_fold_capability(LEASE_EXPIRY_V1));
+        manifest.schema_version = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
+        manifest.fold_capability_base_schema_version = Some(MANIFEST_SCHEMA_VERSION_LEGACY);
+        lookup.manifest = Some(manifest);
+        assert!(lookup.supports_fold_capability(LEASE_EXPIRY_V1));
     }
 
     #[test]
@@ -1488,6 +1517,7 @@ mod tests {
             state: Arc::new(state.clone()),
             run_id_scope: None,
             storage: None,
+            manifest: None,
         };
         let ambiguous = unscoped_lookup
             .get_task_state("extract")
@@ -1499,6 +1529,7 @@ mod tests {
             state: Arc::new(state),
             run_id_scope: Some("run-b".to_string()),
             storage: None,
+            manifest: None,
         };
         let task = scoped_lookup
             .get_task_state("extract")

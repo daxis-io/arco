@@ -144,78 +144,6 @@ runtime wiring is owned by the orchestration service layer.
   Rows written before the deadline field existed are treated as due immediately
   so an upgrade cannot preserve a stranded `RETRY_WAIT` task.
 
-## Addendum (2026-11-30): fold-capability rollout barrier
-
-**Context.** Some fold changes give new events, or new runs, semantics that a
-deployed older compactor would fold incorrectly. Examples are the
-verified-output dependency release below and a lease-expiry event. "Deploy the
-compactors first" is not enforced, and a rollback could put an older compactor
-back in front of work that depends on the new semantics.
-
-**Decision.** One generic mechanism, the fold capability, guards every such
-change:
-
-- **Names.** A capability is a string of the form `area.feature.vN`, defined in
-  `orchestration::fold_capabilities` and listed in `SUPPORTED_FOLD_CAPABILITIES`.
-  This addendum defines `dependency_release.verified_output.v1`. A lease-expiry
-  change reuses the mechanism under `lease_expiry.v1`.
-- **Advertise.** Every manifest a compactor publishes lists the capabilities its
-  build implements in `fold_capabilities`. That includes the first, empty
-  publication of a workspace. A compactor that predates a capability does not
-  list it, and one that predates the field drops it when it republishes.
-- **Check before enabling.** A writer, such as an API route or a controller,
-  selects new semantics for new work only when `manifest_supports(&manifest,
-  capability)` holds for the visible manifest. With no visible manifest, an
-  unreadable one, or one without the capability, the writer keeps the legacy
-  behaviour.
-- **Server-authored binding.** Work that depends on a capability carries it in
-  the server-authored `fold_capabilities` field of its orchestration event
-  envelope, for example the frozen `RunTriggered` event of an accepted plan.
-  Events converted from client-supplied protobuf envelopes never carry it, and
-  no event written before the field existed contains it. Client-settable values,
-  such as run labels, never select fold semantics.
-- **Barrier before the first bound work.** Before a writer appends any event
-  that depends on a capability, the visible manifest must already record the
-  capability in `required_fold_capabilities` at schema version 4
-  (`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`). The delete-channel and
-  worker-pull level moves to `base_schema_version`. The first time it needs the
-  capability, the writer gets there through the fenced compaction path with a
-  capability-only request (`MicroCompactor::require_fold_capabilities_fenced`,
-  or `required_fold_capabilities` with no event paths on a remote `/compact`).
-  That request publishes the manifest without folding any event, and the
-  writer checks that it is visible before binding. If the barrier cannot be
-  established, for example because the compactor rejects the request or the
-  publication fails, the writer keeps the legacy behaviour for that work and
-  writes no bound event. The worker-pull pilot accepts a plan by publishing its
-  events and the requirement in the same manifest, so there the barrier is
-  atomic with the work.
-- **Fail closed after enabling.** Compactors released before the barrier accept
-  at most schema version 3. They refuse a version 4 head on every path that
-  folds events, including `/compact` and `/rebuild`, both of which validate the
-  head manifest first. A capability-aware compactor refuses a manifest, or an
-  event, that requires a capability it does not implement. Remote compaction
-  requests for bound work, and capability-only requests, send
-  `required_fold_capabilities`. Compactors released before the field reject the
-  request as an unknown field (`deny_unknown_fields`) instead of acting on it.
-  Compactions that fold bound work also record its capabilities. The required
-  set never shrinks.
-
-**Deployment and rollback.** Deploy compactors, and every binary that compacts
-in process, before the writers that bind new work. Writers keep the legacy
-behaviour until a capability-aware compactor has published the workspace's
-manifest. Once a writer has established the barrier, rolling a compactor back
-to a build without the capability halts compaction for that workspace,
-including ledger rebuilds. The rolled-back compactor refuses the schema version
-or the required capability, so it never folds bound work. Upgrade it again to
-resume. Projection reads are unaffected. A rollback before the barrier is
-established needs nothing special, because no bound work exists yet.
-
-**Adding a capability.** Define the constant and add it to
-`SUPPORTED_FOLD_CAPABILITIES`. Bind new work through the event envelope field.
-Gate the writer on `manifest_supports`, and establish the barrier before it
-writes its first bound work. Version the fold change on the bound work, never
-on client input.
-
 ## Addendum (2026-11-30): verified-output dependency release
 
 **Context.** The fold released a downstream dependency as soon as the upstream
@@ -225,12 +153,17 @@ pending and forged upstream outputs. The owner decided that a downstream task
 must wait for owner-verified upstream output.
 
 **Decision.** Readiness becomes a versioned rule bound per run through the
-fold capability `dependency_release.verified_output.v1`:
+fold capability `dependency_release.verified_output.v1`, which uses the shared
+fold-capability barrier described in ADR-046 ("Fold capability barrier"):
 
-- When the visible manifest advertises the capability, the API binds it on the
-  frozen `RunTriggered` event of each new manual run or rerun plan. The binding
-  is part of the accepted plan's canonical bytes and is persisted on the run row
-  (`runs.fold_capabilities`).
+- Every writer that freezes a run plan binds the capability on its frozen
+  `RunTriggered` event, through the shared freeze path
+  (`interim_manifest_planning::persist_plan`). This covers manual runs, reruns
+  and automation-created runs. The binding is part of the accepted plan's
+  canonical bytes and is persisted on the run row (`runs.fold_capabilities`).
+  Before the first bound plan in a workspace, the writer establishes the barrier
+  for the capability and checks that the selected manifest supports it. If it
+  cannot, the plan keeps the legacy rule.
 - For a bound run, an upstream task with `requires_visible_output = true`
   satisfies its downstream edges only when its output becomes `Visible`. That
   happens in the completion that records it as `Visible`, or in a later
@@ -267,15 +200,28 @@ fold capability `dependency_release.verified_output.v1`:
   idempotent.
 - Runs without the binding fold exactly as before. That covers every run
   accepted before the rule existed, including one whose client-supplied labels
-  happen to read `arco.dependency_release: verified-output-v1`, as well as runs
-  created by automation and runs accepted while the visible manifest did not
-  advertise the capability.
+  happen to read `arco.dependency_release: verified-output-v1`, and runs whose
+  writer could not establish the barrier.
 
 **Consequences.** Existing histories keep their meaning. A replay test pins an
 old-shape plan and history, with and without that historical label, to the
 projection the fold produced before the rule was added. There is no
 publication deadline yet, so a required output that is never published leaves
 its run `RUNNING` until it is cancelled.
+
+## Acceptance and lease expiry addendum
+
+[ADR-046](adr-046-flow-acceptance-frontier.md) defines acceptance as folding
+into the pointer-selected manifest chain. Lease expiry is a checked proposal:
+the fold applies it only to the unchanged running attempt. A heartbeat or
+completion accepted first wins; once expiry is accepted, the old attempt is
+stale and a retry can overlap it. Watermark age is not the safety check for
+this proposal. The heartbeat deadline starts at attempt start and uses the
+later of that time and the last heartbeat, plus timeout and grace.
+Heartbeat events without a server fold marker retain their original overwrite semantics on replay;
+server heartbeat version 2 folds timestamps monotonically. Writers emit it only after the
+selected manifest advertises `lease_expiry.v1`. The shared capability barrier
+and its fail-closed rollback procedure are described in ADR-046.
 
 ## Related ADRs
 

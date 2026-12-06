@@ -65,6 +65,7 @@ pub struct DispatcherServiceState {
     timer_target_url: Option<String>,
     timer_target_audience: Option<String>,
     timer_queue: Option<String>,
+    dispatch_burst_cap: usize,
 }
 
 impl DispatcherServiceState {
@@ -85,6 +86,15 @@ impl DispatcherServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
+        let dispatch_burst_cap = match std::env::var("ARCO_FLOW_DISPATCH_BURST_CAP") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| Error::configuration("invalid ARCO_FLOW_DISPATCH_BURST_CAP"))?,
+            Err(std::env::VarError::NotPresent) => 100,
+            Err(_) => return Err(Error::configuration("invalid ARCO_FLOW_DISPATCH_BURST_CAP")),
+        };
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -100,6 +110,7 @@ impl DispatcherServiceState {
             timer_target_url: config.timer_target_url,
             timer_target_audience: config.timer_target_audience,
             timer_queue: config.timer_queue,
+            dispatch_burst_cap,
         })
     }
 }
@@ -194,7 +205,8 @@ async fn run_handler(
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }
 
-    let ready_controller = ReadyDispatchController::with_defaults();
+    let ready_controller =
+        ReadyDispatchController::with_defaults().with_burst_cap(state.dispatch_burst_cap);
     let ready_actions = ready_controller.reconcile(&manifest, &fold_state);
 
     let mut ready_events = Vec::new();
@@ -224,8 +236,10 @@ async fn run_handler(
         .await?;
     }
 
-    let outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
-    let dispatcher = DispatcherController::with_defaults();
+    let mut outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
+    outbox_rows.sort_by(|left, right| left.dispatch_id.cmp(&right.dispatch_id));
+    // Failed enqueue attempts must not consume the creation budget.
+    let dispatcher = DispatcherController::with_defaults().with_burst_cap(usize::MAX);
     let dispatch_actions = dispatcher.reconcile(&manifest, &outbox_rows);
 
     let mut dispatch_events = Vec::new();
@@ -235,6 +249,9 @@ async fn run_handler(
     let mut errors = Vec::new();
 
     for action in &dispatch_actions {
+        if dispatch_enqueued + dispatch_deduplicated >= state.dispatch_burst_cap {
+            break;
+        }
         let DispatchAction::CreateCloudTask {
             dispatch_id,
             cloud_task_id,

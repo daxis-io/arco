@@ -33,7 +33,7 @@ use arco_flow::orchestration::events::{
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
 use arco_flow::orchestration::fold_capabilities::{
-    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_requires, manifest_supports,
+    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
 };
 use arco_worker_contract::{ErrorCategory, PublicationDescriptor, TaskError, TaskOutput};
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -438,9 +438,9 @@ async fn compactor_refuses_unimplemented_fold_capabilities() {
     let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
     let mut manifest: Value =
         serde_json::from_slice(&storage.get_raw(&manifest_path).await.unwrap()).unwrap();
-    manifest["base_schema_version"] = manifest["schema_version"].clone();
+    manifest["fold_capability_base_schema_version"] = manifest["schema_version"].clone();
     manifest["schema_version"] = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES.into();
-    manifest["required_fold_capabilities"] = serde_json::json!(["future_area.feature.v9"]);
+    manifest["fold_capabilities"] = serde_json::json!(["future_area.feature.v9"]);
     storage
         .put_raw(
             &manifest_path,
@@ -495,18 +495,14 @@ async fn bound_history_releases_dependents_only_after_verification_across_compac
             .fold_capabilities
             .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
     );
-    // The compaction that folded the bound run raised the barrier: compactors
-    // released before it refuse this manifest's schema version.
+    // The compaction that folded the bound run enabled the capability on the
+    // shared barrier: compactors released before it refuse this schema version.
     let manifest = MicroCompactor::new(storage.clone())
         .visible_manifest()
         .await
         .unwrap()
         .unwrap();
     assert!(manifest_supports(
-        &manifest,
-        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
-    ));
-    assert!(manifest_requires(
         &manifest,
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
     ));
@@ -592,7 +588,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
     let compactor = MicroCompactor::new(storage.clone());
 
     let barrier = compactor.visible_manifest().await.unwrap().unwrap();
-    assert!(manifest_requires(
+    assert!(manifest_supports(
         &barrier,
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
     ));
@@ -611,7 +607,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
     assert_eq!(barrier.watermarks.last_committed_event_id, None);
     // Re-establishing an existing barrier publishes nothing.
     let again = compactor
-        .require_fold_capabilities(&barrier.required_fold_capabilities)
+        .require_fold_capabilities(&barrier.fold_capabilities)
         .await
         .unwrap();
     assert_eq!(again.manifest_id, barrier.manifest_id);
@@ -635,7 +631,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
     );
     assert_eq!(down.deps_satisfied_count, 1);
     let head = compactor.visible_manifest().await.unwrap().unwrap();
-    assert!(manifest_requires(
+    assert!(manifest_supports(
         &head,
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
     ));
@@ -660,7 +656,7 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
     let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
     let mut manifest: Value =
         serde_json::from_slice(&storage.get_raw(&manifest_path).await.unwrap()).unwrap();
-    manifest["required_fold_capabilities"]
+    manifest["fold_capabilities"]
         .as_array_mut()
         .unwrap()
         .push("future_area.feature.v9".into());
@@ -682,5 +678,15 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
         error.to_string().contains("future_area.feature.v9"),
         "{error}"
     );
-    assert!(compactor.load_state().await.unwrap().1.runs.is_empty());
+    // Nothing was published: the selected manifest is still the barrier, and
+    // controllers fail closed on it too rather than act on a projection.
+    let selected: Value = serde_json::from_slice(
+        &storage
+            .get_raw(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(selected["manifest_path"], pointer["manifest_path"]);
+    assert!(compactor.load_state().await.is_err());
 }

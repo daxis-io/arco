@@ -11,6 +11,7 @@
 //! - `POST   /workspaces/{workspace_id}/runs/{run_id}/logs` - Retired task log upload (410)
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}/logs` - Get run logs
 //! - `POST   /workspaces/{workspace_id}/sensors/{sensor_id}/evaluate` - Manual sensor evaluate
+//! - `POST   /workspaces/{workspace_id}/backfills/preview` - Preview a fresh backfill plan
 //!
 //! ## Worker Callbacks
 //!
@@ -997,6 +998,54 @@ pub struct CreateBackfillResponse {
     pub accepted_event_id: String,
     /// Time the event was accepted.
     pub accepted_at: DateTime<Utc>,
+}
+
+/// Maximum partition keys listed by a backfill preview.
+const BACKFILL_PREVIEW_PARTITION_KEY_LIMIT: usize = 100;
+
+/// Planning inputs of a backfill create request, without its idempotency key.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewBackfillRequest {
+    /// Assets to backfill.
+    #[serde(default)]
+    pub asset_selection: Vec<String>,
+    /// Partition selector.
+    pub partition_selector: PartitionSelectorRequest,
+    /// Number of partitions per chunk (0 uses default).
+    #[serde(default)]
+    pub chunk_size: Option<u32>,
+    /// Maximum concurrent partition runs (0 uses default).
+    #[serde(default)]
+    pub max_concurrent_runs: Option<u32>,
+}
+
+/// Bounded plan of a fresh backfill against the currently deployed manifest.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBackfillResponse {
+    /// Deployed manifest identifier.
+    pub manifest_id: String,
+    /// SHA-256 of the exact stored manifest bytes.
+    pub manifest_sha256: String,
+    /// Code version of the deployed manifest.
+    pub code_version_id: String,
+    /// Number of partitions per chunk, after defaults.
+    pub chunk_size: u32,
+    /// Maximum concurrent partition runs, after defaults.
+    pub max_concurrent_runs: u32,
+    /// Partitions the backfill selects.
+    pub total_partitions: u32,
+    /// Chunks the backfill plans: `totalPartitions` divided by `chunkSize`, rounded up.
+    pub total_chunks: u32,
+    /// Partition runs the backfill requests, one per partition.
+    pub total_runs: u32,
+    /// Leading partition keys in planning order, at most 100.
+    pub partition_keys: Vec<String>,
+    /// Whether `partitionKeys` omits later keys.
+    pub truncated: bool,
+    /// Final partition key in planning order.
+    pub last_partition_key: String,
 }
 
 /// Partition selector request.
@@ -6210,39 +6259,18 @@ pub(crate) async fn create_backfill(
         max_concurrent_runs,
     } = request;
 
-    if asset_selection.is_empty() {
-        return Err(ApiError::bad_request("assetSelection cannot be empty"));
-    }
-
-    if asset_selection.len() > 1 {
-        return Err(ApiError::bad_request(
-            "multi-asset backfills are not supported yet",
-        ));
-    }
+    validate_backfill_asset_selection(&asset_selection)?;
 
     let idempotency_key = client_request_id
         .or_else(|| ctx.idempotency_key.clone())
         .ok_or_else(|| ApiError::bad_request("clientRequestId or Idempotency-Key is required"))?;
 
-    let (partition_selector, total_partitions) = parse_partition_selector(partition_selector)?;
-
-    let chunk_size = match chunk_size {
-        Some(0) | None => DEFAULT_BACKFILL_CHUNK_SIZE,
-        Some(value) => value,
-    };
-    let max_concurrent_runs = match max_concurrent_runs {
-        Some(0) | None => DEFAULT_BACKFILL_MAX_CONCURRENT_RUNS,
-        Some(value) => value,
-    };
-    let mut input = BackfillCreateInput {
+    let mut input = backfill_create_input(
         asset_selection,
-        code_version: None,
         partition_selector,
-        total_partitions,
         chunk_size,
         max_concurrent_runs,
-        partition_manifest: None,
-    };
+    )?;
 
     let fingerprint = compute_backfill_fingerprint(
         &input.asset_selection,
@@ -6279,87 +6307,7 @@ pub(crate) async fn create_backfill(
     if let Some(previous_input) = previous_input {
         input = previous_input;
     } else {
-        if storage
-            .head_raw(MANIFEST_LATEST_INDEX_PATH)
-            .await
-            .map_err(|error| backfill_manifest_load_error(error.into()))?
-            .is_none()
-        {
-            return Err(ApiError::bad_request(
-                "no manifest deployed for workspace; deploy a manifest before triggering a run",
-            ));
-        }
-        let snapshot =
-            arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(&storage)
-                .await
-                .map_err(backfill_manifest_load_error)?;
-        let asset = input
-            .asset_selection
-            .first()
-            .ok_or_else(|| ApiError::bad_request("assetSelection cannot be empty"))?;
-        let canonical = arco_flow::orchestration::canonicalize_asset_key(asset)
-            .map_err(ApiError::bad_request)?;
-        if !snapshot.task_payloads.contains_key(&canonical) {
-            return Err(ApiError::bad_request(format!(
-                "unknown asset key: {canonical}"
-            )));
-        }
-        match &mut input.partition_selector {
-            PartitionSelector::Explicit { partition_keys } => {
-                validate_explicit_partition_keys(partition_keys)?;
-                let roots = [canonical];
-                let evaluation_time = Utc::now();
-                let normalized = partition_keys
-                    .iter()
-                    .map(|key| {
-                        snapshot
-                            .validate_partition_key(
-                                &roots,
-                                key,
-                                state.config.partition_time_string_cutoff,
-                                evaluation_time,
-                            )
-                            .map_err(|error| ApiError::bad_request(error.to_string()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                validate_explicit_partition_keys(&normalized)?;
-                *partition_keys = normalized;
-            }
-            selector => {
-                let (start, end) = match selector {
-                    PartitionSelector::Range { start, end } => (start.as_str(), end.as_str()),
-                    PartitionSelector::Filter { filters } => {
-                        arco_flow::orchestration::controllers::BackfillController::filter_start_end(
-                            filters,
-                        )
-                        .ok_or_else(|| {
-                            ApiError::bad_request("unsupported backfill filter selector")
-                        })?
-                    }
-                    PartitionSelector::Explicit { .. } => {
-                        return Err(ApiError::internal("invalid range selector"));
-                    }
-                };
-                let keys =
-                    snapshot
-                        .partition_range(asset, start, end)
-                        .map_err(|error| match error {
-                            arco_flow::error::Error::Configuration { message } => {
-                                ApiError::bad_request(message)
-                            }
-                            other => ApiError::internal(other.to_string()),
-                        })?;
-                if keys.is_empty() {
-                    return Err(ApiError::bad_request(
-                        "partition range resolves to zero partitions",
-                    ));
-                }
-                input.total_partitions = u32::try_from(keys.len())
-                    .map_err(|_| ApiError::bad_request("too many partitions"))?;
-                input.partition_manifest = Some(snapshot.manifest);
-            }
-        }
-        input.code_version = Some(snapshot.code_version_id);
+        plan_fresh_backfill(&state, &storage, &mut input).await?;
     }
 
     let response = Box::pin(append_backfill_created_event(
@@ -6374,6 +6322,236 @@ pub(crate) async fn create_backfill(
     .await?;
 
     Ok((StatusCode::ACCEPTED, Json(response)).into_response())
+}
+
+/// Rejects an asset selection that backfill creation does not support.
+fn validate_backfill_asset_selection(asset_selection: &[String]) -> Result<(), ApiError> {
+    if asset_selection.is_empty() {
+        return Err(ApiError::bad_request("assetSelection cannot be empty"));
+    }
+
+    if asset_selection.len() > 1 {
+        return Err(ApiError::bad_request(
+            "multi-asset backfills are not supported yet",
+        ));
+    }
+    Ok(())
+}
+
+/// Parses a backfill's planning inputs and applies the chunk and concurrency defaults.
+fn backfill_create_input(
+    asset_selection: Vec<String>,
+    partition_selector: PartitionSelectorRequest,
+    chunk_size: Option<u32>,
+    max_concurrent_runs: Option<u32>,
+) -> Result<BackfillCreateInput, ApiError> {
+    let (partition_selector, total_partitions) = parse_partition_selector(partition_selector)?;
+
+    let chunk_size = match chunk_size {
+        Some(0) | None => DEFAULT_BACKFILL_CHUNK_SIZE,
+        Some(value) => value,
+    };
+    let max_concurrent_runs = match max_concurrent_runs {
+        Some(0) | None => DEFAULT_BACKFILL_MAX_CONCURRENT_RUNS,
+        Some(value) => value,
+    };
+    Ok(BackfillCreateInput {
+        asset_selection,
+        code_version: None,
+        partition_selector,
+        total_partitions,
+        chunk_size,
+        max_concurrent_runs,
+        partition_manifest: None,
+    })
+}
+
+/// Partitions of a fresh backfill, resolved against the deployed manifest.
+struct FreshBackfillPlan {
+    /// Every selected partition key, in the order chunks take them.
+    partition_keys: Vec<String>,
+    /// Deployed manifest the keys were resolved against.
+    manifest: arco_flow::orchestration::accepted_plan::AcceptedManifestRef,
+    /// Code version of that manifest.
+    code_version_id: String,
+}
+
+/// Resolves a backfill that has no idempotency record against the deployed manifest.
+///
+/// Create and preview share this planning. It records the code version on
+/// `input`, normalizes explicit keys in place, and, for range and filter
+/// selectors, records the manifest reference that create pins. It only reads
+/// storage.
+async fn plan_fresh_backfill(
+    state: &AppState,
+    storage: &ScopedStorage,
+    input: &mut BackfillCreateInput,
+) -> Result<FreshBackfillPlan, ApiError> {
+    if storage
+        .head_raw(MANIFEST_LATEST_INDEX_PATH)
+        .await
+        .map_err(|error| backfill_manifest_load_error(error.into()))?
+        .is_none()
+    {
+        return Err(ApiError::bad_request(
+            "no manifest deployed for workspace; deploy a manifest before triggering a run",
+        ));
+    }
+    let snapshot =
+        arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(storage)
+            .await
+            .map_err(backfill_manifest_load_error)?;
+    let asset = input
+        .asset_selection
+        .first()
+        .ok_or_else(|| ApiError::bad_request("assetSelection cannot be empty"))?;
+    let canonical =
+        arco_flow::orchestration::canonicalize_asset_key(asset).map_err(ApiError::bad_request)?;
+    if !snapshot.task_payloads.contains_key(&canonical) {
+        return Err(ApiError::bad_request(format!(
+            "unknown asset key: {canonical}"
+        )));
+    }
+    let partition_keys = match &mut input.partition_selector {
+        PartitionSelector::Explicit { partition_keys } => {
+            validate_explicit_partition_keys(partition_keys)?;
+            let roots = [canonical];
+            let evaluation_time = Utc::now();
+            let normalized = partition_keys
+                .iter()
+                .map(|key| {
+                    snapshot
+                        .validate_partition_key(
+                            &roots,
+                            key,
+                            state.config.partition_time_string_cutoff,
+                            evaluation_time,
+                        )
+                        .map_err(|error| ApiError::bad_request(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            validate_explicit_partition_keys(&normalized)?;
+            partition_keys.clone_from(&normalized);
+            normalized
+        }
+        selector => {
+            let (start, end) = match selector {
+                PartitionSelector::Range { start, end } => (start.as_str(), end.as_str()),
+                PartitionSelector::Filter { filters } => {
+                    arco_flow::orchestration::controllers::BackfillController::filter_start_end(
+                        filters,
+                    )
+                    .ok_or_else(|| ApiError::bad_request("unsupported backfill filter selector"))?
+                }
+                PartitionSelector::Explicit { .. } => {
+                    return Err(ApiError::internal("invalid range selector"));
+                }
+            };
+            let keys =
+                snapshot
+                    .partition_range(asset, start, end)
+                    .map_err(|error| match error {
+                        arco_flow::error::Error::Configuration { message } => {
+                            ApiError::bad_request(message)
+                        }
+                        other => ApiError::internal(other.to_string()),
+                    })?;
+            if keys.is_empty() {
+                return Err(ApiError::bad_request(
+                    "partition range resolves to zero partitions",
+                ));
+            }
+            input.total_partitions = u32::try_from(keys.len())
+                .map_err(|_| ApiError::bad_request("too many partitions"))?;
+            input.partition_manifest = Some(snapshot.manifest.clone());
+            keys
+        }
+    };
+    input.code_version = Some(snapshot.code_version_id.clone());
+    Ok(FreshBackfillPlan {
+        partition_keys,
+        manifest: snapshot.manifest,
+        code_version_id: snapshot.code_version_id,
+    })
+}
+
+/// Preview a backfill.
+///
+/// Plans a fresh backfill against the currently deployed manifest with the
+/// same validation as create, without creating it. The preview neither reads
+/// nor reserves an idempotency key and writes nothing.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/preview",
+    params(("workspace_id" = String, Path, description = "Workspace ID")),
+    request_body = PreviewBackfillRequest,
+    responses(
+        (status = 200, description = "Backfill preview", body = PreviewBackfillResponse),
+        (status = 400, description = "Invalid selection, unresolvable partitions, missing or invalid deployed manifest, or Idempotency-Key", body = ApiErrorBody),
+        (status = 401, description = "Authentication required", body = ApiErrorBody),
+        (status = 404, description = "Workspace not found", body = ApiErrorBody),
+        (status = 409, description = "Legacy orchestration writes are disabled", body = ApiErrorBody),
+        (status = 422, description = "Unsupported or invalid request field"),
+        (status = 503, description = "Deployed manifest temporarily unavailable", body = ApiErrorBody),
+    ),
+    tag = "Orchestration",
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn preview_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<PreviewBackfillRequest>,
+) -> Result<Json<PreviewBackfillResponse>, ApiError> {
+    ensure_workspace(&ctx, &workspace_id)?;
+    require_legacy_flow_writes(&state.config)?;
+    if ctx.idempotency_key.is_some() {
+        return Err(ApiError::bad_request(
+            "backfill preview does not accept Idempotency-Key",
+        ));
+    }
+
+    let PreviewBackfillRequest {
+        asset_selection,
+        partition_selector,
+        chunk_size,
+        max_concurrent_runs,
+    } = request;
+    validate_backfill_asset_selection(&asset_selection)?;
+    let mut input = backfill_create_input(
+        asset_selection,
+        partition_selector,
+        chunk_size,
+        max_concurrent_runs,
+    )?;
+
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let FreshBackfillPlan {
+        mut partition_keys,
+        manifest,
+        code_version_id,
+    } = plan_fresh_backfill(&state, &storage, &mut input).await?;
+
+    let last_partition_key = partition_keys
+        .last()
+        .cloned()
+        .ok_or_else(|| ApiError::internal("backfill plan has no partitions"))?;
+    let truncated = partition_keys.len() > BACKFILL_PREVIEW_PARTITION_KEY_LIMIT;
+    partition_keys.truncate(BACKFILL_PREVIEW_PARTITION_KEY_LIMIT);
+
+    Ok(Json(PreviewBackfillResponse {
+        manifest_id: manifest.manifest_id,
+        manifest_sha256: manifest.sha256,
+        code_version_id,
+        chunk_size: input.chunk_size,
+        max_concurrent_runs: input.max_concurrent_runs,
+        total_partitions: input.total_partitions,
+        total_chunks: input.total_partitions.div_ceil(input.chunk_size),
+        total_runs: input.total_partitions,
+        partition_keys,
+        truncated,
+        last_partition_key,
+    }))
 }
 
 /// List backfills.
@@ -6847,6 +7025,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/workspaces/:workspace_id/backfills",
             post(create_backfill).get(list_backfills),
+        )
+        .route(
+            "/workspaces/:workspace_id/backfills/preview",
+            post(preview_backfill),
         )
         .route(
             "/workspaces/:workspace_id/backfills/:backfill_id",

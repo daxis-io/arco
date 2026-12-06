@@ -110,8 +110,10 @@ the entire backfill once instead of rejecting each partition.
 
 Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
 in-flight runs without starting any more legacy chunk runs, then fail once with
-a reason and must be recreated. The API provides create, list, get, resume and
-chunks routes. It has no pause, cancel, or `retry_failed` route. Failed backfills,
+a reason and must be recreated. The API provides create, preview, list, get,
+resume and chunks routes. Preview reports the partitions, chunks and runs that a
+fresh create would plan against the deployed manifest, and writes nothing. It
+has no pause, cancel, or `retry_failed` route. Failed backfills,
 chunks, and partition runs can expose a `failureReason`. Terminal states remain
 terminal. Projection merges select the greatest
 state version and then row version.

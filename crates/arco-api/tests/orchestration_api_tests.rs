@@ -543,3 +543,557 @@ async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
 
     Ok(())
 }
+
+const BACKFILL_PREVIEW: &str = "/api/v1/workspaces/test-workspace/backfills/preview";
+const BACKFILLS: &str = "/api/v1/workspaces/test-workspace/backfills";
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackfillPreview {
+    manifest_id: String,
+    manifest_sha256: String,
+    code_version_id: String,
+    chunk_size: u32,
+    max_concurrent_runs: u32,
+    total_partitions: u32,
+    total_chunks: u32,
+    total_runs: u32,
+    partition_keys: Vec<String>,
+    truncated: bool,
+    last_partition_key: String,
+}
+
+/// What the backfill controller plans for a created backfill in one activation.
+#[derive(Debug)]
+struct PlannedBackfill {
+    total_partitions: u32,
+    chunk_size: u32,
+    max_concurrent_runs: u32,
+    code_version: Option<String>,
+    pinned_manifest: Option<(String, String)>,
+    chunks: u32,
+    runs: usize,
+    keys: Vec<String>,
+}
+
+fn backfill_preview_router() -> (
+    axum::Router,
+    std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+) {
+    let backend = std::sync::Arc::new(arco_test_utils::TracingMemoryBackend::new());
+    let router = ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend.clone())
+        .build()
+        .test_router();
+    (router, backend)
+}
+
+/// Deploys a daily asset and a static asset whose values are out of string order.
+/// Returns the manifest ID and the SHA-256 of its stored bytes.
+async fn deploy_backfill_preview_manifest(
+    router: axum::Router,
+    backend: std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+) -> Result<(String, String)> {
+    use sha2::Digest as _;
+
+    let manifest = serde_json::json!({
+        "manifestVersion": "1.0", "codeVersionId": "preview-v1",
+        "assets": [
+            {"key": {"namespace": "analytics", "name": "daily_sales"}, "id": "daily_sales",
+             "partitioning": {"dimensions": [{"name": "date", "kind": "time", "granularity": "day"}]}},
+            {"key": {"namespace": "analytics", "name": "by_part"}, "id": "by_part",
+             "partitioning": {"dimensions": [{"name": "part", "kind": "static",
+                 "values": ["p3", "p10", "p2", "p1", "p11"]}]}}
+        ]
+    });
+    let (status, deploy): (_, serde_json::Value) = helpers::post_json_with_headers(
+        router,
+        "/api/v1/workspaces/test-workspace/manifests",
+        manifest,
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{deploy}");
+    let manifest_id = deploy
+        .get("manifestId")
+        .and_then(serde_json::Value::as_str)
+        .context("manifest ID")?
+        .to_owned();
+    let storage = arco_core::ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+    let bytes = storage
+        .get_raw(&arco_core::ApiPaths::manifest_path(&manifest_id))
+        .await?;
+    Ok((manifest_id, hex::encode(sha2::Sha256::digest(bytes))))
+}
+
+fn static_key(value: &str) -> String {
+    let mut key = arco_core::partition::PartitionKey::new();
+    key.insert(
+        "part",
+        arco_core::partition::ScalarValue::String(value.to_owned()),
+    );
+    key.canonical_string()
+}
+
+fn daily_keys(start: chrono::NaiveDate, days: usize) -> Vec<String> {
+    start
+        .iter_days()
+        .take(days)
+        .map(|day| format!("date=d:{day}"))
+        .collect()
+}
+
+/// Storage writes recorded since the last clear.
+fn recorded_writes(backend: &arco_test_utils::TracingMemoryBackend) -> Vec<String> {
+    backend
+        .operations()
+        .into_iter()
+        .filter_map(|op| match op {
+            arco_test_utils::StorageOp::Put { path, .. }
+            | arco_test_utils::StorageOp::Delete { path } => Some(path),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs the production backfill planner once against a created backfill.
+async fn plan_created_backfill(
+    backend: std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+    backfill_id: &str,
+) -> Result<PlannedBackfill> {
+    use arco_flow::orchestration::compactor::MicroCompactor;
+    use arco_flow::orchestration::controllers::BackfillController;
+    use arco_flow::orchestration::events::OrchestrationEventData;
+    use arco_flow::orchestration::interim_manifest_planning::{
+        load_backfill_manifest, partition_resolver,
+    };
+
+    let storage = arco_core::ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+    let (manifest, fold) = MicroCompactor::new(storage.clone()).load_state().await?;
+    let row = fold
+        .backfills
+        .get(backfill_id)
+        .context("created backfill row")?
+        .clone();
+    let backfills = std::collections::HashMap::from([(backfill_id.to_owned(), row.clone())]);
+    let resolver = partition_resolver(&storage, &backfills).await?;
+    let mut watermarks = manifest.watermarks.clone();
+    watermarks.last_processed_at = chrono::Utc::now();
+    let events = BackfillController::new(std::sync::Arc::new(resolver)).reconcile(
+        &watermarks,
+        &backfills,
+        &fold.backfill_chunks,
+        &fold.runs,
+    );
+    let mut chunks = std::collections::BTreeMap::new();
+    let mut runs = 0;
+    for event in events {
+        match event.data {
+            OrchestrationEventData::BackfillChunkPlanned {
+                chunk_index,
+                partition_keys,
+                ..
+            } => {
+                assert!(u32::try_from(partition_keys.len())? <= row.chunk_size);
+                chunks.insert(chunk_index, partition_keys);
+            }
+            OrchestrationEventData::RunRequested { .. } => runs += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        chunks.keys().copied().eq(0..u32::try_from(chunks.len())?),
+        "chunk indexes are contiguous: {:?}",
+        chunks.keys()
+    );
+    let pinned_manifest = load_backfill_manifest(&storage, backfill_id)
+        .await?
+        .map(|snapshot| (snapshot.manifest.manifest_id, snapshot.manifest.sha256));
+    Ok(PlannedBackfill {
+        total_partitions: row.total_partitions,
+        chunk_size: row.chunk_size,
+        max_concurrent_runs: row.max_concurrent_runs,
+        code_version: row.code_version,
+        pinned_manifest,
+        chunks: u32::try_from(chunks.len())?,
+        runs,
+        keys: chunks.into_values().flatten().collect(),
+    })
+}
+
+/// One preview whose result is checked literally and against the created plan.
+struct PreviewParityCase {
+    name: &'static str,
+    request: serde_json::Value,
+    chunk_size: u32,
+    chunks: u32,
+    /// Every key in planning order.
+    keys: Vec<String>,
+}
+
+fn backfill_preview_parity_cases() -> Result<Vec<PreviewParityCase>> {
+    let jan_first = chrono::NaiveDate::from_ymd_opt(2025, 1, 1).context("date")?;
+    let explicit = vec![
+        "date=d:2025-01-03".to_owned(),
+        "date=d:2025-01-01".to_owned(),
+        "date=d:2025-01-02".to_owned(),
+    ];
+    let case = |name, request, chunk_size, chunks, keys| PreviewParityCase {
+        name,
+        request,
+        chunk_size,
+        chunks,
+        keys,
+    };
+    Ok(vec![
+        case(
+            "static range in string order includes p10 and p11; defaults apply",
+            serde_json::json!({"assetSelection": ["analytics.by_part"],
+                "partitionSelector": {"type": "range", "start": "p1", "end": "p2"}}),
+            10,
+            1,
+            ["p1", "p10", "p11", "p2"].map(static_key).to_vec(),
+        ),
+        case(
+            "static range clipped below the first declared value",
+            serde_json::json!({"assetSelection": ["analytics.by_part"],
+                "partitionSelector": {"type": "range", "start": "a", "end": "p10"},
+                "chunkSize": 1, "maxConcurrentRuns": 8}),
+            1,
+            2,
+            ["p1", "p10"].map(static_key).to_vec(),
+        ),
+        case(
+            "filter selector clipped above the last declared value",
+            serde_json::json!({"assetSelection": ["analytics/by_part"],
+                "partitionSelector": {"type": "filter",
+                    "filters": {"partition_start": "p2", "partition_end": "zz"}},
+                "chunkSize": 1, "maxConcurrentRuns": 8}),
+            1,
+            2,
+            ["p2", "p3"].map(static_key).to_vec(),
+        ),
+        case(
+            "explicit keys keep request order",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "explicit", "partitions": explicit},
+                "chunkSize": 2, "maxConcurrentRuns": 8}),
+            2,
+            2,
+            explicit,
+        ),
+        case(
+            "daily range of exactly 100 keys is not truncated",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-04-10"},
+                "chunkSize": 7, "maxConcurrentRuns": 32}),
+            7,
+            15,
+            daily_keys(jan_first, 100),
+        ),
+        case(
+            "daily range of 101 keys is truncated",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-04-11"},
+                "chunkSize": 101, "maxConcurrentRuns": 8}),
+            101,
+            1,
+            daily_keys(jan_first, 101),
+        ),
+        case(
+            "daily range of a year is truncated",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-12-31"},
+                "chunkSize": 10, "maxConcurrentRuns": 64}),
+            10,
+            37,
+            daily_keys(jan_first, 365),
+        ),
+    ])
+}
+
+/// Previews a case without writing and checks the response literally.
+async fn assert_preview_without_writing(
+    router: &axum::Router,
+    backend: &arco_test_utils::TracingMemoryBackend,
+    manifest: &(String, String),
+    case: &PreviewParityCase,
+) -> Result<BackfillPreview> {
+    let name = case.name;
+    let keys = &case.keys;
+    backend.clear_operations();
+    let (status, preview): (_, BackfillPreview) = helpers::post_json_with_headers(
+        router.clone(),
+        BACKFILL_PREVIEW,
+        case.request.clone(),
+        &[],
+    )
+    .await
+    .with_context(|| name.to_owned())?;
+    assert_eq!(status, StatusCode::OK, "{name}");
+    let writes = recorded_writes(backend);
+    assert!(writes.is_empty(), "{name}: preview wrote {writes:?}");
+    assert!(
+        !backend.operations().is_empty(),
+        "{name}: preview read the manifest"
+    );
+
+    let total = u32::try_from(keys.len())?;
+    assert_eq!(
+        (&preview.manifest_id, &preview.manifest_sha256),
+        (&manifest.0, &manifest.1),
+        "{name}"
+    );
+    assert_eq!(preview.code_version_id, "preview-v1", "{name}");
+    assert_eq!(preview.chunk_size, case.chunk_size, "{name}");
+    assert_eq!(preview.total_partitions, total, "{name}");
+    assert_eq!(preview.total_chunks, case.chunks, "{name}");
+    assert_eq!(preview.total_runs, total, "{name}");
+    assert_eq!(preview.truncated, keys.len() > 100, "{name}");
+    let leading: Vec<_> = keys.iter().take(100).cloned().collect();
+    assert_eq!(preview.partition_keys, leading, "{name}");
+    assert_eq!(Some(&preview.last_partition_key), keys.last(), "{name}");
+    Ok(preview)
+}
+
+/// Creates a previewed case and compares the preview with what the production
+/// planner plans for the created backfill.
+async fn assert_created_plan_matches_preview(
+    router: &axum::Router,
+    backend: &std::sync::Arc<arco_test_utils::TracingMemoryBackend>,
+    manifest: &(String, String),
+    index: usize,
+    case: PreviewParityCase,
+    preview: &BackfillPreview,
+) -> Result<()> {
+    let name = case.name;
+    let mut create = case.request;
+    create.as_object_mut().context("request object")?.insert(
+        "clientRequestId".to_owned(),
+        serde_json::json!(format!("preview-parity-{index}")),
+    );
+    let (status, created): (_, CreateBackfillResponse) =
+        helpers::post_json_with_headers(router.clone(), BACKFILLS, create, &[]).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{name}");
+    assert!(
+        !recorded_writes(backend).is_empty(),
+        "{name}: the tracer observes create's writes"
+    );
+    let planned = plan_created_backfill(backend.clone(), &created.backfill_id).await?;
+    assert_eq!(planned.total_partitions, preview.total_partitions, "{name}");
+    assert_eq!(planned.chunk_size, preview.chunk_size, "{name}");
+    assert_eq!(
+        planned.max_concurrent_runs, preview.max_concurrent_runs,
+        "{name}"
+    );
+    assert_eq!(planned.chunks, preview.total_chunks, "{name}");
+    assert_eq!(u32::try_from(planned.runs)?, preview.total_runs, "{name}");
+    assert_eq!(planned.keys, case.keys, "{name}");
+    assert_eq!(
+        planned.code_version.as_deref(),
+        Some(preview.code_version_id.as_str()),
+        "{name}"
+    );
+    // Range and filter selectors pin the previewed manifest; explicit keys do not.
+    let expected_pin = (!name.starts_with("explicit")).then(|| manifest.clone());
+    assert_eq!(planned.pinned_manifest, expected_pin, "{name}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn backfill_preview_matches_created_plan_without_writing() -> Result<()> {
+    let (router, backend) = backfill_preview_router();
+    let manifest = deploy_backfill_preview_manifest(router.clone(), backend.clone()).await?;
+    for (index, case) in backfill_preview_parity_cases()?.into_iter().enumerate() {
+        let preview = assert_preview_without_writing(&router, &backend, &manifest, &case).await?;
+        assert_created_plan_matches_preview(&router, &backend, &manifest, index, case, &preview)
+            .await?;
+    }
+
+    // Zero values resolve to create's defaults: chunk size 10 and two concurrent runs.
+    let (_, preview): (_, BackfillPreview) = helpers::post_json_with_headers(
+        router,
+        BACKFILL_PREVIEW,
+        serde_json::json!({"assetSelection": ["analytics.by_part"],
+            "partitionSelector": {"type": "range", "start": "p1", "end": "p1"},
+            "chunkSize": 0, "maxConcurrentRuns": 0}),
+        &[],
+    )
+    .await?;
+    assert_eq!((preview.chunk_size, preview.max_concurrent_runs), (10, 2));
+    Ok(())
+}
+
+/// Requests that create rejects once a manifest is deployed, with the expected
+/// message (empty when only parity with create is asserted).
+fn backfill_preview_rejection_cases() -> Vec<(&'static str, serde_json::Value, &'static str)> {
+    vec![
+        (
+            "empty asset selection",
+            serde_json::json!({"assetSelection": [],
+                "partitionSelector": {"type": "explicit", "partitions": ["date=d:2025-01-01"]}}),
+            "assetSelection cannot be empty",
+        ),
+        (
+            "multiple assets",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales", "analytics.by_part"],
+                "partitionSelector": {"type": "explicit", "partitions": ["date=d:2025-01-01"]}}),
+            "multi-asset backfills are not supported yet",
+        ),
+        (
+            "unknown asset",
+            serde_json::json!({"assetSelection": ["analytics.missing"],
+                "partitionSelector": {"type": "range", "start": "p1", "end": "p2"}}),
+            "unknown asset key: analytics.missing",
+        ),
+        (
+            "static range between declared values",
+            serde_json::json!({"assetSelection": ["analytics.by_part"],
+                "partitionSelector": {"type": "range", "start": "q", "end": "z"}}),
+            "partition range resolves to zero partitions",
+        ),
+        (
+            "static range start after end",
+            serde_json::json!({"assetSelection": ["analytics.by_part"],
+                "partitionSelector": {"type": "range", "start": "p3", "end": "p1"}}),
+            "partition range start exceeds end",
+        ),
+        (
+            "malformed day bound",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "range", "start": "2025/01/01", "end": "2025-01-10"}}),
+            "invalid day partition bound",
+        ),
+        (
+            "unsupported filter key",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "filter", "filters": {"start": "2025-01-01", "end": "2025-01-02", "region": "us"}}}),
+            "filter selector supports only start/end bounds",
+        ),
+        (
+            "duplicate explicit keys",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "explicit", "partitions": ["date=d:2025-01-01", "date=d:2025-01-01"]}}),
+            "partition selector contains duplicate keys",
+        ),
+        (
+            "explicit key outside the asset's partitioning",
+            serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+                "partitionSelector": {"type": "explicit", "partitions": ["part=s:cDE"]}}),
+            "",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn backfill_preview_rejects_like_create_without_writing() -> Result<()> {
+    let (router, backend) = backfill_preview_router();
+
+    assert_preview_rejects_like_create(
+        &router,
+        &backend,
+        "no deployed manifest",
+        serde_json::json!({"assetSelection": ["analytics.daily_sales"],
+            "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-01-02"}}),
+        "no manifest deployed for workspace; deploy a manifest before triggering a run",
+        0,
+    )
+    .await?;
+    deploy_backfill_preview_manifest(router.clone(), backend.clone()).await?;
+    for (index, (name, request, message)) in
+        backfill_preview_rejection_cases().into_iter().enumerate()
+    {
+        assert_preview_rejects_like_create(&router, &backend, name, request, message, index + 1)
+            .await?;
+    }
+
+    // Idempotency inputs, other workspaces, and missing authentication.
+    let valid = serde_json::json!({"assetSelection": ["analytics.by_part"],
+        "partitionSelector": {"type": "range", "start": "p1", "end": "p2"}});
+    backend.clear_operations();
+    let mut with_client_request_id = valid.clone();
+    with_client_request_id["clientRequestId"] = serde_json::json!("preview-key");
+    for (name, uri, body, headers, expected) in [
+        (
+            "clientRequestId",
+            BACKFILL_PREVIEW,
+            with_client_request_id,
+            &[][..],
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "Idempotency-Key",
+            BACKFILL_PREVIEW,
+            valid.clone(),
+            &[("Idempotency-Key", "preview-key")][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "other workspace",
+            "/api/v1/workspaces/other/backfills/preview",
+            valid.clone(),
+            &[][..],
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let request = helpers::make_request_with_headers(Method::POST, uri, Some(body), headers)?;
+        assert_eq!(
+            router.clone().oneshot(request).await?.status(),
+            expected,
+            "{name}"
+        );
+    }
+    let mut unauthenticated =
+        helpers::make_request_with_headers(Method::POST, BACKFILL_PREVIEW, Some(valid), &[])?;
+    unauthenticated.headers_mut().remove("X-Tenant-Id");
+    assert_eq!(
+        router.oneshot(unauthenticated).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let writes = recorded_writes(&backend);
+    assert!(writes.is_empty(), "rejected previews wrote {writes:?}");
+    Ok(())
+}
+
+/// Asserts that preview and create reject a request with the same status and
+/// message, and that the preview wrote nothing.
+async fn assert_preview_rejects_like_create(
+    router: &axum::Router,
+    backend: &arco_test_utils::TracingMemoryBackend,
+    name: &str,
+    request: serde_json::Value,
+    message: &str,
+    index: usize,
+) -> Result<()> {
+    backend.clear_operations();
+    let (status, preview): (_, ApiErrorResponse) =
+        helpers::post_json_with_headers(router.clone(), BACKFILL_PREVIEW, request.clone(), &[])
+            .await
+            .with_context(|| name.to_owned())?;
+    let writes = recorded_writes(backend);
+    assert!(writes.is_empty(), "{name}: preview wrote {writes:?}");
+
+    let mut create = request;
+    create.as_object_mut().context("request object")?.insert(
+        "clientRequestId".to_owned(),
+        serde_json::json!(format!("preview-rejected-{index}")),
+    );
+    let (create_status, created): (_, ApiErrorResponse) =
+        helpers::post_json_with_headers(router.clone(), BACKFILLS, create, &[])
+            .await
+            .with_context(|| name.to_owned())?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{name}: {}",
+        preview.message
+    );
+    assert_eq!(status, create_status, "{name}");
+    assert_eq!(preview.code, created.code, "{name}");
+    assert_eq!(preview.message, created.message, "{name}");
+    if !message.is_empty() {
+        assert_eq!(preview.message, message, "{name}");
+    }
+    Ok(())
+}

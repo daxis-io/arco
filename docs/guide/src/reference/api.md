@@ -68,6 +68,59 @@ Each response is capped at 8 MiB including path framing. If the byte budget is
 reached before the object limit, the next cursor resumes after the last object
 actually included; unread objects are not skipped or fetched speculatively.
 
+## Preview a Backfill
+
+`POST /api/v1/workspaces/{workspace_id}/backfills/preview` plans a fresh
+backfill against the authenticated workspace's currently deployed manifest
+without creating it. Send the planning fields of a create request:
+`assetSelection`, `partitionSelector`, and optionally `chunkSize` and
+`maxConcurrentRuns`. Omitted or zero values use the create defaults (10 and 2).
+
+```json
+{"assetSelection": ["analytics.daily_sales"],
+ "partitionSelector": {"type": "range", "start": "2025-01-01", "end": "2025-12-31"}}
+```
+
+Preview runs the same validation, eligibility checks, deployed-manifest
+lookup, and partition resolution as create. A request that create rejects with
+HTTP 400 gets the same status and message from preview. The response contains:
+
+- `manifestId`, `manifestSha256` (the SHA-256 of the stored manifest bytes),
+  and `codeVersionId`, which identify the deployed manifest the plan was
+  resolved against. A created range or filter backfill pins this manifest to
+  resolve its partitions, and every created backfill records its code version.
+- `chunkSize` and `maxConcurrentRuns`, after defaults.
+- `totalPartitions`, the number of selected partitions. `totalChunks` is
+  `totalPartitions` divided by `chunkSize`, rounded up. `totalRuns` counts one
+  partition run per partition.
+- `partitionKeys`, at most the first 100 canonical partition keys in planning
+  order, which is the order chunks take them. Range and filter selectors follow
+  the manifest's partition order: static values compare in string order, so
+  `p10` sorts between `p1` and `p2`, and bounds outside the declared values
+  select only the declared values between them. Explicit selectors keep
+  request order. `truncated` is `true` when later keys are omitted, and
+  `lastPartitionKey` is always the final key.
+
+Preview takes no idempotency key. A `clientRequestId` body field returns
+HTTP 422, and an `Idempotency-Key` header returns HTTP 400. Preview never
+reads or reserves a backfill idempotency record, so it always describes a
+fresh create. A create that reuses an accepted key with the same payload
+returns the original backfill, planned when it was first accepted, whatever a
+later preview shows.
+
+Other unsupported body fields return HTTP 422. HTTP 400 also covers an empty
+or multi-asset selection, an unknown asset, a malformed, reversed, or empty
+range, an unsupported filter, an invalid or duplicate explicit key, and a
+missing or invalid deployed manifest. Missing or invalid authentication returns
+HTTP 401, and a workspace ID in the URL that differs from the authenticated
+workspace returns HTTP 404. As for create, a worker-pull pilot deployment
+returns HTTP 409, and HTTP 503 means the deployed manifest could not be read
+and the request can be retried.
+
+Preview reads the deployed manifest and writes nothing: no idempotency record,
+manifest pin, event, chunk, or run. Create resolves the manifest deployed when
+it is submitted, so a deployment after the preview can change the plan.
+
 ## Public Rust Enum Compatibility Policy
 
 Public error enums exposed by stable crates are non-exhaustive so downstream Rust callers keep a wildcard arm and Arco can add precise variants before 1.0 without making every exhaustive match a source break. Public contract validation enums follow the same rule. The current public Rust enum inventory covered by this policy is `arco_core::Error`, `arco_catalog::CatalogError`, `arco_delta::DeltaError`, `arco_iceberg::IcebergError`, `arco_uc::UnityCatalogError`, `arco_proto::TaskOutputContractError`, `arco_proto::ControlPlaneTransactionContractError`, `arco_proto::CatalogDdlContractError`, `arco_proto::MetastoreMutationContractError`, `arco_proto::CatalogControlPlaneScopeContractError`, `arco_proto::OrchestrationEventContractError`, and `arco_proto::WorkerCallbackContractError`.
@@ -91,6 +144,8 @@ Changing an existing route family from snake_case to camelCase is a breaking API
 Trigger-run accepts `runKey` first and falls back to `Idempotency-Key` when the request body omits `runKey`. The effective run key is validated before any reservation is written.
 
 Backfill creation accepts `clientRequestId` first and falls back to `Idempotency-Key`. One of those values is required, and the chosen value owns the backfill replay/conflict record.
+
+Backfill preview accepts neither `clientRequestId` nor `Idempotency-Key` and never reads or writes backfill replay/conflict records. See [Preview a Backfill](#preview-a-backfill).
 
 Manifest deployment uses `Idempotency-Key` when present. Matching manifest payloads replay the existing manifest response; mismatched payloads return `409 CONFLICT`. Omitting the header keeps the existing non-idempotent deploy behavior.
 

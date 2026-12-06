@@ -8,7 +8,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,7 +28,7 @@ use arco_catalog::{
 };
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
 use arco_core::{ControlPlaneScope, DeltaPaths, ScopedStorage};
-use arrow::array::{ArrayRef, Date32Array, Int64Array, StringArray};
+use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use axum::Router;
@@ -43,6 +42,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "support/delta_log_fixture.rs"]
+mod delta_log_fixture;
+#[cfg(feature = "aws")]
+use delta_log_fixture::fixture_parquet;
+use delta_log_fixture::{delta_fixture_commit, orders_parquet};
 
 #[path = "support/event_streams.rs"]
 mod event_streams;
@@ -690,7 +695,7 @@ async fn production_owner_path_describes_a_committed_managed_delta_version() {
 }
 
 #[tokio::test]
-async fn production_owner_path_rejects_replaced_committed_delta_objects() {
+async fn production_owner_path_rejects_changed_and_missing_committed_delta_objects() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (fixture, router, paths) = managed_delta_fixture(backend, STORAGE_ROOT, WORKSPACE).await;
     let token = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
@@ -722,12 +727,77 @@ async fn production_owner_path_rejects_replaced_committed_delta_objects() {
             error.pointer("/error/message").and_then(Value::as_str),
             Some("delta_read_object_identity_mismatch")
         );
+        fixture.storage.delete(&path).await.unwrap();
+        let (status, error) = post_json(
+            &router,
+            &descriptor_path,
+            &token,
+            json!({"delta_version": 0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert_eq!(
+            error.pointer("/error/message").and_then(Value::as_str),
+            Some("delta_read_object_not_found")
+        );
         fixture
             .storage
             .put_raw(&path, original, WritePrecondition::None)
             .await
             .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn finalized_delta_log_rejects_growth_between_head_and_range() {
+    use arco_delta::DeltaCommitCoordinator;
+    use arco_delta::coordinator::finalized_log::PinnedReadError;
+    use arco_test_utils::storage::{StorageOp, TracingMemoryBackend};
+
+    let latency = Duration::from_secs(1);
+    let backend = Arc::new(TracingMemoryBackend::with_latency(latency));
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+    let paths = DeltaPaths::legacy(Uuid::now_v7());
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone());
+    let payload = Bytes::from_static(b"{\"commitInfo\":{}}\n");
+    coordinator
+        .commit_owner_append(
+            &Uuid::now_v7().to_string(),
+            payload.clone(),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    backend.clear_operations();
+    let entries = coordinator.finalized_log_objects(0).await.unwrap();
+    let entry = entries.first().unwrap();
+    let path = paths.delta_log_json(0).unwrap();
+    for limit in [payload.len() as u64, u64::MAX] {
+        let mut read = std::pin::pin!(entry.read(limit));
+        assert!(futures::poll!(&mut read).is_pending());
+        tokio::time::advance(latency).await;
+        assert!(futures::poll!(&mut read).is_pending());
+        assert!(
+            matches!(backend.operations().last(), Some(StorageOp::Head { path: key }) if key.ends_with(&path))
+        );
+        let mut extended = payload.to_vec();
+        extended.extend_from_slice(b"{\"commitInfo\":{}}\n");
+        storage
+            .put_raw(&path, extended.into(), WritePrecondition::None)
+            .await
+            .unwrap();
+        assert!(matches!(read.await, Err(PinnedReadError::Changed)));
+        storage
+            .put_raw(&path, payload.clone(), WritePrecondition::None)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !backend
+            .operations()
+            .iter()
+            .any(|op| matches!(op, StorageOp::List { .. }))
+    );
 }
 
 #[cfg(feature = "aws")]
@@ -2006,76 +2076,6 @@ async fn delta_orders_commit(
         protocol,
     )
     .await
-}
-
-async fn delta_fixture_commit(
-    storage: &ScopedStorage,
-    paths: &DeltaPaths,
-    version: i64,
-    parquet: Bytes,
-    fields: &[(&str, &str)],
-    protocol: Option<Value>,
-) -> String {
-    let file = format!("orders-{version}.parquet");
-    assert!(matches!(
-        storage
-            .put_raw(
-                &format!("{}/{}", paths.table_root(), file),
-                parquet.clone(),
-                WritePrecondition::DoesNotExist,
-            )
-            .await
-            .unwrap(),
-        WriteResult::Success { .. },
-    ));
-    let mut actions = Vec::new();
-    actions.push(json!({"commitInfo": {"operation": "WRITE"}}));
-    if version == 0 {
-        actions.push(json!({"protocol": protocol.unwrap_or_else(|| json!({
-            "minReaderVersion": 1, "minWriterVersion": 2
-        }))}));
-        let fields = fields.iter().map(|(name, data_type)| {
-                json!({"name": name, "type": data_type, "nullable": false, "metadata": {}})
-            }).collect::<Vec<_>>();
-        actions.push(json!({"metaData": {
-            "id": "d97c39b0-72c5-49b8-9f49-28fe5c9e5cee",
-            "format": {"provider": "parquet", "options": {}},
-            "schemaString": json!({"type": "struct", "fields": fields}).to_string(),
-            "partitionColumns": [], "configuration": {},
-        }}));
-    }
-    actions.push(json!({"add": {
-        "path": file, "partitionValues": {}, "size": parquet.len(), "modificationTime": 0,
-        "dataChange": true, "tags": {"arco.content.sha256": hex::encode(Sha256::digest(&parquet))},
-    }}));
-    let mut payload = String::new();
-    for action in actions {
-        writeln!(payload, "{action}").expect("serialize log action");
-    }
-    payload
-}
-
-fn orders_parquet(amounts: &[i64]) -> Bytes {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("day", DataType::Date32, false),
-        Field::new("amount_cents", DataType::Int64, false),
-        Field::new("status", DataType::Utf8, false),
-    ]));
-    fixture_parquet(
-        schema,
-        vec![
-            Arc::new(Date32Array::from(vec![20_454; amounts.len()])),
-            Arc::new(Int64Array::from(amounts.to_vec())),
-            Arc::new(StringArray::from(vec!["paid"; amounts.len()])),
-        ],
-    )
-}
-
-fn fixture_parquet(schema: Arc<Schema>, arrays: Vec<ArrayRef>) -> Bytes {
-    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
-    let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
-    writer.write(&batch).unwrap();
-    Bytes::from(writer.into_inner().unwrap())
 }
 
 async fn commit_delta(router: &Router, table_id: &str, token: &str, version: i64, log: &str) {

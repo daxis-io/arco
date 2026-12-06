@@ -19,6 +19,7 @@ use crate::types::{
     CommitDeltaRequest, CommitDeltaResponse, DeltaCoordinatorState, InflightCommit, StagedCommit,
 };
 
+pub mod finalized_log;
 mod owner_append;
 pub use owner_append::MAX_OWNER_APPEND_EVENTS;
 use owner_append::OwnerAppendBatch;

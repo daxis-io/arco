@@ -284,7 +284,7 @@ workspace while the platform PR is pending.
   To reproduce it from the root, run
 
   ```sh
-  cargo shared test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot
+  cargo test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot
   ```
 
 - **D2 — Reader cutover.** Replace Arco's reader and local schema and protocol

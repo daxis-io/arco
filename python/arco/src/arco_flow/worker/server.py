@@ -689,7 +689,30 @@ class DispatchWorker:
                 "stackTrace": traceback.format_exc(),
             }
         finally:
-            heartbeat.stop()
+            try:
+                self._client.upload_task_logs(
+                    task_id=payload.callback_task_id,
+                    attempt=payload.attempt,
+                    attempt_id=payload.attempt_id,
+                    stdout=stdout_buffer.getvalue(),
+                    stderr=stderr_buffer.getvalue(),
+                    task_token=task_token,
+                    callback_base_url=payload.callback_base_url,
+                )
+            except Exception as err:
+                logger.warning(
+                    "worker_log_upload_failed",
+                    tenant_id=payload.tenant_id,
+                    workspace_id=payload.workspace_id,
+                    run_id=payload.run_id,
+                    task_key=payload.task_key,
+                    attempt=payload.attempt,
+                    error=str(err),
+                )
+                err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
+            finally:
+                heartbeat.stop()
+
             completed_at = _now_iso()
             self._client.task_completed(
                 task_id=payload.callback_task_id,
@@ -708,30 +731,6 @@ class DispatchWorker:
             # Only now — after the terminal report reached the control plane —
             # is it safe to duplicate-ack redeliveries of this dispatch_id.
             self._record_dispatch_completed(payload.dispatch_id)
-
-            try:
-                self._client.upload_logs(
-                    workspace_id=self.config.workspace_id,
-                    run_id=payload.run_id,
-                    task_key=payload.task_key,
-                    attempt=payload.attempt,
-                    stdout=stdout_buffer.getvalue(),
-                    stderr=stderr_buffer.getvalue(),
-                    task_token=task_token,
-                    callback_base_url=payload.callback_base_url,
-                )
-            except ApiError as err:
-                logger.warning(
-                    "worker_log_upload_failed",
-                    tenant_id=payload.tenant_id,
-                    workspace_id=payload.workspace_id,
-                    run_id=payload.run_id,
-                    task_key=payload.task_key,
-                    attempt=payload.attempt,
-                    error=str(err),
-                )
-                err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
-
         return DispatchOutcome.EXECUTED
 
     def _task_output(

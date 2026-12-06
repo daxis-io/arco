@@ -82,6 +82,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::tasks::inspect_publication,
         crate::routes::tasks::upload_task_output,
         crate::routes::tasks::read_task_input_route,
+        crate::routes::tasks::upload_task_logs,
     ),
     components(
         schemas(

@@ -31,6 +31,10 @@ Representative variables include:
   ARCO_FLOW_TASK_INPUT_MAX_BYTES) + 8 MiB)` times this value of memory per API process
   (96 MiB at the defaults). This is an approximate bound that buffers and
   adapter allocations add to.
+- `ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS` bounds concurrent task log uploads
+  independently of task output uploads, from 1 to 32 (default 2). Further
+  log uploads get 503 with `Retry-After`. See
+  [request size limits](../operations/deploying.md#request-size-limits) for sizing.
 - Lifecycle: `ARCO_SHUTDOWN_TIMEOUT_SECONDS`, `ARCO_METRICS_ADDR` (see [Service Lifecycle](#service-lifecycle))
 
 ## Flow Services

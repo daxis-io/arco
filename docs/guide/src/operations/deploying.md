@@ -186,6 +186,15 @@ ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` of memory per API process:
 (4 MiB + 8 MiB) x 8 = 96 MiB at the defaults. This is an approximate bound;
 request buffers and storage-adapter allocations add to it.
 
+Task logs use a separate pool controlled by
+`ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS` (default 2, range 1 to 32).
+Log saturation returns 503 with `Retry-After` without using an output
+permit. Budget roughly 6 MiB per log permit for the bounded streaming
+buffer and framed log copy, plus transport and storage-adapter overhead.
+Add this to the output estimate: about 108 MiB per API process at the
+defaults, before overhead. The log request cap is 2 MiB plus four bytes
+of framing.
+
 ## Flow compactor reconciliation
 
 The flow compactor starts with periodic repair automation disabled. To inspect

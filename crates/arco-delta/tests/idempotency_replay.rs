@@ -918,6 +918,7 @@ async fn recover_retry_replays_after_transient_idempotency_write_failure() {
 /// request under the key is not answered. Legacy receipts need the staged payload
 /// only when their request hash is a payload hash.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn a_receipt_replays_its_request_without_the_staged_payload() {
     let table_id = Uuid::now_v7();
     let storage =
@@ -977,6 +978,13 @@ async fn a_receipt_replays_its_request_without_the_staged_payload() {
         )
         .await
         .expect("recreate the staged object");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("replay with a recreated staged object"),
+        Some(committed.clone())
+    );
 
     let other = CommitDeltaRequest {
         staged_version: "another-staged-version".into(),
@@ -1020,5 +1028,37 @@ async fn a_receipt_replays_its_request_without_the_staged_payload() {
             .await
             .expect("historical exact hash"),
         Some(committed)
+    );
+}
+
+/// ADR-045 P2b review (non-blocking): a coordinator accepts a new-format
+/// permit only for its own catalog scope; a permit issued for another scope
+/// is refused, so receipts never record a fingerprint under a foreign permit.
+#[tokio::test]
+async fn a_coordinator_refuses_a_permit_for_another_scope() {
+    let backend: Arc<MemoryBackend> = Arc::new(MemoryBackend::new());
+    let other = ScopedStorage::new(backend.clone(), TENANT, "other").expect("scope");
+    let marker = FormatCapabilityMarkerV1::new(
+        other.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&other, &marker)
+        .await
+        .expect("publish marker");
+    let foreign = require_new_format_writes(&other).await.expect("permit");
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scope");
+    assert!(matches!(
+        DeltaCommitCoordinator::new(storage, Uuid::now_v7()).with_new_format_permit(&foreign),
+        Err(DeltaError::BadRequest { .. })
+    ));
+    assert!(
+        DeltaCommitCoordinator::new(other, Uuid::now_v7())
+            .with_new_format_permit(&foreign)
+            .is_ok()
     );
 }

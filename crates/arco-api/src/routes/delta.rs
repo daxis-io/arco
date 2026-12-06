@@ -900,11 +900,21 @@ pub(crate) async fn resolve_native_delta_table(
     if matches!(access, DeltaPublicationAccess::Authorize) {
         require_delta_modify(state, ctx, table_id).await?;
     }
-    let bound = bind_delta_table(state, ctx, storage, &table, table_id).await?;
+    // Worker-pull publication writes Delta receipts, and its coordinator can
+    // recover a native client commit left in flight: after the scope's marker
+    // those receipts record the request fingerprint, under the permit from
+    // the write activation check (ADR-045 section 14.3).
+    let permit = arco_catalog::authz::formats::new_format_permit_if_active(&storage)
+        .await
+        .map_err(ApiError::from)?;
+    let mut bound = bind_delta_table(state, ctx, storage, &table, table_id).await?;
     if bound.paths != DeltaPaths::legacy(table_id) {
         return Err(ApiError::conflict(
             "worker-pull output requires the canonical managed Delta root",
         ));
+    }
+    if let Some(permit) = &permit {
+        bound.coordinator = bound.coordinator.with_new_format_permit(permit)?;
     }
     Ok(bound)
 }

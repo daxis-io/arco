@@ -125,11 +125,10 @@ impl DeltaCommitCoordinator {
     /// # Errors
     ///
     /// Refuses a permit issued for a different scope.
-    pub fn with_new_format_permit(
-        mut self,
-        permit: &NewFormatPermit,
-    ) -> arco_catalog::Result<Self> {
-        permit.require_covers(self.storage.scope())?;
+    pub fn with_new_format_permit(mut self, permit: &NewFormatPermit) -> Result<Self> {
+        permit
+            .require_covers(self.storage.scope())
+            .map_err(|error| DeltaError::bad_request(error.to_string()))?;
         self.new_format_permit = Some(permit.clone());
         Ok(self)
     }
@@ -608,7 +607,7 @@ impl DeltaCommitCoordinator {
         self.write_idempotency_record(
             &req.idempotency_key,
             &request_hash,
-            fingerprint,
+            &fingerprint,
             &response,
             now,
         )
@@ -863,11 +862,15 @@ impl DeltaCommitCoordinator {
                     self.write_idempotency_record(
                         &inflight.commit_id,
                         &recovered_request_hash,
-                        fingerprint,
+                        &fingerprint,
                         &response,
                         now,
                     )
-                    .await?
+                    .await?;
+                    // The recovered request is identified by the inflight's
+                    // durable fields, whether or not the receipt could record
+                    // the fingerprint.
+                    Some(fingerprint)
                 };
 
                 let mut updated = state.clone();
@@ -1141,21 +1144,23 @@ impl DeltaCommitCoordinator {
         &self,
         key: &str,
         request_hash: &str,
-        request_fingerprint: String,
+        request_fingerprint: &str,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>> {
+    ) -> Result<()> {
+        // The fingerprint is new-format state: recorded only with the scope's
+        // permit (ADR-045 section 14.3).
         let record = DeltaCommitIdempotencyRecord::new(
             key,
             request_hash,
             self.new_format_permit
                 .is_some()
-                .then_some(request_fingerprint),
+                .then(|| request_fingerprint.to_string()),
             response,
             now,
         );
         self.put_idempotency_record(&record).await?;
-        Ok(record.request_fingerprint)
+        Ok(())
     }
 
     async fn put_idempotency_record(

@@ -592,6 +592,21 @@ pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<NewFor
     })
 }
 
+/// The new-format permit for a write into `storage`'s scope, from the write
+/// activation check: `Some` when the scope's marker is active and this
+/// binary writes format level 1, `None` before the marker.
+///
+/// # Errors
+///
+/// Returns the write activation check's refusal (an invalid or foreign
+/// marker, or one above this binary's levels).
+pub async fn new_format_permit_if_active(
+    storage: &ScopedStorage,
+) -> Result<Option<NewFormatPermit>> {
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    Ok(new_format_permit(&gate, storage.scope()))
+}
+
 /// The write-path check for a ledger payload that needs format level `level`.
 ///
 /// The level comes from the payload's typed

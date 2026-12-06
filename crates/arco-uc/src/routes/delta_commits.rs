@@ -10,6 +10,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 
+use arco_catalog::authz::formats::NewFormatPermit;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::managed_delta::resolve_analytical_storage;
 use arco_core::error::Error as CoreError;
@@ -157,12 +158,23 @@ async fn reject_event_stream_target(
 struct DeltaTarget {
     paths: DeltaPaths,
     log_storage: ScopedStorage,
+    /// The scope's new-format permit, for a write target after the marker.
+    new_format_permit: Option<NewFormatPermit>,
 }
 
 impl DeltaTarget {
-    fn coordinator(&self, catalog: &ScopedStorage) -> DeltaCommitCoordinator {
-        DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
-            .with_log_storage(self.log_storage.clone())
+    /// The target's coordinator. A write target's coordinator records the
+    /// request fingerprint on the receipts it writes, including a native
+    /// commit it recovers, once the scope's marker is active.
+    fn coordinator(&self, catalog: &ScopedStorage) -> UnityCatalogResult<DeltaCommitCoordinator> {
+        let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
+            .with_log_storage(self.log_storage.clone());
+        match &self.new_format_permit {
+            Some(permit) => coordinator
+                .with_new_format_permit(permit)
+                .map_err(map_delta_error),
+            None => Ok(coordinator),
+        }
     }
 }
 
@@ -175,16 +187,22 @@ async fn require_catalog_managed_delta_table(
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
     reject_event_stream_target(state, ctx, storage, table_id).await?;
-    if privilege == Privilege::Modify {
+    let new_format_permit = if privilege == Privilege::Modify {
         // A commit writes: the production activation check for writes
-        // (ADR-045 section 14.3).
+        // (ADR-045 section 14.3), and the scope's new-format permit when the
+        // marker is active.
         common::require_format_access(
             state,
             ctx,
             arco_catalog::authz::formats::FormatAccess::Write,
         )
         .await?;
-    }
+        arco_catalog::authz::formats::new_format_permit_if_active(storage)
+            .await
+            .map_err(common::map_catalog_error)?
+    } else {
+        None
+    };
     let table_id_text = table_id.to_string();
     let reader = common::authoritative_catalog_reader(state, ctx)
         .await?
@@ -255,6 +273,7 @@ async fn require_catalog_managed_delta_table(
     Ok(DeltaTarget {
         paths,
         log_storage: analytical.unwrap_or_else(|| storage.clone()),
+        new_format_permit,
     })
 }
 
@@ -741,7 +760,7 @@ pub(crate) async fn get_delta_preview_commits(
         Privilege::Select,
     )
     .await?;
-    let coordinator = target.coordinator(&storage);
+    let coordinator = target.coordinator(&storage)?;
     let finalized = preview_finalized_version(&coordinator, &target).await?;
     let backfill_state = load_backfill_state(&storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {
@@ -799,7 +818,7 @@ async fn handle_commit_registration(
             })?;
     validate_idempotency_key(&idempotency_key)?;
 
-    let coordinator = target.coordinator(storage);
+    let coordinator = target.coordinator(storage)?;
     let finalized = preview_finalized_version(&coordinator, target).await?;
     let backfill_state = load_backfill_state(storage, table_id).await?;
     let expected_uri = backfill_state
@@ -889,7 +908,7 @@ async fn handle_backfill_registration(
     }
 
     let table_id = target.paths.table_id();
-    let coordinator = target.coordinator(storage);
+    let coordinator = target.coordinator(storage)?;
     let finalized = preview_finalized_version(&coordinator, target).await?;
     let backfill_state = load_backfill_state(storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {

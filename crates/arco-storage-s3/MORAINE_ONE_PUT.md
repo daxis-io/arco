@@ -114,3 +114,65 @@ multi-root behavior, indefinite retention, downstream delivery or delivery
 deduplication, or production readiness. The caller must know to use read-only
 recovery after ambiguity. There is no durable client attempt journal or
 automatic resolution when the original never lands.
+
+## Matched staging S3 run
+
+Run from the checkout to test, with Python 3.11+, Cargo and AWS CLI v2.
+The staging example and loopback example call the same mutation functions.
+Rehearse with synthetic credentials on a numeric loopback listener first:
+
+```sh
+python3 -B scripts/tests/moraine_one_put_staging.py --rehearse --pairs 2 --evidence /private/new-local-run
+```
+
+For AWS, supply a private target JSON with `profile`, `region`, `role_arn`,
+`bucket`, `prefix` and `session_policy`. The latter names the admitted JSON
+policy file relative to the target file. Use a dedicated staging bucket and a
+new reservation ending in `moraine-one-put-<unique-id>/`. The runner compares
+the policy with the expected GetBucketLocation, prefix-limited ListBucket and
+object Get/Put grants. The profile issues a 900-second role session. The runner
+checks the STS identity, checks the reserved prefix is empty and passes only
+scoped temporary credentials to actors. Optional `client_env` entries support
+`AWS_SERVER_SIDE_ENCRYPTION`, `AWS_SSE_KMS_KEY_ID`, `AWS_SSE_BUCKET_KEY_ENABLED`
+and `AWS_REQUEST_PAYER`. Bucket-default encryption requires no extra settings.
+
+```sh
+python3 -B scripts/tests/moraine_one_put_staging.py --target /private/target.json --pairs 40 --evidence /private/new-aws-run
+```
+
+Each arm gets one seeded catalog in a fresh workspace for each pair. Both seeds
+finish before measurement. The first measured arm alternates each pair. Both
+use a fresh process, the same bucket, region, credentials, options and adapter
+construction. The actor starts a monotonic timer **after** constructing the S3
+backend and scoped storage, immediately before calling the shared operation.
+It stops when that operation returns the acknowledged catalog result. This
+includes authority construction, lazy connection/TLS setup, signing, reads,
+conditional writes, HTTP observation and any object_store retries. Process
+startup, client construction, fixture seeding, final result serialization,
+inspection, and downstream delivery are outside the timer. Quantiles are
+empirical nearest-rank p50 and p95 over 40–100 complete, balanced pairs.
+The fixed workload measures a fresh client against seeded state.
+
+The feature-gated observer checks the destination and scoped key before each
+HTTP attempt, then records method, retry index and returned status (or transport
+error). The actor disables redirects and reqwest-internal retries. The ordinary
+object_store read retry policy and the adapter's single-attempt conditional
+write policy apply. The local rehearsal cross-checks counts against the server
+and injects one retriable GET failure.
+
+The loss actor exits after reqwest receives a successful conditional PUT
+response and before object_store returns it to Arco. This injects a lost
+acknowledgement at the client boundary. Fresh processes run the read-only
+`recover-create` operation before and after an edit. The runner checks both
+original results, zero recovery PUTs, the live row, receipts and outbox. In the
+race, two processes with distinct keys and descriptions target the same name.
+Both pin the original object through the second HEAD before either CAS proceeds.
+The loser must see a rejected CAS, fail to recover a receipt and fail to create
+the same name again. A final read checks the exact winning receipt and intent.
+
+The runner creates a new mode-0700 evidence directory and keeps the executed
+binary, source and binary hashes, selected commit, private target and scoped
+session identities, raw per-process JSONL, and each phase's input and result.
+Only a complete run produces quantiles. A failed run retains its traces; use
+a newly admitted prefix and evidence directory for the next attempt. S3 objects
+and versions remain in staging for inspection.

@@ -158,7 +158,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
         let meta = self.resolve_commit_metadata()?;
         let batch = OrchestrationBatchMutation::from_request(&request)?;
-        let outcome = self.execute_orchestration_batch(&meta, batch).await?;
+        let outcome = Box::pin(self.execute_orchestration_batch(&meta, batch)).await?;
         Ok(CommitOrchestrationBatchResponse {
             receipt: Some(orchestration_receipt_to_proto(&outcome.receipt)),
             repair_pending: outcome.repair_pending,

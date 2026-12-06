@@ -49,6 +49,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::storage_governance::create_managed_root,
         crate::routes::storage_governance::revoke_managed_root,
         crate::routes::orchestration::trigger_run,
+        crate::routes::orchestration::preview_selection,
         crate::routes::orchestration::list_runs,
         crate::routes::orchestration::get_run,
         crate::routes::orchestration::rerun_run,

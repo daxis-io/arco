@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+- `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
+  deployed manifest identity and the direct upstreams omitted by a fresh manual
+  asset selection. Previewing a selection creates no run.
+
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
   starts an emulator, the packaged API and Flow controllers, and the SDK
   worker, then deploys and runs a two-step DAG. A resident driver calls the

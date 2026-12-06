@@ -2362,7 +2362,7 @@ mod tests {
             scope_inherited_partition_key(&daily, &wrong_type, now)
                 .unwrap_err()
                 .reason,
-            "InvalidPartitionKey"
+            "PartitionValueTypeMismatch"
         );
         // An unpartitioned asset runs without the inherited key.
         let src = PartitioningSpec::from_value(&snapshot.partitioning["g.src"]);

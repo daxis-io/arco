@@ -43,3 +43,7 @@ qualification = ["dep:arco-catalog", "arco-catalog/test-utils", "dep:serde_json"
 name = "arco-state-store-qualification"
 path = "src/bin/qualification.rs"
 required-features = ["qualification"]
+
+[[example]]
+name = "moraine_one_put"
+required-features = ["qualification"]

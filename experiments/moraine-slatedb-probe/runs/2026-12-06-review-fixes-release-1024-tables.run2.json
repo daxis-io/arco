@@ -1,0 +1,172 @@
+{
+  "backends": {
+    "arco": "ControlCatalogAuthority + ControlMvpStateStore (format 9) on arco_core::MemoryBackend; default per-handle read cache (32 MiB metadata, 128 MiB decoded); no-op projection notifier",
+    "btreemap": "std BTreeMap behind tokio RwLock (snapshot = read guard)",
+    "slatedb": "slatedb 0.16.0, default-features = false, Settings::default() (WAL on, flush_interval 100 ms, l0_sst_size_bytes 64 MiB, compactor and GC on, no compression); no block or meta cache (foyer/moka features off); object-store disk cache off; object_store InMemory; reads DurabilityLevel::Memory via one DbSnapshot per lookup"
+  },
+  "catch_up": {
+    "advances": 16,
+    "btreemap_apply": {
+      "max_us": 861.3,
+      "mean_us": 590.6,
+      "p50_us": 564.3,
+      "p95_us": 861.3,
+      "p99_us": 861.3,
+      "samples": 16
+    },
+    "btreemap_fresh_backend_build_at_t_r_ms": 140.1,
+    "slatedb_apply": {
+      "max_us": 943.3,
+      "mean_us": 581.0,
+      "p50_us": 537.9,
+      "p95_us": 943.3,
+      "p99_us": 943.3,
+      "samples": 16
+    },
+    "slatedb_fresh_backend_build_at_t_r_ms": 145.1
+  },
+  "claims": "In-process, in-memory object stores only. No live object-store, network, or Turntable performance claim. No crash-recovery or durable multi-revision history claim.",
+  "cold": {
+    "arco_first_read_fresh_handle_us": 871.4,
+    "btreemap_first_read_us": 9.1,
+    "btreemap_fresh_backend_build_at_t0_ms": 44.7,
+    "fresh_build_batch_ops": 2050,
+    "slatedb_first_read_us": 22.2,
+    "slatedb_fresh_backend_build_at_t0_ms": 43.7,
+    "slatedb_open_us": 535.4
+  },
+  "data": {
+    "l0_commits_since_last_maintenance_at_t_r": 18,
+    "lookup_mix": "40% renamed-new (hit), 40% renamed-old (negative), 10% unrenamed (hit), 10% never-registered (negative)",
+    "lookup_samples_per_path": 2000,
+    "renames": 16,
+    "seed_commits": 1026,
+    "seed_maintenance_publications": 64,
+    "seed_wall_ms": 50751.3,
+    "t0_logical_sequence": 1026,
+    "t_r_logical_sequence": 1042,
+    "tables": 1024,
+    "total_table_row_bytes": 313472,
+    "warmup_lookups_per_path": 200
+  },
+  "frozen_projection_exact_at_t_r": {
+    "btreemap_router": {
+      "max_us": 892.0,
+      "mean_us": 380.7,
+      "p50_us": 413.4,
+      "p95_us": 494.2,
+      "p99_us": 545.4,
+      "samples": 2000
+    },
+    "btreemap_router_counts": {
+      "fallbacks": {
+        "watermark_behind": 2000
+      },
+      "projection_hits": 0
+    },
+    "slatedb_router": {
+      "max_us": 3458.8,
+      "mean_us": 385.9,
+      "p50_us": 414.0,
+      "p95_us": 502.2,
+      "p99_us": 599.5,
+      "samples": 2000
+    },
+    "slatedb_router_counts": {
+      "fallbacks": {
+        "watermark_behind": 2000
+      },
+      "projection_hits": 0
+    }
+  },
+  "old_revision_on_caught_up_slatedb": {
+    "at_least_t0": {
+      "max_us": 10.5,
+      "mean_us": 4.8,
+      "p50_us": 5.1,
+      "p95_us": 6.5,
+      "p99_us": 7.7,
+      "samples": 500
+    },
+    "at_least_t0_counts": {
+      "fallbacks": {},
+      "projection_hits": 500
+    },
+    "exact_t0": {
+      "max_us": 257.5,
+      "mean_us": 114.1,
+      "p50_us": 129.6,
+      "p95_us": 159.0,
+      "p99_us": 216.2,
+      "samples": 500
+    },
+    "exact_t0_counts": {
+      "fallbacks": {
+        "exact_mismatch": 500
+      },
+      "projection_hits": 0
+    }
+  },
+  "probe": "moraine-slatedb-read-probe",
+  "profile": "release",
+  "slatedb_flushed_restart_same_memory_store": {
+    "close_us": 1560.9,
+    "first_read_after_reopen_us": 205.6,
+    "flush_us": 19.3,
+    "reopen_us": 236.2,
+    "warm_after_reopen": {
+      "max_us": 614.6,
+      "mean_us": 59.9,
+      "p50_us": 60.0,
+      "p95_us": 100.8,
+      "p99_us": 135.4,
+      "samples": 2000
+    },
+    "warm_after_reopen_counts": {
+      "fallbacks": {},
+      "projection_hits": 2000
+    }
+  },
+  "warm_exact_at_t_r": {
+    "arco_pinned_reader_reused": {
+      "max_us": 436.7,
+      "mean_us": 210.3,
+      "p50_us": 235.8,
+      "p95_us": 292.9,
+      "p99_us": 353.8,
+      "samples": 2000
+    },
+    "arco_read_at_per_lookup": {
+      "max_us": 963.3,
+      "mean_us": 377.0,
+      "p50_us": 410.3,
+      "p95_us": 470.0,
+      "p99_us": 555.6,
+      "samples": 2000
+    },
+    "btreemap_router": {
+      "max_us": 24.5,
+      "mean_us": 1.1,
+      "p50_us": 1.2,
+      "p95_us": 1.7,
+      "p99_us": 2.1,
+      "samples": 2000
+    },
+    "btreemap_router_counts": {
+      "fallbacks": {},
+      "projection_hits": 2000
+    },
+    "slatedb_router": {
+      "max_us": 124.6,
+      "mean_us": 4.0,
+      "p50_us": 4.1,
+      "p95_us": 5.5,
+      "p99_us": 12.9,
+      "samples": 2000
+    },
+    "slatedb_router_counts": {
+      "fallbacks": {},
+      "projection_hits": 2000
+    }
+  }
+}

@@ -22,6 +22,7 @@ use arco_iceberg::types::{
     PartitionSpec, Schema, SchemaField, SortOrder, TableMetadata, TableUuid,
 };
 use bytes::Bytes;
+use iceberg::io::MemoryStorageFactory;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
@@ -154,7 +155,10 @@ async fn test_rest_catalog_roundtrip() {
         ("header.x-tenant-id".to_string(), "acme".to_string()),
         ("header.x-workspace-id".to_string(), "analytics".to_string()),
     ]);
+    // Since iceberg 0.9 the REST client builds a FileIO for every loaded table
+    // and needs a storage factory; the seeded table lives in memory storage.
     let catalog = RestCatalogBuilder::default()
+        .with_storage_factory(Arc::new(MemoryStorageFactory))
         .load("arco", props)
         .await
         .expect("load REST catalog");

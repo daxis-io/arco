@@ -26,6 +26,9 @@ exclude = [
     "vendor/object_store-0.11.2",
     "vendor/arrow-data-54.3.1",
     "vendor/arrow-data-55.2.0",
+    "vendor/iceberg-0.11.0",
+    "vendor/iceberg-catalog-rest-0.11.0",
+    "vendor/iceberg-property-macro-0.11.0",
     "vendor/rivers-retry-d7cbc206",
 ]
 
@@ -130,8 +133,9 @@ arrow = { version = "54", features = ["chrono-tz"] }
 flatbuffers = "=24.12.23"
 arrow-json = { version = "54" }
 bytes = "1"
-iceberg = "0.8"
-iceberg-catalog-rest = "0.8"
+# Patched below to lower only the declared rust-version (ADR-047).
+iceberg = { version = "0.11", default-features = false }
+iceberg-catalog-rest = { version = "0.11", default-features = false }
 serde_jcs = "0.1"
 
 # HTTP/gRPC
@@ -183,3 +187,10 @@ thrift = { path = "vendor/thrift-0.17.1" }
 # Backport apache/arrow-rs@a9455d4a269d1edce4891c0927fed1c2bf24fb72
 # for RUSTSEC-2026-0442. Arrow 54 has no patched registry release.
 arrow-data-54 = { package = "arrow-data", path = "vendor/arrow-data-54.3.1" }
+# The published iceberg 0.11.0 crates with only `rust-version` lowered from
+# 1.95 to 1.88 (ADR-047): the source builds on 1.88 unchanged. Delete these
+# three entries when rust-toolchain.toml is >= 1.95; see
+# vendor/iceberg-0.11.0/ARCO-PATCH.md.
+iceberg = { path = "vendor/iceberg-0.11.0" }
+iceberg-catalog-rest = { path = "vendor/iceberg-catalog-rest-0.11.0" }
+iceberg-property-macro = { path = "vendor/iceberg-property-macro-0.11.0" }

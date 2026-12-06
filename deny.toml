@@ -24,8 +24,6 @@ unmaintained = "workspace"
 # tracking issue, granted date, and review-by date. CI enforces the shape and
 # the scheduled audit enforces expiry; see docs/runbooks/advisory-exceptions.md.
 ignore = [
-    { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml <0.41. Test-only: the vendored object_store 0.11.2 requires quick-xml 0.41, so the S3/R2, Azure, GCS and HTTP storage adapters parse provider XML with the patched release (its pre-filter is not collision-resistant; that residual is tracked on #327). reqsign 0.16.5 (^0.37, locking 0.37.5) and opendal 0.55.0 (^0.38, locking 0.38.4) remain only through the iceberg 0.8 REST client in arco-integration-tests, confined by the [bans] chain and .github/scripts/check_locked_bans.py. Fresh lockfile probes on 2026-11-29 are blocked by those requirements, and iceberg 0.9 needs Rust 1.92. Remove when no locked quick-xml is below 0.41. tracking #327, granted 2026-11-29, review-by 2027-01-28" },
-    { id = "RUSTSEC-2026-0195", reason = "unbounded namespace allocation in quick-xml <0.41. Test-only: the vendored object_store 0.11.2 requires quick-xml 0.41, so the S3/R2, Azure, GCS and HTTP storage adapters parse provider XML with the patched release. reqsign 0.16.5 (^0.37, locking 0.37.5) and opendal 0.55.0 (^0.38, locking 0.38.4) remain only through the iceberg 0.8 REST client in arco-integration-tests, confined by the [bans] chain and .github/scripts/check_locked_bans.py. Fresh lockfile probes on 2026-11-29 are blocked by those requirements, and iceberg 0.9 needs Rust 1.92. Remove when no locked quick-xml is below 0.41. tracking #327, granted 2026-11-29, review-by 2027-01-28" },
     { id = "RUSTSEC-2026-0543", reason = "Chrono maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). 15 workspace crates declare chrono directly for RFC 3339 parsing, timestamp serialization and scheduling, with 1,015 chrono references in 213 Rust files. Remove when the workspace uses a maintained time dependency or RustSec recognizes a maintained Chrono release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
     { id = "RUSTSEC-2026-0555", reason = "Chrono TZ maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). Only arco-api, which validates user-supplied schedule time zones, and arco-flow, which evaluates schedules with IANA data, declare chrono-tz directly. Remove when those paths use a maintained time zone dependency or RustSec recognizes a maintained Chrono TZ release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
 ]
@@ -45,11 +43,7 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.93
-exceptions = [
-    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
-    # Existing Iceberg credential dependency; keep CC0 scoped to the reviewed release.
-    { allow = ["CC0-1.0"], crate = "tiny-keccak@2.0.2" },
-]
+exceptions = []
 
 # Workspace crates are private (not published) - exempt from license checks
 [licenses.private]
@@ -69,26 +63,7 @@ highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
 allow = []
-# quick-xml before 0.41 has RUSTSEC-2026-0194 and RUSTSEC-2026-0195. Production
-# storage adapters parse provider XML through the vendored object_store, which
-# requires 0.41. Older copies remain only in the Iceberg REST client that
-# arco-integration-tests uses. A ban with `wrappers` allows the crate only when
-# every crate that depends on it directly is listed, so this chain confines
-# those copies to that client. cargo-deny 0.18.9, which CI installs, can leave
-# out a dependency switched on through a weak dependency feature (fixed in
-# 0.19.1): it does not see reqsign's quick-xml 0.37.5 edge and reports the
-# `reqsign` wrapper as unused. .github/scripts/check_locked_bans.py therefore
-# applies these rules to every Cargo.lock edge in the same CI job, and fails if
-# any workspace member other than arco-integration-tests reaches quick-xml
-# <0.41. Update the chain and that script's TEST_ONLY entry when the client
-# changes; remove both once no quick-xml <0.41 remains. tracking #327
-deny = [
-    { crate = "quick-xml:<0.41", wrappers = ["opendal", "reqsign"], reason = "RUSTSEC-2026-0194 and RUSTSEC-2026-0195; only the Iceberg REST test client may resolve quick-xml <0.41. tracking #327" },
-    { crate = "opendal", wrappers = ["iceberg"], reason = "resolves quick-xml <0.41; allowed only through the Iceberg REST test client. tracking #327" },
-    { crate = "reqsign", wrappers = ["iceberg", "opendal"], reason = "resolves quick-xml <0.41; allowed only through the Iceberg REST test client. tracking #327" },
-    { crate = "iceberg", wrappers = ["arco-integration-tests", "iceberg-catalog-rest"], reason = "pulls opendal and reqsign, which resolve quick-xml <0.41; test-only. tracking #327" },
-    { crate = "iceberg-catalog-rest", wrappers = ["arco-integration-tests"], reason = "pulls iceberg, which resolves quick-xml <0.41; test-only. tracking #327" },
-]
+deny = []
 skip = []
 skip-tree = []
 

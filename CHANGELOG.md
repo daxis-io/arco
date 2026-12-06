@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
+  starts an emulator, the packaged API and Flow controllers, and the SDK
+  worker, then deploys and runs a two-step DAG. A resident driver calls the
+  existing controller endpoints with bounded retries. The driver is local
+  only, not zero-idle, and not a durable wake. The stack opts in to the new
+  `ARCO_FLOW_BIND_IP` listener setting to keep the Flow endpoints on loopback.
+  Ctrl-C cancels startup and lets the launcher finish stopping its children.
+  Existing deployments keep their current bind address and need no migration.
 
 - `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume` resumes supported paused backfills and rejects unsupported legacy shapes.
 

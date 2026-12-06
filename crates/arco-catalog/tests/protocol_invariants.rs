@@ -311,6 +311,7 @@ async fn seed_legacy_default_namespace_snapshot(
                 storage_root: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }])
             .expect("serialize legacy namespaces"),
             WritePrecondition::DoesNotExist,
@@ -335,6 +336,7 @@ async fn seed_legacy_default_namespace_snapshot(
                 properties_json: None,
                 created_at: now,
                 updated_at: now,
+                owner_principal_id: None,
             }])
             .expect("serialize legacy tables"),
             WritePrecondition::DoesNotExist,
@@ -1203,6 +1205,7 @@ async fn tier1_sync_compaction_rejects_stale_fencing_and_leaves_visible_head_unc
         storage_root: None,
         created_at: 1_710_000_000_000,
         updated_at: 1_710_000_000_000,
+        owner_principal_id: None,
     };
     let event_id = writer
         .append_ledger_event(

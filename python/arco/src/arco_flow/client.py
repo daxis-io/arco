@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -16,6 +17,7 @@ from arco_flow import __version__
 from arco_flow.cli.config import ArcoFlowConfig
 
 PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
+TASK_INPUT_CHECKSUM_HEADER = "x-arco-input-checksum-sha256"
 _TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
 _TASK_LOG_UPLOAD_ATTEMPTS = 3
 _TASK_LOG_RETRY_STATUSES = frozenset({429, 503})
@@ -70,6 +72,16 @@ class ApiResponse:
     """Lightweight wrapper for API responses."""
 
     payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TaskInputData:
+    """The bytes of one upstream input, as served by Arco."""
+
+    data: bytes
+    """One Parquet file."""
+    checksum_sha256: str | None
+    """Lowercase hex SHA-256 Arco sent for the bytes, when it sent one."""
 
 
 def _resolve_callback_task_id(
@@ -552,6 +564,53 @@ class ArcoFlowApiClient:
         )
         self._raise_for_status(response)
         return ApiResponse(payload=response.json())
+
+    def read_task_input(
+        self,
+        *,
+        task_key: str | None = None,
+        task_id: str | None = None,
+        input_name: str,
+        attempt: int,
+        attempt_id: str,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> TaskInputData:
+        """Read one verified upstream input through the task-token route.
+
+        Arco serves the upstream task's owner-verified Parquet output after
+        checking it against its verified descriptor. No storage credentials
+        are used.
+
+        Args:
+            task_key: Legacy task key, used only when ``task_id`` is absent.
+            task_id: Opaque callback task id from the dispatch envelope.
+            input_name: Input name from the envelope's ``inputs`` bindings.
+            attempt: Current one-indexed attempt number.
+            attempt_id: Current attempt identifier.
+            task_token: Task-scoped bearer token from the dispatch envelope.
+            callback_base_url: API base URL from the dispatch envelope.
+
+        Returns:
+            The Parquet bytes and the checksum Arco sent for them.
+        """
+        callback_task_id = _resolve_callback_task_id(task_id=task_id, task_key=task_key)
+        headers = self._build_headers(task_token=task_token)
+        headers["Accept"] = PARQUET_CONTENT_TYPE
+        response = self._client.request(
+            "GET",
+            self._url(
+                f"/tasks/{callback_task_id}/inputs/{quote(input_name, safe='')}",
+                base_url=callback_base_url,
+            ),
+            params={"attempt": attempt, "attemptId": attempt_id},
+            headers=headers,
+        )
+        self._raise_for_status(response)
+        return TaskInputData(
+            data=response.content,
+            checksum_sha256=response.headers.get(TASK_INPUT_CHECKSUM_HEADER),
+        )
 
     def task_completed(
         self,

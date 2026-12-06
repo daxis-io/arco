@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hmac
+import inspect
 import io
 import json
 import os
@@ -30,11 +32,13 @@ import httpx
 import structlog
 from rich.console import Console
 
+from arco_flow._internal.introspection import extract_dependencies
 from arco_flow.cli.config import ArcoFlowConfig, get_config
 from arco_flow.client import ApiError, ApiResponse, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.manifest.discovery import AssetDiscovery, AssetDiscoveryError
-from arco_flow.types import AssetOut, PartitionKey
+from arco_flow.types import AssetIn, AssetOut, PartitionKey
+from arco_flow.worker.inputs import InputScope, TaskInputError, TaskInputs, read_input
 from arco_flow.worker.output import (
     TaskOutputError,
     TaskOutputUploadError,
@@ -416,6 +420,8 @@ class WorkerDispatchEnvelope:
     payload: Any
     requires_visible_output: bool | None = None
     """Whether success must carry a verified publication; None when unknown."""
+    inputs: TaskInputs | None = None
+    """Inputs the run's accepted plan binds to the task; None when unknown."""
 
     @property
     def callback_task_id(self) -> str:
@@ -446,6 +452,8 @@ class WorkerDispatchEnvelope:
         if requires_visible_output is not None and not isinstance(requires_visible_output, bool):
             msg = "dispatch payload requiresVisibleOutput must be a boolean"
             raise ValueError(msg)
+        raw_inputs = payload.get("inputs")
+        inputs = None if raw_inputs is None else TaskInputs.from_dict(raw_inputs)
 
         required = {
             "tenant_id": tenant_id,
@@ -491,6 +499,7 @@ class WorkerDispatchEnvelope:
             traceparent=str(traceparent) if traceparent else None,
             payload=worker_payload,
             requires_visible_output=requires_visible_output,
+            inputs=inputs,
         )
 
 
@@ -664,7 +673,7 @@ class DispatchWorker:
             outcome = "FAILED"
             error_payload = {"category": "USER_CODE", "message": str(exc), "retryable": False}
             err_console.print(f"[red]✗[/red] {exc}")
-        except TaskOutputUploadError as exc:
+        except (TaskOutputUploadError, TaskInputError) as exc:
             outcome = "FAILED"
             error_payload = {
                 "category": exc.category,
@@ -901,13 +910,6 @@ class DispatchWorker:
             msg = f"asset not found: {payload.task_key}"
             raise RuntimeError(msg)
 
-        import inspect  # noqa: PLC0415
-
-        signature = inspect.signature(asset_func)
-        if len(signature.parameters) > 1:
-            msg = "assets with dependencies are not supported by the minimal worker"
-            raise RuntimeError(msg)
-
         ctx = AssetContext(
             partition_key=self._resolve_partition_key(payload),
             run_id=payload.run_id,
@@ -916,11 +918,70 @@ class DispatchWorker:
             workspace_id=self.config.workspace_id,
         )
 
-        result = asset_func(ctx)
+        arguments = self._asset_arguments(payload, asset_func, ctx)
+        result = asset_func(*arguments.args, **arguments.kwargs)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
 
         return result
+
+    def _asset_arguments(
+        self,
+        payload: WorkerDispatchEnvelope,
+        asset_func: Callable[..., object],
+        ctx: AssetContext,
+    ) -> inspect.BoundArguments:
+        """Bind one lazy input per ``AssetIn[...]`` parameter of the asset.
+
+        Each input reads its upstream's verified output through Arco only when
+        the asset calls ``read()``. A parameter after ``ctx`` that is not an
+        ``AssetIn[...]`` and has no default cannot be supplied.
+
+        Raises:
+            TaskOutputError: A required parameter is not an ``AssetIn[...]``.
+        """
+        signature = inspect.signature(asset_func)
+        upstream_by_parameter = {
+            dependency.parameter_name: str(dependency.upstream_key)
+            for dependency in extract_dependencies(asset_func)
+        }
+        parameters = list(signature.parameters.values())
+        unsupplied = [
+            parameter.name
+            for parameter in parameters[1:]
+            if parameter.name not in upstream_by_parameter
+            and parameter.default is inspect.Parameter.empty
+            and parameter.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        if unsupplied:
+            msg = (
+                f"Asset {payload.task_key} has parameters the worker cannot supply: "
+                f"{', '.join(unsupplied)}. Declare each upstream input as "
+                "AssetIn['namespace.name'], or give the parameter a default."
+            )
+            raise TaskOutputError(msg)
+
+        scope = InputScope(
+            asset_key=payload.task_key,
+            task_id=payload.callback_task_id,
+            attempt=payload.attempt,
+            attempt_id=payload.attempt_id,
+            task_token=_select_task_token(payload.task_token),
+            callback_base_url=payload.callback_base_url,
+            inputs=payload.inputs,
+        )
+        inputs = {
+            parameter: AssetIn.__class_getitem__(upstream).bind(
+                functools.partial(read_input, self._client, scope, upstream)
+            )
+            for parameter, upstream in upstream_by_parameter.items()
+        }
+        arguments = signature.bind_partial()
+        arguments.arguments[parameters[0].name] = ctx
+        arguments.arguments.update(inputs)
+        arguments.apply_defaults()
+        return arguments
 
     def _resolve_partition_key(self, payload: WorkerDispatchEnvelope) -> PartitionKey:
         """Build the execution partition scope from the dispatch envelope.

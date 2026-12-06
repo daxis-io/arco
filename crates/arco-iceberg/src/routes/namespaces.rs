@@ -100,7 +100,7 @@ async fn list_namespaces(
 ) -> IcebergResult<Json<ListNamespacesResponse>> {
     ensure_prefix(&path.prefix, &state.config)?;
     let separator = state.config.namespace_separator_decoded();
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let parent_filter = query
         .parent
@@ -291,7 +291,7 @@ async fn get_namespace(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let ns = catalog
         .get_native_namespace(&namespace_name)
@@ -338,7 +338,7 @@ async fn head_namespace(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let exists = catalog
         .get_native_namespace(&namespace_name)
@@ -466,7 +466,7 @@ pub(crate) async fn update_namespace_properties(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let ns = catalog
         .get_native_namespace(&namespace_name)

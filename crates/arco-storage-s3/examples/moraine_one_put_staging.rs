@@ -169,14 +169,14 @@ async fn run() -> Result<()> {
             &json!({"image":serde_json::from_slice::<Value>(&image)?}),
         )?);
     }
-    let outcome = moraine::operation(storage, workspace, command, rest).await?;
+    let outcome = Box::pin(moraine::operation(storage, workspace, command, rest)).await?;
     let elapsed_ns = start.elapsed().as_nanos();
     Ok(emit(&json!({"outcome":outcome, "elapsed_ns":elapsed_ns}))?)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    if run().await.is_ok() {
+    if Box::pin(run()).await.is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
         // Provider errors can contain URLs, headers or response bodies.

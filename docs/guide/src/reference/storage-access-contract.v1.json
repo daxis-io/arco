@@ -3071,6 +3071,13 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
+          "item": "fn compact_events_internal",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service.rs",
           "item": "fn write_parquet_file",
           "shows": [
             "create"

@@ -1077,7 +1077,20 @@ impl MicroCompactor {
                             Error::configuration("worker-pull compaction requires a fence")
                         })?
                 } else {
-                    next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?
+                    let mut next =
+                        next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?;
+                    if event_paths.is_empty() && fencing_token.is_some() {
+                        // A failed pointer publish can leave immutable successors outside the selected chain.
+                        while self
+                            .storage
+                            .head_raw(&orchestration_manifest_snapshot_path(&next))
+                            .await?
+                            .is_some()
+                        {
+                            next = next_manifest_id(&next).map_err(Error::serialization)?;
+                        }
+                    }
+                    next
                 };
                 manifest.previous_manifest_path = previous_pointer
                     .as_ref()

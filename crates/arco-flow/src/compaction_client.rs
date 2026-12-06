@@ -243,7 +243,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let response = compact_orchestration_events_fenced(
-            &format!("http://{address}/compact"),
+            &format!("http://{address}"),
             vec![],
             7,
             lock_path,

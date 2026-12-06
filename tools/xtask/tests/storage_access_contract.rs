@@ -2822,6 +2822,12 @@ fn orchestration_families() -> Vec<Family> {
                     r#""state/orchestration/manifests""#,
                 ),
                 does(
+                    Read,
+                    FLOW_COMPACTOR_SERVICE,
+                    Item::Fn("compact_events_internal"),
+                    ".head_raw(&orchestration_manifest_snapshot_path(&next))",
+                ),
+                does(
                     Create,
                     FLOW_COMPACTOR_SERVICE,
                     Item::Fn("write_parquet_file"),

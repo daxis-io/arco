@@ -20,3 +20,8 @@ ARCO_ICEBERG_METADATA_CORPUS_DUMP="$PWD/crates/arco-iceberg/tests/fixtures/metad
 
 Table UUIDs, idempotency-key hashes and `last-updated-ms` values come from
 that run.
+
+`register-schemaless.metadata.json` was added later, from the same command
+run on a branch whose `crates/*/src` was still identical to `b6a71f36`. The
+other 20 files from that run had the same JSON shape (keys and value types) as
+the files here.

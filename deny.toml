@@ -43,6 +43,10 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.93
+# tiny-keccak 2.0.2 (CC0-1.0) is still locked, but only wasm32 builds reach it,
+# through ahash -> const-random -> const-random-macro. None of the targets
+# above does. Restore `{ allow = ["CC0-1.0"], crate = "tiny-keccak@2.0.2" }` if
+# a wasm32 target is added.
 exceptions = []
 
 # Workspace crates are private (not published) - exempt from license checks

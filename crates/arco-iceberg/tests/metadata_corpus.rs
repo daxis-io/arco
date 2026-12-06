@@ -9,9 +9,9 @@
 //! - (c) iceberg-rust's typed model gives the same value as Arco's model for
 //!   every field Arco models.
 //!
-//! It also records whether Arco's current model can read iceberg-rust's
-//! serialization of the entry, which matters for rolling back once Arco
-//! writes metadata through iceberg-rust.
+//! It also records which keys Arco's current model requires that
+//! iceberg-rust's serialization of the entry leaves out, which matters for
+//! rolling back once Arco writes metadata through iceberg-rust.
 //!
 //! The corpus has four sources:
 //!
@@ -53,12 +53,14 @@ use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor};
 use arco_core::ScopedStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+use arco_iceberg::commit::validate_requirements;
 use arco_iceberg::router::iceberg_router;
 use arco_iceberg::state::{IcebergConfig, IcebergState, Tier1CompactorFactory};
-use arco_iceberg::types::TableMetadata as ArcoMetadata;
+use arco_iceberg::types::{TableMetadata as ArcoMetadata, UpdateRequirement};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use iceberg::TableRequirement;
 use iceberg::spec::{
     FormatVersion, PartitionSpec, Schema as IcebergSchema, SnapshotReference, SortOrder, Summary,
     TableMetadata as IcebergMetadata, TableMetadataBuilder,
@@ -79,12 +81,15 @@ const DUMP_ENV: &str = "ARCO_ICEBERG_METADATA_CORPUS_DUMP";
 ///
 /// Paths name modeled fields by ID, not by array position: for example
 /// `refs/audit`, `snapshots/3/sequence-number` or
-/// `schemas/0/fields/3/type`. Only the logs are positional.
+/// `schemas/0/fields/3/type`. Field order inside a schema or partition spec
+/// is its own path, `schemas/0/field-ids` or `partition-specs/0/field-ids`.
+/// Only the logs and sort-order fields are positional.
 #[derive(Debug, Clone, Copy)]
 struct Expectation {
     name: &'static str,
-    /// Arco's model cannot parse the entry (only engine inputs).
-    arco_rejects: bool,
+    /// Arco's model cannot parse the entry (only engine inputs); the text is
+    /// a substring of serde's error.
+    arco_rejects: Option<&'static str>,
     /// (a) iceberg-rust rejects the entry; the text is a substring of the
     /// diagnosed reason.
     iceberg_rejects: Option<&'static str>,
@@ -97,76 +102,110 @@ struct Expectation {
     /// (c) modeled paths where iceberg-rust's typed model disagrees with
     /// Arco's model.
     disagreements: &'static [&'static str],
-    /// Arco's current model cannot parse iceberg-rust's serialization.
-    arco_rejects_iceberg_output: bool,
+    /// Top-level keys Arco's current model requires that iceberg-rust's
+    /// serialization leaves out. Arco's model reads iceberg-rust's output
+    /// exactly when this is empty; the check fails if it rejects the output
+    /// for any other reason.
+    iceberg_output_omits: &'static [&'static str],
 }
 
 const fn expect(name: &'static str) -> Expectation {
     Expectation {
         name,
-        arco_rejects: false,
+        arco_rejects: None,
         iceberg_rejects: None,
         lost: &[],
         changed: &[],
         added: &[],
         disagreements: &[],
-        arco_rejects_iceberg_output: false,
+        iceberg_output_omits: &[],
     }
 }
+
+/// iceberg-rust leaves out an empty `snapshots`, `properties`, `snapshot-log`
+/// and `metadata-log`. Arco's model requires all four.
+const EMPTY_TABLE_OMITS: &[&str] = &["metadata-log", "properties", "snapshot-log", "snapshots"];
+/// As [`EMPTY_TABLE_OMITS`], for a table with properties.
+const EMPTY_LOGS_OMITS: &[&str] = &["metadata-log", "snapshot-log", "snapshots"];
+/// A table with snapshots and a metadata log, but no properties.
+const EMPTY_PROPERTIES_OMITS: &[&str] = &["properties"];
+/// As [`EMPTY_TABLE_OMITS`], plus v1's `last-sequence-number`, which v1 does
+/// not have.
+const V1_EMPTY_TABLE_OMITS: &[&str] = &[
+    "last-sequence-number",
+    "metadata-log",
+    "properties",
+    "snapshot-log",
+    "snapshots",
+];
 
 /// Arco's create writes `"partition-specs": []` and `"sort-orders": []` when
 /// the request has none. iceberg-rust reads them as the unpartitioned spec 0
 /// and the unsorted order 0, which the spec says they mean.
-const DEFAULT_SPEC_AND_ORDER: &[&str] = &["partition-specs/0", "sort-orders/0"];
+const DEFAULT_SPEC_AND_ORDER: &[&str] = &[
+    "partition-specs/0",
+    "partition-specs/0/field-ids",
+    "sort-orders/0",
+];
 
-const fn empty_spec_and_order(name: &'static str) -> Expectation {
+const fn empty_spec_and_order(name: &'static str, omits: &'static [&'static str]) -> Expectation {
     Expectation {
         added: DEFAULT_SPEC_AND_ORDER,
         disagreements: DEFAULT_SPEC_AND_ORDER,
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: omits,
         ..expect(name)
     }
 }
 
 /// A v1 file with the `-1` current-snapshot sentinel and Arco's
 /// `last-sequence-number: 0`. iceberg-rust reads `-1` as "no current
-/// snapshot" (the same meaning; Arco keeps the literal), and its v1 writer
-/// omits `last-sequence-number`, which v1 does not have.
+/// snapshot", and its v1 writer omits `last-sequence-number`, which v1 does
+/// not have. Arco keeps the literal `-1` in the file, and its requirement
+/// check reads it (see
+/// `frozen_register_v1_sentinel_diverges_on_a_main_must_not_exist_requirement`).
 const fn v1_without_snapshots(name: &'static str) -> Expectation {
     Expectation {
         lost: &["current-snapshot-id", "last-sequence-number"],
         disagreements: &["current-snapshot-id"],
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: V1_EMPTY_TABLE_OMITS,
         ..expect(name)
     }
 }
 
-/// Findings, entry by entry. `arco_rejects_iceberg_output` is set wherever
-/// iceberg-rust omits an empty `snapshots`, `properties`, `snapshot-log` or
-/// `metadata-log` (or v1's `last-sequence-number`), all of which Arco's model
-/// requires.
+/// `current-schema-id` 0 with `"schemas": []`. The spec requires the current
+/// schema to exist, and iceberg-rust rejects the file.
+const NO_CURRENT_SCHEMA: &str = "No schema exists with the current schema id 0";
+
+/// Arco's v3 writers keep only modeled fields. iceberg-rust requires
+/// `next-row-id`, and with one added the file parses, so nothing else Arco
+/// writes blocks it (`frozen_v3_output_loses_row_lineage_and_field_defaults`
+/// pins the other v3 fields Arco drops).
+const V3_ONLY_NEXT_ROW_ID: &str = "v3 metadata has no next-row-id; it parses once one is added";
+
+/// Findings, entry by entry.
 const EXPECTATIONS: &[Expectation] = &[
     // Existing test fixtures.
     Expectation {
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
         ..expect("fixture-governed-locations-registerable")
     },
     Expectation {
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: EMPTY_TABLE_OMITS,
         ..expect("fixture-commit-flow-base")
     },
-    // Test-only: `current-schema-id` 0 with no schemas. No route writes it.
+    // The GC, reconciler, roundtrip and types unit tests seed this shape, and
+    // register persists it too (`register-schemaless`).
     Expectation {
-        iceberg_rejects: Some("No schema exists with the current schema id 0"),
+        iceberg_rejects: Some(NO_CURRENT_SCHEMA),
         ..expect("fixture-schemaless")
     },
     // Create.
-    empty_spec_and_order("create-unpartitioned"),
+    empty_spec_and_order("create-unpartitioned", EMPTY_TABLE_OMITS),
     Expectation {
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: EMPTY_LOGS_OMITS,
         ..expect("create-partitioned-sorted")
     },
-    empty_spec_and_order("create-for-upgrade"),
+    empty_spec_and_order("create-for-upgrade", EMPTY_TABLE_OMITS),
     // Single-table commits on a partitioned, sorted table.
     expect("commit-append"),
     expect("commit-branch-and-tag"),
@@ -183,7 +222,7 @@ const EXPECTATIONS: &[Expectation] = &[
     // Arco accepts `upgrade-format-version` to 3 and keeps only its modeled
     // fields, so it writes v3 without the required `next-row-id`.
     Expectation {
-        iceberg_rejects: Some("v3 metadata has no next-row-id"),
+        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
         ..expect("commit-upgrade-to-v3")
     },
     // Register v2: Arco drops every field it does not model (see
@@ -195,16 +234,19 @@ const EXPECTATIONS: &[Expectation] = &[
     // A spec-valid v1 file: Arco's model requires `last-sequence-number`, so
     // Arco's register rejects it. iceberg-rust reads it.
     Expectation {
-        arco_rejects: true,
-        arco_rejects_iceberg_output: true,
+        arco_rejects: Some("missing field `last-sequence-number`"),
+        iceberg_output_omits: V1_EMPTY_TABLE_OMITS,
         ..expect("engine-v1-java-input")
     },
     v1_without_snapshots("engine-v1-arco-readable-input"),
     v1_without_snapshots("register-v1"),
-    // A v1 commit with a snapshot, main and a second branch. iceberg-rust's v1
-    // form has no `refs`: reading keeps only the `main` it rebuilds from
-    // `current-snapshot-id`, and writing drops every ref. v1 has no sequence
-    // numbers, so Arco's `last-sequence-number` 1 reads as 0.
+    // A v1 commit with a snapshot, `main` and a second branch, all written by
+    // Arco. The spec defines `refs` only from v2 on, and iceberg-rust's v1
+    // form has none: reading keeps only the `main` it rebuilds from
+    // `current-snapshot-id`, so the `audit` branch Arco wrote is lost on
+    // parse, and writing v1 drops every ref. Upgrading to v2 after the parse
+    // cannot bring `audit` back. v1 has no sequence numbers, so Arco's
+    // `last-sequence-number` 1 reads as 0.
     Expectation {
         lost: &[
             "last-sequence-number",
@@ -222,27 +264,36 @@ const EXPECTATIONS: &[Expectation] = &[
             "refs/audit/snapshot-id",
             "refs/audit/type",
         ],
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: &["last-sequence-number", "properties"],
         ..expect("commit-v1-append-and-branch")
     },
     Expectation {
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
         ..expect("commit-v1-upgrade-to-v2")
     },
     // Register v3: the engine file reads, Arco's rewrite drops `next-row-id`.
     Expectation {
-        arco_rejects_iceberg_output: true,
+        iceberg_output_omits: &["metadata-log", "properties"],
         ..expect("engine-v3-input")
     },
     Expectation {
-        iceberg_rejects: Some("v3 metadata has no next-row-id"),
+        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
         ..expect("register-v3")
+    },
+    // Register does not check that the current schema exists, so it persists
+    // the schemaless shape its own route test registers and commits against
+    // (`src/routes/tables.rs`
+    // `test_register_table_then_commit_with_uuid_assert_succeeds`). A table
+    // registered this way cannot be loaded by iceberg-rust.
+    Expectation {
+        iceberg_rejects: Some(NO_CURRENT_SCHEMA),
+        ..expect("register-schemaless")
     },
     // The multi-table coordinator and the one-table transaction route, on
     // tables created without a spec or order.
-    empty_spec_and_order("transaction-two-tables-a"),
-    empty_spec_and_order("transaction-two-tables-b"),
-    empty_spec_and_order("transaction-one-table"),
+    empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
+    empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
 ];
 
 // ---------------------------------------------------------------------------
@@ -293,6 +344,8 @@ struct Outcome {
     /// iceberg-rust's own output does not parse back to the same metadata.
     unstable: Option<String>,
     arco_rejects_iceberg_output: Option<String>,
+    /// Keys from [`arco_required_keys`] missing from iceberg-rust's output.
+    iceberg_output_omits: BTreeSet<String>,
     details: Vec<String>,
 }
 
@@ -329,6 +382,10 @@ fn check(entry: &Entry) -> Outcome {
     if let Err(err) = serde_json::from_value::<ArcoMetadata>(round_trip.clone()) {
         outcome.arco_rejects_iceberg_output = Some(err.to_string());
     }
+    outcome.iceberg_output_omits = arco_required_keys()
+        .into_iter()
+        .filter(|key| round_trip.get(key).is_none())
+        .collect();
 
     let Some(arco) = arco else {
         return outcome;
@@ -336,32 +393,15 @@ fn check(entry: &Entry) -> Outcome {
     let arco_view = modeled_view(&serde_json::to_value(&arco).expect("serialize Arco metadata"));
 
     // (b) The round trip keeps everything Arco's model has.
-    let round_trip_view = modeled_view(&round_trip);
-    for (path, value) in &arco_view {
-        match round_trip_view.get(path) {
-            None => {
-                outcome.lost.insert(path.clone());
-                outcome
-                    .details
-                    .push(format!("(b) lost {path}: Arco {value}"));
-            }
-            Some(other) if other != value => {
-                outcome.changed.insert(path.clone());
-                outcome.details.push(format!(
-                    "(b) changed {path}: Arco {value}, iceberg-rust {other}"
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    for (path, value) in &round_trip_view {
-        if !arco_view.contains_key(path) {
-            outcome.added.insert(path.clone());
-            outcome
-                .details
-                .push(format!("(b) added {path}: iceberg-rust {value}"));
-        }
-    }
+    let diff = diff_views(&arco_view, &modeled_view(&round_trip));
+    outcome.lost = diff.lost;
+    outcome.changed = diff.changed;
+    outcome.added = diff.added;
+    outcome.details.extend(
+        diff.details
+            .into_iter()
+            .map(|detail| format!("(b) {detail}")),
+    );
 
     // (c) iceberg-rust's typed model agrees with Arco's on every modeled field.
     let typed = typed_view(&iceberg);
@@ -380,6 +420,62 @@ fn check(entry: &Entry) -> Outcome {
     outcome
 }
 
+/// What a view loses, changes and adds on its way from `before` to `after`.
+#[derive(Debug, Default)]
+struct ViewDiff {
+    lost: BTreeSet<String>,
+    changed: BTreeSet<String>,
+    added: BTreeSet<String>,
+    details: Vec<String>,
+}
+
+fn diff_views(before: &View, after: &View) -> ViewDiff {
+    let mut diff = ViewDiff::default();
+    for (path, value) in before {
+        match after.get(path) {
+            None => {
+                diff.lost.insert(path.clone());
+                diff.details.push(format!("lost {path}: Arco {value}"));
+            }
+            Some(other) if other != value => {
+                diff.changed.insert(path.clone());
+                diff.details.push(format!(
+                    "changed {path}: Arco {value}, iceberg-rust {other}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (path, value) in after {
+        if !before.contains_key(path) {
+            diff.added.insert(path.clone());
+            diff.details
+                .push(format!("added {path}: iceberg-rust {value}"));
+        }
+    }
+    diff
+}
+
+/// The top-level keys Arco's `TableMetadata` cannot be read without, found by
+/// removing each key in turn from a complete file Arco's model wrote.
+fn arco_required_keys() -> BTreeSet<String> {
+    let complete = serde_json::to_value(
+        serde_json::from_value::<ArcoMetadata>(commit_flow_base()).expect("Arco reads its fixture"),
+    )
+    .expect("serialize Arco metadata");
+    let keys = complete.as_object().expect("metadata is an object").keys();
+    keys.filter(|key| {
+        let mut without = complete.clone();
+        without
+            .as_object_mut()
+            .expect("metadata is an object")
+            .remove(*key);
+        serde_json::from_value::<ArcoMetadata>(without).is_err()
+    })
+    .cloned()
+    .collect()
+}
+
 fn show(value: Option<&Value>) -> String {
     value.map_or_else(|| "<absent>".to_string(), ToString::to_string)
 }
@@ -396,7 +492,16 @@ fn diagnose_rejection(raw: &Value, err: &serde_json::Error) -> String {
     }
     let format_version = raw["format-version"].as_i64();
     if format_version == Some(3) && raw.get("next-row-id").is_none() {
-        return format!("v3 metadata has no next-row-id ({message})");
+        // Name every cause, not just the first: retry with a `next-row-id`.
+        let mut with_next_row_id = raw.clone();
+        with_next_row_id["next-row-id"] = json!(0);
+        return match serde_json::from_value::<IcebergMetadata>(with_next_row_id.clone()) {
+            Ok(_) => "v3 metadata has no next-row-id; it parses once one is added".to_string(),
+            Err(err) => format!(
+                "v3 metadata has no next-row-id; with one added: {}",
+                diagnose_rejection(&with_next_row_id, &err)
+            ),
+        };
     }
     for schema in array(raw, "schemas") {
         if let Err(err) = serde_json::from_value::<IcebergSchema>(schema.clone()) {
@@ -448,11 +553,13 @@ fn insert(view: &mut View, path: String, value: Option<&Value>) {
 /// The fields Arco's `TableMetadata` models, flattened from metadata JSON.
 ///
 /// Objects identified by an ID (schemas, fields, specs, sort orders,
-/// snapshots, refs) are keyed by that ID, so element order does not matter;
-/// iceberg-rust keeps them in hash maps. Each such object also gets a marker
-/// path, so an object without modeled children still counts. JSON `null` is
-/// treated as absent: Arco writes `"current-snapshot-id": null` where
-/// iceberg-rust omits the key.
+/// snapshots, refs) are keyed by that ID, so the order of the schemas, specs,
+/// sort orders and snapshots does not matter; iceberg-rust keeps them in hash
+/// maps. Each such object also gets a marker path, so an object without
+/// modeled children still counts. Field order does matter, so each schema and
+/// partition spec also records its ordered field IDs under `field-ids`. JSON
+/// `null` is treated as absent: Arco writes `"current-snapshot-id": null`
+/// where iceberg-rust omits the key.
 fn modeled_view(metadata: &Value) -> View {
     let mut view = View::new();
     for key in [
@@ -479,6 +586,8 @@ fn modeled_view(metadata: &Value) -> View {
         let id = &schema["schema-id"];
         view.insert(format!("schemas/{id}"), Value::Bool(true));
         insert(&mut view, format!("schemas/{id}/type"), schema.get("type"));
+        let field_ids: Vec<&Value> = array(schema, "fields").map(|field| &field["id"]).collect();
+        view.insert(format!("schemas/{id}/field-ids"), json!(field_ids));
         for field in array(schema, "fields") {
             let field_id = &field["id"];
             for key in ["name", "required", "type"] {
@@ -493,6 +602,10 @@ fn modeled_view(metadata: &Value) -> View {
     for spec in array(metadata, "partition-specs") {
         let id = &spec["spec-id"];
         view.insert(format!("partition-specs/{id}"), Value::Bool(true));
+        let field_ids: Vec<&Value> = array(spec, "fields")
+            .map(|field| &field["field-id"])
+            .collect();
+        view.insert(format!("partition-specs/{id}/field-ids"), json!(field_ids));
         for field in array(spec, "fields") {
             let field_id = &field["field-id"];
             for key in ["source-id", "name", "transform"] {
@@ -622,6 +735,13 @@ fn typed_view(metadata: &IcebergMetadata) -> View {
         let id = schema.schema_id();
         view.insert(format!("schemas/{id}"), Value::Bool(true));
         view.insert(format!("schemas/{id}/type"), json!("struct"));
+        let field_ids: Vec<i32> = schema
+            .as_struct()
+            .fields()
+            .iter()
+            .map(|field| field.id)
+            .collect();
+        view.insert(format!("schemas/{id}/field-ids"), json!(field_ids));
         for field in schema.as_struct().fields() {
             let prefix = format!("schemas/{id}/fields/{}", field.id);
             view.insert(format!("{prefix}/name"), json!(field.name));
@@ -635,6 +755,8 @@ fn typed_view(metadata: &IcebergMetadata) -> View {
     for spec in metadata.partition_specs_iter() {
         let id = spec.spec_id();
         view.insert(format!("partition-specs/{id}"), Value::Bool(true));
+        let field_ids: Vec<i32> = spec.fields().iter().map(|field| field.field_id).collect();
+        view.insert(format!("partition-specs/{id}/field-ids"), json!(field_ids));
         for field in spec.fields() {
             let prefix = format!("partition-specs/{id}/fields/{}", field.field_id);
             view.insert(format!("{prefix}/source-id"), json!(field.source_id));
@@ -718,7 +840,10 @@ fn typed_view(metadata: &IcebergMetadata) -> View {
     // TableMetadata has no public accessor for the whole refs map. Its v2 and
     // v3 serializations write the in-memory map unchanged, but the v1 form has
     // no refs field, so a v1 table is first upgraded in memory with the
-    // library's own builder, which changes no ref.
+    // library's own builder, which changes no ref. That shows the refs the v1
+    // parse kept: only the `main` it rebuilds from `current-snapshot-id`. Any
+    // other ref in the file is already gone, and the upgrade cannot restore
+    // it.
     let with_refs = if metadata.format_version() == FormatVersion::V1 {
         TableMetadataBuilder::new_from_metadata(metadata.clone(), None)
             .upgrade_format_version(FormatVersion::V2)
@@ -778,7 +903,8 @@ fn assert_corpus(entries: &[Entry]) {
         if let Some(reason) = &outcome.arco_rejects_iceberg_output {
             let _ = writeln!(
                 report,
-                "   Arco's model cannot read iceberg-rust's output: {reason}"
+                "   Arco's model cannot read iceberg-rust's output: {reason}; omitted {:?}",
+                outcome.iceberg_output_omits
             );
         }
         for detail in &outcome.details {
@@ -810,11 +936,12 @@ fn assert_corpus(entries: &[Entry]) {
 fn compare(entry: &Entry, expected: &Expectation, outcome: &Outcome) -> Vec<String> {
     let mut mismatches = Vec::new();
     let name = &entry.name;
-    if expected.arco_rejects != outcome.arco_rejected.is_some() {
-        mismatches.push(format!(
-            "{name}: Arco's model rejects it: expected {}, observed {:?}",
-            expected.arco_rejects, outcome.arco_rejected
-        ));
+    match (expected.arco_rejects, &outcome.arco_rejected) {
+        (None, None) => {}
+        (Some(needle), Some(reason)) if reason.contains(needle) => {}
+        (expected, observed) => mismatches.push(format!(
+            "{name}: Arco's model rejection: expected {expected:?}, observed {observed:?}"
+        )),
     }
     match (expected.iceberg_rejects, &outcome.iceberg_rejected) {
         (None, None) => {}
@@ -845,13 +972,27 @@ fn compare(entry: &Entry, expected: &Expectation, outcome: &Outcome) -> Vec<Stri
             ));
         }
     }
-    if outcome.iceberg_rejected.is_none()
-        && expected.arco_rejects_iceberg_output != outcome.arco_rejects_iceberg_output.is_some()
-    {
-        mismatches.push(format!(
-            "{name}: Arco's model reading iceberg-rust's output fails: expected {}, observed {:?}",
-            expected.arco_rejects_iceberg_output, outcome.arco_rejects_iceberg_output
-        ));
+    if outcome.iceberg_rejected.is_none() {
+        let expected: BTreeSet<String> = expected
+            .iceberg_output_omits
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        if expected != outcome.iceberg_output_omits {
+            mismatches.push(format!(
+                "{name}: iceberg-rust's output omits Arco-required keys: expected {expected:?}, observed {:?}",
+                outcome.iceberg_output_omits
+            ));
+        }
+        // Arco's model must fail on the output exactly when a required key is
+        // missing; any other failure is a finding the omissions do not cover.
+        if outcome.iceberg_output_omits.is_empty() != outcome.arco_rejects_iceberg_output.is_none()
+        {
+            mismatches.push(format!(
+                "{name}: Arco's model reading iceberg-rust's output: omitted keys {:?}, error {:?}",
+                outcome.iceberg_output_omits, outcome.arco_rejects_iceberg_output
+            ));
+        }
     }
     mismatches
 }
@@ -897,41 +1038,15 @@ fn existing_fixtures() -> Vec<Entry> {
                 "sort-orders": [{"order-id": 0, "fields": []}]
             }),
         ),
-        // tests/commit_flow.rs `base_metadata`, as Arco's model serializes it.
-        // arco-integration-tests' `seed_iceberg_table` writes the same shape.
         Entry::json(
             "fixture-commit-flow-base",
             Origin::Fixture,
-            &json!({
-                "format-version": 2,
-                "table-uuid": "0b8f5b1e-2f43-4a39-8a6f-3c2d1e0f9a87",
-                "location": loc("orders"),
-                "last-sequence-number": 0,
-                "last-updated-ms": 1_700_000_000_000_i64,
-                "last-column-id": 1,
-                "current-schema-id": 0,
-                "schemas": [{
-                    "schema-id": 0,
-                    "type": "struct",
-                    "fields": [{"id": 1, "name": "id", "required": false, "type": "string"}]
-                }],
-                "current-snapshot-id": null,
-                "snapshots": [],
-                "snapshot-log": [],
-                "metadata-log": [],
-                "properties": {},
-                "default-spec-id": 0,
-                "partition-specs": [{"spec-id": 0, "fields": []}],
-                "last-partition-id": 0,
-                "refs": {},
-                "default-sort-order-id": 0,
-                "sort-orders": [{"order-id": 0, "fields": []}]
-            }),
+            &commit_flow_base(),
         ),
         // The schemaless shape the GC, reconciler, roundtrip and types unit
         // tests seed (src/gc.rs `metadata_json`, tests/reconciliation_tests.rs,
-        // tests/roundtrip.rs, src/types/table.rs). Test-only: no Arco route
-        // writes a table without a schema.
+        // tests/roundtrip.rs, src/types/table.rs). Not only a test shape:
+        // register persists it (`register-schemaless`).
         Entry::json(
             "fixture-schemaless",
             Origin::Fixture,
@@ -958,6 +1073,63 @@ fn existing_fixtures() -> Vec<Entry> {
             }),
         ),
     ]
+}
+
+/// `tests/commit_flow.rs` `base_metadata`, as Arco's model serializes it.
+/// arco-integration-tests' `seed_iceberg_table` writes the same shape.
+fn commit_flow_base() -> Value {
+    json!({
+        "format-version": 2,
+        "table-uuid": "0b8f5b1e-2f43-4a39-8a6f-3c2d1e0f9a87",
+        "location": loc("orders"),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_700_000_000_000_i64,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{
+            "schema-id": 0,
+            "type": "struct",
+            "fields": [{"id": 1, "name": "id", "required": false, "type": "string"}]
+        }],
+        "current-snapshot-id": null,
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "properties": {},
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 0,
+        "refs": {},
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}]
+    })
+}
+
+/// The metadata `test_register_table_then_commit_with_uuid_assert_succeeds`
+/// in `src/routes/tables.rs` registers, as Arco's model serializes it:
+/// `current-schema-id` 0, no schemas, no specs, no sort orders.
+fn schemaless_register_input() -> Value {
+    json!({
+        "format-version": 2,
+        "table-uuid": "5d2c1b0a-9f8e-4d7c-a6b5-c4d3e2f1a0b9",
+        "location": loc("imported_schemaless"),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_234_567_890_000_i64,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [],
+        "current-snapshot-id": null,
+        "snapshots": [],
+        "snapshot-log": [],
+        "metadata-log": [],
+        "properties": {},
+        "default-spec-id": 0,
+        "partition-specs": [],
+        "last-partition-id": 0,
+        "refs": {},
+        "default-sort-order-id": 0,
+        "sort-orders": []
+    })
 }
 
 /// A v2 file as an engine writes it, with the fields Arco's model drops:
@@ -1561,7 +1733,8 @@ async fn create_and_commit_scenarios(h: &mut Harness) {
     .await;
 }
 
-/// Register v1, v2 and v3 files, and commits on the registered tables.
+/// Register v1, v2, v3 and schemaless files, and commits on the registered
+/// tables.
 async fn register_scenarios(h: &mut Harness) {
     // Register rewrites the engine file through Arco's model, dropping what
     // it does not model, then commits keep the reduced shape.
@@ -1600,6 +1773,11 @@ async fn register_scenarios(h: &mut Harness) {
         StatusCode::BAD_REQUEST,
         "Arco's register rejects spec-valid v1 metadata without last-sequence-number: {body}"
     );
+    assert!(
+        body.to_string()
+            .contains("missing field `last-sequence-number`"),
+        "the rejection names the missing field: {body}"
+    );
 
     // The v1 file Arco can read, then a v1 commit with a branch, then an
     // upgrade to v2.
@@ -1634,6 +1812,14 @@ async fn register_scenarios(h: &mut Harness) {
     h.entries
         .push(Entry::json("engine-v3-input", Origin::EngineInput, &v3));
     h.register("register-v3", "imported_v3", &v3).await;
+
+    // Register does not check that the current schema exists.
+    h.register(
+        "register-schemaless",
+        "imported_schemaless",
+        &schemaless_register_input(),
+    )
+    .await;
 }
 
 /// The multi-table coordinator, and the transaction route with one table.
@@ -1804,6 +1990,79 @@ fn frozen_create_output_keeps_stale_id_counters() {
     assert_eq!(highest_partition_field, Some(1001));
 }
 
+/// Arco keeps v1's `-1` current-snapshot sentinel in the file it writes
+/// (register starts the pointer with no current snapshot). With no `main` ref,
+/// Arco's requirement check falls back to that literal, so a client asserting
+/// that `main` does not exist yet gets a conflict from Arco, while
+/// iceberg-rust reads "no current snapshot" and accepts the requirement. PR 2
+/// moves the check onto iceberg-rust and so changes this answer.
+#[test]
+fn frozen_register_v1_sentinel_diverges_on_a_main_must_not_exist_requirement() {
+    let bytes = std::fs::read(frozen_dir().join("register-v1.metadata.json"))
+        .expect("read frozen metadata");
+    let arco: ArcoMetadata = serde_json::from_slice(&bytes).expect("Arco reads its own file");
+    assert_eq!(arco.current_snapshot_id, Some(-1));
+    assert!(arco.refs.is_empty());
+    let arco_check = validate_requirements(
+        &arco,
+        &[UpdateRequirement::AssertRefSnapshotId {
+            ref_name: "main".to_string(),
+            snapshot_id: None,
+        }],
+    );
+    assert!(
+        arco_check.is_err(),
+        "Arco compares the requirement with the literal -1"
+    );
+
+    let iceberg = frozen("register-v1");
+    assert_eq!(iceberg.current_snapshot_id(), None);
+    TableRequirement::RefSnapshotIdMatch {
+        r#ref: "main".to_string(),
+        snapshot_id: None,
+    }
+    .check(Some(&iceberg))
+    .expect("iceberg-rust finds no main ref and accepts the requirement");
+}
+
+fn frozen_json(name: &str) -> Value {
+    let bytes = std::fs::read(frozen_dir().join(format!("{name}.metadata.json")))
+        .expect("read frozen metadata");
+    serde_json::from_slice(&bytes).expect("frozen metadata is JSON")
+}
+
+/// Besides `next-row-id`, Arco's v3 register drops the snapshot's row
+/// lineage (`first-row-id`, `added-rows`) and the field defaults
+/// (`initial-default`, `write-default`), none of which its model covers. Its
+/// upgrade to v3 writes no `next-row-id` either. iceberg-rust treats these
+/// snapshot and field values as optional, so `next-row-id` alone blocks the
+/// parse (`V3_ONLY_NEXT_ROW_ID`), but the values are lost.
+#[test]
+fn frozen_v3_output_loses_row_lineage_and_field_defaults() {
+    let input = engine_v3_input();
+    let written = frozen_json("register-v3");
+    let snapshot = |metadata: &Value| metadata["snapshots"][0].clone();
+    let region = |metadata: &Value| metadata["schemas"][0]["fields"][2].clone();
+    assert_eq!(region(&input)["name"], "region");
+    assert_eq!(region(&written)["name"], "region");
+
+    assert_eq!(input["next-row-id"], json!(10));
+    assert_eq!(written.get("next-row-id"), None);
+    for key in ["first-row-id", "added-rows"] {
+        assert!(snapshot(&input).get(key).is_some(), "input has {key}");
+        assert_eq!(snapshot(&written).get(key), None, "Arco dropped {key}");
+    }
+    for key in ["initial-default", "write-default"] {
+        assert_eq!(region(&input)[key], "unknown");
+        assert_eq!(region(&written).get(key), None, "Arco dropped {key}");
+    }
+    assert_eq!(
+        written["schemas"][0]["fields"][1]["type"], "timestamp_ns",
+        "the v3 type itself is kept"
+    );
+    assert_eq!(frozen_json("commit-upgrade-to-v3").get("next-row-id"), None);
+}
+
 /// The checker itself reports a dropped, a changed and an added field.
 #[test]
 fn checker_reports_lost_changed_and_added_fields() {
@@ -1818,18 +2077,57 @@ fn checker_reports_lost_changed_and_added_fields() {
         "location": "s3://bucket/t2",
         "properties": {"k": "v", "added": "x"}
     });
-    let (left, right) = (modeled_view(&arco), modeled_view(&other));
-    let lost: Vec<&String> = left.keys().filter(|k| !right.contains_key(*k)).collect();
-    let changed: Vec<&String> = left
-        .iter()
-        .filter(|(k, v)| right.get(*k).is_some_and(|o| o != *v))
-        .map(|(k, _)| k)
-        .collect();
-    let added: Vec<&String> = right.keys().filter(|k| !left.contains_key(*k)).collect();
+    let diff = diff_views(&modeled_view(&arco), &modeled_view(&other));
     assert_eq!(
-        lost,
-        ["refs/audit", "refs/audit/snapshot-id", "refs/audit/type"]
+        diff.lost,
+        set(&["refs/audit", "refs/audit/snapshot-id", "refs/audit/type"])
     );
-    assert_eq!(changed, ["location"]);
-    assert_eq!(added, ["properties/added"]);
+    assert_eq!(diff.changed, set(&["location"]));
+    assert_eq!(diff.added, set(&["properties/added"]));
+}
+
+/// The checker reports a reordered schema and partition spec. Fields are
+/// keyed by ID, so only the `field-ids` paths can see the order: it swaps the
+/// first two schema columns and the two fields of the partitioned create's
+/// spec, in both the JSON and the typed projections.
+#[test]
+fn checker_reports_reordered_schema_and_partition_fields() {
+    let original = frozen_json("create-partitioned-sorted");
+    let mut swapped = original.clone();
+    swapped["schemas"][0]["fields"]
+        .as_array_mut()
+        .expect("schema fields")
+        .swap(0, 1);
+    let spec_fields = swapped["partition-specs"][0]["fields"]
+        .as_array_mut()
+        .expect("partition fields");
+    assert_eq!(spec_fields.len(), 2);
+    spec_fields.swap(0, 1);
+    let reordered = set(&["partition-specs/0/field-ids", "schemas/0/field-ids"]);
+
+    let json_diff = diff_views(&modeled_view(&original), &modeled_view(&swapped));
+    assert_eq!(json_diff.changed, reordered);
+    assert!(json_diff.lost.is_empty() && json_diff.added.is_empty());
+
+    let typed = |metadata: &Value| {
+        typed_view(&serde_json::from_value(metadata.clone()).expect("iceberg-rust parses it"))
+    };
+    let typed_diff = diff_views(&typed(&original), &typed(&swapped));
+    assert_eq!(typed_diff.changed, reordered);
+    assert!(typed_diff.lost.is_empty() && typed_diff.added.is_empty());
+
+    // Without the order paths, the ID-keyed paths alone see no difference.
+    let without_order = |view: View| -> View {
+        view.into_iter()
+            .filter(|(path, _)| !path.ends_with("/field-ids"))
+            .collect()
+    };
+    assert_eq!(
+        without_order(modeled_view(&original)),
+        without_order(modeled_view(&swapped))
+    );
+}
+
+fn set(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(ToString::to_string).collect()
 }

@@ -306,28 +306,28 @@ fn validate_version_range(
     start_version: Option<i64>,
     end_version: Option<i64>,
 ) -> UnityCatalogResult<()> {
-    if let Some(start_version) = start_version {
-        if start_version < 0 {
-            return Err(UnityCatalogError::BadRequest {
-                message: "start_version must be >= 0".to_string(),
-            });
-        }
+    if let Some(start_version) = start_version
+        && start_version < 0
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "start_version must be >= 0".to_string(),
+        });
     }
 
-    if let Some(end_version) = end_version {
-        if end_version < 0 {
-            return Err(UnityCatalogError::BadRequest {
-                message: "end_version must be >= 0".to_string(),
-            });
-        }
+    if let Some(end_version) = end_version
+        && end_version < 0
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "end_version must be >= 0".to_string(),
+        });
     }
 
-    if let (Some(start_version), Some(end_version)) = (start_version, end_version) {
-        if start_version > end_version {
-            return Err(UnityCatalogError::BadRequest {
-                message: "start_version must be <= end_version".to_string(),
-            });
-        }
+    if let (Some(start_version), Some(end_version)) = (start_version, end_version)
+        && start_version > end_version
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "start_version must be <= end_version".to_string(),
+        });
     }
 
     Ok(())
@@ -646,10 +646,10 @@ fn ensure_table_uri_matches(
     requested_table_uri: &str,
     expected_table_uri: Option<&str>,
 ) -> UnityCatalogResult<()> {
-    if let Some(expected_table_uri) = expected_table_uri {
-        if requested_table_uri != expected_table_uri {
-            return Err(table_uri_mismatch_error(table_id));
-        }
+    if let Some(expected_table_uri) = expected_table_uri
+        && requested_table_uri != expected_table_uri
+    {
+        return Err(table_uri_mismatch_error(table_id));
     }
 
     Ok(())

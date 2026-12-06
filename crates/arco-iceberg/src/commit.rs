@@ -1260,10 +1260,10 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
         } => {
             metadata.schemas.push(schema.clone());
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
-            if let Some(max_field_id) = max_field_id {
-                if max_field_id > metadata.last_column_id {
-                    metadata.last_column_id = max_field_id;
-                }
+            if let Some(max_field_id) = max_field_id
+                && max_field_id > metadata.last_column_id
+            {
+                metadata.last_column_id = max_field_id;
             }
             if let Some(last_column_id) = last_column_id {
                 if *last_column_id < metadata.last_column_id {
@@ -1290,10 +1290,10 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
         }
         TableUpdate::AddPartitionSpec { spec } => {
             let max_field_id = spec.fields.iter().map(|f| f.field_id).max();
-            if let Some(max_field_id) = max_field_id {
-                if max_field_id > metadata.last_partition_id {
-                    metadata.last_partition_id = max_field_id;
-                }
+            if let Some(max_field_id) = max_field_id
+                && max_field_id > metadata.last_partition_id
+            {
+                metadata.last_partition_id = max_field_id;
             }
             metadata.partition_specs.push(spec.clone());
         }

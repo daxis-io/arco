@@ -5,6 +5,7 @@
 //! ## Routes
 //!
 //! - `POST   /workspaces/{workspace_id}/runs` - Trigger a new run
+//! - `POST   /workspaces/{workspace_id}/runs/preview-selection` - Preview omitted upstreams
 //! - `GET    /workspaces/{workspace_id}/runs/{run_id}` - Get run by ID
 //! - `GET    /workspaces/{workspace_id}/runs` - List runs
 //! - `POST   /workspaces/{workspace_id}/runs/{run_id}/cancel` - Cancel a run
@@ -24,7 +25,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::extract::Query as AxumQuery;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -103,6 +104,46 @@ pub struct TriggerRunRequest {
     /// Additional labels for the run.
     #[serde(default)]
     pub labels: HashMap<String, String>,
+}
+
+/// Asset selection for a fresh manual run.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PreviewSelectionRequest {
+    /// Root asset keys, in dotted or slash form.
+    #[serde(default)]
+    #[schema(required = true, min_items = 1, max_items = 10000)]
+    selection: Vec<String>,
+    /// Include upstream dependencies of the selection.
+    #[serde(default)]
+    include_upstream: bool,
+    /// Include downstream dependents of the selection.
+    #[serde(default)]
+    include_downstream: bool,
+}
+
+/// Direct dependency outside the expanded selection, in canonical dotted keys.
+#[derive(Debug, Serialize, ToSchema, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OmittedUpstream {
+    /// Selected task.
+    task_key: String,
+    /// Direct upstream asset omitted from the selection.
+    upstream_asset_key: String,
+}
+
+/// Advisory result for the currently deployed workspace manifest.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreviewSelectionResponse {
+    /// Deployed manifest identifier.
+    manifest_id: String,
+    /// SHA-256 of the exact stored manifest bytes.
+    manifest_sha256: String,
+    /// Code version of the deployed manifest.
+    code_version_id: String,
+    /// Unique pairs sorted by task key, then upstream asset key.
+    omitted_upstreams: BTreeSet<OmittedUpstream>,
 }
 
 #[allow(dead_code)]
@@ -2309,19 +2350,19 @@ fn normalize_filter_bounds(
     let end = filters.get(END).map(|value| value.trim());
     let end_alias = filters.get(PARTITION_END).map(|value| value.trim());
 
-    if let (Some(primary), Some(alias)) = (start, start_alias) {
-        if primary != alias {
-            return Err(ApiError::bad_request(
-                "filter selector start bounds are conflicting",
-            ));
-        }
+    if let (Some(primary), Some(alias)) = (start, start_alias)
+        && primary != alias
+    {
+        return Err(ApiError::bad_request(
+            "filter selector start bounds are conflicting",
+        ));
     }
-    if let (Some(primary), Some(alias)) = (end, end_alias) {
-        if primary != alias {
-            return Err(ApiError::bad_request(
-                "filter selector end bounds are conflicting",
-            ));
-        }
+    if let (Some(primary), Some(alias)) = (end, end_alias)
+        && primary != alias
+    {
+        return Err(ApiError::bad_request(
+            "filter selector end bounds are conflicting",
+        ));
     }
 
     let start = start
@@ -3019,24 +3060,27 @@ fn validate_partitions_limits(partitions: &[PartitionValue]) -> Result<(), ApiEr
 }
 
 fn validate_trigger_run_request_limits(request: &TriggerRunRequest) -> Result<(), ApiError> {
+    if request.selection.is_empty() {
+        return Err(ApiError::bad_request("selection cannot be empty"));
+    }
     validate_selection_limits(&request.selection)?;
     validate_labels_limits(&request.labels)?;
     validate_partitions_limits(&request.partitions)?;
 
-    if let Some(run_key) = request.run_key.as_deref() {
-        if run_key.len() > MAX_RUN_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
-            )));
-        }
+    if let Some(run_key) = request.run_key.as_deref()
+        && run_key.len() > MAX_RUN_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
+        )));
     }
 
-    if let Some(partition_key) = request.partition_key.as_deref() {
-        if partition_key.len() > MAX_PARTITION_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "partitionKey exceeds max length ({MAX_PARTITION_KEY_LEN})"
-            )));
-        }
+    if let Some(partition_key) = request.partition_key.as_deref()
+        && partition_key.len() > MAX_PARTITION_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "partitionKey exceeds max length ({MAX_PARTITION_KEY_LEN})"
+        )));
     }
 
     Ok(())
@@ -4155,22 +4199,93 @@ async fn reconcile_reserved_plan(
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
-    if let Ok(folded) = load_orchestration_state(ctx, state).await {
-        if let Some(run) = folded.runs.get(&reservation.run_id) {
-            let tasks: Vec<_> = folded
-                .tasks
-                .values()
-                .filter(|task| task.run_id == reservation.run_id)
-                .collect();
-            if !tasks.is_empty() {
-                return Ok(map_run_row_state(run, &tasks));
-            }
+    if let Ok(folded) = load_orchestration_state(ctx, state).await
+        && let Some(run) = folded.runs.get(&reservation.run_id)
+    {
+        let tasks: Vec<_> = folded
+            .tasks
+            .values()
+            .filter(|task| task.run_id == reservation.run_id)
+            .collect();
+        if !tasks.is_empty() {
+            return Ok(map_run_row_state(run, &tasks));
         }
     }
     if !pilot {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
     Ok(RunStateResponse::Pending)
+}
+
+/// Preview the direct upstreams omitted by a fresh manual selection.
+///
+/// Reads the deployed manifest without creating a run or checking input availability.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/runs/preview-selection",
+    params(("workspace_id" = String, Path, description = "Workspace ID")),
+    request_body = PreviewSelectionRequest,
+    responses(
+        (status = 200, description = "Selection preview", body = PreviewSelectionResponse),
+        (status = 400, description = "Invalid selection, missing manifest, query parameters, or Idempotency-Key", body = ApiErrorBody),
+        (status = 401, description = "Authentication required", body = ApiErrorBody),
+        (status = 404, description = "Workspace not found", body = ApiErrorBody),
+        (status = 422, description = "Unsupported or invalid request field")
+    ),
+    tag = "Orchestration",
+    security(("bearerAuth" = []))
+)]
+pub(crate) async fn preview_selection(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path(workspace_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    Json(preview): Json<PreviewSelectionRequest>,
+) -> Result<Json<PreviewSelectionResponse>, ApiError> {
+    ensure_workspace(&ctx, &workspace_id)?;
+    if query.is_some_and(|value| !value.is_empty()) || headers.contains_key("Idempotency-Key") {
+        return Err(ApiError::bad_request(
+            "selection preview does not accept query parameters or Idempotency-Key",
+        ));
+    }
+
+    let request = TriggerRunRequest {
+        selection: preview.selection,
+        include_upstream: preview.include_upstream,
+        include_downstream: preview.include_downstream,
+        partitions: Vec::new(),
+        partition_key: None,
+        run_key: None,
+        labels: HashMap::new(),
+    };
+    validate_trigger_run_request_limits(&request)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let context = load_run_plan_context(&storage, &request).await?;
+    let tasks = build_task_defs_for_request(
+        &context,
+        &request,
+        None,
+        state.config.partition_time_string_cutoff,
+    )?;
+    let selected: HashSet<&str> = tasks.iter().map(|task| task.key.as_str()).collect();
+    let mut omitted_upstreams = BTreeSet::new();
+    for task in &tasks {
+        for upstream in context.graph.upstream_of(&task.key) {
+            if !selected.contains(upstream.as_str()) {
+                omitted_upstreams.insert(OmittedUpstream {
+                    task_key: task.key.clone(),
+                    upstream_asset_key: upstream.clone(),
+                });
+            }
+        }
+    }
+    Ok(Json(PreviewSelectionResponse {
+        manifest_id: context.accepted_manifest.manifest_id,
+        manifest_sha256: context.accepted_manifest.sha256,
+        code_version_id: context.code_version_id,
+        omitted_upstreams,
+    }))
 }
 
 /// Trigger a new run.
@@ -4212,11 +4327,6 @@ pub(crate) async fn trigger_run(
 
     ensure_workspace(&ctx, &workspace_id)?;
     let user_id = user_id_for_events(&ctx);
-
-    // Validate selection
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
 
     let mut request = request;
     if request.run_key.is_none() {
@@ -4568,12 +4678,12 @@ pub(crate) async fn rerun_run(
 
     validate_labels_limits(&request.labels)?;
     validate_selection_limits(&request.selection)?;
-    if let Some(run_key) = request.run_key.as_deref() {
-        if run_key.len() > MAX_RUN_KEY_LEN {
-            return Err(ApiError::bad_request(format!(
-                "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
-            )));
-        }
+    if let Some(run_key) = request.run_key.as_deref()
+        && run_key.len() > MAX_RUN_KEY_LEN
+    {
+        return Err(ApiError::bad_request(format!(
+            "runKey exceeds max length ({MAX_RUN_KEY_LEN})"
+        )));
     }
 
     reject_reserved_lineage_labels(&request.labels)?;
@@ -5054,10 +5164,6 @@ pub(crate) async fn backfill_run_key(
     ensure_workspace(&ctx, &workspace_id)?;
     require_legacy_flow_writes(&state.config)?;
 
-    if request.selection.is_empty() {
-        return Err(ApiError::bad_request("selection cannot be empty"));
-    }
-
     let fingerprint_request = TriggerRunRequest {
         selection: request.selection.clone(),
         include_upstream: request.include_upstream,
@@ -5117,13 +5223,13 @@ pub(crate) async fn backfill_run_key(
         )));
     }
 
-    if let Some(cutoff) = state.config.run_key_fingerprint_cutoff {
-        if existing.created_at >= cutoff {
-            return Err(ApiError::conflict(format!(
-                "run_key '{}' missing fingerprint after cutoff",
-                existing.run_key
-            )));
-        }
+    if let Some(cutoff) = state.config.run_key_fingerprint_cutoff
+        && existing.created_at >= cutoff
+    {
+        return Err(ApiError::conflict(format!(
+            "run_key '{}' missing fingerprint after cutoff",
+            existing.run_key
+        )));
     }
 
     let path = reservation_path(&request.run_key);
@@ -5512,10 +5618,10 @@ pub(crate) async fn get_run_logs(
     let limit = parse_log_page_limit(query.limit)?;
     let start_after = query.cursor.as_deref().map(decode_log_cursor).transpose()?;
 
-    if let Some(ref task_key) = query.task_key {
-        if !is_valid_task_key(task_key) {
-            return Err(ApiError::bad_request("invalid task_key"));
-        }
+    if let Some(ref task_key) = query.task_key
+        && !is_valid_task_key(task_key)
+    {
+        return Err(ApiError::bad_request("invalid task_key"));
     }
 
     let prefix = query.task_key.map_or_else(
@@ -5676,10 +5782,10 @@ pub(crate) async fn upsert_schedule(
     let schedule_state = fold_state.schedule_state.get(schedule_id.as_str());
     let requested_schedule = request.clone();
 
-    if let Some(existing) = existing {
-        if schedule_definition_matches_request(existing, &request) {
-            return Ok((StatusCode::OK, Json(map_schedule(existing, schedule_state))));
-        }
+    if let Some(existing) = existing
+        && schedule_definition_matches_request(existing, &request)
+    {
+        return Ok((StatusCode::OK, Json(map_schedule(existing, schedule_state))));
     }
 
     let backend = state.storage_backend()?;
@@ -6678,10 +6784,10 @@ pub(crate) async fn list_partitions(
         .partition_status
         .values()
         .filter(|p| {
-            if let Some(ref asset_key) = query.asset_key {
-                if &p.asset_key != asset_key {
-                    return false;
-                }
+            if let Some(ref asset_key) = query.asset_key
+                && &p.asset_key != asset_key
+            {
+                return false;
             }
             if query.stale_only.unwrap_or(false) && p.stale_since.is_none() {
                 return false;
@@ -6785,6 +6891,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         // Runs
         .route("/workspaces/:workspace_id/runs", post(trigger_run))
+        .route("/workspaces/:workspace_id/runs/preview-selection", post(preview_selection))
         .route("/workspaces/:workspace_id/runs", get(list_runs))
         .route("/workspaces/:workspace_id/runs/:run_id", get(get_run))
         .route(
@@ -8829,7 +8936,7 @@ mod tests {
 
     #[test]
     fn test_build_chunk_counts_index_groups_by_backfill() {
-        let rows = vec![
+        let rows = [
             BackfillChunkRow {
                 tenant_id: "tenant".to_string(),
                 workspace_id: "workspace".to_string(),
@@ -9791,9 +9898,8 @@ mod tests {
         )
         .await;
 
-        let err = match result {
-            Ok(_) => panic!("expected overlong Idempotency-Key to be rejected"),
-            Err(err) => err,
+        let Err(err) = result else {
+            panic!("expected overlong Idempotency-Key to be rejected");
         };
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
         assert!(err.message().contains("runKey exceeds max length"));

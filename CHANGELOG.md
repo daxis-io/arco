@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+- `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
+  deployed manifest identity and the direct upstreams omitted by a fresh manual
+  asset selection. Previewing a selection creates no run.
+
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
   starts an emulator, the packaged API and Flow controllers, and the SDK
   worker, then deploys and runs a two-step DAG. A resident driver calls the
@@ -78,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+
+- Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
 
 - **BREAKING for orchestration transaction clients:** Standalone orchestration batches and root orchestration participants accept only `RunCancelRequested`. Use `POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs instead of submitting `RunTriggered` or `RunRequested`. Submit task lifecycle facts through the task-token callback routes. The event key must be `cancel_req:{run_id}`. The API sets `requested_by` from the authenticated principal and derives ledger time from the canonical ULID. At first admission the ULID may be up to 300 seconds old and up to 10 seconds ahead by default. These limits are configurable with `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1–300) and `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29). Matching retries and newly validated staged handles do not recheck the clock window. New cancellation transactions return 404 for unknown runs and 409 for terminal runs, without writing a transaction. **Drain in-flight direct and root orchestration transactions before upgrading.** The request hash now includes the ULID-derived timestamp and authenticated actor, so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and `RunRequested` now return 400, and reusing an idempotency key under a different principal returns 409. Restage pending orchestration handles created under older admission rules in a new handle. Previously published histories fold as before.
 

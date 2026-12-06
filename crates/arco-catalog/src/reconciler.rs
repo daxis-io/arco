@@ -947,18 +947,17 @@ impl Reconciler {
     /// - Tier-2 state snapshots: `.../snapshot_v{N}_{ulid}.parquet`
     fn extract_snapshot_version(path: &str) -> Option<u64> {
         for segment in path.split('/') {
-            if let Some(v) = segment.strip_prefix('v') {
-                if let Ok(n) = v.parse::<u64>() {
-                    return Some(n);
-                }
+            if let Some(v) = segment.strip_prefix('v')
+                && let Ok(n) = v.parse::<u64>()
+            {
+                return Some(n);
             }
 
-            if let Some(rest) = segment.strip_prefix("snapshot_v") {
-                if let Some((num, _)) = rest.split_once('_') {
-                    if let Ok(n) = num.parse::<u64>() {
-                        return Some(n);
-                    }
-                }
+            if let Some(rest) = segment.strip_prefix("snapshot_v")
+                && let Some((num, _)) = rest.split_once('_')
+                && let Ok(n) = num.parse::<u64>()
+            {
+                return Some(n);
             }
         }
         None

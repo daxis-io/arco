@@ -667,12 +667,12 @@ fn api_error_to_iceberg_response(err: &ApiError) -> Response {
     };
 
     let mut response = iceberg_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }
@@ -700,12 +700,12 @@ fn api_error_to_unity_catalog_response(
     };
 
     let mut response = uc_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }

@@ -344,10 +344,10 @@ pub(crate) fn authz_context_denial_reason_for_watermark(
     if !compiled_permissions.fresh {
         return Some("authz_stale_projection".to_string());
     }
-    if let Some(expected_ledger_watermark) = expected_ledger_watermark {
-        if compiled_permissions.ledger_watermark != expected_ledger_watermark {
-            return Some("authz_stale_projection".to_string());
-        }
+    if let Some(expected_ledger_watermark) = expected_ledger_watermark
+        && compiled_permissions.ledger_watermark != expected_ledger_watermark
+    {
+        return Some("authz_stale_projection".to_string());
     }
     if principal_id.is_empty() {
         return Some("unauthenticated_principal".to_string());

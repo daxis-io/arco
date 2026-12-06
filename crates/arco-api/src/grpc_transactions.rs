@@ -184,10 +184,10 @@ fn api_error_to_status(error: ApiError) -> Status {
     };
 
     let mut metadata = MetadataMap::new();
-    if let Some(request_id) = error.request_id() {
-        if let Ok(value) = MetadataValue::try_from(request_id) {
-            metadata.insert(REQUEST_ID_HEADER, value);
-        }
+    if let Some(request_id) = error.request_id()
+        && let Ok(value) = MetadataValue::try_from(request_id)
+    {
+        metadata.insert(REQUEST_ID_HEADER, value);
     }
 
     Status::with_metadata(code, error.message().to_string(), metadata)
@@ -202,19 +202,19 @@ fn insert_ascii_metadata(metadata: &mut MetadataMap, key: &'static str, value: &
 fn request_metadata(request_id: &str, rate_limit: Option<GrpcRateLimitAllowance>) -> MetadataMap {
     let mut metadata = MetadataMap::new();
     insert_ascii_metadata(&mut metadata, REQUEST_ID_HEADER, request_id);
-    if let Some(rate_limit) = rate_limit {
-        if rate_limit.limit > 0 {
-            insert_ascii_metadata(
-                &mut metadata,
-                RATE_LIMIT_LIMIT_HEADER,
-                &rate_limit.limit.to_string(),
-            );
-            insert_ascii_metadata(
-                &mut metadata,
-                RATE_LIMIT_REMAINING_HEADER,
-                &rate_limit.remaining.to_string(),
-            );
-        }
+    if let Some(rate_limit) = rate_limit
+        && rate_limit.limit > 0
+    {
+        insert_ascii_metadata(
+            &mut metadata,
+            RATE_LIMIT_LIMIT_HEADER,
+            &rate_limit.limit.to_string(),
+        );
+        insert_ascii_metadata(
+            &mut metadata,
+            RATE_LIMIT_REMAINING_HEADER,
+            &rate_limit.remaining.to_string(),
+        );
     }
     metadata
 }

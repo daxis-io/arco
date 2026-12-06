@@ -490,10 +490,10 @@ pub(crate) async fn update_namespace_properties(
         }
     }
 
-    if let Some(comment) = new_comment {
-        if current_comment != Some(comment.as_str()) {
-            updated.push("comment".to_string());
-        }
+    if let Some(comment) = new_comment
+        && current_comment != Some(comment.as_str())
+    {
+        updated.push("comment".to_string());
     }
 
     for key in req.updates.keys() {

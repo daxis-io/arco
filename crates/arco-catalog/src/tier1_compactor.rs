@@ -227,14 +227,14 @@ impl Tier1Compactor {
         let domain = parse_domain(&request.domain)?;
         let canonical_lock_path = self.storage.lock(domain);
 
-        if let Some(lock_path) = request.lock_path.as_deref() {
-            if lock_path != canonical_lock_path {
-                return Err(Tier1CompactionError::Validation {
-                    message: format!(
-                        "invalid lock_path: expected {canonical_lock_path}, got {lock_path}"
-                    ),
-                });
-            }
+        if let Some(lock_path) = request.lock_path.as_deref()
+            && lock_path != canonical_lock_path
+        {
+            return Err(Tier1CompactionError::Validation {
+                message: format!(
+                    "invalid lock_path: expected {canonical_lock_path}, got {lock_path}"
+                ),
+            });
         }
 
         tracing::info!(

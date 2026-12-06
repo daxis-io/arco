@@ -1136,12 +1136,11 @@ impl<S: StorageBackend, P: PointerStore> MetadataGcPlanner<S, P> {
             resolve_metadata_path(&pointer.current_metadata_location, tenant, workspace)?;
         allowlist.insert(stable_path);
 
-        if let Some(ref pending) = pointer.pending {
-            if let Ok(pending_path) =
+        if let Some(ref pending) = pointer.pending
+            && let Ok(pending_path) =
                 resolve_metadata_path(&pending.metadata_location, tenant, workspace)
-            {
-                allowlist.insert(pending_path);
-            }
+        {
+            allowlist.insert(pending_path);
         }
 
         if let Some(previous) = pointer.previous_metadata_location.as_deref() {

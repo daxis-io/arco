@@ -1014,10 +1014,10 @@ impl DurableAuditSink {
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
-                        if let Some(previous) = records.insert(record.id.clone(), record.clone()) {
-                            if previous != record {
-                                return Err(crate::Error::storage("conflicting audit record IDs"));
-                            }
+                        if let Some(previous) = records.insert(record.id.clone(), record.clone())
+                            && previous != record
+                        {
+                            return Err(crate::Error::storage("conflicting audit record IDs"));
                         }
                     }
                 }
@@ -1148,15 +1148,13 @@ impl DurableAuditSink {
                 }
                 Err(error) => return Err(error),
             };
-            if outcome.is_none() {
-                if let Some(result) = resolver.resolve(&attempt).await? {
-                    if result != DecisionAuditOutcome::Failed
-                        || Utc::now().signed_duration_since(attempt.timestamp)
-                            >= chrono::Duration::minutes(5)
-                    {
-                        recovered += usize::from(self.record_outcome(&attempt, result).await?);
-                    }
-                }
+            if outcome.is_none()
+                && let Some(result) = resolver.resolve(&attempt).await?
+                && (result != DecisionAuditOutcome::Failed
+                    || Utc::now().signed_duration_since(attempt.timestamp)
+                        >= chrono::Duration::minutes(5))
+            {
+                recovered += usize::from(self.record_outcome(&attempt, result).await?);
             }
         }
         Ok(recovered)
@@ -1368,20 +1366,20 @@ impl AuditEvent {
             }
         }
 
-        if let Some(ref trace_id) = self.trace_id {
-            if let Some(pattern) = detect_secret_pattern(trace_id) {
-                detections.push(("trace_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref trace_id) = self.trace_id
+            && let Some(pattern) = detect_secret_pattern(trace_id)
+        {
+            detections.push(("trace_id".to_string(), pattern.to_string()));
         }
-        if let Some(ref tenant_id) = self.tenant_id {
-            if let Some(pattern) = detect_secret_pattern(tenant_id) {
-                detections.push(("tenant_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref tenant_id) = self.tenant_id
+            && let Some(pattern) = detect_secret_pattern(tenant_id)
+        {
+            detections.push(("tenant_id".to_string(), pattern.to_string()));
         }
-        if let Some(ref workspace_id) = self.workspace_id {
-            if let Some(pattern) = detect_secret_pattern(workspace_id) {
-                detections.push(("workspace_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref workspace_id) = self.workspace_id
+            && let Some(pattern) = detect_secret_pattern(workspace_id)
+        {
+            detections.push(("workspace_id".to_string(), pattern.to_string()));
         }
 
         detections
@@ -1865,7 +1863,7 @@ impl TestAuditSink {
     /// Returns the number of captured events.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.lock().map(|guard| guard.len()).unwrap_or(0)
+        self.events.lock().map_or(0, |guard| guard.len())
     }
 
     /// Returns true if no events have been captured.

@@ -1,0 +1,191 @@
+name: Engine Quickstart
+
+# Runs real query engines against Arco through the quickstart stack in
+# examples/quickstart: the pinned S3-compatible emulator, arco-api built from
+# this checkout with the repository Dockerfile, bearer-JWT authentication
+# with a key generated at startup, and PyIceberg, Spark and Trino at the exact
+# versions pinned there. docs/iceberg-engine-compatibility.md lists what each
+# engine run covers; update it when this workflow changes.
+#
+# No secret or cloud account is used. Pull requests into any branch run it,
+# so stacked pull requests are covered too.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-quickstart.yml'
+      - 'examples/quickstart/**'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  push:
+    branches: [qualification/pr580-300b8a54-pr540-eb961773]
+    paths:
+      - '.github/workflows/engine-quickstart.yml'
+      - 'examples/quickstart/**'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'proto/**'
+      - 'vendor/**'
+      - 'tools/xtask/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build the quickstart arco-api image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The same build compose runs for `arco-api` in the quickstart.
+      - name: Build arco-api with the repository Dockerfile
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          tags: arco-quickstart/arco:local
+          build-args: |
+            ARCO_BINARIES=arco-api
+            ARCO_VERSION=ci
+            ARCO_REVISION=${{ github.sha }}
+          outputs: type=docker,dest=${{ runner.temp }}/arco-quickstart-image.tar
+          cache-from: type=gha,scope=arco-quickstart-image
+          cache-to: type=gha,scope=arco-quickstart-image,mode=max
+
+      - name: Upload the image
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: arco-quickstart-image
+          path: ${{ runner.temp }}/arco-quickstart-image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  engine:
+    name: Engine smoke (${{ matrix.engine }})
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [pyiceberg, spark, trino]
+    env:
+      ENGINE: ${{ matrix.engine }}
+    defaults:
+      run:
+        working-directory: examples/quickstart
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arco-quickstart-image
+          path: ${{ runner.temp }}
+
+      - name: Load the image
+        run: docker load --input "$RUNNER_TEMP/arco-quickstart-image.tar"
+
+      - name: Start the quickstart stack
+        run: docker compose up --detach --wait --wait-timeout 300 --no-build
+
+      - name: Stack posture (loopback only, bearer JWT required)
+        run: |
+          # Every host port binding in the project, by service.
+          mapfile -t containers < <(docker compose ps --all --quiet)
+          bindings="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{json .HostConfig.PortBindings}}' "${containers[@]}")"
+          echo "$bindings"
+          test "$(grep '^arco-api ' <<<"$bindings")" = 'arco-api {"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8181"}]}'
+          if grep -v '^arco-api ' <<<"$bindings" | grep -vE ' (\{\}|null)$'; then
+            echo "only arco-api may publish a port" >&2
+            exit 1
+          fi
+          base=http://127.0.0.1:8181/iceberg
+          status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          test "$(status "$base/v1/config")" = 200
+          test "$(status "$base/v1/arco/namespaces")" = 401
+          test "$(status -H 'Authorization: Bearer not-a-jwt' "$base/v1/arco/namespaces")" = 401
+          # Debug headers are not an authentication path outside debug mode.
+          test "$(status -H 'X-Tenant-Id: local' -H 'X-Workspace-Id: quickstart' "$base/v1/arco/namespaces")" = 401
+
+      - name: Build the engine images
+        run: |
+          case "$ENGINE" in
+            pyiceberg) docker compose build pyiceberg ;;
+            spark) docker compose build spark ;;
+            trino) docker compose build pyiceberg ;;
+          esac
+
+      - name: Run the PyIceberg smoke
+        if: matrix.engine == 'pyiceberg' || matrix.engine == 'trino'
+        run: docker compose run --rm pyiceberg
+
+      # A second run drops the existing table and recreates it, the path a
+      # quickstart user takes when running the command again.
+      - name: Run the PyIceberg smoke again
+        if: matrix.engine == 'pyiceberg'
+        run: docker compose run --rm pyiceberg
+
+      # The commands docs/guide/src/getting-started/quickstart.md gives for
+      # calling the API directly.
+      - name: Documented direct API call
+        if: matrix.engine == 'pyiceberg'
+        run: |
+          docker compose run --rm arco-token
+          TOKEN="$(docker compose run --rm --no-deps -T --entrypoint cat pyiceberg /run/arco-token/arco.jwt)"
+          python3 - "$TOKEN" <<'PY'
+          import base64, json, sys
+          payload = sys.argv[1].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          print({key: claims[key] for key in ("iss", "aud", "sub", "tenant", "workspace")})
+          assert (claims["tenant"], claims["workspace"]) == ("local", "quickstart"), claims
+          assert claims["exp"] - claims["iat"] == 3600, claims
+          PY
+          namespaces="$(curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8181/iceberg/v1/arco/namespaces)"
+          echo "$namespaces"
+          jq -e 'any(.namespaces[]; . == ["quickstart"])' <<<"$namespaces"
+
+      - name: Run the Spark smoke twice
+        if: matrix.engine == 'spark'
+        run: |
+          docker compose run --rm spark
+          docker compose run --rm spark
+
+      - name: Run the Trino smoke
+        if: matrix.engine == 'trino'
+        run: |
+          docker compose --profile trino up --detach --wait --wait-timeout 300 trino
+          docker compose run --rm trino-smoke
+
+      - name: Stack logs
+        if: failure()
+        run: docker compose --profile pyiceberg --profile spark --profile trino logs --no-color
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose --profile pyiceberg --profile spark --profile trino down --volumes

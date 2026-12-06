@@ -1233,14 +1233,44 @@ pub(crate) fn apply_updates(
     metadata: &mut TableMetadata,
     updates: &[TableUpdate],
 ) -> IcebergResult<()> {
+    let mut last_added = LastAdded::default();
     for update in updates {
-        apply_update(metadata, update)?;
+        apply_update(metadata, update, &mut last_added)?;
     }
     Ok(())
 }
 
+/// The `-1` id that `set-current-schema`, `set-default-spec` and
+/// `set-default-sort-order` use to name the schema, spec or sort order added
+/// earlier in the same commit (Iceberg REST spec). `PyIceberg` and the Java
+/// client send it when they evolve a schema.
+const LAST_ADDED_ID: i32 = -1;
+
+/// Ids of the schema, partition spec and sort order most recently added in
+/// the commit being applied.
+#[derive(Debug, Default)]
+struct LastAdded {
+    schema: Option<i32>,
+    partition_spec: Option<i32>,
+    sort_order: Option<i32>,
+}
+
+fn resolve_last_added(id: i32, last_added: Option<i32>, kind: &str) -> IcebergResult<i32> {
+    if id != LAST_ADDED_ID {
+        return Ok(id);
+    }
+    last_added.ok_or_else(|| IcebergError::BadRequest {
+        message: format!("Cannot set the last added {kind}: no {kind} was added in this commit"),
+        error_type: "BadRequestException",
+    })
+}
+
 #[allow(clippy::too_many_lines)]
-fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergResult<()> {
+fn apply_update(
+    metadata: &mut TableMetadata,
+    update: &TableUpdate,
+    last_added: &mut LastAdded,
+) -> IcebergResult<()> {
     match update {
         TableUpdate::AssignUuid { uuid } => {
             metadata.table_uuid = TableUuid::new(*uuid);
@@ -1259,6 +1289,7 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             last_column_id,
         } => {
             metadata.schemas.push(schema.clone());
+            last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
             if let Some(max_field_id) = max_field_id
                 && max_field_id > metadata.last_column_id
@@ -1276,17 +1307,18 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             }
         }
         TableUpdate::SetCurrentSchema { schema_id } => {
+            let schema_id = resolve_last_added(*schema_id, last_added.schema, "schema")?;
             let exists = metadata
                 .schemas
                 .iter()
-                .any(|schema| schema.schema_id == *schema_id);
+                .any(|schema| schema.schema_id == schema_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Schema {schema_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.current_schema_id = *schema_id;
+            metadata.current_schema_id = schema_id;
         }
         TableUpdate::AddPartitionSpec { spec } => {
             let max_field_id = spec.fields.iter().map(|f| f.field_id).max();
@@ -1296,35 +1328,41 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
                 metadata.last_partition_id = max_field_id;
             }
             metadata.partition_specs.push(spec.clone());
+            last_added.partition_spec = Some(spec.spec_id);
         }
         TableUpdate::SetDefaultSpec { spec_id } => {
+            let spec_id =
+                resolve_last_added(*spec_id, last_added.partition_spec, "partition spec")?;
             let exists = metadata
                 .partition_specs
                 .iter()
-                .any(|spec| spec.spec_id == *spec_id);
+                .any(|spec| spec.spec_id == spec_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Partition spec {spec_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.default_spec_id = *spec_id;
+            metadata.default_spec_id = spec_id;
         }
         TableUpdate::AddSortOrder { sort_order } => {
             metadata.sort_orders.push(sort_order.clone());
+            last_added.sort_order = Some(sort_order.order_id);
         }
         TableUpdate::SetDefaultSortOrder { sort_order_id } => {
+            let sort_order_id =
+                resolve_last_added(*sort_order_id, last_added.sort_order, "sort order")?;
             let exists = metadata
                 .sort_orders
                 .iter()
-                .any(|order| order.order_id == *sort_order_id);
+                .any(|order| order.order_id == sort_order_id);
             if !exists {
                 return Err(IcebergError::BadRequest {
                     message: format!("Sort order {sort_order_id} does not exist"),
                     error_type: "BadRequestException",
                 });
             }
-            metadata.default_sort_order_id = *sort_order_id;
+            metadata.default_sort_order_id = sort_order_id;
         }
         TableUpdate::AddSnapshot { snapshot } => {
             metadata.last_sequence_number =
@@ -1536,6 +1574,105 @@ mod tests {
             default_sort_order_id: 0,
             sort_orders: vec![],
         }
+    }
+
+    fn schema_with_fields(schema_id: i32, field_ids: &[i32]) -> crate::types::Schema {
+        serde_json::from_value(serde_json::json!({
+            "schema-id": schema_id,
+            "type": "struct",
+            "fields": field_ids
+                .iter()
+                .map(|id| serde_json::json!({
+                    "id": id,
+                    "name": format!("c{id}"),
+                    "required": false,
+                    "type": "string"
+                }))
+                .collect::<Vec<_>>()
+        }))
+        .expect("schema json")
+    }
+
+    #[test]
+    fn set_current_schema_last_added_selects_schema_added_in_same_commit() {
+        let mut metadata = test_metadata();
+        metadata.schemas = vec![schema_with_fields(0, &[1])];
+        let updates = vec![
+            TableUpdate::AddSchema {
+                schema: schema_with_fields(1, &[1, 2]),
+                last_column_id: Some(11),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+        ];
+
+        apply_updates(&mut metadata, &updates).expect("apply");
+
+        assert_eq!(metadata.current_schema_id, 1);
+        assert_eq!(metadata.schemas.len(), 2);
+        assert_eq!(metadata.last_column_id, 11);
+    }
+
+    #[test]
+    fn set_current_schema_last_added_without_added_schema_is_rejected() {
+        let mut metadata = test_metadata();
+        metadata.schemas = vec![schema_with_fields(0, &[1])];
+        let updates = vec![TableUpdate::SetCurrentSchema { schema_id: -1 }];
+
+        let error = apply_updates(&mut metadata, &updates).expect_err("no schema added");
+
+        assert!(
+            error
+                .to_string()
+                .contains("no schema was added in this commit"),
+            "{error}"
+        );
+        assert_eq!(metadata.current_schema_id, 0);
+    }
+
+    #[test]
+    fn set_default_spec_and_sort_order_last_added_select_entries_added_in_same_commit() {
+        let mut metadata = test_metadata();
+        let spec: crate::types::PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id": 3,
+            "fields": [
+                {"field-id": 1001, "source-id": 1, "name": "c1_bucket", "transform": "bucket[4]"}
+            ]
+        }))
+        .expect("spec json");
+        let sort_order: crate::types::SortOrder = serde_json::from_value(serde_json::json!({
+            "order-id": 2,
+            "fields": [
+                {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
+            ]
+        }))
+        .expect("sort order json");
+        let updates = vec![
+            TableUpdate::AddPartitionSpec { spec },
+            TableUpdate::SetDefaultSpec { spec_id: -1 },
+            TableUpdate::AddSortOrder { sort_order },
+            TableUpdate::SetDefaultSortOrder { sort_order_id: -1 },
+        ];
+
+        apply_updates(&mut metadata, &updates).expect("apply");
+
+        assert_eq!(metadata.default_spec_id, 3);
+        assert_eq!(metadata.default_sort_order_id, 2);
+        assert_eq!(metadata.last_partition_id, 1001);
+    }
+
+    #[test]
+    fn set_default_spec_last_added_without_added_spec_is_rejected() {
+        let mut metadata = test_metadata();
+        let updates = vec![TableUpdate::SetDefaultSpec { spec_id: -1 }];
+
+        let error = apply_updates(&mut metadata, &updates).expect_err("no spec added");
+
+        assert!(
+            error
+                .to_string()
+                .contains("no partition spec was added in this commit"),
+            "{error}"
+        );
     }
 
     #[test]

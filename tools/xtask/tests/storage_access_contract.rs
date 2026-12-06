@@ -2744,12 +2744,6 @@ fn orchestration_families() -> Vec<Family> {
                 ),
                 does(
                     Create,
-                    ORCHESTRATION_ROUTES,
-                    Item::Fn("upload_run_logs"),
-                    ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
-                ),
-                does(
-                    Create,
                     "crates/arco-api/src/routes/tasks.rs",
                     Item::Fn("upload_task_logs"),
                     ".put_raw(&response.path, body, WritePrecondition::DoesNotExist)",
@@ -2761,7 +2755,7 @@ fn orchestration_families() -> Vec<Family> {
                     ".list_page_meta(prefix, start_after, limit)",
                 ),
             ],
-            note: "the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing",
+            note: "only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing",
         },
         Family {
             id: "orchestration-state-artifacts",

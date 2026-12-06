@@ -106,6 +106,30 @@ fn task_log_contract_documents_framing_auth_and_errors() -> Result<()> {
 }
 
 #[test]
+fn workspace_log_upload_contract_is_retired() -> Result<()> {
+    let spec = serde_json::to_value(arco_api::openapi::openapi())?;
+    let path = &spec["paths"]["/api/v1/workspaces/{workspace_id}/runs/{run_id}/logs"];
+    let post = &path["post"];
+    anyhow::ensure!(post["deprecated"] == true);
+    anyhow::ensure!(post.get("requestBody").is_none());
+    anyhow::ensure!(
+        spec["components"]["schemas"]
+            .get("RunLogsRequest")
+            .is_none()
+    );
+    anyhow::ensure!(post["responses"].get("200").is_none());
+    for code in ["401", "404", "410"] {
+        anyhow::ensure!(
+            post["responses"][code]["content"]["application/json"]["schema"]["$ref"]
+                == "#/components/schemas/ApiErrorBody",
+            "response {code}"
+        );
+    }
+    anyhow::ensure!(path["get"]["responses"]["200"]["content"]["text/plain"].is_object());
+    Ok(())
+}
+
+#[test]
 fn task_upload_contracts_document_one_indexed_attempts() -> Result<()> {
     let spec = serde_json::to_value(arco_api::openapi::openapi())?;
     for (route, method) in [("logs", "post"), ("output", "put")] {

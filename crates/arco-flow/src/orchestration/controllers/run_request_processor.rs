@@ -134,40 +134,7 @@ impl RunRequestProcessor {
         let mut keys: Vec<&RunKeyIndexRow> = state.run_key_index.values().collect();
         keys.sort_by(|a, b| compare_run_keys(&a.run_key, &b.run_key));
         let mut events = Vec::new();
-        let mut active_backfill_runs = HashMap::<String, u32>::new();
-        for chunk in state.backfill_chunks.values() {
-            if chunk.is_partitioned_run_format()
-                && matches!(
-                    chunk.state,
-                    crate::orchestration::events::ChunkState::Succeeded
-                        | crate::orchestration::events::ChunkState::Failed
-                )
-            {
-                continue;
-            }
-            for run_key in chunk.run_keys() {
-                let run_id = state
-                    .run_key_index
-                    .get(&run_key)
-                    .map(|index| index.run_id.as_str())
-                    .or(chunk.run_id.as_deref())
-                    .or_else(|| {
-                        state
-                            .runs
-                            .values()
-                            .find(|run| run.run_key.as_deref() == Some(run_key.as_str()))
-                            .map(|run| run.run_id.as_str())
-                    });
-                if run_id
-                    .and_then(|id| state.effective_run_state(id))
-                    .is_some_and(|state| !state.is_terminal())
-                {
-                    *active_backfill_runs
-                        .entry(chunk.backfill_id.clone())
-                        .or_default() += 1;
-                }
-            }
-        }
+        let mut active_backfill_runs = active_backfill_run_counts(state);
         let mut pending = Vec::new();
         let mut needs_manifest = false;
         for key in keys {
@@ -458,6 +425,44 @@ impl RunRequestProcessor {
         }
         Ok(events)
     }
+}
+
+fn active_backfill_run_counts(state: &FoldState) -> HashMap<String, u32> {
+    let mut active_backfill_runs = HashMap::<String, u32>::new();
+    for chunk in state.backfill_chunks.values() {
+        if chunk.is_partitioned_run_format()
+            && matches!(
+                chunk.state,
+                crate::orchestration::events::ChunkState::Succeeded
+                    | crate::orchestration::events::ChunkState::Failed
+            )
+        {
+            continue;
+        }
+        for run_key in chunk.run_keys() {
+            let run_id = state
+                .run_key_index
+                .get(&run_key)
+                .map(|index| index.run_id.as_str())
+                .or(chunk.run_id.as_deref())
+                .or_else(|| {
+                    state
+                        .runs
+                        .values()
+                        .find(|run| run.run_key.as_deref() == Some(run_key.as_str()))
+                        .map(|run| run.run_id.as_str())
+                });
+            if run_id
+                .and_then(|id| state.effective_run_state(id))
+                .is_some_and(|state| !state.is_terminal())
+            {
+                *active_backfill_runs
+                    .entry(chunk.backfill_id.clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+    active_backfill_runs
 }
 
 async fn reject_incompatible_pins<'a>(
@@ -862,10 +867,10 @@ mod tests {
         let graph = tasks
             .iter()
             .map(|task| (task.key.as_str(), task.depends_on.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>();
+            .collect::<BTreeMap<_, _>>();
         assert_eq!(
             graph,
-            std::collections::BTreeMap::from([
+            BTreeMap::from([
                 ("a.source", vec![]),
                 ("a.other", vec![]),
                 (

@@ -119,43 +119,22 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
-#[allow(clippy::too_many_lines)]
 async fn run_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<RunSummary>, ApiError> {
     let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
-    if !manifest.uses_worker_pull()
-        && refresh_lease_expiry_support(
-            &state.ledger.storage(),
-            state
-                .orch_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-            &manifest,
-        )
-        .await?
+    if let Some(updated) = refresh_lease_expiry_support(
+        &state.ledger.storage(),
+        &state.compactor,
+        state
+            .orch_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
+        &manifest,
+    )
+    .await
     {
-        match state.compactor.load_state().await {
-            Ok((updated, state)) => {
-                manifest = updated;
-                fold_state = state;
-                if !arco_flow::orchestration::compactor::manifest_supports(
-                    &manifest,
-                    arco_flow::orchestration::compactor::LEASE_EXPIRY_V1,
-                ) {
-                    tracing::warn!(
-                        "lease expiry capability is absent; continuing with legacy semantics"
-                    );
-                    metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                        .increment(1);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "lease expiry refresh reload failed; continuing with legacy semantics");
-                metrics::counter!(arco_flow::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                    .increment(1);
-            }
-        }
+        (manifest, fold_state) = updated;
     }
     let now = Utc::now();
 

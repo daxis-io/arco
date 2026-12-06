@@ -216,7 +216,7 @@ pub fn router(state: SweeperServiceState) -> Router {
         .with_state(state)
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
@@ -224,34 +224,15 @@ async fn run_handler(
     if manifest.uses_worker_pull() {
         return Err(Error::configuration("use the worker-pull host for this workspace").into());
     }
-    if refresh_lease_expiry_support(
+    if let Some(updated) = refresh_lease_expiry_support(
         &state.storage,
+        &state.compactor,
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
         &manifest,
     )
-    .await?
+    .await
     {
-        match state.compactor.load_state().await {
-            Ok((updated, state)) => {
-                manifest = updated;
-                fold_state = state;
-                if !crate::orchestration::compactor::manifest_supports(
-                    &manifest,
-                    crate::orchestration::compactor::LEASE_EXPIRY_V1,
-                ) {
-                    tracing::warn!(
-                        "lease expiry capability is absent; continuing with legacy semantics"
-                    );
-                    metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                        .increment(1);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "lease expiry refresh reload failed; continuing with legacy semantics");
-                metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                    .increment(1);
-            }
-        }
+        (manifest, fold_state) = updated;
     }
     let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
 
@@ -592,8 +573,19 @@ mod tests {
         });
         let mut state = test_state(memory_storage(), SweeperClock::system());
         state.orch_compactor_url = Some(format!("http://{address}").into());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let (status, summary) = post_run_summary(state).await;
         assert_eq!(status, StatusCode::OK, "{summary}");
+        assert!(
+            handle
+                .render()
+                .lines()
+                .any(|line| line == "arco_flow_lease_expiry_refresh_failed_total 1"),
+            "one failed refresh should increment the counter once: {}",
+            handle.render()
+        );
         server.abort();
     }
 
@@ -1564,14 +1556,9 @@ mod tests {
                 axum::serve(listener, Router::new()).await.unwrap();
             });
             assert!(
-                crate::orchestration::flow_service::refresh_lease_expiry_support_if_enabled(
-                    &state.storage,
-                    Some(&format!("http://{address}")),
-                    &manifest,
-                    true,
-                )
-                .await
-                .is_err()
+                crate::compaction_client::refresh_remote_capability(&format!("http://{address}"))
+                    .await
+                    .is_err()
             );
             assert!(matches!(
                 orchestration_ledger_freshness(&state.storage, &manifest).await,

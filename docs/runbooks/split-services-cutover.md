@@ -64,20 +64,26 @@ payloads and envelopes that predate these members.
 
 ## Lease expiry rollout
 
-For lease-expiry rollout, first upgrade every component that loads state: API
-callbacks, dispatcher, sweeper, reconciler and compactors.
-Heartbeat events without a server fold marker retain their original timestamp overwrite behavior
-on replay; version 2 events fold the maximum timestamp. Writers emit version 2
-only when the visible manifest advertises `lease_expiry.v1`. Then set
-`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every compactor
-including any in-process compactor in the API or a controller. Confirm the selected
-workspace manifest advertises the capability before setting that flag on the
-sweeper and automation reconciler. For an idle workspace, an operator can call
-the compactor's authenticated `POST /internal/refresh-fold-capability` endpoint
-to publish the marker without waiting for an event. A missing capability keeps legacy writes
-and the guarded legacy reap. The capability schema causes older compactors to
-halt on rollback; other older state readers do not fail closed. Restore a capable
-compactor before resuming folding. Monitor unknown-event
+1. Upgrade every component that loads state: the API (including callbacks
+   and read routes), timer ingest, dispatcher, sweeper, reconciler, and
+   compactors.
+2. Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true` on every remote and in-process
+   compactor. For idle workspaces with a remote compactor, use its
+   authenticated `POST /internal/refresh-fold-capability` endpoint to publish
+   the marker without waiting for an event. The endpoint applies only to push
+   workspaces and returns HTTP 409 for worker-pull workspaces when enabled.
+   With in-process compaction, setting the same variable on the sweeper after
+   step 1 lets its activation publish the marker itself.
+3. Confirm the selected workspace manifest advertises `lease_expiry.v1`
+   before setting the flag on the sweeper and automation reconciler when they
+   use a remote compactor. Until the marker is visible, writes and guarded reaps
+   keep their legacy behavior. Once it is visible, heartbeat writers emit
+   server heartbeat version 2 and fold the maximum timestamp. Older heartbeat
+   events retain overwrite behavior on replay.
+
+The capability schema causes older compactors to halt on rollback. Other older
+state readers do not fail closed. Restore a capable compactor before resuming
+folding. Monitor refresh failures, unknown-event
 folds, failed expiry preconditions, and the per-activation reap limit. A
 precondition failure can mean a heartbeat or completion won the race; a later
 activation checks the current row again. An old watermark by itself does not

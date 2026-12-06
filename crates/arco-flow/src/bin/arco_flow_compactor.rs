@@ -367,16 +367,23 @@ async fn health_handler() -> StatusCode {
 async fn refresh_fold_capability_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<StatusCode, ApiError> {
-    let (manifest, _) = state.compactor.load_state().await?;
-    let enabled = std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
-        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-    arco_flow::orchestration::flow_service::refresh_lease_expiry_support_if_enabled(
-        &state.storage,
-        None,
-        &manifest,
-        enabled,
-    )
-    .await?;
+    use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+    use arco_flow::orchestration::flow_service::publish_lease_expiry_marker;
+
+    if !state.compactor.lease_expiry_fold_enabled() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let manifest = state.compactor.load_current_manifest_only().await?;
+    if manifest.uses_worker_pull() {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+        });
+    }
+    if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
+        publish_lease_expiry_marker(&state.storage, &state.compactor).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1412,6 +1419,128 @@ mod tests {
             .await
             .expect("request failed");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn refresh_request(authenticated: bool) -> Request<Body> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/internal/refresh-fold-capability");
+        if authenticated {
+            let token = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                &serde_json::json!({
+                    "sub": "svc-flow-compactor",
+                    "iss": "https://accounts.google.com",
+                    "aud": "https://flow-compactor.internal",
+                    "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
+                }),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+            )
+            .expect("sign internal token");
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::empty()).expect("refresh request")
+    }
+
+    async fn assert_refresh_lock_absent(state: &AppState) {
+        assert!(
+            state
+                .storage
+                .backend()
+                .head(arco_flow::orchestration_compaction_lock_path())
+                .await
+                .expect("read lock metadata")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_route_authenticates_and_honors_compactor_flag() {
+        use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+
+        let mut off = test_state();
+        off.compactor = off.compactor.with_lease_expiry_fold_support(false);
+        let _ = off
+            .storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from_static(b"not a manifest"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed unreadable manifest");
+        let router = build_router(off.clone(), test_internal_auth_state());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(refresh_request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .oneshot(refresh_request(true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_refresh_lock_absent(&off).await;
+
+        let mut on = test_state();
+        on.compactor = on.compactor.with_lease_expiry_fold_support(true);
+        let router = build_router(on.clone(), test_internal_auth_state());
+        assert_eq!(
+            router
+                .oneshot(refresh_request(true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let (manifest, _) = on.compactor.load_state().await.expect("published manifest");
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        assert!(manifest.epoch > 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_route_refuses_worker_pull_before_taking_lock() {
+        use arco_flow::orchestration::compactor::manifest::{
+            MANIFEST_SCHEMA_VERSION_WORKER_PULL, TableArtifact,
+        };
+
+        let mut state = test_state();
+        state.compactor = state.compactor.with_lease_expiry_fold_support(true);
+        let mut manifest = OrchestrationManifest::new("worker-pull");
+        manifest.schema_version = MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+        manifest.base_snapshot.snapshot_id = Some("missing-snapshot".into());
+        manifest.base_snapshot.tables.runs = Some(TableArtifact::legacy(
+            "state/orchestration/missing/runs.parquet",
+        ));
+        let mut fixture = serde_json::to_value(manifest).unwrap();
+        fixture["worker_pull"] = serde_json::json!({
+            "config_id": "test",
+            "permits": [],
+            "last_generation": 0,
+            "accepted_runs": {},
+            "receipts": {},
+            "events": [],
+        });
+        let _ = state
+            .storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&fixture).unwrap()),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed worker-pull manifest");
+        let router = build_router(state.clone(), test_internal_auth_state());
+        let response = router.oneshot(refresh_request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_refresh_lock_absent(&state).await;
     }
 
     #[tokio::test]

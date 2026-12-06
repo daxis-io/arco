@@ -431,6 +431,12 @@ impl MicroCompactor {
         self
     }
 
+    /// Returns whether this compactor is configured to advertise lease expiry.
+    #[must_use]
+    pub const fn lease_expiry_fold_enabled(&self) -> bool {
+        self.lease_expiry_fold_supported
+    }
+
     /// Loads the current manifest and fold state (base snapshot + L0 deltas).
     ///
     /// This is intended for read-only consumers (API/controllers) that need a
@@ -1370,7 +1376,12 @@ impl MicroCompactor {
         Ok(state)
     }
 
-    async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
+    /// Loads the selected manifest without reading projection artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or manifest cannot be read or decoded.
+    pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
         let (manifest, _, _, _) = self.read_manifest_with_version().await?;
         Ok(manifest)
     }

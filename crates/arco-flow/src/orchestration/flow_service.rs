@@ -25,8 +25,10 @@ use arco_core::storage::StorageBackend;
 use crate::compaction_client::{compact_orchestration_events_fenced, refresh_remote_capability};
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
+use crate::orchestration::compactor::{
+    CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
+};
 use crate::orchestration::controllers::LedgerFreshness;
 use crate::orchestration::events::OrchestrationEvent;
 use crate::orchestration_compaction_lock_path;
@@ -44,28 +46,20 @@ fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn
     DistributedLock::new(storage.backend().clone(), lock_path)
 }
 
-/// Publishes the reader rollout marker for an idle workspace when enabled.
+/// Attempts the reader rollout refresh and returns the reloaded projection on success.
 ///
-/// A `true` result means a refresh was attempted; callers must reload the
-/// selected manifest to determine whether its compactor declared support.
-///
-/// # Errors
-///
-/// This function currently handles refresh errors and returns a legacy fallback.
+/// A failed request or reload leaves the caller's original projection in use.
 pub async fn refresh_lease_expiry_support(
     storage: &ScopedStorage,
+    compactor: &MicroCompactor,
     orch_compactor_url: Option<&str>,
     manifest: &OrchestrationManifest,
-) -> Result<bool> {
-    let enabled = std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
-        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
-    if !enabled
-        || crate::orchestration::compactor::manifest_supports(
-            manifest,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1,
-        )
+) -> Option<(OrchestrationManifest, FoldState)> {
+    if !compactor.lease_expiry_fold_enabled()
+        || manifest.uses_worker_pull()
+        || manifest_supports(manifest, LEASE_EXPIRY_V1)
     {
-        return Ok(false);
+        return None;
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,69 +76,56 @@ pub async fn refresh_lease_expiry_support(
             )
             .is_err()
     {
-        return Ok(false);
+        return None;
     }
-    match refresh_lease_expiry_support_if_enabled(storage, orch_compactor_url, manifest, enabled)
-        .await
-    {
-        Ok(true) => Ok(true),
-        Ok(false) => {
-            tracing::warn!("lease expiry capability is absent; continuing with legacy semantics");
-            metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                .increment(1);
-            Ok(false)
+
+    let refreshed = async {
+        // A remote controller must not take a fence an older compactor cannot publish.
+        if let Some(url) = orch_compactor_url {
+            refresh_remote_capability(url).await?;
+        } else {
+            publish_lease_expiry_marker(storage, compactor).await?;
         }
-        Err(error) => {
-            tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
-            metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL)
-                .increment(1);
-            Ok(true)
-        }
+        compactor.load_state().await
     }
+    .await;
+    let error = match &refreshed {
+        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => return refreshed.ok(),
+        Ok(_) => "refreshed manifest does not advertise lease_expiry.v1".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
+    metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL).increment(1);
+    refreshed.ok()
 }
 
-/// Publishes the capability with a local compactor when `enabled` is true.
+/// Publishes the lease expiry marker with the configured compactor under a fence.
+///
+/// Callers check that the feature is enabled and the workspace uses push compaction.
 ///
 /// # Errors
-/// Returns an error if the refresh cannot be published.
-pub async fn refresh_lease_expiry_support_if_enabled(
+///
+/// Returns an error if the refresh cannot be made visible.
+pub async fn publish_lease_expiry_marker(
     storage: &ScopedStorage,
-    orch_compactor_url: Option<&str>,
-    manifest: &OrchestrationManifest,
-    enabled: bool,
-) -> Result<bool> {
-    if crate::orchestration::compactor::manifest_supports(
-        manifest,
-        crate::orchestration::compactor::LEASE_EXPIRY_V1,
-    ) || !enabled
-    {
-        return Ok(false);
-    }
-    // Only the compactor may acquire the fence for a remote refresh. An old
-    // compactor does not expose this endpoint and cannot open an epoch.
-    if let Some(url) = orch_compactor_url {
-        refresh_remote_capability(url).await?;
-        return Ok(true);
-    }
+    compactor: &MicroCompactor,
+) -> Result<()> {
     let lock_path = orchestration_compaction_lock_path();
     let guard = orchestration_compaction_lock(storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    let fence = guard.fencing_token().sequence();
-    let result = MicroCompactor::new(storage.clone())
-        .with_lease_expiry_fold_support(enabled)
-        .compact_events_fenced(vec![], fence, lock_path)
-        .await
-        .map(|result| result.visibility_status.as_str() == "visible");
+    let result = compactor
+        .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
+        .await;
     if let Err(error) = guard.release().await {
         tracing::warn!(%error, "failed to release compaction lock after feature refresh");
     }
-    if !result? {
+    if result?.visibility_status != CompactionVisibility::Visible {
         return Err(crate::error::Error::dispatch(
             "feature refresh did not become visible",
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Appends orchestration events and triggers compaction (when configured).
@@ -830,7 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_rollout_refresh_publishes_marker_only_when_enabled() {
+    async fn idle_rollout_refresh_leaves_watermark_unchanged() {
         let storage = memory_storage();
         let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
         compactor
@@ -838,25 +819,13 @@ mod tests {
             .await
             .expect("initial manifest");
         let before = load_manifest(&storage).await;
-        assert!(!crate::orchestration::compactor::manifest_supports(
-            &before,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1
-        ));
-        assert!(
-            !refresh_lease_expiry_support_if_enabled(&storage, None, &before, false)
-                .await
-                .unwrap()
-        );
-        assert!(
-            refresh_lease_expiry_support_if_enabled(&storage, None, &before, true)
-                .await
-                .unwrap()
-        );
+        assert!(!manifest_supports(&before, LEASE_EXPIRY_V1));
+        let compactor = compactor.with_lease_expiry_fold_support(true);
+        publish_lease_expiry_marker(&storage, &compactor)
+            .await
+            .unwrap();
         let after = load_manifest(&storage).await;
-        assert!(crate::orchestration::compactor::manifest_supports(
-            &after,
-            crate::orchestration::compactor::LEASE_EXPIRY_V1
-        ));
+        assert!(manifest_supports(&after, LEASE_EXPIRY_V1));
         assert_eq!(
             before.watermarks.last_processed_at,
             after.watermarks.last_processed_at
@@ -883,14 +852,9 @@ mod tests {
             LedgerFreshness::Current
         ));
         assert!(
-            refresh_lease_expiry_support_if_enabled(
-                &storage,
-                Some(&format!("http://{address}")),
-                &before,
-                true
-            )
-            .await
-            .is_err()
+            refresh_remote_capability(&format!("http://{address}"))
+                .await
+                .is_err()
         );
         assert!(matches!(
             orchestration_ledger_freshness(&storage, &before).await,

@@ -56,19 +56,28 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   can overlap an expired attempt, so execution is at least once.
   Callbacks from an expired attempt are acknowledged but ignored by the fold
   until Stage 1b; a late success after an accepted expiry no longer wins and
-  the task re-runs. Use stable
-  run + task + operation idempotency keys for side effects, never `attempt_id`.
-  The 30-second clock-skew budget is one-sided: it limits how far the reaper
-  clock may be ahead of the heartbeat receiver. Upgrade all state readers,
-  including API callbacks, dispatchers, sweepers, reconcilers and compactors,
-  before enabling the manifest feature marker. Once the selected manifest advertises `lease_expiry.v1`, heartbeat
-  events use server heartbeat version 2 and fold timestamps monotonically;
-  events without the marker retain their original overwrite behavior on replay. Dispatch creations and expiry
-  proposals now default to at most 100 per activation; operators can adjust
+  the task re-runs. Use stable run + task + operation idempotency keys for
+  side effects, never `attempt_id`. The 30-second clock-skew budget is one-sided:
+  it limits how far the reaper clock may be ahead of the heartbeat receiver.
+  Upgrade all state readers before setting `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY=true`
+  on the compactors. For an idle workspace with a remote compactor, call its
+  authenticated `POST /internal/refresh-fold-capability` route, then verify
+  `lease_expiry.v1` on the selected manifest before enabling the flag on the
+  sweeper and reconciler. With in-process compaction, the sweeper can publish
+  the marker itself after readers are upgraded. See the
+  [split-services cutover runbook](docs/runbooks/split-services-cutover.md).
+  Once the marker is visible, heartbeat writers emit server heartbeat version 2,
+  which folds timestamps monotonically. Events without the version retain their
+  original overwrite behavior on replay. Dispatch creations and expiry proposals
+  default to at most 100 per activation, configurable through
   `ARCO_FLOW_DISPATCH_BURST_CAP` and `ARCO_FLOW_MAX_REAPS_PER_ACTIVATION`.
-  Once enabled, new task-related deltas merge in selected-chain order; older
-  deltas keep their original row-version ordering. The marker is sticky, so
-  an older compactor fails closed until a capable version is restored.
+  New task-related deltas merge in selected-chain order, while older deltas
+  retain row-version ordering. The marker is sticky, so an older compactor
+  fails closed until a capable version is restored. The new counters are
+  `arco_flow_lease_expiry_refresh_failed_total`,
+  `arco_flow_lease_expiry_precondition_failed_total`,
+  `arco_flow_lease_expiry_limit_total`, and
+  `arco_flow_unknown_event_folds_total`.
 - Retry timers wait until the task's persisted retry deadline before emitting
   a dispatch request. Late timer requests cannot shorten an expiry retry.
 - **Python SDK worker behavior:** when the dispatch envelope says a task requires a verified output, an asset that returns `None`, a non-pyarrow value (pandas and polars frames included) or a table with no columns now fails its attempt. The failure is a non-retryable `USER_CODE` error whose message names the asset and the fix. Before this change, such a run was reported `RUNNING` forever and `arco-flow run --wait` never returned. An upload rejected for size (413) is also non-retryable, and its error gives the limit and the Parquet file's size. Other upload failures are retryable `INFRASTRUCTURE` errors. Migration: return a pyarrow Table or RecordBatch from these assets and install `arco-flow[parquet]` where the worker runs. When the envelope marks the output as not required, the worker never uploads or sends a descriptor, even for a returned table, and logs that the table is not published. An envelope that omits the field (an older control plane) publishes a returned table when it can and otherwise completes without one. Busy uploads (503 or 429 with `Retry-After`) are retried up to five times. A 409 saying this attempt can no longer publish (`publication_already_bound`, `task_already_terminal`, `attempt_already_completed`, `attempt_not_active`, or an attempt mismatch) is reported as non-retryable. Other 409s, such as `output_conflict`, stay retryable. `arco-flow run --wait` now prints a non-successful final state as an error.

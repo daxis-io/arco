@@ -36,6 +36,18 @@ cargo test --workspace
 Follow the [quick start](docs/guide/src/getting-started/quickstart.md) to run a
 local pipeline that registers tables, commits Delta data, and executes a task.
 
+To run a Flow DAG end to end on one machine, start the
+[local dogfood stack](docs/runbooks/local-dogfood.md):
+
+```bash
+uv run scripts/flow_dogfood_stack.py --run-dag
+```
+
+The stack is **local only**. Its resident driver polls the Flow controllers, so
+it is **not zero-idle** and **not a durable wake**. Production wake-up belongs
+to the stage 2 and 3 activation design (durable wake obligations, managed
+delivery and an independent repair sweep), not to this driver.
+
 ## Documentation
 
 - [Installation](docs/guide/src/getting-started/installation.md)

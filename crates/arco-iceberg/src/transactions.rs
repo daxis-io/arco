@@ -577,13 +577,18 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
             return Ok(None);
         };
 
-        let bytes = self
-            .storage
-            .get(&path)
-            .await
-            .map_err(|e| IcebergError::Internal {
-                message: format!("Failed to read transaction record: {e}"),
-            })?;
+        let bytes = match self.storage.get(&path).await {
+            Ok(bytes) => bytes,
+            // Deleted after the HEAD above: the record is missing, which a
+            // version-matched write reports as a conflict at the empty
+            // version, as the backend's own conditional write does.
+            Err(arco_core::Error::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(IcebergError::Internal {
+                    message: format!("Failed to read transaction record: {e}"),
+                });
+            }
+        };
 
         let record: TransactionRecord =
             serde_json::from_slice(&bytes).map_err(|e| IcebergError::Internal {
@@ -1023,6 +1028,128 @@ mod tests {
             .await
             .expect("cas");
         assert!(matches!(result, TransactionCasResult::Conflict { .. }));
+    }
+
+    /// Memory storage that deletes one armed object just before the next
+    /// `GET` of it, as a concurrent delete between a `HEAD` and the `GET`
+    /// that follows it would.
+    #[derive(Debug, Default)]
+    struct VanishingBackend {
+        inner: MemoryBackend,
+        armed: std::sync::Mutex<Option<String>>,
+    }
+
+    impl VanishingBackend {
+        fn vanish_before_next_get(&self, path: &str) {
+            *self.armed.lock().expect("lock") = Some(path.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for VanishingBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            let armed = {
+                let mut armed = self.armed.lock().expect("lock");
+                if armed.as_deref() == Some(path) {
+                    armed.take()
+                } else {
+                    None
+                }
+            };
+            if armed.is_some() {
+                self.inner.delete(path).await?;
+            }
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<arco_core::storage::ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 4): a record deleted between the
+    /// store's `HEAD` and its `GET` is a missing record, so both the generic
+    /// CAS and the store's stale abort report the conflict at the empty
+    /// version, as the backend's own conditional write does, and never an
+    /// internal error.
+    #[tokio::test]
+    async fn a_record_deleted_between_head_and_get_is_a_conflict() {
+        let backend = Arc::new(VanishingBackend::default());
+        let store = TransactionStoreImpl::new(Arc::clone(&backend));
+        let mut record =
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        record.started_at = Utc::now() - Duration::hours(1);
+        let path = TransactionRecord::storage_path(&record.tx_id);
+        for abort in [false, true] {
+            let CreateTransactionResult::Success { version } =
+                store.create(&record).await.expect("create")
+            else {
+                panic!("created");
+            };
+            backend.vanish_before_next_get(&path);
+            let result = if abort {
+                store
+                    .abort_stale_preparing(&record.tx_id, &version, Duration::minutes(15), "stale")
+                    .await
+            } else {
+                store
+                    .compare_and_swap(&record.clone().commit(), &version)
+                    .await
+            }
+            .expect("a conflict, not an error");
+            let TransactionCasResult::Conflict { current_version } = result else {
+                panic!("conflict, got {result:?}");
+            };
+            assert_eq!(current_version, ObjectVersion::new(String::new()));
+        }
     }
 
     /// ADR-045 P2a review round 6 (blocker 4): a version-matched write that

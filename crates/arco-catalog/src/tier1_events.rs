@@ -51,11 +51,11 @@ pub trait LedgerPayloadFormat: sealed::Sealed {
 /// payload: the event is decoded by its event type and version into the
 /// payload type that classifies it (ADR-045 section 14.3).
 ///
-/// Used where an event is published from its JSON rather than from its
-/// typed payload (recovering a catalog transaction's event intent, and every
-/// [`crate::EventWriter`] append of a Tier-1 event type), so those go
-/// through the same typed admission as an append. An event type or version
-/// this binary does
+/// Used where an event is published from its stored JSON (recovering a
+/// catalog transaction's event intent), so recovery goes through the same
+/// typed admission as an append; [`crate::EventWriter`] classifies its
+/// serialized payload the same way. An event type or version this binary
+/// does
 /// not classify, a payload that does not decode, and a payload carrying a
 /// field its typed form does not (which would otherwise be published
 /// unclassified) are refused.
@@ -99,6 +99,35 @@ pub(crate) fn typed_classifier(
             Some(typed_level::<LineageDdlEvent>)
         }
         _ => None,
+    }
+}
+
+/// The typed classification of a ledger event type and version that an
+/// append may write, if this binary classifies it: the Tier-1 DDL payloads
+/// ([`typed_classifier`]) and the Tier-2 execution payload
+/// [`crate::MaterializationRecord`]. Every other type and version is
+/// unclassified, and no ledger writer appends it.
+pub(crate) fn ledger_classifier(
+    event_type: &str,
+    event_version: u32,
+) -> Option<fn(&serde_json::Value) -> crate::error::Result<u32>> {
+    use crate::compactor::MaterializationRecord;
+    typed_classifier(event_type, event_version).or(match (event_type, event_version) {
+        (MaterializationRecord::EVENT_TYPE, MaterializationRecord::EVENT_VERSION) => {
+            Some(typed_level::<MaterializationRecord>)
+        }
+        _ => None,
+    })
+}
+
+impl sealed::Sealed for crate::compactor::MaterializationRecord {}
+
+/// A materialization record carries no owner, binding or other new-format
+/// field: format level 0. A stored one with any field its typed form lacks
+/// is refused by the typed decode, not classified.
+impl LedgerPayloadFormat for crate::compactor::MaterializationRecord {
+    fn required_format_level(&self) -> u32 {
+        0
     }
 }
 

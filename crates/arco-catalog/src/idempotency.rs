@@ -684,8 +684,9 @@ impl<S: StorageBackend> IdempotencyStoreImpl<S> {
         })
     }
 
-    /// The current marker after a lost takeover race, when the claimant may
-    /// see it; otherwise the conflict. `reported` is the version the
+    /// The current marker after a lost takeover race, when it is a claim of
+    /// the claimant's own request that the claimant may see; otherwise the
+    /// conflict, which returns nothing about it. `reported` is the version the
     /// backend's conditional write reported, if it got that far.
     async fn race_detected(
         &self,
@@ -696,7 +697,12 @@ impl<S: StorageBackend> IdempotencyStoreImpl<S> {
             .load(claimant.operation, &claimant.idempotency_key_hash)
             .await?
         {
-            Some((current_marker, _)) if !self.claimant_sees(claimant, &current_marker) => {
+            // The winner is disclosed only to a claim of the same request
+            // that may see it, as on the version-matched path.
+            Some((current_marker, _))
+                if !self.claimant_sees(claimant, &current_marker)
+                    || !claimant.claims(&current_marker) =>
+            {
                 Ok(TakeoverResult::Conflict)
             }
             Some((current_marker, current_version)) => Ok(TakeoverResult::RaceDetected {
@@ -866,13 +872,18 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
             return Ok(None);
         };
 
-        let bytes =
-            self.storage
-                .get(&path)
-                .await
-                .map_err(|e| CatalogError::InvariantViolation {
+        let bytes = match self.storage.get(&path).await {
+            Ok(bytes) => bytes,
+            // Deleted after the HEAD above: the marker is missing, which a
+            // version-matched write reports as a conflict at the empty
+            // version, as the backend's own conditional write does.
+            Err(arco_core::Error::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(CatalogError::InvariantViolation {
                     message: format!("Failed to read idempotency marker: {e}"),
-                })?;
+                });
+            }
+        };
 
         let marker: CatalogIdempotencyMarker =
             serde_json::from_slice(&bytes).map_err(|e| CatalogError::InvariantViolation {
@@ -2344,6 +2355,176 @@ mod tests {
             )
             .await
             .expect("finalize");
+        let FinalizeResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, ObjectVersion::new(String::new()));
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 1): a lost takeover race
+    /// discloses the winner only to a claim of the same request. The winner
+    /// here is an unbound marker, committed with its entity; a claimant of
+    /// another request hash under the same key, whose expected version is
+    /// stale, gets the conflict and nothing about it, while the winner's own
+    /// request still learns its outcome.
+    #[tokio::test]
+    async fn a_lost_takeover_race_discloses_the_winner_only_to_its_own_request() {
+        let store = IdempotencyStoreImpl::new(Arc::new(MemoryBackend::new()));
+        let key = "01924a7c-8d9f-7000-8000-0000000000f7";
+        let claim = |request_hash: &str| {
+            let mut marker = CatalogIdempotencyMarker::new_in_progress(
+                key.into(),
+                CatalogOperation::CreateNamespace,
+                request_hash.into(),
+            );
+            marker.started_at = Utc::now() - chrono::Duration::minutes(10);
+            marker
+        };
+        let winner = claim("rh");
+        let ClaimResult::Success { version: claimed } = store.claim(&winner).await.expect("claim")
+        else {
+            panic!("claimed");
+        };
+        let FinalizeResult::Success { .. } = store
+            .finalize(
+                &winner
+                    .clone()
+                    .finalize_committed("ns-1".into(), "sales".into()),
+                &claimed,
+            )
+            .await
+            .expect("finalize")
+        else {
+            panic!("the winner commits");
+        };
+
+        let result = store
+            .takeover(&claim("other"), &claimed, DEFAULT_STALE_TIMEOUT)
+            .await
+            .expect("takeover");
+        assert!(matches!(result, TakeoverResult::Conflict), "{result:?}");
+
+        let TakeoverResult::RaceDetected { current_marker, .. } = store
+            .takeover(&winner, &claimed, DEFAULT_STALE_TIMEOUT)
+            .await
+            .expect("takeover")
+        else {
+            panic!("the same request learns the winner");
+        };
+        assert_eq!(current_marker.entity_id.as_deref(), Some("ns-1"));
+    }
+
+    /// Memory storage that deletes one armed object just before the next
+    /// `GET` of it, as a concurrent delete between a `HEAD` and the `GET`
+    /// that follows it would.
+    #[derive(Debug, Default)]
+    struct VanishingBackend {
+        inner: MemoryBackend,
+        armed: std::sync::Mutex<Option<String>>,
+    }
+
+    impl VanishingBackend {
+        fn vanish_before_next_get(&self, path: &str) {
+            *self.armed.lock().expect("lock") = Some(path.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for VanishingBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            let armed = {
+                let mut armed = self.armed.lock().expect("lock");
+                if armed.as_deref() == Some(path) {
+                    armed.take()
+                } else {
+                    None
+                }
+            };
+            if armed.is_some() {
+                self.inner.delete(path).await?;
+            }
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<arco_core::storage::ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 4): a marker deleted between the
+    /// store's `HEAD` and its `GET` is a missing marker, so a version-matched
+    /// finalize reports the conflict at the empty version, as the backend's
+    /// own conditional write does, and never an internal error.
+    #[tokio::test]
+    async fn a_marker_deleted_between_head_and_get_is_a_conflict() {
+        let backend = Arc::new(VanishingBackend::default());
+        let store = IdempotencyStoreImpl::new(Arc::clone(&backend));
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-0000000000f8".into(),
+            CatalogOperation::CreateNamespace,
+            "rh".into(),
+        );
+        let ClaimResult::Success { version } = store.claim(&marker).await.expect("claim") else {
+            panic!("claimed");
+        };
+        backend.vanish_before_next_get(&marker.path());
+        let result = store
+            .finalize(
+                &marker
+                    .clone()
+                    .finalize_committed("ns-1".into(), "sales".into()),
+                &version,
+            )
+            .await
+            .expect("a conflict, not an error");
         let FinalizeResult::Conflict { current_version } = result else {
             panic!("conflict, got {result:?}");
         };

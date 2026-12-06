@@ -15,20 +15,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use arco_catalog::MaterializationRecord;
 use arco_catalog::event_writer::EventWriter;
-use arco_core::{
-    CatalogDomain, CatalogEventPayload, CatalogPaths, EventId, MemoryBackend, ScopedStorage,
-};
-
-#[derive(serde::Serialize)]
-struct TestEvent {
-    data: String,
-}
-
-impl CatalogEventPayload for TestEvent {
-    const EVENT_TYPE: &'static str = "test.event";
-    const EVENT_VERSION: u32 = 1;
-}
+use arco_core::{CatalogDomain, CatalogPaths, EventId, MemoryBackend, ScopedStorage};
 
 /// Verifies that EventWriter ledger paths match CatalogPaths format.
 #[tokio::test]
@@ -43,8 +32,11 @@ async fn contract_event_writer_path_format() {
     writer
         .append_with_id(
             CatalogDomain::Executions,
-            &TestEvent {
-                data: "test".into(),
+            &MaterializationRecord {
+                materialization_id: "mat-1".into(),
+                asset_id: "asset".into(),
+                row_count: 1,
+                byte_size: 1,
             },
             &parsed_id,
         )

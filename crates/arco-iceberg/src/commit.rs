@@ -14,8 +14,8 @@ use crate::error::{IcebergError, IcebergErrorResponse, IcebergResult};
 use crate::events::{CommittedReceipt, PendingReceipt};
 use crate::governance::TableLocationGovernance;
 use crate::idempotency::{
-    ClaimResult, FinalizeResult, IdempotencyMarker, IdempotencyStatus, IdempotencyStore,
-    IdempotencyStoreImpl,
+    ClaimResult, CommitRequestHash, FinalizeResult, IdempotencyMarker, IdempotencyStatus,
+    IdempotencyStore, IdempotencyStoreImpl,
 };
 use crate::metrics;
 use crate::paths::resolve_metadata_path;
@@ -291,12 +291,13 @@ impl<S: StorageBackend> CommitService<S> {
         namespace: &str,
         table: &str,
         request: CommitTableRequest,
-        request_hash: String,
+        request_hash: impl Into<CommitRequestHash>,
         idempotency_key: String,
         source: UpdateSource,
         tenant: &str,
         workspace: &str,
     ) -> Result<CommitTableResponse, CommitError> {
+        let request_hash = request_hash.into();
         let pointer_store = PointerStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
         let idempotency_key_hash = IdempotencyMarker::hash_key(&idempotency_key);
@@ -347,7 +348,7 @@ impl<S: StorageBackend> CommitService<S> {
             let mut marker = IdempotencyMarker::new_in_progress(
                 idempotency_key.clone(),
                 table_uuid,
-                request_hash.clone(),
+                request_hash.current.clone(),
                 pointer.current_metadata_location.clone(),
                 new_metadata_location.clone(),
             );
@@ -360,7 +361,7 @@ impl<S: StorageBackend> CommitService<S> {
 
             if let Some(existing) = existing_marker {
                 // Same idempotency key but different payload - deterministic conflict.
-                if existing.request_hash != request_hash {
+                if !request_hash.matches(&existing.request_hash) {
                     return Err(IcebergError::idempotency_key_conflict().into());
                 }
 
@@ -1323,7 +1324,10 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
             ref_name,
             ref_type,
             snapshot_id,
-            ..
+            max_ref_age_ms,
+            max_snapshot_age_ms,
+            min_snapshots_to_keep,
+            extra,
         } => {
             let exists = metadata
                 .snapshots
@@ -1339,16 +1343,43 @@ fn apply_update(metadata: &mut TableMetadata, update: &TableUpdate) -> IcebergRe
                 UpdateSnapshotRefType::Branch => "branch",
                 UpdateSnapshotRefType::Tag => "tag",
             };
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            let mut attributes = metadata
+                .refs
+                .get(ref_name)
+                .map(|r| r.extra.clone())
+                .unwrap_or_default();
+            attributes.extend(extra.clone());
+            for (key, value) in [
+                (
+                    "max-ref-age-ms",
+                    max_ref_age_ms.map(serde_json::Value::from),
+                ),
+                (
+                    "max-snapshot-age-ms",
+                    max_snapshot_age_ms.map(serde_json::Value::from),
+                ),
+                (
+                    "min-snapshots-to-keep",
+                    min_snapshots_to_keep.map(serde_json::Value::from),
+                ),
+            ] {
+                if let Some(value) = value {
+                    attributes.insert(key.to_string(), value);
+                }
+            }
             metadata.refs.insert(
                 ref_name.clone(),
                 SnapshotRefMetadata {
                     snapshot_id: *snapshot_id,
                     ref_type: ref_type.to_string(),
+                    extra: attributes,
                 },
             );
             if ref_name == "main" {
                 metadata.current_snapshot_id = Some(*snapshot_id);
                 metadata.snapshot_log.push(SnapshotLogEntry {
+                    extra: serde_json::Map::new(),
                     snapshot_id: *snapshot_id,
                     timestamp_ms: Utc::now().timestamp_millis(),
                 });
@@ -1427,6 +1458,7 @@ fn finalize_metadata(
         .is_none_or(|entry| entry.metadata_file != previous)
     {
         metadata.metadata_log.push(MetadataLogEntry {
+            extra: serde_json::Map::new(),
             metadata_file: previous,
             timestamp_ms: base_metadata.last_updated_ms,
         });
@@ -1494,6 +1526,7 @@ mod tests {
 
     fn test_metadata() -> TableMetadata {
         TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: TableUuid::new(
                 Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid"),
@@ -1515,6 +1548,7 @@ mod tests {
             refs: [(
                 "main".to_string(),
                 SnapshotRefMetadata {
+                    extra: serde_json::Map::new(),
                     snapshot_id: 100,
                     ref_type: "branch".to_string(),
                 },

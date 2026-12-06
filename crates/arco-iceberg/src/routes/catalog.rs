@@ -29,7 +29,7 @@ use crate::coordinator::{
 };
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
-use crate::idempotency::{IdempotencyMarker, canonical_request_hash};
+use crate::idempotency::{CommitRequestHash, IdempotencyMarker};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
 use crate::routes::authority;
 use crate::routes::utils::{
@@ -220,14 +220,7 @@ async fn commit_transaction(
             error_type: "BadRequestException",
         })?;
 
-    let request_value = serde_json::to_value(&commit_req).map_err(|e| IcebergError::Internal {
-        message: format!("Failed to serialize commit request: {e}"),
-    })?;
-    let request_hash =
-        canonical_request_hash(&request_value).map_err(|err| IcebergError::BadRequest {
-            message: format!("Invalid commit request: {err}"),
-            error_type: "BadRequestException",
-        })?;
+    let request_hash = CommitRequestHash::for_transaction(std::slice::from_ref(&commit_req))?;
 
     if let Some(reason) = commit_req.check_guardrails() {
         return Err(IcebergError::BadRequest {
@@ -382,15 +375,7 @@ async fn handle_multi_table_commit(
     IdempotencyMarker::validate_uuidv7(&tx_id)
         .map_err(|err| IcebergError::invalid_idempotency_key(err.to_string()))?;
 
-    let request_value =
-        serde_json::to_value(&req.table_changes).map_err(|e| IcebergError::Internal {
-            message: format!("Failed to serialize commit request: {e}"),
-        })?;
-    let request_hash =
-        canonical_request_hash(&request_value).map_err(|err| IcebergError::BadRequest {
-            message: format!("Invalid commit request: {err}"),
-            error_type: "BadRequestException",
-        })?;
+    let request_hash = CommitRequestHash::for_transaction(&req.table_changes)?;
 
     let separator = state.config.namespace_separator_decoded();
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;

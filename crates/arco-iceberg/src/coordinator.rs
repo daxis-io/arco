@@ -15,7 +15,7 @@ use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use crate::commit::{apply_updates, validate_requirements};
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::TableLocationGovernance;
-use crate::idempotency::IdempotencyMarker;
+use crate::idempotency::{CommitRequestHash, IdempotencyMarker};
 use crate::pointer::{
     CasResult, IcebergTablePointer, PendingPointerUpdate, PointerStore, UpdateSource,
 };
@@ -116,10 +116,10 @@ impl Default for CoordinatorConfig {
 /// reused key with another request, which discloses nothing about the record.
 fn admit_existing(
     existing: &TransactionRecord,
-    request_hash: &str,
+    request_hash: &CommitRequestHash,
     request: Option<&arco_core::ReplayBinding>,
 ) -> Result<(), MultiTableCommitError> {
-    if existing.request_hash != request_hash || existing.admit_replay(request).is_err() {
+    if !request_hash.matches(&existing.request_hash) || existing.admit_replay(request).is_err() {
         return Err(IcebergError::Conflict {
             message: "Idempotency key reused with different request".to_string(),
             error_type: "CommitFailedException",
@@ -208,12 +208,13 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
     pub async fn commit(
         &self,
         tx_id: String,
-        request_hash: String,
+        request_hash: impl Into<CommitRequestHash>,
         tables: Vec<TableCommitInput>,
         source: UpdateSource,
         tenant: &str,
         workspace: &str,
     ) -> Result<MultiTableCommitResult, MultiTableCommitError> {
+        let request_hash = request_hash.into();
         // Step 1: Validate inputs
         IdempotencyMarker::validate_uuidv7(&tx_id).map_err(|e| IcebergError::BadRequest {
             message: format!("Invalid transaction ID: {e}"),
@@ -295,7 +296,8 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         }
 
         // Step 3: Create TransactionRecord in Preparing status
-        let mut tx_record = TransactionRecord::new_preparing(tx_id.clone(), request_hash);
+        let mut tx_record =
+            TransactionRecord::new_preparing(tx_id.clone(), request_hash.current.clone());
         let create_result = self.tx_store.create(&tx_record).await?;
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
@@ -303,7 +305,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                 // Race: another request created it first. The same digest and
                 // binding admission as a found record applies before anything
                 // about it is disclosed.
-                admit_existing(&record, &tx_record.request_hash, None)?;
+                admit_existing(&record, &request_hash, None)?;
                 return Self::handle_existing_transaction(*record);
             }
         };
@@ -778,6 +780,7 @@ fn finalize_metadata(
         .is_none_or(|entry| entry.metadata_file != previous)
     {
         metadata.metadata_log.push(MetadataLogEntry {
+            extra: serde_json::Map::new(),
             metadata_file: previous,
             timestamp_ms: base_metadata.last_updated_ms,
         });

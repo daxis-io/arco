@@ -116,6 +116,7 @@ impl Fixture {
 
 fn base_metadata(table_uuid: Uuid, location: String) -> TableMetadata {
     TableMetadata {
+        extra: serde_json::Map::new(),
         format_version: 2,
         table_uuid: TableUuid::new(table_uuid),
         location,
@@ -124,9 +125,11 @@ fn base_metadata(table_uuid: Uuid, location: String) -> TableMetadata {
         last_column_id: 1,
         current_schema_id: 0,
         schemas: vec![Schema {
+            extra: serde_json::Map::new(),
             schema_id: 0,
             schema_type: "struct".to_string(),
             fields: vec![SchemaField {
+                extra: serde_json::Map::new(),
                 id: 1,
                 name: "id".to_string(),
                 required: false,
@@ -140,6 +143,7 @@ fn base_metadata(table_uuid: Uuid, location: String) -> TableMetadata {
         properties: HashMap::new(),
         default_spec_id: 0,
         partition_specs: vec![PartitionSpec {
+            extra: serde_json::Map::new(),
             spec_id: 0,
             fields: vec![],
         }],
@@ -147,6 +151,7 @@ fn base_metadata(table_uuid: Uuid, location: String) -> TableMetadata {
         refs: HashMap::new(),
         default_sort_order_id: 0,
         sort_orders: vec![SortOrder {
+            extra: serde_json::Map::new(),
             order_id: 0,
             fields: vec![],
         }],
@@ -159,6 +164,7 @@ fn commit_request(snapshot_id: i64) -> CommitTableRequest {
     CommitTableRequest::builder()
         .add_update(TableUpdate::AddSnapshot { snapshot })
         .add_update(TableUpdate::SetSnapshotRef {
+            extra: serde_json::Map::new(),
             ref_name: "main".to_string(),
             ref_type: SnapshotRefType::Branch,
             snapshot_id,
@@ -171,6 +177,7 @@ fn commit_request(snapshot_id: i64) -> CommitTableRequest {
 
 fn snapshot(snapshot_id: i64, parent_snapshot_id: Option<i64>, sequence_number: i64) -> Snapshot {
     Snapshot {
+        extra: serde_json::Map::new(),
         snapshot_id,
         parent_snapshot_id,
         sequence_number,
@@ -179,6 +186,214 @@ fn snapshot(snapshot_id: i64, parent_snapshot_id: Option<i64>, sequence_number: 
         summary: HashMap::new(),
         schema_id: Some(0),
     }
+}
+
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+async fn stopgap_commit(fixture: &Fixture, updates: serde_json::Value) -> serde_json::Value {
+    let request_value = serde_json::json!({"requirements": [], "updates": updates});
+    let service = CommitService::new(
+        Arc::clone(&fixture.storage),
+        TableLocationGovernance::new((*fixture.storage).clone(), &fixture.workspace),
+    );
+    let response = service
+        .commit_table(
+            fixture.table_uuid,
+            "sales",
+            &fixture.table,
+            serde_json::from_value(request_value.clone()).expect("parse request"),
+            canonical_request_hash(&request_value).expect("request hash"),
+            Uuid::now_v7().to_string(),
+            UpdateSource::IcebergRest {
+                client_info: None,
+                principal: None,
+            },
+            &fixture.tenant,
+            &fixture.workspace,
+        )
+        .await
+        .expect("commit");
+    let path = response
+        .metadata_location
+        .strip_prefix(&format!(
+            "tenant={}/workspace={}/",
+            fixture.tenant, fixture.workspace
+        ))
+        .expect("scoped metadata location");
+    let persisted =
+        serde_json::from_slice(&fixture.storage.get(path).await.expect("read metadata"))
+            .expect("parse persisted metadata");
+    assert_eq!(response.metadata, persisted);
+    persisted
+}
+
+#[tokio::test]
+async fn stopgap_preserves_v2_and_v3_metadata_across_commits() {
+    use serde_json::json;
+
+    for version in [2, 3] {
+        let fixture = Fixture::new().await;
+        let mut original = serde_json::to_value(base_metadata(
+            fixture.table_uuid,
+            fixture.table_location.clone(),
+        ))
+        .unwrap();
+        original["format-version"] = json!(version);
+        original["statistics"] = json!([{"snapshot-id": 101, "statistics-path": "stats.puffin", "file-size-in-bytes": 42, "file-footer-size-in-bytes": 20, "blob-metadata": []}]);
+        original["partition-statistics"] = json!([{"snapshot-id": 101, "statistics-path": "parts.parquet", "file-size-in-bytes": 32}]);
+        original["future-table-key"] = json!({"arbitrary": [1, null, "x"]});
+        original["last-column-id"] = json!(8);
+        original["schemas"][0]["identifier-field-ids"] = json!([1]);
+        original["schemas"][0]["fields"] = json!([
+            {"id": 1, "name": "id", "required": true, "type": "long", "doc": "identifier", "initial-default": 1, "write-default": 2},
+            {"id": 2, "name": "nested", "required": false, "type": {"type": "struct", "future-struct-key": true, "fields": [
+                {"id": 3, "name": "list", "required": false, "doc": "nested list", "type": {"type": "list", "element-id": 4, "element-required": true, "future-list-key": 42, "element":
+                    {"type": "map", "key-id": 5, "key": "string", "value-id": 6, "value-required": false, "future-map-key": null, "value":
+                        {"type": "struct", "fields": [{"id": 7, "name": "value", "required": false, "type": "int", "doc": "nested map value", "initial-default": 3, "write-default": 4}]}
+                    }
+                }}
+            ]}}
+        ]);
+        original["partition-specs"][0]["future-spec-key"] = json!(null);
+        original["partition-specs"][0]["fields"] = json!([
+            {"field-id": 1000, "source-id": 1, "name": "id", "transform": "bucket[8]", "future-partition-field-key": 2}
+        ]);
+        original["last-partition-id"] = json!(1000);
+        original["sort-orders"].as_array_mut().unwrap().push(json!({
+            "order-id": 1, "future-order-key": [true], "fields": [
+                {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first", "future-sort-field-key": "preserve"}
+            ]
+        }));
+        original["default-sort-order-id"] = json!(1);
+        original["current-snapshot-id"] = json!(101);
+        original["last-sequence-number"] = json!(1);
+        original["snapshots"] = json!([snapshot(101, None, 1)]);
+        original["snapshots"][0]["future-snapshot-key"] = json!(true);
+        original["refs"] = json!({
+            "main": {"type": "branch", "snapshot-id": 101, "min-snapshots-to-keep": 3, "max-snapshot-age-ms": 9000, "max-ref-age-ms": 12000, "future-ref-key": [1]},
+            "release": {"type": "tag", "snapshot-id": 101, "max-ref-age-ms": 30000}
+        });
+        original["snapshot-log"] = json!([{"snapshot-id": 101, "timestamp-ms": 1_700_000_010_001_i64, "future-snapshot-log-key": {}}]);
+        original["metadata-log"] = json!([{"metadata-file": "previous.metadata.json", "timestamp-ms": 1_700_000_000_000_i64, "future-metadata-log-key": false}]);
+        if version == 3 {
+            original["next-row-id"] = json!(10);
+            original["snapshots"][0]["first-row-id"] = json!(0);
+            original["snapshots"][0]["added-rows"] = json!(10);
+        }
+        fixture
+            .storage
+            .put(
+                "warehouse/orders/metadata/00000.metadata.json",
+                Bytes::from(serde_json::to_vec(&original).unwrap()),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+
+        let no_op = stopgap_commit(&fixture, json!([])).await;
+        let mut appended = serde_json::to_value(snapshot(102, Some(101), 2)).unwrap();
+        appended["future-snapshot-key"] = json!(false);
+        if version == 3 {
+            appended["first-row-id"] = json!(10);
+            appended["added-rows"] = json!(2);
+        }
+        let append = stopgap_commit(&fixture, json!([
+            {"action": "add-snapshot", "snapshot": appended},
+            {"action": "set-snapshot-ref", "type": "branch", "ref-name": "main", "snapshot-id": 102}
+        ])).await;
+        for (mut actual, was_append) in [(no_op, false), (append, true)] {
+            if was_append {
+                assert_eq!(actual["current-snapshot-id"], 102);
+                assert_eq!(actual["refs"]["main"]["snapshot-id"], 102);
+                assert_eq!(actual["snapshots"][1], appended);
+                actual["refs"]["main"]["snapshot-id"] = json!(101);
+                actual["current-snapshot-id"] = json!(101);
+                actual["snapshots"].as_array_mut().unwrap().truncate(1);
+                actual["snapshot-log"].as_array_mut().unwrap().truncate(1);
+            }
+            actual["last-sequence-number"] = original["last-sequence-number"].clone();
+            actual["last-updated-ms"] = original["last-updated-ms"].clone();
+            actual["metadata-log"].as_array_mut().unwrap().truncate(1);
+            assert_eq!(actual, original, "v{version}, appended={was_append}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stopgap_ref_updates_keep_and_override_retention() {
+    use serde_json::json;
+
+    let fixture = Fixture::new().await;
+    let first = stopgap_commit(
+        &fixture,
+        json!([
+            {"action": "add-snapshot", "snapshot": snapshot(101, None, 1)},
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 101,
+             "min-snapshots-to-keep": 4, "max-snapshot-age-ms": 9000, "max-ref-age-ms": 12000,
+             "future-ref-key": {"new": true}}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        first["refs"]["main"],
+        json!({
+            "type": "branch", "snapshot-id": 101, "min-snapshots-to-keep": 4, "max-snapshot-age-ms": 9000,
+            "max-ref-age-ms": 12000, "future-ref-key": {"new": true}
+        })
+    );
+    let second = stopgap_commit(
+        &fixture,
+        json!([
+            {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 101,
+             "min-snapshots-to-keep": 5, "max-ref-age-ms": 18000}
+        ]),
+    )
+    .await;
+    assert_eq!(
+        second["refs"]["main"],
+        json!({
+            "type": "branch", "snapshot-id": 101, "min-snapshots-to-keep": 5, "max-snapshot-age-ms": 9000,
+            "max-ref-age-ms": 18000, "future-ref-key": {"new": true}
+        })
+    );
+}
+
+#[tokio::test]
+async fn stopgap_commits_metadata_without_extensions() {
+    let fixture = Fixture::new().await;
+    let mut expected = serde_json::to_value(base_metadata(
+        fixture.table_uuid,
+        fixture.table_location.clone(),
+    ))
+    .unwrap();
+    let mut actual = stopgap_commit(&fixture, serde_json::json!([])).await;
+    expected["last-sequence-number"] = serde_json::json!(1);
+    expected["metadata-log"] = serde_json::json!([{
+        "metadata-file": fixture.metadata_location,
+        "timestamp-ms": expected["last-updated-ms"],
+    }]);
+    actual["last-updated-ms"] = expected["last-updated-ms"].clone();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn stopgap_add_spec_and_set_default() {
+    use serde_json::json;
+
+    let fixture = Fixture::new().await;
+    let spec = json!({"spec-id": 3, "future-spec-key": true, "fields": [
+        {"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity", "future-field-key": null}
+    ]});
+    let metadata = stopgap_commit(
+        &fixture,
+        json!([
+            {"action": "add-spec", "spec": spec},
+            {"action": "set-default-spec", "spec-id": 3}
+        ]),
+    )
+    .await;
+    assert_eq!(metadata["default-spec-id"], 3);
+    assert_eq!(metadata["last-partition-id"], 1000);
+    assert_eq!(metadata["partition-specs"][1], spec);
 }
 
 #[tokio::test]
@@ -277,6 +492,7 @@ async fn test_commit_table_rejects_set_snapshot_ref_to_unknown_snapshot() {
     // base_metadata has snapshots: vec![], so snapshot_id 999 can never be valid
     let request = CommitTableRequest::builder()
         .add_update(TableUpdate::SetSnapshotRef {
+            extra: serde_json::Map::new(),
             ref_name: "main".to_string(),
             ref_type: SnapshotRefType::Branch,
             snapshot_id: 999,
@@ -633,14 +849,17 @@ async fn test_remove_snapshots_prunes_snapshot_log_before_removed_entry() {
     ];
     metadata.snapshot_log = vec![
         SnapshotLogEntry {
+            extra: serde_json::Map::new(),
             snapshot_id: 401,
             timestamp_ms: 1_700_000_010_001,
         },
         SnapshotLogEntry {
+            extra: serde_json::Map::new(),
             snapshot_id: 402,
             timestamp_ms: 1_700_000_010_002,
         },
         SnapshotLogEntry {
+            extra: serde_json::Map::new(),
             snapshot_id: 403,
             timestamp_ms: 1_700_000_010_003,
         },
@@ -649,6 +868,7 @@ async fn test_remove_snapshots_prunes_snapshot_log_before_removed_entry() {
     metadata.refs.insert(
         "main".to_string(),
         SnapshotRefMetadata {
+            extra: serde_json::Map::new(),
             snapshot_id: 403,
             ref_type: "branch".to_string(),
         },
@@ -2628,6 +2848,7 @@ impl SingleTableHttpFixture {
 
     fn request_body(&self, snapshot_id: i64) -> serde_json::Value {
         let snapshot = Snapshot {
+            extra: serde_json::Map::new(),
             snapshot_id,
             parent_snapshot_id: None,
             sequence_number: 1,
@@ -2687,6 +2908,8 @@ struct MultiTableHttpFixture {
     tenant: String,
     workspace: String,
     table_names: Vec<String>,
+    storage: Arc<ScopedStorage>,
+    table_ids: Vec<Uuid>,
 }
 
 impl MultiTableHttpFixture {
@@ -2711,6 +2934,7 @@ impl MultiTableHttpFixture {
             .expect("create namespace");
 
         let table_names = vec!["orders".to_string(), "customers".to_string()];
+        let mut table_ids = Vec::new();
         for name in &table_names {
             let table_location = format!("tenant={tenant}/workspace={workspace}/warehouse/{name}");
 
@@ -2730,6 +2954,7 @@ impl MultiTableHttpFixture {
                 .expect("register table");
 
             let table_uuid = Uuid::parse_str(&table.id).expect("parse table uuid");
+            table_ids.push(table_uuid);
             let metadata_location = format!("{table_location}/metadata/00000.metadata.json");
 
             let metadata = base_metadata(table_uuid, table_location.clone());
@@ -2758,7 +2983,11 @@ impl MultiTableHttpFixture {
         }
 
         let app = Router::new()
-            .nest("/v1/:prefix", arco_iceberg::routes::catalog::routes())
+            .nest(
+                "/v1/:prefix",
+                arco_iceberg::routes::catalog::routes()
+                    .merge(arco_iceberg::routes::tables::routes()),
+            )
             .layer(axum::middleware::from_fn(
                 arco_iceberg::context::context_middleware,
             ))
@@ -2769,6 +2998,8 @@ impl MultiTableHttpFixture {
             tenant,
             workspace,
             table_names,
+            storage: Arc::new(catalog_storage),
+            table_ids,
         }
     }
 
@@ -2817,9 +3048,20 @@ impl MultiTableHttpFixture {
         idempotency_key: Option<String>,
     ) -> Response<Body> {
         let req_body = self.multi_table_request_body();
+        self.send_transaction("/v1/arco/transactions/commit", idempotency_key, &req_body)
+            .await
+    }
+
+    // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    async fn send_transaction(
+        &self,
+        uri: &str,
+        idempotency_key: Option<String>,
+        req_body: &serde_json::Value,
+    ) -> Response<Body> {
         let mut builder = Request::builder()
             .method("POST")
-            .uri("/v1/arco/transactions/commit")
+            .uri(uri)
             .header("X-Tenant-Id", &self.tenant)
             .header("X-Workspace-Id", &self.workspace)
             .header("Content-Type", "application/json");
@@ -2829,14 +3071,129 @@ impl MultiTableHttpFixture {
         }
 
         self.app
+            .clone()
             .oneshot(
                 builder
-                    .body(Body::from(serde_json::to_string(&req_body).unwrap()))
+                    .body(Body::from(serde_json::to_string(req_body).unwrap()))
                     .expect("request"),
             )
             .await
             .expect("response")
     }
+}
+
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+#[tokio::test]
+async fn stopgap_replays_legacy_add_spec_hashes() {
+    use arco_iceberg::transactions::{TransactionRecord, TransactionStore, TransactionStoreImpl};
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        allow_multi_table_transactions: true,
+        ..Default::default()
+    })
+    .await;
+    let tx_path = "/v1/arco/transactions/commit";
+    let spec = json!({"action": "add-partition-spec", "spec": {"spec-id": 4, "fields": []}});
+    let order = json!({"identifier": {"namespace": ["sales"], "name": "orders"}, "requirements": [], "updates": [spec]});
+    let customers = json!({"identifier": {"namespace": ["sales"], "name": "customers"}, "requirements": [], "updates": []});
+    let stored_location = format!(
+        "tenant={}/workspace={}/warehouse/orders/metadata/00000.metadata.json",
+        fixture.tenant, fixture.workspace,
+    );
+    let markers = IdempotencyStoreImpl::new(Arc::clone(&fixture.storage));
+
+    for path in ["/v1/arco/namespaces/sales/tables/orders", tx_path] {
+        let key = Uuid::now_v7().to_string();
+        let mut retry = order.clone();
+        retry["updates"][0]["spec"]["previously-ignored"] = json!(true);
+        let (legacy_hash, body, expected_status) = if path == tx_path {
+            (
+                canonical_request_hash(&order).unwrap(),
+                json!({"table-changes": [retry]}),
+                StatusCode::NO_CONTENT,
+            )
+        } else {
+            (
+                canonical_request_hash(&retry).unwrap(),
+                retry,
+                StatusCode::OK,
+            )
+        };
+        let marker = IdempotencyMarker::new_in_progress(
+            key.clone(),
+            fixture.table_ids[0],
+            legacy_hash,
+            stored_location.clone(),
+            stored_location.clone(),
+        )
+        .finalize_committed(stored_location.clone());
+        assert!(matches!(
+            markers.claim(&marker).await.unwrap(),
+            ClaimResult::Success { .. }
+        ));
+        let response = fixture.send_transaction(path, Some(key), &body).await;
+        assert_eq!(response.status(), expected_status, "{path}");
+    }
+
+    let key = Uuid::now_v7().to_string();
+    let legacy_hash = canonical_request_hash(&json!([order, customers])).unwrap();
+    let record = TransactionRecord::new_preparing(key.clone(), legacy_hash).commit();
+    TransactionStoreImpl::new(Arc::clone(&fixture.storage))
+        .create(&record)
+        .await
+        .unwrap();
+    let mut retry = order;
+    retry["updates"][0]["spec"]["previously-ignored"] = json!(true);
+    let body = json!({"table-changes": [retry, customers]});
+    assert_eq!(
+        fixture
+            .send_transaction(tx_path, Some(key), &body)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn stopgap_new_transaction_hash_distinguishes_metadata_extensions() {
+    use serde_json::json;
+
+    let fixture = MultiTableHttpFixture::new(IcebergConfig {
+        allow_write: true,
+        ..Default::default()
+    })
+    .await;
+    let key = Uuid::now_v7().to_string();
+    let path = "/v1/arco/transactions/commit";
+    let mut body = json!({"table-changes": [{
+        "identifier": {"namespace": ["sales"], "name": "orders"},
+        "updates": [{"action": "add-spec", "spec": {"spec-id": 3, "fields": []}}]
+    }]});
+    assert_eq!(
+        fixture
+            .send_transaction(path, Some(key.clone()), &body)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    body["table-changes"][0]["updates"][0]["action"] = json!("add-partition-spec");
+    assert_eq!(
+        fixture
+            .send_transaction(path, Some(key.clone()), &body)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    body["table-changes"][0]["updates"][0]["spec"]["future-field"] = json!(true);
+    assert_eq!(
+        fixture
+            .send_transaction(path, Some(key), &body)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
@@ -3051,14 +3408,17 @@ mod multi_table_transactions {
         ];
         metadata.snapshot_log = vec![
             SnapshotLogEntry {
+                extra: serde_json::Map::new(),
                 snapshot_id: 4101,
                 timestamp_ms: 1_700_000_010_001,
             },
             SnapshotLogEntry {
+                extra: serde_json::Map::new(),
                 snapshot_id: 4102,
                 timestamp_ms: 1_700_000_010_002,
             },
             SnapshotLogEntry {
+                extra: serde_json::Map::new(),
                 snapshot_id: 4103,
                 timestamp_ms: 1_700_000_010_003,
             },
@@ -3067,6 +3427,7 @@ mod multi_table_transactions {
         metadata.refs.insert(
             "main".to_string(),
             SnapshotRefMetadata {
+                extra: serde_json::Map::new(),
                 snapshot_id: 4103,
                 ref_type: "branch".to_string(),
             },

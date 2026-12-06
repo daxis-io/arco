@@ -25,9 +25,9 @@ jwt-aws-lc = ["arco-core/jwt-aws-lc"]
 jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "dep:proptest", "dep:tempfile", "dep:allocation-counter"]
 # The ADR-045 format-capability marker writer, for the offline bootstrap and
-# cutover tooling and for tests. No runtime binary enables it, so no runtime
-# binary contains a code path that writes the marker; the storage access
-# contract test enforces that only dev-dependencies enable it.
+# cutover tooling and for tests. Only dev-dependencies enable it, and the
+# storage access contract test checks that no runtime binary's normal build
+# selects it; test builds and an --all-features build of this crate do.
 format-marker-admin = []
 
 [dependencies]

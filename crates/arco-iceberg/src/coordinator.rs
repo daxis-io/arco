@@ -109,6 +109,26 @@ impl Default for CoordinatorConfig {
     }
 }
 
+/// Admits an existing transaction record for a request with `request_hash`
+/// and caller binding `request` (ADR-045 section 7.1): the same request hash
+/// and, for a bound record, the same binding. Every mismatch, including a
+/// request without a principal against a bound record, is the conflict for a
+/// reused key with another request, which discloses nothing about the record.
+fn admit_existing(
+    existing: &TransactionRecord,
+    request_hash: &str,
+    request: Option<&arco_core::ReplayBinding>,
+) -> Result<(), MultiTableCommitError> {
+    if existing.request_hash != request_hash || existing.admit_replay(request).is_err() {
+        return Err(IcebergError::Conflict {
+            message: "Idempotency key reused with different request".to_string(),
+            error_type: "CommitFailedException",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 struct PreparedTable {
     table_uuid: Uuid,
     namespace: String,
@@ -156,7 +176,11 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         governance: TableLocationGovernance,
         config: CoordinatorConfig,
     ) -> Self {
-        let tx_store = TransactionStoreImpl::new(Arc::clone(&storage));
+        // The transaction store writes into the request's storage scope: a
+        // binding is introduced only with a permit for that scope (ADR-045
+        // section 14.3).
+        let tx_store =
+            TransactionStoreImpl::new(Arc::clone(&storage)).with_scope(governance.scope().clone());
         Self {
             storage,
             pointer_store,
@@ -229,13 +253,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Step 2: Check idempotency
         if let Some((existing, existing_version)) = self.tx_store.load(&tx_id).await? {
-            if existing.request_hash != request_hash || existing.admit_replay(None).is_err() {
-                return Err(IcebergError::Conflict {
-                    message: "Idempotency key reused with different request".to_string(),
-                    error_type: "CommitFailedException",
-                }
-                .into());
-            }
+            admit_existing(&existing, &request_hash, None)?;
 
             match existing.status {
                 TransactionStatus::Committed => {
@@ -282,7 +300,10 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
             CreateTransactionResult::Exists { record, .. } => {
-                // Race: another request created it first
+                // Race: another request created it first. The same digest and
+                // binding admission as a found record applies before anything
+                // about it is disclosed.
+                admit_existing(&record, &tx_record.request_hash, None)?;
                 return Self::handle_existing_transaction(*record);
             }
         };

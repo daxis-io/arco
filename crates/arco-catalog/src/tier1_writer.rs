@@ -36,6 +36,7 @@ use crate::manifest::{
     compute_manifest_hash, next_manifest_id, parse_manifest_id,
 };
 use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
+use crate::tier1_events::LedgerPayloadFormat;
 use crate::tier1_state;
 use crate::write_options::CatalogTransactionIdentity;
 
@@ -149,11 +150,9 @@ impl Tier1Writer {
     /// scope, or above this binary's levels refuses the append. Without an
     /// active marker an event that carries an owner is refused, so update and
     /// rename events never carry new-format state before the marker.
-    async fn admit_ledger_payload<T: serde::Serialize + Sync>(&self, payload: &T) -> Result<()> {
-        let value = serde_json::to_value(payload).map_err(|error| CatalogError::Serialization {
-            message: format!("failed to serialize ledger payload: {error}"),
-        })?;
-        crate::authz::formats::admit_write_payload(&self.storage, &value).await
+    async fn admit_ledger_payload<T: LedgerPayloadFormat + Sync>(&self, payload: &T) -> Result<()> {
+        crate::authz::formats::admit_write_level(&self.storage, payload.required_format_level())
+            .await
     }
 
     /// Creates a new Tier 1 writer for the given scope.
@@ -658,7 +657,7 @@ impl Tier1Writer {
     }
 
     async fn build_catalog_transaction_event_intent<
-        T: CatalogEventPayload + serde::Serialize + Sync,
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
     >(
         &self,
         payload: &T,
@@ -760,7 +759,7 @@ impl Tier1Writer {
     /// Returns an error when the identity or event is invalid, or when the
     /// durable intent and exact event object cannot be published or reconciled.
     pub(crate) async fn append_ledger_event_for_transaction<
-        T: CatalogEventPayload + serde::Serialize + Sync,
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
     >(
         &self,
         _guard: &LockGuard<dyn StorageBackend>,
@@ -1536,7 +1535,9 @@ impl Tier1Writer {
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
-    pub async fn append_ledger_event<T: CatalogEventPayload + serde::Serialize + Sync>(
+    pub async fn append_ledger_event<
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         guard: &LockGuard<dyn StorageBackend>,
         domain: CatalogDomain,
@@ -1556,7 +1557,9 @@ impl Tier1Writer {
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
-    pub async fn append_ledger_event_after<T: CatalogEventPayload + serde::Serialize + Sync>(
+    pub async fn append_ledger_event_after<
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         _guard: &LockGuard<dyn StorageBackend>,
         domain: CatalogDomain,

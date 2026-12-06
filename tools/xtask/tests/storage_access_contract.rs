@@ -5442,10 +5442,13 @@ fn write_grants_exclude_protected_keys() {
 
 /// Defense in depth for the protected format-capability marker: the marker
 /// writer is compiled only with `arco-catalog`'s `format-marker-admin` feature
-/// (or in that crate's own tests), and only dev-dependencies enable the
-/// feature, so no runtime binary contains a code path that writes the marker.
-/// The unreached-writer confinement below also keeps production code from
-/// calling it outside `authz/formats.rs`.
+/// (or in that crate's own tests). Only dev-dependencies enable the feature,
+/// and the normal build of every workspace package with a binary target,
+/// with any of its own features, never selects it (checked with `cargo tree
+/// -e no-dev`), so no runtime binary contains a code path that writes the
+/// marker. Test builds, and an `--all-features` build of `arco-catalog`
+/// itself, do select it. The unreached-writer confinement below also keeps
+/// production code from calling it outside `authz/formats.rs`.
 #[test]
 fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
     const FEATURE: &str = "format-marker-admin";
@@ -5498,6 +5501,68 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
         "only dev-dependencies may enable {FEATURE}:\n{}",
         problems.join("\n")
     );
+
+    // The normal build of every package with a binary target.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let metadata = std::process::Command::new(&cargo)
+        .current_dir(repo_root())
+        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
+        .output()
+        .expect("cargo metadata");
+    assert!(metadata.status.success(), "cargo metadata failed");
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata.stdout).expect("cargo metadata JSON");
+    let runtime_packages: Vec<String> = metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .filter(|package| {
+            package["name"] != "xtask"
+                && package["targets"].as_array().is_some_and(|targets| {
+                    targets.iter().any(|target| {
+                        target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+                    })
+                })
+        })
+        .filter_map(|package| package["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        runtime_packages.iter().any(|name| name == "arco-api"),
+        "the runtime binaries include arco-api: {runtime_packages:?}"
+    );
+    for package in &runtime_packages {
+        for features in [None, Some("--all-features")] {
+            let mut tree = std::process::Command::new(&cargo);
+            tree.current_dir(repo_root()).args([
+                "tree",
+                "-p",
+                package,
+                "-e",
+                "no-dev",
+                "-f",
+                "{p} [{f}]",
+                "--prefix",
+                "none",
+                "--locked",
+            ]);
+            if let Some(flag) = features {
+                tree.arg(flag);
+            }
+            let output = tree.output().expect("cargo tree");
+            assert!(output.status.success(), "cargo tree -p {package} failed");
+            let text = String::from_utf8_lossy(&output.stdout);
+            let selected: Vec<&str> = text
+                .lines()
+                .filter(|line| line.starts_with("arco-catalog ") && line.contains(FEATURE))
+                .collect();
+            assert!(
+                selected.is_empty(),
+                "the normal build of {package} ({features:?}) selects {FEATURE}: {selected:?}"
+            );
+        }
+    }
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its

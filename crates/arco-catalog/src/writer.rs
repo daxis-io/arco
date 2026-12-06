@@ -1671,6 +1671,7 @@ impl CatalogWriter {
 
     fn idempotency_store(&self) -> IdempotencyStoreImpl<ScopedStorage> {
         IdempotencyStoreImpl::new(Arc::new(self.storage.clone()))
+            .with_scope(self.storage.scope().clone())
     }
 
     fn idempotency_request_hash(value: &serde_json::Value) -> Result<String> {
@@ -1816,11 +1817,19 @@ impl CatalogWriter {
         version: ObjectVersion,
     ) -> Result<(CatalogIdempotencyMarker, ObjectVersion)> {
         Self::reserved_idempotency_entity(&marker)?;
+        let request_hash = marker.request_hash.clone();
         match self.idempotency_store().takeover(&marker, &version).await? {
             crate::idempotency::TakeoverResult::Success { marker, version } => {
                 Ok((marker, version))
             }
             crate::idempotency::TakeoverResult::RaceDetected { current_marker, .. } => {
+                // The race winner may be another request: nothing about it
+                // is disclosed unless it admits this request (ADR-045
+                // section 7.1). This reader's request has no binding, so a
+                // bound winner is always the conflict.
+                if !current_marker.admits(&request_hash, None) {
+                    return Err(Self::idempotency_conflict_error());
+                }
                 match current_marker.status {
                     crate::idempotency::IdempotencyStatus::InProgress => {
                         Err(Self::idempotency_in_progress_error())
@@ -2954,7 +2963,9 @@ impl CatalogWriter {
         Ok(opts)
     }
 
-    async fn append_catalog_transaction_event<T: CatalogEventPayload + serde::Serialize + Sync>(
+    async fn append_catalog_transaction_event<
+        T: CatalogEventPayload + crate::tier1_events::LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         guard: &crate::lock::LockGuard<dyn StorageBackend>,
         payload: &T,

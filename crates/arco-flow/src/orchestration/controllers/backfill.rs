@@ -286,6 +286,14 @@ impl BackfillController {
         ))
     }
 
+    /// Whether the current cut has space for another chunk from this immutable selection.
+    #[must_use]
+    pub fn can_plan_chunk(&self, row: &BackfillRow, state: &FoldState) -> bool {
+        row.planned_chunks < self.total_chunks(row)
+            && self.count_active_chunks(&row.backfill_id, &state.backfill_chunks, &state.runs)
+                < row.max_concurrent_runs
+    }
+
     /// Reconcile backfills and plan next chunks.
     ///
     /// Returns events for chunks that should be planned, respecting concurrency limits.

@@ -1130,6 +1130,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn try_acquire_after_missing_record_does_not_create_one() {
+        let backend = Arc::new(MemoryBackend::new());
+        let lock = DistributedLock::new(backend.clone(), "test.lock");
+
+        assert!(
+            lock.try_acquire_after(Duration::from_secs(30), 0)
+                .await
+                .expect("missing lock is a clean CAS loss")
+                .is_none()
+        );
+        assert!(backend.head("test.lock").await.expect("head").is_none());
+    }
+
+    #[tokio::test]
+    async fn try_acquire_after_held_lock_returns_none() {
+        let backend = Arc::new(MemoryBackend::new());
+        let holder = DistributedLock::new(backend.clone(), "test.lock")
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("acquire holder");
+        let contender = DistributedLock::new(backend, "test.lock");
+
+        assert!(
+            contender
+                .try_acquire_after(Duration::from_secs(30), holder.fencing_token().sequence())
+                .await
+                .expect("held lock is a clean CAS loss")
+                .is_none()
+        );
+        holder.release().await.expect("release holder");
+    }
+
+    #[tokio::test]
+    async fn try_acquire_after_mismatched_sequence_preserves_record() {
+        let backend = Arc::new(MemoryBackend::new());
+        let holder = DistributedLock::new(backend.clone(), "test.lock")
+            .acquire(Duration::from_secs(30), 1)
+            .await
+            .expect("acquire holder");
+        holder.release().await.expect("release holder");
+        let before = backend.get("test.lock").await.expect("released record");
+
+        assert!(
+            DistributedLock::new(backend.clone(), "test.lock")
+                .try_acquire_after(Duration::from_secs(30), 0)
+                .await
+                .expect("mismatched sequence is a clean CAS loss")
+                .is_none()
+        );
+        assert_eq!(
+            backend.get("test.lock").await.expect("current record"),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn try_acquire_after_max_sequence_preserves_record() {
+        let backend = Arc::new(MemoryBackend::new());
+        let expired = LockInfo::new("previous", Duration::ZERO, u64::MAX);
+        let bytes = Bytes::from(serde_json::to_vec(&expired).expect("serialize lock"));
+        backend
+            .put("test.lock", bytes.clone(), WritePrecondition::None)
+            .await
+            .expect("fixture");
+
+        assert!(
+            DistributedLock::new(backend.clone(), "test.lock")
+                .try_acquire_after(Duration::from_secs(30), u64::MAX)
+                .await
+                .expect("maximum sequence is a clean CAS loss")
+                .is_none()
+        );
+        assert_eq!(
+            backend.get("test.lock").await.expect("current record"),
+            bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn try_acquire_after_cas_loss_preserves_concurrent_record() {
+        let backend = Arc::new(PauseAfterGetBackend::default());
+        let expired = LockInfo::new("previous", Duration::ZERO, 7);
+        backend
+            .inner
+            .put(
+                "test.lock",
+                Bytes::from(serde_json::to_vec(&expired).expect("serialize lock")),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("fixture");
+        backend.pause_after_next_get("test.lock");
+        let contender_backend = backend.clone();
+        let contender = tokio::spawn(async move {
+            DistributedLock::new(contender_backend, "test.lock")
+                .try_acquire_after(Duration::from_secs(30), 7)
+                .await
+        });
+        backend.wait_for_paused_get().await;
+
+        let meta = backend
+            .inner
+            .head("test.lock")
+            .await
+            .expect("head")
+            .expect("record metadata");
+        let concurrent = LockInfo::new("concurrent-owner", Duration::from_secs(30), 8);
+        let write = backend
+            .inner
+            .put(
+                "test.lock",
+                Bytes::from(serde_json::to_vec(&concurrent).expect("serialize lock")),
+                WritePrecondition::MatchesVersion(meta.version),
+            )
+            .await
+            .expect("concurrent write");
+        assert!(matches!(write, WriteResult::Success { .. }));
+
+        backend.resume_paused_get();
+        assert!(
+            contender
+                .await
+                .expect("join contender")
+                .expect("CAS loss is not a storage error")
+                .is_none()
+        );
+        let bytes = backend
+            .inner
+            .get("test.lock")
+            .await
+            .expect("current record");
+        let current: LockInfo = serde_json::from_slice(&bytes).expect("parse current lock");
+        assert_eq!(current.holder_id, "concurrent-owner");
+        assert_eq!(current.sequence_number, 8);
+    }
+
+    #[tokio::test]
     async fn test_acquire_and_release() {
         let backend = Arc::new(MemoryBackend::new());
         let lock = DistributedLock::new(backend.clone(), "test.lock");

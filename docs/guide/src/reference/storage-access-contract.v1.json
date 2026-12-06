@@ -880,7 +880,7 @@
       "root": "bucket",
       "prefix": "locks/orchestration.compaction.lock.json",
       "key_template": "locks/orchestration.compaction.lock.json",
-      "description": "every orchestration append and the API cancel route hold this lock around compaction, and the sweeper and backfill planner read it by exact key to tell an idle workspace from a lagging one; it is built over the unscoped backend, so one object serves every tenant and workspace in the bucket",
+      "description": "every orchestration append and API cancel hold this bucket-wide lock around compaction. The sweeper and backfill planner read it by exact key. The planner conditionally acquires it at the published epoch to admit work and takes a fresh lease for a fenced empty repair after an unpublished acquisition",
       "conditions": {
         "create": [
           "if-absent"
@@ -976,7 +976,14 @@
         },
         {
           "file": "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs",
-          "item": "fn run_handler",
+          "item": "fn publish_at_fresh_cut",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn load_backfill_cut",
           "shows": [
             "caller"
           ]
@@ -2015,7 +2022,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
-          "item": "fn load_accepted_run_plan",
+          "item": "fn decode_accepted_run_plan",
           "shows": [
             "read"
           ]
@@ -2874,7 +2881,7 @@
       "code": [
         {
           "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
-          "item": "fn freeze_rejection_with_kind",
+          "item": "fn freeze_rejection",
           "shows": [
             "key",
             "read",

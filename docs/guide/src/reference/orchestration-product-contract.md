@@ -110,6 +110,14 @@ time granularity fails a pinned range or filter once, before accepting a run
 under the new declaration. For explicit keys and static-to-time changes,
 automation rejects each invalid key separately.
 
+Backfill automation admits at most one batch per published cut, limited to the
+remaining `maxConcurrentRuns` slots visible at that cut. A later repair can
+fold a previously appended batch after a newer cut has admitted work.
+An empty fenced compaction repairs a released acquisition that advanced past
+the published epoch. Sustained writes from another workspace can still exhaust
+the retry budget because the compaction lock is bucket-wide. One workspace
+per bucket is the supported dogfood topology until the D1 per-workspace lock.
+
 Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
 in-flight runs without starting any more legacy chunk runs, then fail once with
 a reason and must be recreated. The API provides create, list, get, resume and

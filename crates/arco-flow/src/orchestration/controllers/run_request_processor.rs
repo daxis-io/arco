@@ -21,9 +21,9 @@ use crate::orchestration::events::{
     BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
 };
 use crate::orchestration::interim_manifest_planning::{
-    AutomationPlanRequest, BackfillPartitionPin, ManifestSnapshot, freeze_plan,
-    freeze_rejection_with_kind, load_backfill_manifest, load_deployed_manifest, load_frozen_plan,
-    plan_automation, publication_events,
+    AutomationPlanRequest, BackfillPartitionPin, ManifestSnapshot, freeze_plan, freeze_rejection,
+    load_backfill_manifest, load_deployed_manifest, load_frozen_plan, plan_automation,
+    publication_events,
 };
 
 /// Smallest heartbeat timeout a planned task may carry.
@@ -377,54 +377,91 @@ impl RunRequestProcessor {
                 Ok(None) => {}
                 Err(error) => {
                     let deterministic = matches!(&error, PlanningError::Rejected { .. });
-                    let (kind, reason, message) = match error {
-                        PlanningError::Rejected { reason, message } => {
-                            ("rejected", reason, message)
-                        }
-                        PlanningError::Integrity { reason, message } => {
-                            ("integrity", reason, message)
-                        }
+                    let (reason, message) = match error {
+                        PlanningError::Rejected { reason, message }
+                        | PlanningError::Integrity { reason, message } => (reason, message),
                         PlanningError::Global(error) => return Err(error),
                     };
-                    let (data, metric_kind) = if let Some(backfill) =
-                        resolved_backfill.filter(|backfill| {
-                            deterministic
-                                && matches!(
-                                    backfill.partition_selector,
-                                    PartitionSelector::Range { .. }
-                                        | PartitionSelector::Filter { .. }
-                                )
-                                && backfill_wide_rejection(reason)
-                        }) {
+                    let data = if let Some(backfill) = resolved_backfill.filter(|backfill| {
+                        deterministic
+                            && matches!(
+                                backfill.partition_selector,
+                                PartitionSelector::Range { .. } | PartitionSelector::Filter { .. }
+                            )
+                            && backfill_wide_rejection(reason)
+                    }) {
                         failed_backfills.insert(backfill.backfill_id.as_str());
-                        (
-                            OrchestrationEventData::BackfillPlanningFailed {
-                                backfill_id: backfill.backfill_id.clone(),
-                                reason: format!("manifest_rejected/{reason}: {message}"),
-                            },
-                            None,
-                        )
+                        OrchestrationEventData::BackfillPlanningFailed {
+                            backfill_id: backfill.backfill_id.clone(),
+                            reason: format!("manifest_rejected/{reason}: {message}"),
+                        }
                     } else {
-                        (
-                            OrchestrationEventData::RunRequestRejected {
-                                run_key: key.run_key.clone(),
-                                reason: reason.to_string(),
-                                message,
-                                manifest_sha256: snapshot
-                                    .as_ref()
-                                    .map(|snapshot| snapshot.manifest.sha256.clone()),
-                                planner_version: 1,
-                            },
-                            Some(kind),
-                        )
+                        OrchestrationEventData::RunRequestRejected {
+                            run_key: key.run_key.clone(),
+                            reason: reason.to_string(),
+                            message,
+                            manifest_sha256: snapshot
+                                .as_ref()
+                                .map(|snapshot| snapshot.manifest.sha256.clone()),
+                            planner_version: 1,
+                        }
                     };
                     let event = OrchestrationEvent::new(&key.tenant_id, &key.workspace_id, data);
-                    events.push(freeze_rejection_with_kind(storage, &event, metric_kind).await?);
+                    events.push(freeze_rejection(storage, &event).await?);
                 }
             }
         }
         Ok(events)
     }
+}
+
+/// Rechecks already frozen proposals against the cut used for conditional publication.
+/// A trigger and its plan move together. Losing a slot leaves the freeze available for retry.
+#[must_use]
+pub fn admit_prepared_backfill_runs(
+    state: &FoldState,
+    prepared: &[OrchestrationEvent],
+) -> Vec<OrchestrationEvent> {
+    let mut active = active_backfill_run_counts(state);
+    let mut selected = HashSet::new();
+    for event in prepared {
+        let OrchestrationEventData::RunTriggered {
+            run_id,
+            run_key: Some(key),
+            labels,
+            ..
+        } = &event.data
+        else {
+            continue;
+        };
+        let Some(parent) = labels
+            .get("arco.backfill_id")
+            .and_then(|id| state.backfills.get(id))
+        else {
+            continue;
+        };
+        if parent.state != BackfillState::Running
+            || state.runs.contains_key(run_id)
+            || state
+                .idempotency_keys
+                .contains_key(&format!("run_request_rejected:{key}"))
+            || state
+                .run_key_index
+                .get(key)
+                .is_none_or(|index| index.run_id != *run_id)
+        {
+            continue;
+        }
+        let count = active.entry(parent.backfill_id.clone()).or_default();
+        if *count < parent.max_concurrent_runs && selected.insert(run_id.as_str()) {
+            *count += 1;
+        }
+    }
+    prepared
+        .iter()
+        .filter(|event| event.data.run_id().is_some_and(|id| selected.contains(id)))
+        .cloned()
+        .collect()
 }
 
 fn active_backfill_run_counts(state: &FoldState) -> HashMap<String, u32> {
@@ -707,6 +744,7 @@ mod tests {
     struct ManifestReadFailure {
         inner: MemoryBackend,
         fail: AtomicBool,
+        delete_on_get: AtomicBool,
         reported_size: Option<u64>,
     }
 
@@ -718,6 +756,9 @@ mod tests {
         async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
             if path.ends_with("manifests/m1.json") && self.fail.load(Ordering::SeqCst) {
                 return Err(arco_core::Error::storage("injected manifest read failure"));
+            }
+            if self.delete_on_get.swap(false, Ordering::SeqCst) {
+                self.inner.delete(path).await?;
             }
             self.inner.get_range(path, range).await
         }
@@ -753,6 +794,7 @@ mod tests {
             let backend = Arc::new(ManifestReadFailure {
                 inner: MemoryBackend::new(),
                 fail: AtomicBool::new(false),
+                delete_on_get: AtomicBool::new(false),
                 reported_size: Some(reported_size),
             });
             let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
@@ -768,6 +810,31 @@ mod tests {
                 crate::orchestration::accepted_plan::read_metadata(&storage, "metadata").await;
             assert!(matches!(result, Err(Error::Storage { .. })));
         }
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        assert!(matches!(
+            crate::orchestration::accepted_plan::read_metadata(&storage, "metadata").await,
+            Err(Error::Configuration { .. })
+        ));
+        let backend = Arc::new(ManifestReadFailure {
+            inner: MemoryBackend::new(),
+            fail: AtomicBool::new(false),
+            delete_on_get: AtomicBool::new(true),
+            reported_size: None,
+        });
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
+        storage
+            .put_raw(
+                "metadata",
+                Bytes::from_static(b"1234"),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            crate::orchestration::accepted_plan::read_metadata(&storage, "metadata").await,
+            Err(Error::Storage { .. })
+        ));
     }
 
     #[tokio::test]
@@ -776,6 +843,7 @@ mod tests {
             inner: MemoryBackend::new(),
             reported_size: None,
             fail: AtomicBool::new(false),
+            delete_on_get: AtomicBool::new(false),
         });
         let storage = ScopedStorage::new(backend.clone(), "tenant-abc", "workspace-prod").unwrap();
         let mut state = FoldState::new();
@@ -905,6 +973,19 @@ mod tests {
             arco_core::canonical_json::to_canonical_bytes(&first).unwrap(),
             arco_core::canonical_json::to_canonical_bytes(&replay).unwrap()
         );
+        storage
+            .delete(&ApiPaths::manifest_path("m1"))
+            .await
+            .unwrap();
+        let missing = processor
+            .reconcile_accepted(&storage, &state)
+            .await
+            .unwrap();
+        assert!(missing.iter().any(|event| matches!(
+            &event.data,
+            OrchestrationEventData::RunRequestRejected { reason, .. }
+                if reason == "FrozenPlanCorrupt"
+        )));
     }
 
     // G0-AUTO-DEPS, G0-AUTO-PLAN, and G0-BACKFILL-PARTITIONS.

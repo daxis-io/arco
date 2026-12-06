@@ -77,18 +77,6 @@ pub async fn compact_orchestration_events_fenced(
     lock_path: &str,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCompactionResponse> {
-    if event_paths.is_empty() {
-        return Ok(OrchestrationCompactionResponse {
-            events_processed: 0,
-            delta_id: None,
-            manifest_id: String::new(),
-            manifest_revision: String::new(),
-            pointer_version: String::new(),
-            visibility_status: arco_core::VisibilityStatus::Visible,
-            repair_pending: false,
-        });
-    }
-
     compact_orchestration_events_fenced_impl(
         url,
         &event_paths,
@@ -222,6 +210,56 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
 ))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fenced_empty_compaction_reaches_remote_compactor() {
+        use axum::Json;
+
+        let lock_path = arco_core::orchestration_compaction_lock_path();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/compact",
+            axum::routing::post(
+                |Json(request): Json<OrchestrationCompactRequest>| async move {
+                    assert!(request.event_paths.is_empty());
+                    assert_eq!(request.fencing_token, 7);
+                    assert_eq!(
+                        request.lock_path,
+                        arco_core::orchestration_compaction_lock_path()
+                    );
+                    Json(OrchestrationCompactionResponse {
+                        events_processed: 0,
+                        delta_id: None,
+                        manifest_id: "manifest".into(),
+                        manifest_revision: "revision".into(),
+                        pointer_version: "version".into(),
+                        visibility_status: arco_core::VisibilityStatus::Visible,
+                        repair_pending: false,
+                    })
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let response = compact_orchestration_events_fenced(
+            &format!("http://{address}/compact"),
+            vec![],
+            7,
+            lock_path,
+            None,
+        )
+        .await
+        .expect("empty fenced compaction reaches remote service");
+
+        assert_eq!(
+            response.visibility_status,
+            arco_core::VisibilityStatus::Visible
+        );
+        assert_eq!(response.manifest_id, "manifest");
+        assert_eq!(response.manifest_revision, "revision");
+        server.abort();
+    }
 
     #[tokio::test]
     async fn refresh_uses_compactor_base_path_and_bearer_auth() {

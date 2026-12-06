@@ -109,7 +109,9 @@ iceberg-rust underneath it. [iceberg-rust catalog APIs][upstream-updates],
 The metadata adapter does not pass Arrow or Parquet types across the
 boundary. Iceberg's Arrow and Parquet 58 can temporarily coexist with
 Arco's 54. Retire the 54/58 split with the Arrow upgrade by aligning Arco
-and the upstream Iceberg dependency on a compatible Arrow/Parquet line.
+and the upstream Iceberg dependency on one Arrow/Parquet line. Phase 0
+targets the line that the then-current iceberg-rust release uses (58 for
+0.11.0), unless Iceberg has moved up by then.
 That is separate from retiring the manifest overrides at Rust 1.95.
 
 **Delta.** Give Kernel a root- and version-bound view of coordinator-finalized
@@ -177,9 +179,9 @@ attempted version on its own.
 
 ## Phased plan
 
-Land [PR #540][pr-540] before merging Phase 0 changes. Every phase, including
-the platform uplift and the Delta phases, must pass its PyIceberg, Spark and
-Trino suite. For Delta changes, also run the `read_native_delta_snapshot.py`
+Land [PR #540][pr-540] before merging any phase other than I1, which changes
+no runtime behavior. Every phase, including the platform uplift and the
+Delta phases, must pass the PyIceberg, Spark and Trino suite. For Delta changes, also run the `read_native_delta_snapshot.py`
 interop fixture and the `delta_engine_smoke` API harness. These are a
 regression floor alongside the format and authority checks in each phase.
 [Python Delta fixture][delta-python-check], [Delta smoke harness][delta-smoke-check].
@@ -378,7 +380,10 @@ atomicity, or allowing a second writer.
   [Delta Kernel source][kernel-source].
 
 The source reviews do not establish runtime qualification. The compile
-probes establish only the tested crate and resolver compatibility above.
+probes establish only the tested crate and resolver compatibility above:
+they ran in iceberg-rust's own workspace and lockfile, checked library
+targets only, and included no Arco workspace build, `cargo deny` run or
+runtime test.
 
 [adr-029]: adr-029-iceberg-multi-table-transactions.md
 [adr-030]: adr-030-delta-uc-metastore.md

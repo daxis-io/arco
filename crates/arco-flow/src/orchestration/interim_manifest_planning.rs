@@ -406,7 +406,8 @@ fn normalize_time_dimension_value(
                     if date_value.day() != 1
                         || (dim.granularity.as_deref() == Some("year") && date_value.month() != 1)
                     {
-                        return Err(PartitionKeyError::invalid(
+                        return Err(PartitionKeyError::new(
+                            "GranularityMismatch",
                             "time partition must be aligned to the window start",
                         ));
                     }
@@ -495,10 +496,10 @@ fn normalize_time_dimension_value(
 
             Ok((normalized, true))
         }
-        _ => Err(PartitionKeyError::invalid(format!(
-            "time dimension '{}' must use d:/t: or s: value",
-            dim.name
-        ))),
+        _ => Err(PartitionKeyError::new(
+            "PartitionValueTypeMismatch",
+            format!("time dimension '{}' must use d:/t: or s: value", dim.name),
+        )),
     }
 }
 
@@ -507,10 +508,10 @@ fn normalize_static_dimension_value(
     value: &ScalarValue,
 ) -> std::result::Result<(ScalarValue, bool), PartitionKeyError> {
     let ScalarValue::String(raw) = value else {
-        return Err(PartitionKeyError::invalid(format!(
-            "dimension '{}' must use string values",
-            dim.name
-        )));
+        return Err(PartitionKeyError::new(
+            "PartitionValueTypeMismatch",
+            format!("dimension '{}' must use string values", dim.name),
+        ));
     };
 
     if let Some(values) = dim.values.as_ref().filter(|values| !values.is_empty()) {
@@ -530,10 +531,10 @@ fn normalize_tenant_dimension_value(
     value: &ScalarValue,
 ) -> std::result::Result<(ScalarValue, bool), PartitionKeyError> {
     let ScalarValue::String(raw) = value else {
-        return Err(PartitionKeyError::invalid(format!(
-            "dimension '{}' must use string values",
-            dim.name
-        )));
+        return Err(PartitionKeyError::new(
+            "PartitionValueTypeMismatch",
+            format!("dimension '{}' must use string values", dim.name),
+        ));
     };
 
     Ok((ScalarValue::String(raw.clone()), false))
@@ -1295,6 +1296,14 @@ pub async fn freeze_rejection(
     storage: &ScopedStorage,
     event: &OrchestrationEvent,
 ) -> Result<OrchestrationEvent> {
+    freeze_rejection_with_kind(storage, event, None).await
+}
+
+pub(super) async fn freeze_rejection_with_kind(
+    storage: &ScopedStorage,
+    event: &OrchestrationEvent,
+    run_request_kind: Option<&'static str>,
+) -> Result<OrchestrationEvent> {
     let digest = hex::encode(Sha256::digest(event.idempotency_key.as_bytes()));
     let path = format!("automation_rejections/{digest}.json");
     let bytes =
@@ -1304,9 +1313,12 @@ pub async fn freeze_rejection(
         .await?
     {
         WriteResult::Success { .. } => {
-            if let OrchestrationEventData::RunRequestRejected {
-                run_key, reason, ..
-            } = &event.data
+            if let (
+                Some(kind),
+                OrchestrationEventData::RunRequestRejected {
+                    run_key, reason, ..
+                },
+            ) = (run_request_kind, &event.data)
             {
                 let controller = if run_key.starts_with("sched:") {
                     "schedule"
@@ -1329,12 +1341,14 @@ pub async fn freeze_rejection(
                     "DimensionMismatch" => "DimensionMismatch",
                     "TimeStringAfterCutoff" => "TimeStringAfterCutoff",
                     "ValueNotAllowed" => "ValueNotAllowed",
+                    "MissingTaskDeclaration" => "MissingTaskDeclaration",
+                    "PartitionedAssetChanged" => "PartitionedAssetChanged",
+                    "PartitionValueTypeMismatch" => "PartitionValueTypeMismatch",
+                    "RootsPartitioningDiffer" => "RootsPartitioningDiffer",
+                    "GranularityMismatch" => "GranularityMismatch",
+                    "UnsupportedKind" => "UnsupportedKind",
+                    "legacy_shape_unsupported" => "legacy_shape_unsupported",
                     _ => "Other",
-                };
-                let kind = if reason.starts_with("FrozenPlan") {
-                    "integrity"
-                } else {
-                    "rejected"
                 };
                 metrics::counter!(crate::metrics::names::RUN_REQUESTS_REJECTED_TOTAL,
                     "reason" => reason_code, "controller" => controller, "kind" => kind)
@@ -1460,21 +1474,21 @@ pub enum PartitionResolutionError {
     },
 }
 
-/// Loads the partition ranges pinned by the supplied backfills.
-///
-/// # Errors
-/// Returns an error if a pinned manifest or selector is invalid or unavailable.
-pub async fn partition_resolver<S: std::hash::BuildHasher + Sync>(
-    storage: &ScopedStorage,
-    backfills: &HashMap<String, BackfillRow, S>,
-) -> std::result::Result<ProjectionPartitionResolver, PartitionResolutionError> {
-    let mut pending = Vec::new();
-    for backfill in backfills
-        .values()
-        .filter(|backfill| backfill.state == BackfillState::Running)
-    {
-        let bounds = match &backfill.partition_selector {
-            PartitionSelector::Explicit { .. } => continue,
+impl ProjectionPartitionResolver {
+    /// Resolves one backfill using the manifest already loaded for its activation.
+    ///
+    /// # Errors
+    /// Returns an error if the selector cannot be resolved from its pin.
+    pub fn for_backfill(
+        backfill: &BackfillRow,
+        pin: Option<&ManifestSnapshot>,
+    ) -> std::result::Result<Self, PartitionResolutionError> {
+        let (start, end) = match &backfill.partition_selector {
+            PartitionSelector::Explicit { .. } => {
+                return Ok(Self {
+                    ranges: HashMap::new(),
+                });
+            }
             PartitionSelector::Range { start, end } => (start.as_str(), end.as_str()),
             PartitionSelector::Filter { filters } => BackfillController::filter_start_end(filters)
                 .ok_or_else(|| PartitionResolutionError::Rejected {
@@ -1488,40 +1502,49 @@ pub async fn partition_resolver<S: std::hash::BuildHasher + Sync>(
                 message: "range backfill requires exactly one asset".into(),
             });
         };
-        pending.push((
-            backfill.backfill_id.clone(),
-            asset.clone(),
-            bounds.0.to_string(),
-            bounds.1.to_string(),
-        ));
-    }
-    let mut ranges = HashMap::new();
-    if !pending.is_empty() {
-        for (backfill_id, asset, start, end) in pending {
-            let snapshot = load_backfill_manifest(storage, &backfill_id)
-                .await?
-                .ok_or_else(|| PartitionResolutionError::Rejected {
-                    reason: "UnpinnedManifest",
-                    message: "backfill manifest reference is missing; recreate the backfill".into(),
-                })?;
-            let keys =
-                snapshot
-                    .partition_range(&asset, &start, &end)
-                    .map_err(|error| match error {
-                        Error::Configuration { message } => PartitionResolutionError::Rejected {
-                            reason: "InvalidPartitionRange",
-                            message,
-                        },
-                        other => PartitionResolutionError::Global(other),
-                    })?;
-            if keys.is_empty() {
-                return Err(PartitionResolutionError::Rejected {
-                    reason: "EmptyPartitionRange",
-                    message: "backfill range resolves to zero partitions".into(),
-                });
-            }
-            ranges.insert((asset, start, end), keys);
+        let snapshot = pin.ok_or_else(|| PartitionResolutionError::Rejected {
+            reason: "UnpinnedManifest",
+            message: "backfill manifest reference is missing; recreate the backfill".into(),
+        })?;
+        let keys = snapshot
+            .partition_range(asset, start, end)
+            .map_err(|error| match error {
+                Error::Configuration { message } => PartitionResolutionError::Rejected {
+                    reason: "InvalidPartitionRange",
+                    message,
+                },
+                other => PartitionResolutionError::Global(other),
+            })?;
+        if keys.is_empty() {
+            return Err(PartitionResolutionError::Rejected {
+                reason: "EmptyPartitionRange",
+                message: "backfill range resolves to zero partitions".into(),
+            });
         }
+        Ok(Self {
+            ranges: HashMap::from([((asset.clone(), start.to_string(), end.to_string()), keys)]),
+        })
+    }
+}
+
+/// Loads the partition ranges pinned by the supplied backfills.
+///
+/// # Errors
+/// Returns an error if a pinned manifest or selector is invalid or unavailable.
+pub async fn partition_resolver<S: std::hash::BuildHasher + Sync>(
+    storage: &ScopedStorage,
+    backfills: &HashMap<String, BackfillRow, S>,
+) -> std::result::Result<ProjectionPartitionResolver, PartitionResolutionError> {
+    let mut ranges = HashMap::new();
+    for backfill in backfills.values().filter(|backfill| {
+        backfill.state == BackfillState::Running
+            && !matches!(
+                backfill.partition_selector,
+                PartitionSelector::Explicit { .. }
+            )
+    }) {
+        let pin = load_backfill_manifest(storage, &backfill.backfill_id).await?;
+        ranges.extend(ProjectionPartitionResolver::for_backfill(backfill, pin.as_ref())?.ranges);
     }
     Ok(ProjectionPartitionResolver { ranges })
 }

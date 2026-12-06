@@ -89,7 +89,8 @@ version is created. Assets publish output by default.
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
-Missing or unreadable manifest data prevents acceptance and can be retried.
+Unavailable manifest storage prevents acceptance and can be retried. Backfill
+creation rejects malformed or mismatched manifest metadata with HTTP 400.
 Backfill chunks group work for progress tracking; each partition key has a
 separate run. Each run's key is scoped to its tasks as described in
 [Partition scope](#partition-scope). Range and filter backfills bind the manifest used
@@ -102,11 +103,17 @@ assets are not added. Select every desired asset in a schedule. Automation is
 unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+A partition planning rejection fails its chunk and causes the backfill to fail
+once its chunks have settled. If a redeploy removes the selected asset or makes
+the pinned range or filter incompatible with its partitioning, planning fails
+the entire backfill once instead of rejecting each partition.
 
 Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
-in-flight runs, then fail once with a reason and must be recreated. The API
-provides create, list, get, resume and chunks routes; it has no pause or cancel
-routes. Terminal states remain terminal. Projection merges select the greatest
+in-flight runs without starting any more legacy chunk runs, then fail once with
+a reason and must be recreated. The API provides create, list, get, resume and
+chunks routes. It has no pause, cancel, or `retry_failed` route. Failed backfills,
+chunks, and partition runs can expose a `failureReason`. Terminal states remain
+terminal. Projection merges select the greatest
 state version and then row version.
 
 ## Partition scope

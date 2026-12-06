@@ -142,7 +142,17 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   legacy chunks or unpinned range/filter selectors finish any in-flight runs,
   then fail once with `legacy_shape_unsupported/<reason>`. Inspect them using the
   workspace backfill list, get and chunks routes and recreate affected backfills.
-  The API has no pause or cancel routes and legacy backfills cannot be drained.
+  The API has no pause, cancel, or `retry_failed` routes. It lets already started
+  legacy runs finish but never starts another legacy-chunk request.
+  `RunRequestRejected`, `BackfillLegacyRejected`, and `BackfillPlanningFailed`
+  record planning failures in the ledger. Backfill list/get and chunks responses
+  expose optional `failureReason` fields on backfills, chunks, and partition runs.
+  If a redeploy invalidates the asset or partitioning for an entire pinned
+  range or filter, the backfill fails once instead of rejecting each partition.
+  Unresolved automation requests use the server-minted event ID time for the
+  grace period (`ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS`, default 30).
+  Backfill creation returns 400 for invalid manifest metadata and 503 for
+  storage failures.
   New backfills require a deployed manifest and canonical explicit partition keys.
   `maxConcurrentRuns` limits active partition runs rather than chunks. A chunk
   `runKey` is a versioned prefix, `runId` is absent, and `partitionRuns` lists

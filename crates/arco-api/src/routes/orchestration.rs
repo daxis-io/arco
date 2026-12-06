@@ -6154,6 +6154,25 @@ pub(crate) async fn list_sensor_evals(
 // Backfill Routes
 // ============================================================================
 
+fn backfill_manifest_load_error(error: FlowError) -> ApiError {
+    match error {
+        FlowError::Configuration { message } | FlowError::Serialization { message } => {
+            ApiError::bad_request(format!("cannot use deployed manifest: {message}"))
+        }
+        FlowError::Storage { .. }
+        | FlowError::Core(arco_core::Error::Storage { .. } | arco_core::Error::NotFound(_)) => {
+            ApiError::from_status_and_message(
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "deployed manifest temporarily unavailable",
+            )
+        }
+        other => {
+            tracing::warn!(error = %other, "unexpected deployed manifest load failure");
+            ApiError::internal("could not load deployed manifest")
+        }
+    }
+}
+
 /// Create a new backfill.
 #[utoipa::path(
     post,
@@ -6262,7 +6281,8 @@ pub(crate) async fn create_backfill(
     } else {
         if storage
             .head_raw(MANIFEST_LATEST_INDEX_PATH)
-            .await?
+            .await
+            .map_err(|error| backfill_manifest_load_error(error.into()))?
             .is_none()
         {
             return Err(ApiError::bad_request(
@@ -6272,12 +6292,7 @@ pub(crate) async fn create_backfill(
         let snapshot =
             arco_flow::orchestration::interim_manifest_planning::load_deployed_manifest(&storage)
                 .await
-                .map_err(|_| {
-                    ApiError::from_status_and_message(
-                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                        "deployed manifest temporarily unavailable",
-                    )
-                })?;
+                .map_err(backfill_manifest_load_error)?;
         let asset = input
             .asset_selection
             .first()
@@ -6872,6 +6887,13 @@ mod tests {
     use std::ops::Range;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration as StdDuration;
+
+    #[test]
+    fn backfill_manifest_storage_failures_are_retryable() {
+        let unavailable = backfill_manifest_load_error(arco_core::Error::storage("offline").into());
+        let response = unavailable.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 
     #[test]
     fn partitioned_backfill_chunk_exposes_each_run_key() {

@@ -2707,19 +2707,19 @@ fn orchestration_families() -> Vec<Family> {
             anchors: vec![
                 key(
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     r#""automation_rejections/{digest}.json""#,
                 ),
                 does(
                     Create,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     "WritePrecondition::DoesNotExist",
                 ),
                 does(
                     Read,
                     FLOW_INTERIM_PLANNING,
-                    Item::Fn("freeze_rejection"),
+                    Item::Fn("freeze_rejection_with_kind"),
                     "read_metadata(storage, &path)",
                 ),
             ],

@@ -2080,12 +2080,45 @@ impl FoldState {
             && !run.state.is_terminal()
             && run.tasks_total > 0
             && run.tasks_completed == run.tasks_total
-            && self.tasks.values().any(|task| {
-                task.run_id == run_id
-                    && task.requires_visible_output
-                    && task.state == TaskState::Succeeded
-                    && task.output_visibility_state != Some(OutputVisibilityState::Visible)
-            })
+            && self.has_unverified_required_output(run_id)
+    }
+
+    /// Returns whether a successful task of the run still awaits owner
+    /// verification of a required output.
+    fn has_unverified_required_output(&self, run_id: &str) -> bool {
+        self.tasks.values().any(|task| {
+            task.run_id == run_id
+                && task.requires_visible_output
+                && task.state == TaskState::Succeeded
+                && task.output_visibility_state != Some(OutputVisibilityState::Visible)
+        })
+    }
+
+    /// The state a run's task counters settle it to: `Triggered` before it has
+    /// a plan, `Running` while a task is unfinished, then `Cancelled`, `Failed`
+    /// or `Succeeded`. A run bound to the verified-output rule whose tasks have
+    /// all finished stays `Running` while a successful task's required output
+    /// is not yet `Visible`.
+    ///
+    /// Rebuilding a run from task rows that folded before its `RunTriggered`
+    /// and settling a bound run both derive the state here, so they cannot
+    /// disagree.
+    fn settled_run_state(&self, run: &RunRow) -> RunState {
+        if run.tasks_total == 0 {
+            RunState::Triggered
+        } else if run.tasks_completed < run.tasks_total {
+            RunState::Running
+        } else if run.tasks_cancelled > 0 {
+            RunState::Cancelled
+        } else if run.tasks_failed > 0 {
+            RunState::Failed
+        } else if dependency_release::releases_on_verified_output(run)
+            && self.has_unverified_required_output(&run.run_id)
+        {
+            RunState::Running
+        } else {
+            RunState::Succeeded
+        }
     }
 
     fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
@@ -2271,42 +2304,32 @@ impl FoldState {
             }
         }
 
-        let state = if tasks_total == 0 {
-            RunState::Triggered
-        } else if tasks_completed == tasks_total {
-            if tasks_cancelled > 0 {
-                RunState::Cancelled
-            } else if tasks_failed > 0 {
-                RunState::Failed
-            } else {
-                RunState::Succeeded
-            }
-        } else {
-            RunState::Running
+        // Task rows can fold before their run when the trigger's event ID
+        // sorts after them. The run's state then follows from those rows,
+        // under the same settlement rule as every later event: a bound run
+        // whose required output is not yet verified is not finished.
+        let mut run = RunRow {
+            run_id: run_id.to_string(),
+            plan_id: plan_id.to_string(),
+            state: RunState::Triggered,
+            run_key,
+            labels,
+            code_version,
+            fold_capabilities: fold_capabilities.clone(),
+            cancel_requested: false,
+            tasks_total,
+            tasks_completed,
+            tasks_succeeded,
+            tasks_failed,
+            tasks_skipped,
+            tasks_cancelled,
+            triggered_at: timestamp,
+            completed_at: None,
+            row_version: event_id.to_string(),
         };
-
-        self.runs.insert(
-            run_id.to_string(),
-            RunRow {
-                run_id: run_id.to_string(),
-                plan_id: plan_id.to_string(),
-                state,
-                run_key,
-                labels,
-                code_version,
-                fold_capabilities: fold_capabilities.clone(),
-                cancel_requested: false,
-                tasks_total,
-                tasks_completed,
-                tasks_succeeded,
-                tasks_failed,
-                tasks_skipped,
-                tasks_cancelled,
-                triggered_at: timestamp,
-                completed_at: state.is_terminal().then_some(completed_at).flatten(),
-                row_version: event_id.to_string(),
-            },
-        );
+        run.state = self.settled_run_state(&run);
+        run.completed_at = run.state.is_terminal().then_some(completed_at).flatten();
+        self.runs.insert(run_id.to_string(), run);
         true
     }
 
@@ -3026,20 +3049,7 @@ impl FoldState {
         if run.state.is_terminal() || run.tasks_completed < run.tasks_total {
             return;
         }
-        let state = if run.tasks_cancelled > 0 {
-            RunState::Cancelled
-        } else if run.tasks_failed > 0 {
-            RunState::Failed
-        } else if self.tasks.values().any(|task| {
-            task.run_id == run_id
-                && task.requires_visible_output
-                && task.state == TaskState::Succeeded
-                && task.output_visibility_state != Some(OutputVisibilityState::Visible)
-        }) {
-            RunState::Running
-        } else {
-            RunState::Succeeded
-        };
+        let state = self.settled_run_state(run);
         let Some(run) = self.runs.get_mut(run_id) else {
             return;
         };

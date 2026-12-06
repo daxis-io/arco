@@ -2114,6 +2114,99 @@ mod tests {
         assert_eq!(run.state, RunStateView::Running);
     }
 
+    /// A replay sorted by event ID can fold a bound run's plan and finished
+    /// task before its `RunTriggered`. The run is created awaiting
+    /// publication, not finished, so cancellation is refused with the typed
+    /// outcome and a rejected verification fails it everywhere.
+    #[tokio::test]
+    async fn late_triggered_run_awaiting_publication_is_refused_then_fails_on_rejection() {
+        use crate::orchestration::compactor::RunState as FoldRunState;
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use crate::orchestration::events::OutputVisibilityState;
+
+        let storage = test_storage();
+        let run_id = "run-late-trigger";
+        let attempt_id = attempt_id(run_id, "extract", 1);
+        // Event IDs follow the offsets, so the trigger sorts after the task.
+        let mut triggered = run_triggered_event(&storage, run_id, 10);
+        triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        seed_events(
+            &storage,
+            vec![
+                plan_created_event(
+                    &storage,
+                    run_id,
+                    vec![required_output_task_def("extract", vec![])],
+                    2,
+                ),
+                task_started_event(&storage, run_id, "extract", 1, &attempt_id, 3),
+                task_finished_event(&storage, run_id, "extract", 1, &attempt_id, 4),
+                triggered,
+            ],
+        )
+        .await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+        assert!(folded.run_awaits_publication(run_id));
+
+        let before_count = ledger_event_count(&storage).await;
+        let error = service
+            .cancel_run(CancelRunRequest {
+                run_id: run_id.to_string(),
+                reason: None,
+                requested_by: "operator@example.com".to_string(),
+            })
+            .await
+            .expect_err("a run awaiting publication is not cancellable");
+        assert!(
+            matches!(&error, StateServiceError::AwaitingPublication { run_id: id } if id == run_id),
+            "{error:?}"
+        );
+        assert_eq!(ledger_event_count(&storage).await, before_count);
+
+        seed_events(
+            &storage,
+            vec![event(
+                &storage,
+                OrchestrationEventData::TaskOutputVisibilityChanged {
+                    run_id: run_id.to_string(),
+                    task_key: "extract".to_string(),
+                    attempt: 1,
+                    attempt_id: attempt_id.clone(),
+                    visibility_state: OutputVisibilityState::Failed,
+                    published_at: None,
+                    publish_error: Some("publication checksum mismatch".to_string()),
+                    publication: None,
+                },
+                11,
+            )],
+        )
+        .await;
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert_eq!(folded.runs[run_id].state, FoldRunState::Failed);
+        let statuses: Vec<_> = folded
+            .catalog_run_index
+            .values()
+            .filter(|row| row.run_id == run_id)
+            .map(|row| row.run_status)
+            .collect();
+        assert!(!statuses.is_empty());
+        assert!(
+            statuses
+                .iter()
+                .all(|status| *status == FoldRunState::Failed)
+        );
+        let run = service
+            .get_run(run_id)
+            .await
+            .expect("get run")
+            .expect("run");
+        assert_eq!(run.state, RunStateView::Failed);
+    }
+
     #[tokio::test]
     async fn state_service_cancel_run_is_idempotent_when_cancel_already_requested() {
         let storage = test_storage();

@@ -29,6 +29,13 @@ fn run_with_labels(
     labels: HashMap<String, String>,
     tasks: &[(&str, &[&str], bool)],
 ) -> FoldState {
+    let mut state = FoldState::new();
+    state.fold_event(&run_triggered(bound, labels));
+    state.fold_event(&plan_created(tasks));
+    state
+}
+
+fn run_triggered(bound: bool, labels: HashMap<String, String>) -> OrchestrationEvent {
     let mut run_triggered = event(OrchestrationEventData::RunTriggered {
         run_id: RUN.into(),
         plan_id: "plan".into(),
@@ -45,9 +52,12 @@ fn run_with_labels(
             .fold_capabilities
             .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
     }
-    let mut state = FoldState::new();
-    state.fold_event(&run_triggered);
-    state.fold_event(&event(OrchestrationEventData::PlanCreated {
+    run_triggered
+}
+
+/// Each task is `(key, upstreams, requires_visible_output)`.
+fn plan_created(tasks: &[(&str, &[&str], bool)]) -> OrchestrationEvent {
+    event(OrchestrationEventData::PlanCreated {
         run_id: RUN.into(),
         plan_id: "plan".into(),
         tasks: tasks
@@ -62,8 +72,7 @@ fn run_with_labels(
                 requires_visible_output: *required,
             })
             .collect(),
-    }));
-    state
+    })
 }
 
 fn attempt_id(task_key: &str, attempt: u32) -> String {
@@ -713,4 +722,95 @@ fn settle_never_moves_a_run_out_of_a_terminal_state() {
         assert_eq!(run.state, terminal, "{terminal:?} after {verdict:?}");
         assert_eq!(run.completed_at, Some(completed_at));
     }
+}
+
+/// Folds a run in the order a replay sorted by event ID can produce when the
+/// run's own `RunTriggered` sorts last: the plan, then a successful
+/// completion of `leaf` whose required output awaits verification, and only
+/// then the trigger.
+fn late_triggered(bound: bool) -> FoldState {
+    let mut state = FoldState::new();
+    state.fold_event(&plan_created(&[("leaf", &[], true)]));
+    start(&mut state, "leaf", 1);
+    complete(
+        &mut state,
+        "leaf",
+        1,
+        TaskOutcome::Succeeded,
+        Some(OutputVisibilityState::Pending),
+    );
+    assert!(!state.runs.contains_key(RUN));
+    state.fold_event(&run_triggered(bound, HashMap::new()));
+    state
+}
+
+fn catalog_run_statuses(state: &FoldState) -> Vec<RunState> {
+    state
+        .catalog_run_index
+        .values()
+        .filter(|row| row.run_id == RUN)
+        .map(|row| row.run_status)
+        .collect()
+}
+
+#[test]
+fn late_trigger_creates_a_bound_run_awaiting_publication_as_running() {
+    let mut state = late_triggered(true);
+
+    let run = &state.runs[RUN];
+    assert_eq!(run.state, RunState::Running);
+    assert_eq!(run.completed_at, None);
+    assert_eq!((run.tasks_completed, run.tasks_total), (1, 1));
+    assert!(state.run_awaits_publication(RUN));
+    assert_eq!(public_run(&state).state, RunStateView::Running);
+    let statuses = catalog_run_statuses(&state);
+    assert!(!statuses.is_empty());
+    assert!(statuses.iter().all(|status| *status == RunState::Running));
+
+    // Not cancellable: the cancel is a no-op.
+    let before = state.runs[RUN].clone();
+    cancel(&mut state);
+    assert_eq!(state.runs[RUN], before);
+}
+
+#[test]
+fn late_trigger_then_rejected_verification_fails_the_run_row_and_catalog_index() {
+    let mut state = late_triggered(true);
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Failed);
+
+    assert_eq!(task(&state, "leaf").state, TaskState::Failed);
+    let run = &state.runs[RUN];
+    assert_eq!(run.state, RunState::Failed);
+    assert!(run.completed_at.is_some());
+    assert_eq!(public_run(&state).state, RunStateView::Failed);
+    let statuses = catalog_run_statuses(&state);
+    assert!(!statuses.is_empty());
+    assert!(statuses.iter().all(|status| *status == RunState::Failed));
+}
+
+#[test]
+fn late_trigger_then_visible_verification_succeeds_the_run_row_and_catalog_index() {
+    let mut state = late_triggered(true);
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Visible);
+
+    let run = &state.runs[RUN];
+    assert_eq!(run.state, RunState::Succeeded);
+    assert!(run.completed_at.is_some());
+    assert_eq!(public_run(&state).state, RunStateView::Succeeded);
+    let statuses = catalog_run_statuses(&state);
+    assert!(!statuses.is_empty());
+    assert!(statuses.iter().all(|status| *status == RunState::Succeeded));
+}
+
+#[test]
+fn late_trigger_derives_an_unbound_run_from_task_counts_as_before() {
+    let state = late_triggered(false);
+    let run = &state.runs[RUN];
+    assert_eq!(run.state, RunState::Succeeded);
+    assert_eq!(
+        run.completed_at,
+        task(&state, "leaf").completed_at,
+        "an unbound run completes when its last task did"
+    );
+    assert!(!state.run_awaits_publication(RUN));
 }

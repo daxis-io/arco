@@ -121,6 +121,13 @@ pub struct TableLocationGovernance {
 }
 
 impl TableLocationGovernance {
+    /// The authority scope of the request storage this governance is bound
+    /// to: the destination scope of the request's writes.
+    #[must_use]
+    pub fn scope(&self) -> &arco_core::AuthorityScope {
+        self.storage.scope()
+    }
+
     /// Binds governance enforcement to one request's storage scope.
     #[must_use]
     pub fn new(storage: ScopedStorage, workspace: impl Into<String>) -> Self {

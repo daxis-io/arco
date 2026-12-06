@@ -175,6 +175,16 @@ async fn require_catalog_managed_delta_table(
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
     reject_event_stream_target(state, ctx, storage, table_id).await?;
+    if privilege == Privilege::Modify {
+        // A commit writes: the production activation check for writes
+        // (ADR-045 section 14.3).
+        common::require_format_access(
+            state,
+            ctx,
+            arco_catalog::authz::formats::FormatAccess::Write,
+        )
+        .await?;
+    }
     let table_id_text = table_id.to_string();
     let reader = common::authoritative_catalog_reader(state, ctx)
         .await?

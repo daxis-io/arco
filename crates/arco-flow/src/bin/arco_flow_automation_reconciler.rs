@@ -999,6 +999,20 @@ mod tests {
         events
     }
 
+    fn backfill_test_state(storage: &ScopedStorage, backfill_cas_retries: u8) -> AppState {
+        AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            compactor: MicroCompactor::new(storage.clone()),
+            ledger: LedgerWriter::new(storage.clone()),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            backfill_cas_retries,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: TimeDelta::zero(),
+        }
+    }
+
     fn backfill_created(id: &str) -> OrchestrationEvent {
         OrchestrationEvent::new(
             "tenant",
@@ -1086,17 +1100,7 @@ mod tests {
     async fn released_unpublished_acquisition_is_repaired_before_backfill_planning() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
-        let state = AppState {
-            tenant_id: "tenant".into(),
-            workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
-            ledger: LedgerWriter::new(storage.clone()),
-            orch_compactor_url: None,
-            max_reaps: 100,
-            backfill_cas_retries: 3,
-            partition_time_string_cutoff: None,
-            orphan_request_grace: TimeDelta::zero(),
-        };
+        let state = backfill_test_state(&storage, 3);
         deploy_test_manifest(
             &storage,
             "m1",
@@ -1147,17 +1151,7 @@ mod tests {
     async fn failed_conditional_publish_is_repaired_by_the_next_activation() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
-        let state = AppState {
-            tenant_id: "tenant".into(),
-            workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
-            ledger: LedgerWriter::new(storage.clone()),
-            orch_compactor_url: None,
-            max_reaps: 100,
-            backfill_cas_retries: 0,
-            partition_time_string_cutoff: None,
-            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
-        };
+        let state = backfill_test_state(&storage, 0);
         deploy_test_manifest(
             &storage,
             "m1",
@@ -1204,17 +1198,7 @@ mod tests {
     async fn same_workspace_write_between_cut_and_cas_retries_from_a_fresh_cut() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
-        let mut state = AppState {
-            tenant_id: "tenant".into(),
-            workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
-            ledger: LedgerWriter::new(storage.clone()),
-            orch_compactor_url: None,
-            max_reaps: 100,
-            backfill_cas_retries: 0,
-            partition_time_string_cutoff: None,
-            orphan_request_grace: TimeDelta::zero(),
-        };
+        let mut state = backfill_test_state(&storage, 0);
         seed_two_backfill_requests(&state, &storage).await;
         append_events_and_compact(
             &state.ledger,
@@ -1293,21 +1277,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn distinct_backfill_requests_at_one_cut_admit_only_the_cas_winner() {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
-        let state = AppState {
-            tenant_id: "tenant".into(),
-            workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
-            ledger: LedgerWriter::new(storage.clone()),
-            orch_compactor_url: None,
-            max_reaps: 100,
-            backfill_cas_retries: 0,
-            partition_time_string_cutoff: None,
-            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
-        };
+        let state = backfill_test_state(&storage, 0);
         seed_two_backfill_requests(&state, &storage).await;
         let (_, folded) = state.compactor.load_state().await.unwrap();
         let mut requests: Vec<_> = folded
@@ -1384,17 +1357,7 @@ mod tests {
             ..Default::default()
         });
         let storage = ScopedStorage::new(backend, "tenant", "workspace").unwrap();
-        let state = AppState {
-            tenant_id: "tenant".into(),
-            workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
-            ledger: LedgerWriter::new(storage.clone()),
-            orch_compactor_url: None,
-            max_reaps: 100,
-            backfill_cas_retries: 3,
-            partition_time_string_cutoff: None,
-            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
-        };
+        let state = backfill_test_state(&storage, 3);
         // Both handlers read the two already-published partition requests before either
         // conditional admission can publish.
         seed_two_backfill_requests(&state, &storage).await;
@@ -1647,13 +1610,13 @@ mod tests {
         let state = AppState {
             tenant_id: "tenant".into(),
             workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage.clone()),
+            compactor: MicroCompactor::new(storage),
             ledger: ledger.clone(),
             orch_compactor_url: None,
             max_reaps: 100,
             backfill_cas_retries: 3,
             partition_time_string_cutoff: None,
-            orphan_request_grace: TimeDelta::zero(),
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
         let make = |id: &str| {
             OrchestrationEvent::new(

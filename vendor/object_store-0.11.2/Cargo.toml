@@ -199,6 +199,7 @@ features = ["gzip"]
 version = "3.1.0"
 
 [features]
+qualification-http-observer = ["cloud"]
 aws = [
     "cloud",
     "md-5",

@@ -16,6 +16,14 @@ probes require exactly one physical conditional PUT for either response. The
 qualification client alone opts in. Upstream file hashes and the exact source patch
 are retained in the external qualification evidence.
 
+## Qualification HTTP attempt observation
+
+The optional `qualification-http-observer` feature lets an isolated qualification
+actor install process-wide callbacks before dispatch and after reqwest returns.
+The actor sees only method, host, encoded path, retry index and status. Installing
+the observer disables redirects and reqwest retries so object_store owns retries
+at the observed boundary. The workspace pins reqwest 0.12.28 for this API.
+
 ## Rust 1.95 lint cleanup
 
 `src/azure/credential.rs` drops redundant parentheses around the Azure header

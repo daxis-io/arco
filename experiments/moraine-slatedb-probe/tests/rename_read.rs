@@ -10,17 +10,29 @@
     reason = "contract tests and the opt-in benchmark report keep setup explicit"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use arco_catalog::{
+    CatalogProjectionNotifier, ControlCatalogAuthority, ProjectionIntentV1,
+    RegisterTableInSchemaRequest, WriteOptions,
+};
+use arco_core::storage::{
+    ClassifiedBytes, ListPage, MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition,
+    WriteResult,
+};
+use async_trait::async_trait;
+use bytes::Bytes;
 use moraine_slatedb_probe::ProbeError;
-use moraine_slatedb_probe::backend::{KvBackend, MapBackend, SlateBackend};
+use moraine_slatedb_probe::backend::{KvBackend, KvOp, KvSnapshot, MapBackend, SlateBackend};
 use moraine_slatedb_probe::keys::{TableRow, table_name_index_key, table_object_key};
 use moraine_slatedb_probe::oracle::{CatalogFixture, PinnedRename, lookup_with};
 use moraine_slatedb_probe::projection::{
-    ApplyOutcome, FallbackReason, Freshness, HotCellProjection, Lookup, ReadRouter, Revision,
-    Served,
+    ApplyOutcome, CatchUp, FallbackReason, Freshness, HotCellProjection, Lookup, ReadRouter,
+    Revision, Served,
 };
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
@@ -134,15 +146,18 @@ async fn index_key_encoding_matches_authority_ids_and_rows() {
     assert_eq!(table.name, "orders_v2");
     assert_eq!(table.namespace_id, fixture.schema_id);
     assert_eq!(
-        advance.post.logical_sequence(),
-        advance.pre.logical_sequence() + 1
+        advance.post().logical_sequence(),
+        advance.pre().logical_sequence() + 1
     );
 
     let schema = fixture.schema_id.as_str();
-    let pre = fixture.oracle.reader_at(&advance.pre).await.expect("pre");
-    let post = fixture.oracle.reader_at(&advance.post).await.expect("post");
-    let id =
-        |bytes: Option<bytes::Bytes>| bytes.map(|value| String::from_utf8(value.to_vec()).unwrap());
+    let pre = fixture.oracle.reader_at(advance.pre()).await.expect("pre");
+    let post = fixture
+        .oracle
+        .reader_at(advance.post())
+        .await
+        .expect("post");
+    let id = |bytes: Option<Bytes>| bytes.map(|value| String::from_utf8(value.to_vec()).unwrap());
 
     // The derived index keys resolve to the ids the catalog API returned.
     let old_key = table_name_index_key(schema, "orders");
@@ -190,7 +205,7 @@ async fn index_key_encoding_matches_authority_ids_and_rows() {
     // probe's decoder (scan_tables_at rejects any that does not).
     let scanned = fixture
         .oracle
-        .scan_tables_at(&advance.post, schema)
+        .scan_tables_at(advance.post(), schema)
         .await
         .expect("scan");
     assert_eq!(
@@ -210,8 +225,7 @@ async fn index_key_encoding_matches_authority_ids_and_rows() {
     // Cross-check only: the current-head API returns the same stable id. It
     // is not the exact-revision oracle.
     let head = fixture
-        .authority
-        .get_table(&fixture.catalog, &fixture.schema, "orders_v2")
+        .table_at_head("orders_v2")
         .await
         .unwrap()
         .expect("head table");
@@ -239,8 +253,8 @@ async fn frozen_then_caught_up<B: KvBackend>(backend: B) {
         .rename_pinned("orders", "orders_v2")
         .await
         .expect("rename");
-    assert_eq!(Revision::of(&advance.pre), Revision::of(&t0));
-    let post = advance.post.clone();
+    assert_eq!(Revision::of(advance.pre()), Revision::of(&t0));
+    let post = advance.post().clone();
 
     // Frozen projection at t0: exact revision hits at t0 itself.
     let t0_exact = Freshness::Exact(t0.clone());
@@ -372,7 +386,7 @@ async fn gap_fails_closed_until_rebuilt<B: KvBackend>(backend: B) {
         .await
         .expect("r2")
         .advance;
-    let t2 = second.post.clone();
+    let t2 = second.post().clone();
 
     let gap = router.apply(&second).await;
     assert!(matches!(gap, Err(ProbeError::Gap(_))), "{gap:?}");
@@ -441,7 +455,7 @@ async fn gap_fails_closed_until_rebuilt<B: KvBackend>(backend: B) {
         &router,
         &fixture,
         "alpha_1",
-        &Freshness::AtLeast(first.post.clone()),
+        &Freshness::AtLeast(first.post().clone()),
         unknown,
         true,
     )
@@ -566,15 +580,15 @@ async fn layout_maintenance_republish_is_a_lineage_change_not_an_advance() {
 
     // The next commit's pre token is the republished manifest: a gap.
     let next = fixture.register_pinned("after").await.expect("next");
-    assert_eq!(Revision::of(&next.pre), Revision::of(&head));
+    assert_eq!(Revision::of(next.pre()), Revision::of(&head));
     assert!(matches!(router.apply(&next).await, Err(ProbeError::Gap(_))));
-    router.rebuild_at(&next.post).await.expect("rebuild");
-    assert_projection_equals_authority(&router, &fixture, &next.post).await;
+    router.rebuild_at(next.post()).await.expect("rebuild");
+    assert_projection_equals_authority(&router, &fixture, next.post()).await;
     assert_lookup(
         &router,
         &fixture,
         "after",
-        &Freshness::Exact(next.post.clone()),
+        &Freshness::Exact(next.post().clone()),
         Served::Projection,
         true,
     )
@@ -612,8 +626,8 @@ async fn slatedb_flushed_reopen_keeps_index_and_watermark_coherent() {
         .await
         .expect("reopen");
     let second = router(&fixture, reopened.clone());
-    assert_projection_equals_authority(&second, &fixture, &advance.post).await;
-    let exact = Freshness::Exact(advance.post.clone());
+    assert_projection_equals_authority(&second, &fixture, advance.post()).await;
+    let exact = Freshness::Exact(advance.post().clone());
     assert_lookup(
         &second,
         &fixture,
@@ -659,13 +673,553 @@ async fn slatedb_flushed_reopen_keeps_index_and_watermark_coherent() {
     );
     let watermark = third.projection().watermark().await.unwrap().unwrap();
     assert!(watermark.needs_rebuild);
-    assert_eq!(watermark.revision, Revision::of(&advance.post));
+    assert_eq!(watermark.revision, Revision::of(advance.post()));
     let closed = Served::Arco(FallbackReason::NeedsRebuild);
     assert_lookup(&third, &fixture, "orders_v2", &exact, closed, true).await;
     assert!(matches!(
         third.apply(&skipped).await,
         Err(ProbeError::NeedsRebuild)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Issued advances are complete: real renames carry both names.
+// ---------------------------------------------------------------------------
+
+/// A chain and a swap through a temporary name, so every name is an old name
+/// at one step and a new name at another. After each issued advance the new
+/// name is a projection hit (never a silent wrong negative), the old name is
+/// an authoritative negative, and every name ever used answers exactly as
+/// Arco does at that revision.
+async fn issued_renames_are_complete<B: KvBackend>(backend: B) {
+    let label = backend.label();
+    let fixture = CatalogFixture::new(TENANT, &format!("complete-{label}"))
+        .await
+        .expect("fixture");
+    for name in ["a", "b", "c"] {
+        fixture.register(name).await.expect("register");
+    }
+    let t0 = fixture.token().await.expect("t0");
+    let router = router(&fixture, backend);
+    router.rebuild_at(&t0).await.expect("seed");
+    let mut every_name: BTreeSet<String> = ["a", "b", "c"].map(String::from).into();
+    for (old, new) in [
+        ("a", "a1"),
+        ("a1", "a2"),
+        ("b", "tmp"),
+        ("c", "b"),
+        ("tmp", "c"),
+    ] {
+        let rename = fixture.rename_pinned(old, new).await.expect("rename");
+        assert_eq!(
+            rename.advance.touched_names(),
+            [old.to_string(), new.to_string()],
+            "an issued rename names both index entries"
+        );
+        every_name.insert(new.to_string());
+        assert!(matches!(
+            router.apply(&rename.advance).await.expect("apply"),
+            ApplyOutcome::Applied { .. }
+        ));
+        let post = Freshness::Exact(rename.advance.post().clone());
+        let hit = assert_lookup(&router, &fixture, new, &post, Served::Projection, true).await;
+        assert_eq!(hit.row.unwrap().id, rename.table.id);
+        assert_lookup(&router, &fixture, old, &post, Served::Projection, false).await;
+        for name in &every_name {
+            let result = lookup(&router, &fixture, name, &post).await;
+            assert_eq!(result.served, Served::Projection, "{name}");
+            let exact = fixture
+                .oracle
+                .lookup_at(rename.advance.post(), &fixture.schema_id, name)
+                .await
+                .expect("oracle");
+            assert_eq!(result.row, exact, "{name} after {old} -> {new}");
+        }
+        assert_projection_equals_authority(&router, &fixture, rename.advance.post()).await;
+    }
+    assert_eq!(router.stats().total_fallbacks(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn btreemap_issued_renames_are_complete_and_never_silently_negative() {
+    issued_renames_are_complete(MapBackend::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slatedb_issued_renames_are_complete_and_never_silently_negative() {
+    issued_renames_are_complete(slate_backend().await).await;
+}
+
+// ---------------------------------------------------------------------------
+// Genuine pre/post issuance: no ancestry from sequence adjacency.
+// ---------------------------------------------------------------------------
+
+/// The projection holds a pre-maintenance token `stale`; maintenance then
+/// republishes the same sequence under a new manifest. A caller substitutes
+/// `stale` as the pre of the next (adjacent-sequence) commit.
+async fn substituted_pre_is_refused<B: KvBackend>(backend: B) {
+    let label = backend.label();
+    let fixture = CatalogFixture::new(TENANT, &format!("substitute-{label}"))
+        .await
+        .expect("fixture");
+    fixture.register("orders").await.expect("orders");
+    let t0 = fixture.token().await.expect("t0");
+    let router = router(&fixture, backend);
+    router.rebuild_at(&t0).await.expect("seed");
+    let mut stale = None;
+    for index in 0..40 {
+        let advance = fixture
+            .register_pinned(&format!("m_{index:02}"))
+            .await
+            .expect("register");
+        router.apply(&advance).await.expect("contiguous advance");
+        stale = Some(advance.post().clone());
+        if fixture.maintain_if_requested().await.expect("maintenance") {
+            break;
+        }
+    }
+    let stale = stale.expect("advanced");
+    assert!(
+        fixture.maintenance_runs() >= 1,
+        "maintenance never published"
+    );
+    let head = fixture.token().await.expect("head");
+    assert_eq!(head.logical_sequence(), stale.logical_sequence());
+    assert_ne!(head.authority_manifest_id(), stale.authority_manifest_id());
+    let watermark = router.projection().watermark().await.unwrap().unwrap();
+    assert_eq!(watermark.revision, Revision::of(&stale));
+
+    // The substituted pre is refused inside the serialized fixture path,
+    // before anything commits.
+    let refused = fixture.rename_after(&stale, "orders", "orders_v2").await;
+    assert!(
+        matches!(refused, Err(ProbeError::Invariant(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        Revision::of(&fixture.token().await.unwrap()),
+        Revision::of(&head),
+        "a refused rename commits nothing"
+    );
+    let still_old = fixture
+        .oracle
+        .lookup_at(&head, &fixture.schema_id, "orders");
+    assert!(still_old.await.unwrap().is_some());
+
+    // Genuine issuance binds the republished head as pre: it is
+    // sequence-adjacent to the watermark but not its successor.
+    let advance = fixture
+        .rename_after(&head, "orders", "orders_v2")
+        .await
+        .expect("rename")
+        .advance;
+    assert_eq!(Revision::of(advance.pre()), Revision::of(&head));
+    assert_ne!(Revision::of(advance.pre()), watermark.revision);
+    assert_eq!(
+        advance.post().logical_sequence(),
+        watermark.revision.logical_sequence + 1
+    );
+
+    // Apply enforces exact pre identity, so adjacency alone is a gap.
+    let gap = router.apply(&advance).await;
+    assert!(matches!(gap, Err(ProbeError::Gap(_))), "{gap:?}");
+    let post = Freshness::Exact(advance.post().clone());
+    let closed = Served::Arco(FallbackReason::NeedsRebuild);
+    assert_lookup(&router, &fixture, "orders_v2", &post, closed, true).await;
+    assert_lookup(&router, &fixture, "orders", &post, closed, false).await;
+
+    // Catch-up rebuilds on the republish at the exact post token.
+    let caught_up = router.catch_up(&advance).await.expect("catch up");
+    assert!(
+        matches!(caught_up, CatchUp::Rebuilt { .. }),
+        "{caught_up:?}"
+    );
+    assert_projection_equals_authority(&router, &fixture, advance.post()).await;
+    assert_lookup(
+        &router,
+        &fixture,
+        "orders_v2",
+        &post,
+        Served::Projection,
+        true,
+    )
+    .await;
+    assert_lookup(
+        &router,
+        &fixture,
+        "orders",
+        &post,
+        Served::Projection,
+        false,
+    )
+    .await;
+    assert_eq!(
+        router.catch_up(&advance).await.expect("replay"),
+        CatchUp::AlreadyApplied
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn btreemap_substituted_pre_maintenance_token_is_refused() {
+    substituted_pre_is_refused(MapBackend::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slatedb_substituted_pre_maintenance_token_is_refused() {
+    substituted_pre_is_refused(slate_backend().await).await;
+}
+
+/// Post-commit notifier that does nothing (for the out-of-fixture writer).
+struct NoopNotifier;
+
+impl CatalogProjectionNotifier for NoopNotifier {
+    fn notify(&self, _intent: &ProjectionIntentV1) -> arco_catalog::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_outside_the_fixture_stop_further_issuance() {
+    let fixture = CatalogFixture::new(TENANT, "outside-writer")
+        .await
+        .expect("fixture");
+    fixture.register("alpha").await.expect("alpha");
+    let before = fixture.token().await.expect("before");
+    let outside = ControlCatalogAuthority::new(fixture.storage.clone(), fixture.scope.clone())
+        .expect("second authority")
+        .with_projection_notifier(Arc::new(NoopNotifier));
+    outside
+        .register_table_in_schema(
+            &fixture.catalog,
+            &fixture.schema,
+            RegisterTableInSchemaRequest {
+                name: "outside".to_string(),
+                description: None,
+                location: None,
+                format: Some("delta".to_string()),
+                table_type: Some("EXTERNAL".to_string()),
+                properties: None,
+                columns: Vec::new(),
+            },
+            WriteOptions::default(),
+        )
+        .await
+        .expect("outside write");
+    let moved = fixture.token().await.expect("moved");
+    assert_eq!(moved.logical_sequence(), before.logical_sequence() + 1);
+
+    // The fixture did not publish `moved`, so it issues nothing after it,
+    // even when the caller names the true current head.
+    let pinned = fixture.rename_pinned("alpha", "alpha_1").await;
+    assert!(
+        matches!(pinned, Err(ProbeError::Invariant(_))),
+        "{pinned:?}"
+    );
+    let named = fixture.rename_after(&moved, "alpha", "alpha_1").await;
+    assert!(matches!(named, Err(ProbeError::Invariant(_))), "{named:?}");
+    let register = fixture.register_pinned("beta").await;
+    assert!(
+        matches!(register, Err(ProbeError::Invariant(_))),
+        "{register:?}"
+    );
+    assert_eq!(
+        Revision::of(&fixture.token().await.unwrap()),
+        Revision::of(&moved),
+        "nothing committed after the outside write"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Projection unavailability is a counted fallback; Arco errors propagate.
+// ---------------------------------------------------------------------------
+
+/// Projection backend wrapper with injectable snapshot and read failures.
+#[derive(Clone)]
+struct Faulty<B> {
+    inner: B,
+    fail_snapshot: Arc<AtomicBool>,
+    fail_reads: Arc<AtomicBool>,
+}
+
+impl<B> Faulty<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            fail_snapshot: Arc::new(AtomicBool::new(false)),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct FaultySnapshot<S> {
+    inner: S,
+    fail_reads: Arc<AtomicBool>,
+}
+
+fn injected(what: &str) -> ProbeError {
+    ProbeError::Invariant(format!("injected projection {what} failure"))
+}
+
+#[async_trait]
+impl<S: KvSnapshot> KvSnapshot for FaultySnapshot<S> {
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, ProbeError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(injected("read"));
+        }
+        self.inner.get(key).await
+    }
+
+    async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>, ProbeError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(injected("scan"));
+        }
+        self.inner.scan_prefix(prefix).await
+    }
+}
+
+#[async_trait]
+impl<B: KvBackend> KvBackend for Faulty<B> {
+    type Snapshot = FaultySnapshot<B::Snapshot>;
+
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+
+    async fn snapshot(&self) -> Result<Self::Snapshot, ProbeError> {
+        if self.fail_snapshot.load(Ordering::SeqCst) {
+            return Err(injected("snapshot"));
+        }
+        Ok(FaultySnapshot {
+            inner: self.inner.snapshot().await?,
+            fail_reads: Arc::clone(&self.fail_reads),
+        })
+    }
+
+    async fn write(&self, ops: Vec<KvOp>) -> Result<(), ProbeError> {
+        self.inner.write(ops).await
+    }
+}
+
+async fn unavailable_projection_falls_back<B: KvBackend + Clone>(backend: B) {
+    let label = backend.label();
+    let fixture = CatalogFixture::new(TENANT, &format!("unavailable-{label}"))
+        .await
+        .expect("fixture");
+    for name in ["alpha", "orders"] {
+        fixture.register(name).await.expect("register");
+    }
+    let t0 = fixture.token().await.expect("t0");
+    let faulty = Faulty::new(backend);
+    let router = router(&fixture, faulty.clone());
+    router.rebuild_at(&t0).await.expect("seed");
+    let advance = fixture
+        .rename_pinned("orders", "orders_v2")
+        .await
+        .expect("rename")
+        .advance;
+    router.apply(&advance).await.expect("apply");
+    let post = Freshness::Exact(advance.post().clone());
+    let at_least_t0 = Freshness::AtLeast(t0.clone());
+    let unavailable = Served::Arco(FallbackReason::ProjectionUnavailable);
+
+    for fault in [&faulty.fail_snapshot, &faulty.fail_reads] {
+        fault.store(true, Ordering::SeqCst);
+        let positive =
+            assert_lookup(&router, &fixture, "orders_v2", &post, unavailable, true).await;
+        assert_eq!(positive.revision, Revision::of(advance.post()));
+        assert_lookup(&router, &fixture, "orders", &post, unavailable, false).await;
+        assert_lookup(
+            &router,
+            &fixture,
+            "never_registered",
+            &post,
+            unavailable,
+            false,
+        )
+        .await;
+        // An at-least read falls back to the exact Arco read at its minimum.
+        assert_lookup(&router, &fixture, "orders", &at_least_t0, unavailable, true).await;
+        fault.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(
+        router
+            .stats()
+            .fallbacks(FallbackReason::ProjectionUnavailable),
+        8
+    );
+    assert_eq!(router.stats().hits(), 0);
+
+    // The projection itself was untouched and serves again.
+    assert_lookup(
+        &router,
+        &fixture,
+        "orders_v2",
+        &post,
+        Served::Projection,
+        true,
+    )
+    .await;
+    assert_lookup(
+        &router,
+        &fixture,
+        "orders",
+        &post,
+        Served::Projection,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn btreemap_unavailable_projection_falls_back_to_exact_arco() {
+    unavailable_projection_falls_back(MapBackend::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slatedb_unavailable_projection_falls_back_to_exact_arco() {
+    unavailable_projection_falls_back(slate_backend().await).await;
+}
+
+/// Arco storage wrapper that can fail every read.
+#[derive(Default)]
+struct FlakyStorage {
+    inner: MemoryBackend,
+    fail_reads: AtomicBool,
+}
+
+impl FlakyStorage {
+    fn check(&self, path: &str) -> arco_core::Result<()> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            Err(arco_core::Error::storage(format!(
+                "injected authority read failure at {path}"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for FlakyStorage {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.check(path)?;
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.check(path)?;
+        self.inner.get_range(path, range).await
+    }
+
+    async fn get_range_with_ownership(
+        &self,
+        path: &str,
+        range: Range<u64>,
+    ) -> arco_core::Result<ClassifiedBytes> {
+        self.check(path)?;
+        self.inner.get_range_with_ownership(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.check(prefix)?;
+        self.inner.list(prefix).await
+    }
+
+    async fn list_page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> arco_core::Result<ListPage> {
+        self.check(prefix)?;
+        self.inner.list_page(prefix, start_after, limit).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.check(path)?;
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arco_failures_propagate_through_every_fallback() {
+    let storage = Arc::new(FlakyStorage::default());
+    let fixture = CatalogFixture::new_on(storage.clone(), TENANT, "arco-errors")
+        .await
+        .expect("fixture");
+    fixture.register("orders").await.expect("orders");
+    let t0 = fixture.token().await.expect("t0");
+    let faulty = Faulty::new(MapBackend::new());
+    router(&fixture, faulty.clone())
+        .rebuild_at(&t0)
+        .await
+        .expect("seed");
+    let advance = fixture
+        .rename_pinned("orders", "orders_v2")
+        .await
+        .expect("rename")
+        .advance;
+    let post = Freshness::Exact(advance.post().clone());
+    let schema = fixture.schema_id.clone();
+
+    // Same projection (frozen at t0), oracle with a cold read cache so its
+    // fallback reads reach the failing storage.
+    let cold = ReadRouter::new(
+        HotCellProjection::new(faulty.clone(), &fixture.scope, &schema),
+        fixture.fresh_oracle().expect("fresh oracle"),
+    );
+    storage.fail_reads.store(true, Ordering::SeqCst);
+
+    // Projection unavailable and Arco failing: the Arco error is returned,
+    // never an empty answer.
+    faulty.fail_snapshot.store(true, Ordering::SeqCst);
+    let unavailable = cold.lookup(&schema, "orders_v2", &post).await;
+    assert!(
+        matches!(unavailable, Err(ProbeError::Arco(_))),
+        "{unavailable:?}"
+    );
+    let negative = cold.lookup(&schema, "orders", &post).await;
+    assert!(matches!(negative, Err(ProbeError::Arco(_))), "{negative:?}");
+    assert_eq!(
+        cold.stats()
+            .fallbacks(FallbackReason::ProjectionUnavailable),
+        2
+    );
+    faulty.fail_snapshot.store(false, Ordering::SeqCst);
+
+    // Projection healthy but behind: the fallback's Arco error is returned.
+    let behind = cold.lookup(&schema, "orders_v2", &post).await;
+    assert!(matches!(behind, Err(ProbeError::Arco(_))), "{behind:?}");
+    assert_eq!(cold.stats().fallbacks(FallbackReason::WatermarkBehind), 1);
+
+    // Storage restored: the same router answers from Arco, both ways.
+    storage.fail_reads.store(false, Ordering::SeqCst);
+    let found = cold
+        .lookup(&schema, "orders_v2", &post)
+        .await
+        .expect("found");
+    assert_eq!(found.served, Served::Arco(FallbackReason::WatermarkBehind));
+    assert!(found.row.is_some());
+    let gone = cold.lookup(&schema, "orders", &post).await.expect("gone");
+    assert_eq!(gone.row, None);
+    assert_eq!(cold.stats().hits(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -870,7 +1424,7 @@ async fn benchmark_report() {
         advances.push(rename.advance);
         renamed.push((old, new));
     }
-    let t_r = advances.last().expect("advance").post.clone();
+    let t_r = advances.last().expect("advance").post().clone();
     let unrenamed: Vec<String> = names
         .iter()
         .filter(|name| !renamed.iter().any(|(old, _)| old == *name))
@@ -985,7 +1539,8 @@ async fn benchmark_report() {
     .await;
     let slate_at_least_old_counts = router_counts(&slate);
 
-    // Rebuild at t_r on fresh backends: the alternative to catch-up.
+    // Build at t_r into fresh, empty backends: the cost of replacing catch-up
+    // with a full rebuild (it does not include deleting an old projection).
     let started = Instant::now();
     router(&fixture, MapBackend::new())
         .rebuild_at(&t_r)
@@ -1062,12 +1617,12 @@ async fn benchmark_report() {
         },
         "cold": {
             "arco_first_read_fresh_handle_us": micros(arco_first_read),
-            "btreemap_rebuild_at_t0_ms": round(map_rebuild_t0.as_secs_f64() * 1e3),
+            "btreemap_fresh_backend_build_at_t0_ms": round(map_rebuild_t0.as_secs_f64() * 1e3),
             "btreemap_first_read_us": micros(map_first_read),
             "slatedb_open_us": micros(slate_open),
-            "slatedb_rebuild_at_t0_ms": round(slate_rebuild_t0.as_secs_f64() * 1e3),
+            "slatedb_fresh_backend_build_at_t0_ms": round(slate_rebuild_t0.as_secs_f64() * 1e3),
             "slatedb_first_read_us": micros(slate_first_read),
-            "rebuild_batch_ops": slate_seed.ops,
+            "fresh_build_batch_ops": slate_seed.ops,
         },
         "warm_exact_at_t_r": {
             "arco_read_at_per_lookup": arco_read_at.summary(),
@@ -1087,8 +1642,8 @@ async fn benchmark_report() {
             "advances": renames,
             "btreemap_apply": map_catch_up.summary(),
             "slatedb_apply": slate_catch_up.summary(),
-            "btreemap_rebuild_at_t_r_ms": round(map_rebuild_t_r.as_secs_f64() * 1e3),
-            "slatedb_rebuild_at_t_r_ms": round(slate_rebuild_t_r.as_secs_f64() * 1e3),
+            "btreemap_fresh_backend_build_at_t_r_ms": round(map_rebuild_t_r.as_secs_f64() * 1e3),
+            "slatedb_fresh_backend_build_at_t_r_ms": round(slate_rebuild_t_r.as_secs_f64() * 1e3),
         },
         "old_revision_on_caught_up_slatedb": {
             "exact_t0": slate_old_exact.summary(),

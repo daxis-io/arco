@@ -7,9 +7,10 @@
 //! never used as an oracle here.
 //!
 //! The catalog projection audit outbox is not a change feed and the probe
-//! never reads it. The revision feed is the fixture itself: one writer, no
-//! projection drain (a no-op notifier), and every mutation bracketed by the
-//! state tokens pinned immediately before and after it.
+//! never reads it. The revision feed is the fixture itself: one serialized
+//! writer, no projection drain (a no-op notifier), and every mutation
+//! bracketed by the state tokens pinned immediately before and after it,
+//! issued as an opaque [`RevisionAdvance`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +21,9 @@ use arco_catalog::{
     DurableMaintenanceWorker, MaintenanceStatus, ProjectionIntentV1, RegisterTableInSchemaRequest,
     ScanRequest, StateScope, StateToken, Table, WriteOptions,
 };
+use arco_core::storage::StorageBackend;
 use arco_core::{MemoryBackend, ScopedStorage};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::ProbeError;
 use crate::keys::{
@@ -184,35 +187,101 @@ impl CatalogProjectionNotifier for NoopNotifier {
     }
 }
 
-/// One authoritative revision advance: the tokens pinned immediately before
-/// and after a single fixture mutation, and the table names it touched.
+/// One authoritative revision advance, issued only by [`CatalogFixture`].
+///
+/// It binds, inseparably, the head the fixture pinned immediately before one
+/// serialized mutation (after checking it is exactly the head the fixture
+/// last published), the head pinned immediately after it, and every table
+/// name that mutation can change. The fixture derives the names from the
+/// mutation itself: a rename touches its old and its new name, a
+/// registration its one name.
+///
+/// The fields are private and there is no public constructor or setter, so
+/// a caller can neither forge an advance, substitute its pre token, nor drop
+/// a touched name. Each of these fails to compile only because the fields
+/// are private (with public fields all three compile):
+///
+/// ```compile_fail
+/// use moraine_slatedb_probe::oracle::RevisionAdvance;
+/// fn forge(pre: arco_catalog::StateToken, post: arco_catalog::StateToken) -> RevisionAdvance {
+///     RevisionAdvance { pre, post, touched_names: Vec::new() }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use moraine_slatedb_probe::oracle::RevisionAdvance;
+/// fn substitute(advance: &mut RevisionAdvance, stale: arco_catalog::StateToken) {
+///     advance.pre = stale;
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use moraine_slatedb_probe::oracle::RevisionAdvance;
+/// fn omit(advance: &mut RevisionAdvance) {
+///     advance.touched_names.retain(|name| name != "orders_v2");
+/// }
+/// ```
+///
+/// Reading an issued advance compiles:
+///
+/// ```
+/// use moraine_slatedb_probe::oracle::RevisionAdvance;
+/// fn describe(advance: &RevisionAdvance) -> (&arco_catalog::StateToken, u64, usize) {
+///     (
+///         advance.pre(),
+///         advance.post().logical_sequence(),
+///         advance.touched_names().len(),
+///     )
+/// }
+/// let _ = describe;
+/// ```
 #[derive(Debug, Clone)]
 pub struct RevisionAdvance {
-    /// Head pinned immediately before the mutation.
-    pub pre: StateToken,
-    /// Head pinned immediately after the mutation.
-    pub post: StateToken,
-    /// Table names (under the fixture schema) whose index entry may differ.
-    pub touched_names: Vec<String>,
+    pre: StateToken,
+    post: StateToken,
+    touched_names: Vec<String>,
 }
 
-/// One rename with its pinned tokens.
+impl RevisionAdvance {
+    /// Head pinned immediately before the mutation.
+    pub const fn pre(&self) -> &StateToken {
+        &self.pre
+    }
+
+    /// Head pinned immediately after the mutation.
+    pub const fn post(&self) -> &StateToken {
+        &self.post
+    }
+
+    /// Every table name (under the fixture schema) the mutation can change.
+    pub fn touched_names(&self) -> &[String] {
+        &self.touched_names
+    }
+}
+
+/// One rename with its issued advance.
 #[derive(Debug, Clone)]
 pub struct PinnedRename {
-    /// The revision advance.
+    /// The issued revision advance.
     pub advance: RevisionAdvance,
     /// What `rename_table` returned (a `Table`, not a token).
     pub table: Table,
 }
 
-/// Controlled single-writer catalog over a scoped in-memory backend.
+/// Controlled single-writer catalog over one scoped storage backend.
+///
+/// Every mutation goes through one serialized writer. It pins the current
+/// head, requires it to be exactly the head this fixture last published (and,
+/// for [`Self::rename_after`], exactly the caller's expected pre), commits
+/// once, pins the new head and records it. A write made outside the fixture,
+/// or any other head the fixture did not publish, stops all further
+/// mutations before they commit. Ancestry between `pre` and `post` rests on
+/// that serialization; the one-step sequence check is only a sanity check.
 pub struct CatalogFixture {
     /// Scoped storage shared by the authority, the oracle and maintenance.
     pub storage: ScopedStorage,
     /// Catalog state scope.
     pub scope: StateScope,
-    /// The real control/v1 catalog authority (format 9 production path).
-    pub authority: ControlCatalogAuthority,
     /// Oracle over a separate state-store handle on the same storage.
     pub oracle: ArcoOracle,
     /// Catalog name.
@@ -221,7 +290,9 @@ pub struct CatalogFixture {
     pub schema: String,
     /// Schema stable id.
     pub schema_id: String,
+    authority: ControlCatalogAuthority,
     maintenance: DurableMaintenanceWorker,
+    head: Mutex<StateToken>,
     commits_since_maintenance: AtomicU64,
     maintenance_runs: AtomicU64,
 }
@@ -234,7 +305,21 @@ impl CatalogFixture {
     ///
     /// Returns authority construction or commit errors.
     pub async fn new(tenant: &str, workspace: &str) -> Result<Self, ProbeError> {
-        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), tenant, workspace)?;
+        Self::new_on(Arc::new(MemoryBackend::new()), tenant, workspace).await
+    }
+
+    /// Creates the authority on `backend`, which must be empty and unshared,
+    /// and commits one catalog and one schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns authority construction or commit errors.
+    pub async fn new_on(
+        backend: Arc<dyn StorageBackend>,
+        tenant: &str,
+        workspace: &str,
+    ) -> Result<Self, ProbeError> {
+        let storage = ScopedStorage::new(backend, tenant, workspace)?;
         let scope = StateScope::new(tenant, workspace, "catalog");
         let authority = ControlCatalogAuthority::new(storage.clone(), scope.clone())?
             .with_projection_notifier(Arc::new(NoopNotifier));
@@ -252,21 +337,23 @@ impl CatalogFixture {
         let created = authority
             .create_schema(&catalog, &schema, None, WriteOptions::default())
             .await?;
+        let head = oracle.current_token().await?;
         Ok(Self {
             storage,
             scope,
-            authority,
             oracle,
             catalog,
             schema,
             schema_id: created.id,
+            authority,
             maintenance,
+            head: Mutex::new(head),
             commits_since_maintenance: AtomicU64::new(2),
             maintenance_runs: AtomicU64::new(0),
         })
     }
 
-    /// Current authority head.
+    /// Current authority head (a fresh read, not the fixture's record).
     ///
     /// # Errors
     ///
@@ -275,12 +362,40 @@ impl CatalogFixture {
         self.oracle.current_token().await
     }
 
-    /// Registers one table (one authority commit) without maintenance.
+    /// Reads one table through the catalog API at the current head. A
+    /// cross-check of ids only; never the exact-revision oracle.
     ///
     /// # Errors
     ///
-    /// Returns authority commit errors.
+    /// Returns authority read errors.
+    pub async fn table_at_head(&self, name: &str) -> Result<Option<Table>, ProbeError> {
+        Ok(self
+            .authority
+            .get_table(&self.catalog, &self.schema, name)
+            .await?)
+    }
+
+    /// Registers one table (one serialized commit).
+    ///
+    /// # Errors
+    ///
+    /// Returns authority errors, or an invariant error when the head is not
+    /// the one this fixture last published.
     pub async fn register(&self, name: &str) -> Result<Table, ProbeError> {
+        Ok(self.register_issuing(name).await?.0)
+    }
+
+    /// Registers one table and issues its advance.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::register`].
+    pub async fn register_pinned(&self, name: &str) -> Result<RevisionAdvance, ProbeError> {
+        Ok(self.register_issuing(name).await?.1)
+    }
+
+    async fn register_issuing(&self, name: &str) -> Result<(Table, RevisionAdvance), ProbeError> {
+        let (guard, pre) = self.begin_write(None).await?;
         let table = self
             .authority
             .register_table_in_schema(
@@ -298,27 +413,13 @@ impl CatalogFixture {
                 WriteOptions::default(),
             )
             .await?;
-        self.commits_since_maintenance
-            .fetch_add(1, Ordering::SeqCst);
-        Ok(table)
-    }
-
-    /// Registers one table and pins the tokens around the commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns authority errors, or an invariant error if the commit did not
-    /// advance the logical sequence by exactly one.
-    pub async fn register_pinned(&self, name: &str) -> Result<RevisionAdvance, ProbeError> {
-        let pre = self.token().await?;
-        self.register(name).await?;
-        let post = self.token().await?;
-        require_single_step(&pre, &post)?;
-        Ok(RevisionAdvance {
+        let post = self.finish_write(guard, &pre).await?;
+        let advance = RevisionAdvance {
             pre,
             post,
             touched_names: vec![name.to_string()],
-        })
+        };
+        Ok((table, advance))
     }
 
     /// Registers tables one commit at a time, running layout maintenance
@@ -337,18 +438,44 @@ impl CatalogFixture {
         Ok(tables)
     }
 
-    /// Renames one table with the head pinned immediately before and after.
+    /// Renames one table and issues its advance.
     ///
     /// `rename_table` returns the renamed `Table`, not a state token, so the
-    /// tokens come from `current_state_token` around the call. This is sound
-    /// only because the fixture is the single writer.
+    /// serialized writer pins the head immediately before and after the call.
     ///
     /// # Errors
     ///
-    /// Returns authority errors, or an invariant error if the commit did not
-    /// advance the logical sequence by exactly one.
+    /// Returns authority errors, or an invariant error when the head is not
+    /// the one this fixture last published.
     pub async fn rename_pinned(&self, old: &str, new: &str) -> Result<PinnedRename, ProbeError> {
-        let pre = self.token().await?;
+        self.rename_issuing(None, old, new).await
+    }
+
+    /// Renames one table only if the current head is exactly `expected_pre`
+    /// (scope, sequence and manifest id), checked inside the serialized
+    /// writer before the commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant error, without committing, when `expected_pre`
+    /// is not the current head or the current head is not the one this
+    /// fixture last published; otherwise as [`Self::rename_pinned`].
+    pub async fn rename_after(
+        &self,
+        expected_pre: &StateToken,
+        old: &str,
+        new: &str,
+    ) -> Result<PinnedRename, ProbeError> {
+        self.rename_issuing(Some(expected_pre), old, new).await
+    }
+
+    async fn rename_issuing(
+        &self,
+        expected_pre: Option<&StateToken>,
+        old: &str,
+        new: &str,
+    ) -> Result<PinnedRename, ProbeError> {
+        let (guard, pre) = self.begin_write(expected_pre).await?;
         let table = self
             .authority
             .rename_table(
@@ -359,10 +486,7 @@ impl CatalogFixture {
                 WriteOptions::default(),
             )
             .await?;
-        let post = self.token().await?;
-        self.commits_since_maintenance
-            .fetch_add(1, Ordering::SeqCst);
-        require_single_step(&pre, &post)?;
+        let post = self.finish_write(guard, &pre).await?;
         Ok(PinnedRename {
             advance: RevisionAdvance {
                 pre,
@@ -374,14 +498,18 @@ impl CatalogFixture {
     }
 
     /// Runs one layout-maintenance job to publication if the authority has
-    /// requested one. Returns whether a job published.
+    /// requested one, inside the serialized writer. Returns whether a job
+    /// published.
     ///
-    /// Publication keeps the logical sequence and installs a new manifest id.
+    /// Publication keeps the logical sequence and installs a new manifest id;
+    /// the fixture records that republished head as the next expected pre.
     ///
     /// # Errors
     ///
-    /// Returns maintenance errors.
+    /// Returns maintenance errors, or an invariant error when the head is not
+    /// the one this fixture last published.
     pub async fn maintain_if_requested(&self) -> Result<bool, ProbeError> {
+        let (mut guard, pre) = self.begin_write(None).await?;
         let now = chrono::Utc::now();
         let Some(plan) = self.maintenance.prepare_at(now).await? else {
             return Ok(false);
@@ -395,6 +523,18 @@ impl CatalogFixture {
             }
             match self.maintenance.publish_at(&job, now).await {
                 Ok(Some(_)) => {
+                    let republished = self.oracle.current_token().await?;
+                    if republished.scope() != pre.scope()
+                        || republished.logical_sequence() != pre.logical_sequence()
+                        || republished.authority_manifest_id() == pre.authority_manifest_id()
+                    {
+                        return Err(ProbeError::Invariant(format!(
+                            "maintenance publication moved the head from {} to {}",
+                            describe(&pre),
+                            describe(&republished)
+                        )));
+                    }
+                    *guard = republished;
                     self.commits_since_maintenance.store(0, Ordering::SeqCst);
                     self.maintenance_runs.fetch_add(1, Ordering::SeqCst);
                     return Ok(true);
@@ -427,14 +567,64 @@ impl CatalogFixture {
     pub fn fresh_oracle(&self) -> Result<ArcoOracle, ProbeError> {
         ArcoOracle::open(&self.storage, &self.scope)
     }
+
+    /// Takes the serialized writer and pins `pre`: the current head, which
+    /// must be exactly the head this fixture last published and, when given,
+    /// exactly `expected_pre`. Fails closed before anything commits.
+    async fn begin_write(
+        &self,
+        expected_pre: Option<&StateToken>,
+    ) -> Result<(MutexGuard<'_, StateToken>, StateToken), ProbeError> {
+        let guard = self.head.lock().await;
+        let observed = self.oracle.current_token().await?;
+        if observed != *guard {
+            return Err(ProbeError::Invariant(format!(
+                "authority head {} is not the head this fixture published ({}); \
+                 refusing to issue an advance after a write it did not make",
+                describe(&observed),
+                describe(&guard)
+            )));
+        }
+        if let Some(expected) = expected_pre.filter(|expected| **expected != observed) {
+            return Err(ProbeError::Invariant(format!(
+                "expected pre {} is not the current head {}",
+                describe(expected),
+                describe(&observed)
+            )));
+        }
+        Ok((guard, observed))
+    }
+
+    /// Pins `post` after the one commit made under `guard` and records it as
+    /// the head this fixture published.
+    async fn finish_write(
+        &self,
+        mut guard: MutexGuard<'_, StateToken>,
+        pre: &StateToken,
+    ) -> Result<StateToken, ProbeError> {
+        let post = self.oracle.current_token().await?;
+        require_single_step(pre, &post)?;
+        *guard = post.clone();
+        self.commits_since_maintenance
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(post)
+    }
+}
+
+fn describe(token: &StateToken) -> String {
+    format!(
+        "{}@{}",
+        token.logical_sequence(),
+        token.authority_manifest_id()
+    )
 }
 
 fn require_single_step(pre: &StateToken, post: &StateToken) -> Result<(), ProbeError> {
     if post.scope() != pre.scope() || post.logical_sequence() != pre.logical_sequence() + 1 {
         return Err(ProbeError::Invariant(format!(
-            "fixture commit was not a single contiguous step: {} -> {}",
-            pre.logical_sequence(),
-            post.logical_sequence()
+            "fixture commit was not a single step: {} -> {}",
+            describe(pre),
+            describe(post)
         )));
     }
     Ok(())

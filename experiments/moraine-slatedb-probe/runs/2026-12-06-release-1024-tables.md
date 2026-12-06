@@ -1,6 +1,15 @@
-# Receipt: release benchmark, 1024 tables, 16 renames
+# Receipt: release benchmark, 1024 tables, 16 renames (old commit)
 
-Two runs of the same command at the same clean commit. Raw reports:
+**Old measurement.** These numbers were measured at the old commit
+`01474adf`, before the review fixes in this PR (opaque issued advances,
+serialized fixture writer, counted `projection_unavailable` fallback). The
+numbers and raw JSON are kept unchanged. Labels below were corrected after
+the fact: the timed "rebuilds" build a projection into a fresh, empty
+backend, and the run-to-run comparison is quantified. See the README for the
+newest receipt.
+
+Two runs of the same command at the same clean commit. Raw reports (JSON
+keys `*_rebuild_at_*` are the fresh-backend builds):
 [`run1.json`](2026-12-06-release-1024-tables.run1.json),
 [`run2.json`](2026-12-06-release-1024-tables.run2.json).
 
@@ -71,10 +80,10 @@ Catch-up and rebuild:
 | --- | --- | --- |
 | BTreeMap apply, per advance (16), p50 / p95 | 504.9 / 769.5 | 492.7 / 858.9 |
 | SlateDB apply, per advance (16), p50 / p95 | 498.7 / 723.4 | 508.1 / 837.0 |
-| BTreeMap rebuild at `t0` (1024 tables, 2050-op batch) | 44.5 ms | 43.5 ms |
-| SlateDB rebuild at `t0` | 43.4 ms | 41.9 ms |
-| BTreeMap rebuild at `t_R` | 141.7 ms | 136.9 ms |
-| SlateDB rebuild at `t_R` | 149.8 ms | 139.2 ms |
+| BTreeMap fresh-backend build at `t0` (1024 tables, 2050-op batch) | 44.5 ms | 43.5 ms |
+| SlateDB fresh-backend build at `t0` | 43.4 ms | 41.9 ms |
+| BTreeMap fresh-backend build at `t_R` | 141.7 ms | 136.9 ms |
+| SlateDB fresh-backend build at `t_R` | 149.8 ms | 139.2 ms |
 
 Old revision on the caught-up SlateDB projection (500 samples):
 
@@ -88,9 +97,9 @@ Cold and restart:
 | Measurement | Run 1 | Run 2 |
 | --- | --- | --- |
 | Arco first read, fresh store handle (cold per-handle cache), at `t0` | 909.6 | 963.0 |
-| BTreeMap first read after rebuild | 6.9 | 6.5 |
+| BTreeMap first read after fresh-backend build | 6.9 | 6.5 |
 | SlateDB open (empty in-memory store) | 1628.5 | 1566.2 |
-| SlateDB first read after rebuild | 31.6 | 35.8 |
+| SlateDB first read after fresh-backend build | 31.6 | 35.8 |
 | SlateDB flush / close | 30.6 / 2385.1 | 18.1 / 1519.7 |
 | SlateDB reopen on the same in-memory store | 227.0 | 236.6 |
 | SlateDB first read after reopen | 353.8 | 368.1 |
@@ -98,15 +107,24 @@ Cold and restart:
 
 ## Reading the numbers
 
-- Both runs agree within the noise of a loaded host.
+- Two runs on a loaded, shared host do not bound the noise; they only show
+  how far these two runs differ. Across the 68 timing fields of the raw
+  reports the median run-1/run-2 ratio is 1.04. The p50s differ by at most
+  13% (post-reopen 64.1 vs 56.6 µs; Arco reused reader 220.0 vs 200.8 µs).
+  Tails differ much more: post-reopen p95 is
+  308.5 vs 88.5 µs (3.5x) and p99 1015.1 vs 107.1 µs (9.5x); maxima differ
+  by up to 21x (Arco `read_at` 11890.8 vs 555.8 µs). Close took 2385.1 vs
+  1519.7 µs and flush 30.6 vs 18.1 µs.
 - The SlateDB warm-hit path costs about 4 µs here. It reads the watermark,
   index entry and row from one `DbSnapshot` held in the memtable.
 - A fallback costs about the same as a direct Arco `read_at`, so the router
   adds little. Catch-up per advance (about 0.5 ms) is dominated by opening
   the Arco reader at `post` and reading the touched names and rows.
 - Exact Arco reads get slower as the L0 suffix grows: about 127 µs at `t0`
-  (2 suffix commits) and about 405 µs at `t_R` (18). Rebuild cost grows the
-  same way (about 43 ms vs 140 ms for 1024 tables).
+  (2 suffix commits) and about 405 µs at `t_R` (18). The fresh-backend build
+  cost grows the same way (about 43 ms vs 140 ms for 1024 tables). Those
+  builds write into an empty backend, so they exclude deleting an existing
+  projection's keys, which an in-place `rebuild_at` also does.
 - After the flushed close and reopen, SlateDB reads come from SST blocks in
   the in-memory object store. With default features off there is no block
   or meta cache, so p50 rises to about 60 µs.

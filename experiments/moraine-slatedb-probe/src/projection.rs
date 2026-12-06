@@ -136,11 +136,13 @@ pub enum FallbackReason {
     LineageUnknown,
     /// Projected data failed validation.
     Corrupt,
+    /// The projection backend could not open a snapshot or read from it.
+    ProjectionUnavailable,
 }
 
 impl FallbackReason {
     /// Every reason, in report order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ScopeMismatch,
         Self::OutOfCoverage,
         Self::Unseeded,
@@ -149,6 +151,7 @@ impl FallbackReason {
         Self::ExactMismatch,
         Self::LineageUnknown,
         Self::Corrupt,
+        Self::ProjectionUnavailable,
     ];
 
     /// Report label.
@@ -162,6 +165,7 @@ impl FallbackReason {
             Self::ExactMismatch => "exact_mismatch",
             Self::LineageUnknown => "lineage_unknown",
             Self::Corrupt => "corrupt",
+            Self::ProjectionUnavailable => "projection_unavailable",
         }
     }
 
@@ -175,6 +179,7 @@ impl FallbackReason {
             Self::ExactMismatch => 5,
             Self::LineageUnknown => 6,
             Self::Corrupt => 7,
+            Self::ProjectionUnavailable => 8,
         }
     }
 }
@@ -233,6 +238,32 @@ pub enum ApplyOutcome {
     },
     /// The watermark already equals the advance's post revision.
     AlreadyApplied,
+    /// The advance's post sequence is older than the watermark; nothing is
+    /// written and the projection is not marked.
+    Superseded,
+}
+
+/// Outcome of [`ReadRouter::catch_up`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchUp {
+    /// Applied as a contiguous advance.
+    Applied {
+        /// Ops in the batch.
+        ops: usize,
+    },
+    /// Already at the advance's post revision.
+    AlreadyApplied,
+    /// Older than the watermark; ignored.
+    Superseded,
+    /// Not a contiguous successor of the watermark (a gap, a layout
+    /// maintenance republish, or an earlier unresolved gap): rebuilt
+    /// atomically at exactly the advance's post token.
+    Rebuilt {
+        /// Tables projected.
+        tables: usize,
+        /// Ops in the single atomic batch.
+        ops: usize,
+    },
 }
 
 /// Outcome of [`HotCellProjection::rebuild_at`].
@@ -356,9 +387,11 @@ impl<B: KvBackend> HotCellProjection<B> {
 
     /// Applies one contiguous authority advance from its pinned snapshots.
     ///
-    /// The advance is admitted only if the watermark is exactly `pre`, `post`
-    /// is the next logical sequence of the same scope, and the projection is
-    /// not marked for rebuild. Values come from the authority at exactly
+    /// An advance whose `post` is the watermark is `AlreadyApplied`; one whose
+    /// `post` sequence is older than the watermark is `Superseded`. Otherwise
+    /// it is admitted only if the watermark is exactly `pre` (scope, sequence
+    /// and manifest id), `post` is the next logical sequence, and the
+    /// projection is not marked for rebuild. Values come from the authority at exactly
     /// `post`: each touched name's index entry is inserted or deleted and
     /// every affected row is rewritten or deleted, all in one batch with the
     /// new watermark and lineage entry.
@@ -377,8 +410,8 @@ impl<B: KvBackend> HotCellProjection<B> {
         oracle: &ArcoOracle,
         advance: &RevisionAdvance,
     ) -> Result<ApplyOutcome, ProbeError> {
-        let pre = Revision::of(&advance.pre);
-        let post = Revision::of(&advance.post);
+        let pre = Revision::of(advance.pre());
+        let post = Revision::of(advance.post());
         self.require_scope(&pre)?;
         self.require_scope(&post)?;
         let _writer = self.writer.lock().await;
@@ -386,12 +419,19 @@ impl<B: KvBackend> HotCellProjection<B> {
         let watermark = read_watermark(&snapshot, &self.schema_id)
             .await?
             .ok_or_else(|| ProbeError::Invariant("projection is not seeded".to_string()))?;
-        if watermark.needs_rebuild {
-            return Err(ProbeError::NeedsRebuild);
-        }
         if watermark.revision == post {
             return Ok(ApplyOutcome::AlreadyApplied);
         }
+        if post.logical_sequence < watermark.revision.logical_sequence {
+            return Ok(ApplyOutcome::Superseded);
+        }
+        if watermark.needs_rebuild {
+            return Err(ProbeError::NeedsRebuild);
+        }
+        // Exact pre identity (scope, sequence and manifest id). The one-step
+        // sequence check is a sanity check, not evidence of ancestry: that
+        // comes from the fixture issuing `pre` and `post` around one
+        // serialized commit.
         if watermark.revision != pre || post.logical_sequence != pre.logical_sequence + 1 {
             drop(snapshot);
             self.mark_needs_rebuild(watermark.clone()).await?;
@@ -406,11 +446,11 @@ impl<B: KvBackend> HotCellProjection<B> {
             )));
         }
 
-        let reader = oracle.reader_at(&advance.post).await?;
+        let reader = oracle.reader_at(advance.post()).await?;
         let mut ops = Vec::new();
         let mut affected_ids = BTreeSet::new();
         let mut indexed_at_post = BTreeMap::new();
-        for name in &advance.touched_names {
+        for name in advance.touched_names() {
             let key = table_name_index_key(&self.schema_id, name);
             if let Some(prior) = snapshot.get(&key).await? {
                 affected_ids.insert(decode_index_id(&prior)?);
@@ -418,7 +458,7 @@ impl<B: KvBackend> HotCellProjection<B> {
             match lookup_with(reader.as_ref(), &self.schema_id, name).await? {
                 Some(row) => {
                     affected_ids.insert(row.id.clone());
-                    indexed_at_post.insert(row.id.clone(), name.clone());
+                    indexed_at_post.insert(row.id.clone(), name.to_string());
                     ops.push(KvOp::Put(key, Bytes::from(row.id)));
                 }
                 None => ops.push(KvOp::Delete(key)),
@@ -465,26 +505,43 @@ impl<B: KvBackend> HotCellProjection<B> {
 
     /// Reads one lookup from a single snapshot if [`admit`] allows it.
     ///
+    /// Never returns a projection error: when the backend cannot open a
+    /// snapshot or read from it the result is
+    /// [`FallbackReason::ProjectionUnavailable`], so the caller can answer
+    /// from Arco. Undecodable or inconsistent projected data is
+    /// [`FallbackReason::Corrupt`].
+    ///
     /// # Errors
     ///
-    /// Returns backend read errors. A projection that may not answer, or
-    /// whose projected data fails validation, returns `Ok(Err(reason))`.
+    /// Returns the reason the projection may not, or cannot, answer.
     pub async fn read(
         &self,
         schema_id: &str,
         name: &str,
         freshness: &Freshness,
-    ) -> Result<Result<ProjectedRead, FallbackReason>, ProbeError> {
+    ) -> Result<ProjectedRead, FallbackReason> {
         let required = Revision::of(freshness.token());
         if required.scope != self.scope {
-            return Ok(Err(FallbackReason::ScopeMismatch));
+            return Err(FallbackReason::ScopeMismatch);
         }
         if schema_id != self.schema_id {
-            return Ok(Err(FallbackReason::OutOfCoverage));
+            return Err(FallbackReason::OutOfCoverage);
         }
+        self.read_snapshot(schema_id, name, freshness, &required)
+            .await
+            .unwrap_or(Err(FallbackReason::ProjectionUnavailable))
+    }
+
+    async fn read_snapshot(
+        &self,
+        schema_id: &str,
+        name: &str,
+        freshness: &Freshness,
+        required: &Revision,
+    ) -> Result<Result<ProjectedRead, FallbackReason>, ProbeError> {
         let snapshot = self.backend.snapshot().await?;
-        // Backend read errors propagate; only undecodable or foreign
-        // metadata turns into a (counted) fallback.
+        // Backend errors surface to `read` as `ProjectionUnavailable`;
+        // undecodable or foreign metadata is `Corrupt`.
         let watermark = match snapshot.get(&watermark_key()).await? {
             None => None,
             Some(bytes) => match Watermark::decode(&bytes) {
@@ -500,7 +557,7 @@ impl<B: KvBackend> HotCellProjection<B> {
                 .await?
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
         };
-        if let Err(reason) = admit(watermark.as_ref(), lineage.as_deref(), &required, mode) {
+        if let Err(reason) = admit(watermark.as_ref(), lineage.as_deref(), required, mode) {
             return Ok(Err(reason));
         }
         let Some(watermark) = watermark else {
@@ -642,7 +699,7 @@ pub struct Lookup {
 #[derive(Debug, Default)]
 pub struct RouterStats {
     hits: AtomicU64,
-    fallbacks: [AtomicU64; 8],
+    fallbacks: [AtomicU64; 9],
 }
 
 impl RouterStats {
@@ -748,20 +805,48 @@ impl<B: KvBackend> ReadRouter<B> {
         self.projection.apply(&self.oracle, advance).await
     }
 
+    /// Applies one advance, or rebuilds atomically at exactly its post token
+    /// when it is not a contiguous successor of the watermark (a gap, a
+    /// layout-maintenance republish of the watermark's sequence, or an
+    /// earlier unresolved gap). Older advances are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns apply errors other than a gap, and rebuild errors.
+    pub async fn catch_up(&self, advance: &RevisionAdvance) -> Result<CatchUp, ProbeError> {
+        match self.projection.apply(&self.oracle, advance).await {
+            Ok(ApplyOutcome::Applied { ops }) => Ok(CatchUp::Applied { ops }),
+            Ok(ApplyOutcome::AlreadyApplied) => Ok(CatchUp::AlreadyApplied),
+            Ok(ApplyOutcome::Superseded) => Ok(CatchUp::Superseded),
+            Err(ProbeError::Gap(_) | ProbeError::NeedsRebuild) => {
+                let report = self
+                    .projection
+                    .rebuild_at(&self.oracle, advance.post())
+                    .await?;
+                Ok(CatchUp::Rebuilt {
+                    tables: report.tables,
+                    ops: report.ops,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Looks up `name` under `schema_id` at `freshness`.
     ///
     /// # Errors
     ///
-    /// Returns projection backend errors (no silent fallback on a broken
-    /// backend) and errors of the fallback read, including Arco's rejection
-    /// of a token from another scope.
+    /// A projection that cannot answer, including one whose backend failed,
+    /// is a counted fallback to the exact Arco read. Errors of that Arco
+    /// read are returned, never masked as an empty answer; that includes
+    /// Arco's rejection of a token from another scope.
     pub async fn lookup(
         &self,
         schema_id: &str,
         name: &str,
         freshness: &Freshness,
     ) -> Result<Lookup, ProbeError> {
-        let reason = match self.projection.read(schema_id, name, freshness).await? {
+        let reason = match self.projection.read(schema_id, name, freshness).await {
             Ok(read) => {
                 self.stats.record(Served::Projection);
                 return Ok(Lookup {

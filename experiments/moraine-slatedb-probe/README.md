@@ -54,8 +54,12 @@ answer from the projection ("no such table") is authoritative for the
 watermark revision because the projection holds the schema's whole name
 index. Every fallback is counted by reason.
 
+A projection backend that cannot open a snapshot or read from it is not an
+error for the caller: the lookup is a counted `projection_unavailable`
+fallback to the exact Arco read. An error from that Arco read (or from any
+other fallback) is returned as an error, never turned into an empty answer.
 A token of another scope is refused by the projection and then rejected by
-Arco's `read_at`, so the lookup fails closed with an error.
+Arco's `read_at`, so that lookup also fails closed with an error.
 
 ## Revision feed
 
@@ -71,32 +75,51 @@ fixture (`src/oracle.rs`) is the feed:
   `ControlMvpStateStore` handle on one scoped `MemoryBackend`;
 - a no-op projection notifier, so no projection drain commits behind the
   fixture's back;
-- `rename_table` returns a `Table`, not a token, so the fixture pins the head
-  with `current_state_token()` immediately before and after each mutation and
-  requires the post token to be exactly one logical sequence later.
+- one serialized writer: every fixture mutation (registration, rename,
+  layout maintenance) takes the same lock, pins the current head, and
+  requires it to be exactly the head the fixture itself last published.
+  `rename_after(expected_pre, ..)` also requires it to be exactly the
+  caller's expected pre (scope, sequence and manifest id). A mismatch fails
+  before anything commits, and a write made outside the fixture stops all
+  further issuance;
+- `rename_table` returns a `Table`, not a token, so the writer pins the head
+  with `current_state_token()` immediately before and after the one commit.
 
-An advance is `(pre token, post token, touched names)`. The touched names come
-from the fixture (a rename touches the old and the new name). Every value the
-projection writes is read from the authority at exactly `post`: each touched
-name's index entry is inserted or deleted, each affected row is rewritten or
-deleted, and the batch is rejected (and the projection marked) if a row at
-`post` shows the touched names were incomplete.
+Each mutation issues a `RevisionAdvance`: the pinned pre and post tokens and
+every table name the mutation can change, which the fixture derives from the
+mutation itself (a rename: old and new name; a registration: its name). The
+type is opaque. Its fields are private and it has no public constructor or
+setter, so callers cannot forge one, substitute its pre token, or drop a
+touched name (three `compile_fail` doctests in `src/oracle.rs`). Ancestry
+between pre and post rests on the serialized writer, not on sequence
+numbers; the one-step sequence check is only a sanity check.
+
+Every value the projection writes is read from the authority at exactly
+`post`: each touched name's index entry is inserted or deleted, each
+affected row is rewritten or deleted, and the batch is rejected (and the
+projection marked) if a row at `post` shows the touched names were
+incomplete.
 
 ## Gaps and rebuilds
 
-An advance is applied only if the watermark is exactly `pre` and `post` is the
-next sequence. Anything else is a gap: the projection is durably marked
-`needs_rebuild` in one write, every read falls back (even reads the stale data
-could answer), and further advances are refused until `rebuild_at(token)`
-replaces the whole projection in one atomic batch. Replaying an already
-applied advance is a no-op.
+An advance is applied only if the watermark is exactly its `pre` (scope,
+sequence and manifest id) and `post` is the next sequence. An advance whose
+`post` is the watermark is a no-op, and one older than the watermark is
+ignored (`Superseded`). Anything else is a gap: the projection is durably
+marked `needs_rebuild` in one write, every read falls back (even reads the
+stale data could answer), and further advances are refused until
+`rebuild_at(token)` replaces the whole projection in one atomic batch.
+`ReadRouter::catch_up(advance)` applies an advance or, on a gap, rebuilds at
+exactly its post token.
 
 Arco layout maintenance republishes the **same** logical sequence under a new
 manifest id. The probe treats that as a lineage change, not an advance: exact
-reads of the republished head fall back, and the next commit is a gap that
-needs a rebuild. A real deployment would need either a rebuild after each
-maintenance publication or an authority-provided proof that a republished
-manifest is layout-only.
+reads of the republished head fall back, and the next issued advance has the
+republished head as its pre, so it is a gap. A pre-maintenance token cannot
+stand in for it: `rename_after` refuses it before committing, and an advance
+cannot be built from it. `catch_up` then rebuilds. A real deployment would
+need either a rebuild after each maintenance publication or an
+authority-provided proof that a republished manifest is layout-only.
 
 ## Toolchain and SlateDB version
 
@@ -174,19 +197,33 @@ marked):
 | `foreign_scope_and_uncovered_schema_never_hit` | other-scope tokens fail closed; other-scope advances and rebuilds are refused without changes; other schemas fall back |
 | `layout_maintenance_republish_is_a_lineage_change_not_an_advance` | same sequence + new manifest id is not the projected revision; the next commit is a gap |
 | `slatedb_flushed_reopen_keeps_index_and_watermark_coherent` | after flush, close and reopen on the same in-memory object store: watermark, index, rows and lineage are coherent and hits resume; a needs-rebuild mark also survives the flushed reopen |
+| `{btreemap,slatedb}_issued_renames_are_complete_and_never_silently_negative` | a rename chain and a swap through a temporary name: every issued rename names both entries; after each one the new name is a projection hit, the old name an authoritative negative, and every name ever used answers as Arco does |
+| `{btreemap,slatedb}_substituted_pre_maintenance_token_is_refused` | after maintenance republishes the watermark's sequence, `rename_after(pre-maintenance token)` is refused without committing; the genuine advance (republished pre) is a gap, reads fall back, `catch_up` rebuilds and hits resume |
+| `writes_outside_the_fixture_stop_further_issuance` | after a write by a second authority on the same storage, the fixture issues nothing, even when given the true current head |
+| `{btreemap,slatedb}_unavailable_projection_falls_back_to_exact_arco` | injected snapshot and read failures: positive, negative and at-least lookups are counted `projection_unavailable` fallbacks that agree with Arco; hits resume afterwards |
+| `arco_failures_propagate_through_every_fallback` | with Arco storage reads failing, an unavailable projection and a behind projection both return the Arco error, never an empty answer; correct answers once storage recovers |
 
 Unit tests in `src/keys.rs` and `src/projection.rs` cover key round-trips
-(including escaped NUL bytes) and the admission table.
+(including escaped NUL bytes) and the admission table. Doctests in
+`src/oracle.rs` show that a `RevisionAdvance` cannot be built, or have its pre
+token or touched names changed, outside the crate.
+
+[`runs/2026-12-06-review-fixes-protection-absent.md`](runs/2026-12-06-review-fixes-protection-absent.md)
+records the tests failing with each protection removed.
 
 ## Benchmark
 
 See [`runs/`](runs/) for the receipt of each run: exact commit, base, command,
 toolchain, and the raw JSON report.
 
-Latest receipt:
+### Old commit `01474adf` (before the review fixes)
+
+Receipt:
 [`runs/2026-12-06-release-1024-tables.md`](runs/2026-12-06-release-1024-tables.md),
-two runs at commit `01474adf`, release profile, Rust 1.88, SlateDB 0.16.0, on
-a shared host under load (load average 20-30 on 16 cores).
+two runs at the old commit `01474adf`, release profile, Rust 1.88, SlateDB
+0.16.0, on a shared host under load (load average 20-30 on 16 cores). The
+code has changed since (opaque issued advances, serialized fixture writer,
+`projection_unavailable` fallback), so these numbers describe that commit.
 
 State: 1024 tables in one schema (313 KB of row JSON), then 16 pinned
 renames (`t0` = sequence 1026 -> `t_R` = 1042). Every path runs the same
@@ -199,24 +236,29 @@ never registered) and every answer is asserted equal to the exact Arco read.
 | Arco, pinned reader reused | 220 / 201 | 285 / 279 | n/a |
 | BTreeMap projection | 1.1 / 1.2 | 1.7 / 1.6 | 0 |
 | SlateDB projection | 3.9 / 4.0 | 4.9 / 5.0 | 0 |
-| SlateDB projection after flushed reopen | 64 / 57 | 309 / 89 | 0 |
+| SlateDB projection after flushed reopen | 64.1 / 56.6 | 308.5 / 88.5 | 0 |
 
+- Two runs do not bound the noise. They show p50s within 13% of each other
+  and much wider tails: the post-reopen p95 is 308.5 vs 88.5 µs (3.5x) and
+  its p99 1015.1 vs 107.1 µs (9.5x).
 - Frozen projections asked for `t_R`: all 2000 lookups fall back
   (`watermark_behind`) at about the cost of a direct `read_at` (p50 about
   410 µs).
 - Catch-up: about 0.5 ms per advance for either backend (16 advances),
-  dominated by the Arco reads at `post`. Atomic rebuild of 1024 tables:
-  about 43 ms at `t0` and about 140 ms at `t_R` for either backend.
+  dominated by the Arco reads at `post`. Building all 1024 tables into a
+  fresh, empty backend: about 43 ms at `t0` and about 140 ms at `t_R` for
+  either backend (an in-place rebuild also deletes the old projection's
+  keys; that is not timed).
 - First read: Arco on a fresh store handle about 0.9 ms. SlateDB on an
-  empty in-memory store: open about 1.6 ms, rebuild about 43 ms, first read
-  about 33 µs. After a flushed close, reopen about 0.23 ms and first read
-  about 0.36 ms.
+  empty in-memory store: open about 1.6 ms, fresh-backend build about
+  43 ms, first read about 33 µs. After a flushed close, reopen about 0.23 ms
+  and first read about 0.36 ms.
 - On the caught-up SlateDB projection, `Exact(t0)` falls back every time
   (`exact_mismatch`, p50 127 µs at Arco's shorter `t0` L0 suffix) while
   `AtLeast(t0)` is served from `t_R` (p50 5 µs).
 - After the reopen, reads come from SST blocks in the in-memory object
   store. With default features off SlateDB 0.16 has no block or meta cache,
-  so that path is about 15x slower than the memtable path.
+  so that path's p50 is about 15x the memtable path's.
 
 ## What this probe does not show
 
@@ -231,9 +273,11 @@ never registered) and every answer is asserted equal to the exact Arco read.
 - **No durable history across arbitrary revisions.** The projection holds one
   revision; older exact reads always fall back to Arco. The lineage only
   admits `AtLeast` reads for revisions applied since the last rebuild.
-- **The revision feed is a test fixture.** A single in-process writer pins
-  tokens around each mutation and supplies the touched names. Arco has no
-  change feed for this, and concurrent writers would break the pinning.
+- **The revision feed is a test fixture.** A single serialized in-process
+  writer pins tokens around each mutation and derives the touched names.
+  Arco has no change feed for this. A concurrent writer is detected (the
+  fixture stops issuing), not tolerated. There is no ancestry proof from
+  Arco; ancestry rests on the fixture's serialization.
 - **Small data, few mutation kinds.** One schema and about a thousand
   tables. Renames and creates are applied as advances (creates only in the
   maintenance test); drops are not exercised. Layout maintenance ran 64

@@ -3815,6 +3815,71 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Cancel the backfill and stop new admissions.",
+        "description": "The backfill becomes `CANCELLED` immediately. Cancellation is requested for\nchild runs whose execution is non-terminal. Children\nthat have finished computing may finish publication and their chunks settle normally.",
+        "operationId": "cancel_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resulting backfill",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/chunks": {
       "get": {
         "tags": [
@@ -3900,12 +3965,76 @@
         ]
       }
     },
+    "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause": {
+      "post": {
+        "tags": [
+          "Orchestration"
+        ],
+        "summary": "Pause new chunk and child-run admissions. In-flight runs continue.",
+        "operationId": "pause_backfill",
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "backfill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resulting backfill",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Backfill cannot be paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume": {
       "post": {
         "tags": [
           "Orchestration"
         ],
-        "summary": "Resume a paused backfill if its persisted shape remains supported.",
+        "summary": "Resume a paused backfill from its existing chunks if its persisted shape remains supported.",
         "operationId": "resume_backfill",
         "parameters": [
           {
@@ -3927,11 +4056,21 @@
         ],
         "responses": {
           "200": {
-            "description": "Backfill resumed",
+            "description": "Resulting backfill",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BackfillResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Backfill or workspace not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
                 }
               }
             }

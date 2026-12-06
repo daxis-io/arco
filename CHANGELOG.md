@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Backfills support `POST .../backfills/{backfill_id}/pause` and `/cancel`.
+  Pause lets in-flight runs continue. Resume picks up from existing chunks.
+  Cancel immediately marks the parent `CANCELLED`, stops new admissions and
+  requests cancellation of children still executing. Children that have finished
+  computing may finish publication, and their chunks then settle normally.
+
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
   starts an emulator, the packaged API and Flow controllers, and the SDK
   worker, then deploys and runs a two-step DAG. A resident driver calls the

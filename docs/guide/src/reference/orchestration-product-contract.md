@@ -108,13 +108,23 @@ once its chunks have settled. If a redeploy removes the selected asset or makes
 the pinned range or filter incompatible with its partitioning, planning fails
 the entire backfill once instead of rejecting each partition.
 
-Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
-in-flight runs without starting any more legacy chunk runs, then fail once with
-a reason and must be recreated. The API provides create, list, get, resume and
-chunks routes. It has no pause, cancel, or `retry_failed` route. Failed backfills,
-chunks, and partition runs can expose a `failureReason`. Terminal states remain
-terminal. Projection merges select the greatest
-state version and then row version.
+Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
+`/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
+runs continue. Resume continues planning from the existing chunks. Cancel makes
+the backfill `CANCELLED` immediately and requests cancellation of each child
+whose execution is still non-terminal, using the same operation as cancelling
+that run directly. Children that have finished computing may finish publishing
+required outputs. Their chunks settle normally and the parent stays cancelled.
+Repeating pause or cancel in the requested state returns the current backfill.
+Repeating cancel also retries any outstanding child cancellations.
+
+The first terminal transition folded wins. Invalid transitions return HTTP 409.
+A missing backfill or a foreign workspace returns HTTP 404. Pre-upgrade backfills
+with legacy chunks or unpinned range/filter selectors can be cancelled. If left
+running, they finish in-flight runs and then fail with a reason. Resuming one
+requires recreation. Failed backfills, chunks, and partition runs can expose
+a `failureReason`. Projection merges select the greatest state version and then
+row version.
 
 ## Partition scope
 

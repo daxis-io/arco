@@ -177,7 +177,7 @@ async fn manual_and_backfill_partition_keys_share_window_rules() -> Result<()> {
 }
 
 #[tokio::test]
-async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
+async fn legacy_backfill_rejects_resume_but_cancels_its_child() -> Result<()> {
     use arco_core::{ScopedStorage, storage::MemoryBackend};
     use arco_flow::orchestration::{
         LedgerWriter,
@@ -221,9 +221,35 @@ async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
             changed_by: Some("operator".into()),
         },
     );
-    append_events_and_compact(&LedgerWriter::new(storage), None, vec![created, pause]).await?;
+    let make = |data| OrchestrationEvent::new("test-tenant", "test-workspace", data);
+    let run_key = "backfill:legacy:chunk:0";
+    let chunk = make(OrchestrationEventData::BackfillChunkPlanned {
+        backfill_id: "legacy".into(),
+        chunk_id: "legacy:0".into(),
+        chunk_index: 0,
+        partition_keys: vec!["2025-01-01".into()],
+        run_key: run_key.into(),
+        request_fingerprint: "fp".into(),
+    });
+    let run = make(OrchestrationEventData::RunTriggered {
+        run_id: "legacy-child".into(),
+        plan_id: "p".into(),
+        trigger: arco_flow::orchestration::events::TriggerInfo::Manual {
+            user_id: "operator".into(),
+        },
+        root_assets: vec![],
+        run_key: Some(run_key.into()),
+        labels: std::collections::HashMap::new(),
+        code_version: None,
+    });
+    append_events_and_compact(
+        &LedgerWriter::new(storage.clone()),
+        None,
+        vec![created, chunk, run, pause],
+    )
+    .await?;
     let (status, body): (_, ApiErrorResponse) = helpers::post_json_with_headers(
-        router,
+        router.clone(),
         "/api/v1/workspaces/test-workspace/backfills/legacy/resume",
         serde_json::json!({}),
         &[],
@@ -231,6 +257,13 @@ async fn resume_rejects_paused_unpinned_legacy_backfill() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body.message, "legacy_shape_unsupported/unpinned_range");
+    let (status, row) = backfill_control(&router, "test-workspace", "legacy", "cancel").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row["state"], "CANCELLED");
+    let (_, fold) = arco_flow::orchestration::compactor::MicroCompactor::new(storage)
+        .load_state()
+        .await?;
+    assert!(fold.runs["legacy-child"].cancel_requested);
     Ok(())
 }
 
@@ -541,5 +574,73 @@ async fn test_create_backfill_conflicts_on_payload_mismatch() -> Result<()> {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error.code, "CONFLICT");
 
+    Ok(())
+}
+
+async fn backfill_control(
+    router: &axum::Router,
+    workspace: &str,
+    id: &str,
+    action: &str,
+) -> Result<(StatusCode, serde_json::Value)> {
+    helpers::post_json_with_headers(
+        router.clone(),
+        &format!("/api/v1/workspaces/{workspace}/backfills/{id}/{action}"),
+        serde_json::json!({}),
+        &[],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn backfill_controls_are_scoped_and_repeatable() -> Result<()> {
+    let router = test_router();
+    deploy_partitioned_manifest(router.clone()).await?;
+    let (status, response): (_, CreateBackfillResponse) = helpers::post_json_with_headers(
+        router.clone(),
+        "/api/v1/workspaces/test-workspace/backfills",
+        serde_json::json!({
+            "assetSelection": ["analytics.daily_sales"],
+            "partitionSelector": {"type": "explicit", "partitions": ["date=d:2025-01-01"]},
+            "clientRequestId": "controls"
+        }),
+        &[],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = &response.backfill_id;
+    for action in ["pause", "cancel"] {
+        for (workspace, backfill) in [("foreign", id.as_str()), ("test-workspace", "unknown")] {
+            assert_eq!(
+                backfill_control(&router, workspace, backfill, action)
+                    .await?
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    for (action, state, version) in [
+        ("pause", "PAUSED", 2),
+        ("pause", "PAUSED", 2),
+        ("resume", "RUNNING", 3),
+        ("cancel", "CANCELLED", 4),
+        ("cancel", "CANCELLED", 4),
+    ] {
+        let (status, row) = backfill_control(&router, "test-workspace", id, action).await?;
+        assert_eq!(status, StatusCode::OK, "{action}: {row}");
+        assert_eq!(row["state"], state);
+        assert_eq!(row["stateVersion"], version);
+    }
+    for action in ["pause", "resume"] {
+        let (status, error) = backfill_control(&router, "test-workspace", id, action).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            error["message"]
+                .as_str()
+                .context("conflict reason")?
+                .to_lowercase()
+                .contains("cancelled")
+        );
+    }
     Ok(())
 }

@@ -6488,12 +6488,67 @@ pub(crate) async fn get_backfill(
     Ok(Json(response))
 }
 
-/// Resume a paused backfill if its persisted shape remains supported.
+/// Pause new chunk and child-run admissions. In-flight runs continue.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause",
+    params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
+              (status = 409, description = "Backfill cannot be paused", body = ApiErrorBody)),
+    tag = "Orchestration", security(("bearerAuth" = []))
+)]
+pub(crate) async fn pause_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path((workspace_id, backfill_id)): Path<(String, String)>,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Paused,
+    ))
+    .await
+}
+
+/// Cancel the backfill and stop new admissions.
+///
+/// The backfill becomes `CANCELLED` immediately. Cancellation is requested for
+/// child runs whose execution is non-terminal. Children
+/// that have finished computing may finish publication and their chunks settle normally.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel",
+    params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
+              (status = 409, description = "Backfill cannot be cancelled", body = ApiErrorBody)),
+    tag = "Orchestration", security(("bearerAuth" = []))
+)]
+pub(crate) async fn cancel_backfill(
+    State(state): State<Arc<AppState>>,
+    ctx: RequestContext,
+    Path((workspace_id, backfill_id)): Path<(String, String)>,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Cancelled,
+    ))
+    .await
+}
+
+/// Resume a paused backfill from its existing chunks if its persisted shape remains supported.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/resume",
     params(("workspace_id" = String, Path), ("backfill_id" = String, Path)),
-    responses((status = 200, description = "Backfill resumed", body = BackfillResponse),
+    responses((status = 200, description = "Resulting backfill", body = BackfillResponse),
+              (status = 404, description = "Backfill or workspace not found", body = ApiErrorBody),
               (status = 409, description = "Backfill cannot be resumed", body = ApiErrorBody)),
     tag = "Orchestration", security(("bearerAuth" = []))
 )]
@@ -6501,23 +6556,36 @@ pub(crate) async fn resume_backfill(
     State(state): State<Arc<AppState>>,
     ctx: RequestContext,
     Path((workspace_id, backfill_id)): Path<(String, String)>,
-) -> Result<impl IntoResponse, ApiError> {
-    ensure_workspace(&ctx, &workspace_id)?;
-    require_legacy_flow_writes(&state.config)?;
-    let fold_state = load_orchestration_state(&ctx, &state).await?;
-    let backfill = fold_state
-        .backfills
-        .get(&backfill_id)
-        .ok_or_else(|| ApiError::not_found(format!("backfill not found: {backfill_id}")))?;
-    if let Some(reason) = backfill_failure_reason(&fold_state, &backfill_id) {
+) -> Result<Json<BackfillResponse>, ApiError> {
+    Box::pin(change_backfill_state(
+        &state,
+        &ctx,
+        &workspace_id,
+        &backfill_id,
+        BackfillState::Running,
+    ))
+    .await
+}
+
+async fn validate_backfill_resume(
+    storage: &ScopedStorage,
+    fold_state: &FoldState,
+    backfill: &BackfillRow,
+) -> Result<(), ApiError> {
+    if let Some(reason) = backfill_failure_reason(fold_state, &backfill.backfill_id) {
         return Err(ApiError::conflict(reason));
     }
-    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    if backfill.state != BackfillState::Paused {
+        return Err(ApiError::conflict(format!(
+            "cannot resume a {:?} backfill",
+            backfill.state
+        )));
+    }
     let pin = match &backfill.partition_selector {
         PartitionSelector::Range { .. } | PartitionSelector::Filter { .. } => {
             arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest(
-                &storage,
-                &backfill_id,
+                storage,
+                &backfill.backfill_id,
             )
             .await
             .map_err(|error| {
@@ -6531,44 +6599,73 @@ pub(crate) async fn resume_backfill(
     };
     if let Some(reason) = arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
         backfill,
-        &fold_state,
+        fold_state,
         pin.is_some(),
     ) {
         return Err(ApiError::conflict(format!(
             "legacy_shape_unsupported/{reason}"
         )));
     }
-    if backfill.state != BackfillState::Paused {
-        return Err(ApiError::conflict("backfill is not paused"));
+    Ok(())
+}
+
+async fn change_backfill_state(
+    state: &AppState,
+    ctx: &RequestContext,
+    workspace_id: &str,
+    backfill_id: &str,
+    target: BackfillState,
+) -> Result<Json<BackfillResponse>, ApiError> {
+    ensure_workspace(ctx, workspace_id)?;
+    require_legacy_flow_writes(&state.config)?;
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let mut projection = load_orchestration_state(ctx, state).await?;
+    let missing = || ApiError::not_found(format!("backfill not found: {backfill_id}"));
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    if target == BackfillState::Running {
+        validate_backfill_resume(&storage, &projection, row).await?;
     }
-    let event = OrchestrationEvent::new(
-        &ctx.tenant,
-        &workspace_id,
-        OrchestrationEventData::BackfillStateChanged {
-            backfill_id: backfill_id.clone(),
-            from_state: BackfillState::Paused,
-            to_state: BackfillState::Running,
-            state_version: backfill.state_version.saturating_add(1),
-            changed_by: ctx.user_id.clone(),
-        },
-    );
-    append_event_and_compact(&state.config, storage, event, Some(ctx.request_id.as_str())).await?;
-    let updated = load_orchestration_state(&ctx, &state).await?;
-    let row = updated
-        .backfills
-        .get(&backfill_id)
-        .ok_or_else(|| ApiError::not_found("backfill not found"))?;
-    if row.state != BackfillState::Running {
-        return Err(ApiError::conflict(
-            "backfill resume lost to a concurrent state change",
-        ));
+    if row.state != target {
+        let event = OrchestrationEvent::new(
+            &ctx.tenant,
+            workspace_id,
+            OrchestrationEventData::BackfillStateChanged {
+                backfill_id: backfill_id.to_string(),
+                from_state: row.state,
+                to_state: target,
+                state_version: row.state_version.saturating_add(1),
+                changed_by: ctx.user_id.clone(),
+            },
+        );
+        append_event_and_compact(&state.config, storage, event, Some(ctx.request_id.as_str()))
+            .await?;
+        projection = load_orchestration_state(ctx, state).await?;
     }
-    let chunks: Vec<&BackfillChunkRow> = updated
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    if row.state != target {
+        return Err(ApiError::conflict(format!(
+            "cannot change backfill from {:?} to {target:?}",
+            row.state
+        )));
+    }
+    if target == BackfillState::Cancelled {
+        let requested = state_service_for_cancel(ctx, state)?
+            .cancel_backfill_children(&projection, Some(backfill_id), &user_id_for_events(ctx))
+            .await
+            .map_err(api_error_from_state_service_error)?;
+        if requested > 0 {
+            projection = load_orchestration_state(ctx, state).await?;
+        }
+    }
+    let row = projection.backfills.get(backfill_id).ok_or_else(missing)?;
+    let chunks = projection
         .backfill_chunks
         .values()
         .filter(|chunk| chunk.backfill_id == backfill_id)
-        .collect();
-    Ok(Json(map_backfill(row, &chunks)))
+        .collect::<Vec<_>>();
+    let mut response = map_backfill(row, &chunks);
+    response.failure_reason = backfill_failure_reason(&projection, backfill_id);
+    Ok(Json(response))
 }
 
 /// List backfill chunks.
@@ -6851,6 +6948,14 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route(
             "/workspaces/:workspace_id/backfills/:backfill_id",
             get(get_backfill),
+        )
+        .route(
+            "/workspaces/:workspace_id/backfills/:backfill_id/pause",
+            post(pause_backfill),
+        )
+        .route(
+            "/workspaces/:workspace_id/backfills/:backfill_id/cancel",
+            post(cancel_backfill),
         )
         .route(
             "/workspaces/:workspace_id/backfills/:backfill_id/resume",

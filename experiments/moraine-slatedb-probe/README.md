@@ -216,6 +216,33 @@ records the tests failing with each protection removed.
 See [`runs/`](runs/) for the receipt of each run: exact commit, base, command,
 toolchain, and the raw JSON report.
 
+### Commit `a6312401` (after the review fixes)
+
+Receipt:
+[`runs/2026-12-06-review-fixes-release-1024-tables.md`](runs/2026-12-06-review-fixes-release-1024-tables.md),
+two runs at `a6312401`, release profile, Rust 1.88, SlateDB 0.16.0, on a
+shared host under load (load average about 33-38 at run start, 16 cores).
+Same state and lookup mix as below; every answer asserted equal to the
+exact Arco read.
+
+| Path, `Exact(t_R)`, warm | p50 µs (run 1 / 2) | p95 µs (run 1 / 2) | Fallbacks |
+| --- | --- | --- | --- |
+| Arco `read_at` per lookup | 422.0 / 410.3 | 566.4 / 470.0 | n/a |
+| Arco, pinned reader reused | 255.3 / 235.8 | 283.5 / 292.9 | n/a |
+| BTreeMap projection | 1.0 / 1.2 | 1.8 / 1.7 | 0 |
+| SlateDB projection | 3.9 / 4.1 | 5.0 / 5.5 | 0 |
+| SlateDB projection after flushed reopen | 59.6 / 60.0 | 97.1 / 100.8 | 0 |
+
+- Frozen projections asked for `t_R`: 2000/2000 `watermark_behind`
+  fallbacks per backend per run, p50 about 415 µs.
+- Catch-up about 0.5-0.6 ms per advance (p50). Fresh-backend builds of 1024
+  tables: about 44 ms at `t0`, about 140 ms at `t_R`.
+- Caught-up SlateDB: `Exact(t0)` 500/500 `exact_mismatch` fallbacks (p50
+  about 128 µs); `AtLeast(t0)` 500/500 hits at `t_R` (p50 5.1 µs).
+- Two runs do not bound the noise; tails and single-sample timings differ
+  most (Arco `read_at` p99 2030.5 vs 555.6 µs, SlateDB open 1660.2 vs
+  535.4 µs).
+
 ### Old commit `01474adf` (before the review fixes)
 
 Receipt:

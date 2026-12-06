@@ -677,7 +677,7 @@ impl DeltaReplayBinding {
         let Some(reserved) = reserved else {
             return Ok(None);
         };
-        if reserved.held.entry.state() != DeltaReplayEntryState::Pending {
+        if reserved.held.entry().state() != DeltaReplayEntryState::Pending {
             return Ok(None);
         }
         match coordinator.replay_committed(request).await {

@@ -326,12 +326,28 @@ impl DeltaReplayIndexEntryV1 {
 
 /// An entry read together with its object version, for a conditional
 /// completion.
+///
+/// Only this module builds one, from an entry it read or wrote at that
+/// version, so [`complete_delta_replay_index`] rewrites the stored entry
+/// and never a caller-built one (ADR-045 section 14.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionedDeltaReplayEntry {
+    entry: DeltaReplayIndexEntryV1,
+    object_version: String,
+}
+
+impl VersionedDeltaReplayEntry {
     /// The entry.
-    pub entry: DeltaReplayIndexEntryV1,
-    /// The object version the entry was read at.
-    pub object_version: String,
+    #[must_use]
+    pub const fn entry(&self) -> &DeltaReplayIndexEntryV1 {
+        &self.entry
+    }
+
+    /// The object version the entry was read or written at.
+    #[must_use]
+    pub fn object_version(&self) -> &str {
+        &self.object_version
+    }
 }
 
 /// The outcome of [`reserve_delta_replay_index`].

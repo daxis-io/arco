@@ -35,8 +35,8 @@ use arco_proto::arco::controlplane::v1::{
     domain_mutation,
 };
 use arco_proto::arco::orchestration::v1::{
-    ManualTrigger, OrchestrationEventEnvelope, RunTriggered, TaskError, TaskErrorCategory,
-    TaskFinished, TaskOutcome, TriggerInfo, orchestration_event_envelope, trigger_info,
+    OrchestrationEventEnvelope, RunCancelRequested, TaskError, TaskErrorCategory, TaskFinished,
+    TaskOutcome, orchestration_event_envelope,
 };
 
 const TENANT: &str = "test-tenant";
@@ -163,23 +163,14 @@ fn orchestration_request(
                 nanos: 0,
             }),
             source: format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            idempotency_key: format!("event:{run_id}"),
+            idempotency_key: format!("cancel_req:{run_id}"),
             correlation_id: Some(run_id.to_string()),
             causation_id: None,
-            event: Some(orchestration_event_envelope::Event::RunTriggered(
-                RunTriggered {
+            event: Some(orchestration_event_envelope::Event::RunCancelRequested(
+                RunCancelRequested {
                     run_id: run_id.to_string(),
-                    plan_id: format!("plan-{run_id}"),
-                    trigger: Some(TriggerInfo {
-                        trigger: Some(trigger_info::Trigger::Manual(ManualTrigger {
-                            user_id: "tester".to_string(),
-                            request_id: None,
-                        })),
-                    }),
-                    root_assets: Vec::new(),
-                    run_key: Some(format!("manual:{run_id}")),
-                    labels: Default::default(),
-                    code_version: None,
+                    reason: None,
+                    requested_by: "client-placeholder".into(),
                 },
             )),
         }],

@@ -48,7 +48,7 @@ use arco_proto::arco::controlplane::v1::{
     GetRootTransactionRequest, GetRootTransactionResponse, ScopedMetastoreMutation,
     TransactionDomain, TransactionStatus, domain_mutation,
 };
-use arco_proto::arco::orchestration::v1::{orchestration_event_envelope, trigger_info};
+use arco_proto::arco::orchestration::v1::orchestration_event_envelope;
 use chrono::Utc;
 #[path = "support/control_plane_transactions.rs"]
 mod support;
@@ -60,8 +60,7 @@ use support::{
     catalog_register_table_in_schema_request_with_columns, catalog_register_table_request,
     catalog_rename_table_request, catalog_update_table_request, load_catalog_tx_record,
     load_idempotency_record, load_orchestration_tx_record, load_root_tx_record,
-    orchestration_request, orchestration_request_with_event_id,
-    orchestration_run_requested_request, post_error_json, post_protobuf,
+    orchestration_request, orchestration_request_with_event_id, post_error_json, post_protobuf,
     post_protobuf_without_idempotency, root_request, scoped_storage, test_router,
     test_router_with_backend, test_router_with_config_backend,
 };
@@ -1659,6 +1658,7 @@ async fn commit_orchestration_batch_replays_same_idempotency_key_and_rejects_has
 async fn commit_orchestration_batch_marks_ambiguous_remote_compaction_repair_pending() -> Result<()>
 {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    seed_transaction_runs(&scoped_storage(backend.clone()), &["run-orch-ambiguous-01"]).await?;
     let url = spawn_compacts_then_errors_server(backend.clone()).await;
     let mut config = arco_api::config::Config {
         orchestration_compactor_url: Some(url.into()),
@@ -1699,7 +1699,7 @@ async fn commit_orchestration_batch_marks_ambiguous_remote_compaction_repair_pen
 
     let compactor = MicroCompactor::new(scoped_storage(backend.clone()));
     let (_manifest, state) = compactor.load_state().await?;
-    assert!(state.runs.contains_key("run-orch-ambiguous-01"));
+    assert!(state.runs["run-orch-ambiguous-01"].cancel_requested);
 
     let repair_router = test_router_with_config_backend(
         arco_api::config::Config {
@@ -2157,18 +2157,157 @@ async fn caller_supplied_keys_cannot_squat_root_child_idempotency_identities() -
     Ok(())
 }
 
+async fn seed_transaction_runs(storage: &arco_core::ScopedStorage, run_ids: &[&str]) -> Result<()> {
+    use arco_flow::orchestration::events::{
+        OrchestrationEvent, OrchestrationEventData, TriggerInfo,
+    };
+    use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
+
+    let events = run_ids
+        .iter()
+        .map(|run_id| {
+            OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::RunTriggered {
+                    run_id: (*run_id).into(),
+                    plan_id: format!("plan-{run_id}"),
+                    trigger: TriggerInfo::Manual {
+                        user_id: "trusted-producer".into(),
+                    },
+                    root_assets: Vec::new(),
+                    run_key: None,
+                    labels: std::collections::HashMap::new(),
+                    code_version: None,
+                },
+            )
+        })
+        .collect();
+    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, events).await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn commit_orchestration_batch_accepts_run_cancel_requested() -> Result<()> {
+async fn transaction_batch_cannot_preclaim_controller_dispatch_key() -> Result<()> {
+    use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+    use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
     use arco_proto::arco::orchestration::v1::RunCancelRequested;
-    let router = test_router();
-    let mut request = orchestration_request("cancel", "cancel", "run-cancel");
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = scoped_storage(backend.clone());
+    seed_transaction_runs(&storage, &["cancel-target"]).await?;
+    let router = test_router_with_backend(backend);
+    let dispatch = OrchestrationEvent::new(
+        TENANT,
+        WORKSPACE,
+        OrchestrationEventData::DispatchRequested {
+            run_id: "R".into(),
+            task_key: "T".into(),
+            attempt: 1,
+            attempt_id: "attempt-1".into(),
+            worker_queue: "default-queue".into(),
+            dispatch_id: "dispatch:R:T:1".into(),
+        },
+    );
+
+    for (index, key) in ["finished:R:T:1", dispatch.idempotency_key.as_str()]
+        .into_iter()
+        .enumerate()
+    {
+        let request_key = format!("wrong-event-key-{index}");
+        let mut request = orchestration_request(&request_key, &request_key, "cancel-target");
+        request.events[0].event = Some(orchestration_event_envelope::Event::RunCancelRequested(
+            RunCancelRequested {
+                run_id: "cancel-target".into(),
+                reason: None,
+                requested_by: "caller".into(),
+            },
+        ));
+        request.events[0].idempotency_key = key.into();
+        let (status, error) = post_error_json(
+            router.clone(),
+            "/api/v1/transactions/commitOrchestrationBatch",
+            &request,
+            &request_key,
+            &request_key,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("idempotency_key"))
+        );
+    }
+
+    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, vec![dispatch]).await?;
+    let (_, state) = MicroCompactor::new(storage).load_state().await?;
+    assert!(state.dispatch_outbox.contains_key("dispatch:R:T:1"));
+    assert!(!state.idempotency_keys.contains_key("finished:R:T:1"));
+    assert!(!state.runs["cancel-target"].cancel_requested);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_ledger_uses_authenticated_actor_and_bounded_timestamp() -> Result<()> {
+    use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+    use arco_proto::arco::orchestration::v1::RunCancelRequested;
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = scoped_storage(backend.clone());
+    seed_transaction_runs(&storage, &["cancel-target"]).await?;
+    let router = test_router_with_backend(backend);
+    let mut request = orchestration_request("actor", "actor", "cancel-target");
     request.events[0].event = Some(orchestration_event_envelope::Event::RunCancelRequested(
         RunCancelRequested {
-            run_id: "run-cancel".into(),
+            run_id: "cancel-target".into(),
             reason: None,
-            requested_by: "tester".into(),
+            requested_by: "forged".into(),
         },
     ));
+    request.events[0].idempotency_key = "cancel_req:cancel-target".into();
+    request.events[0].timestamp = Some(prost_types::Timestamp {
+        seconds: 4_102_444_800,
+        nanos: 0,
+    });
+    let mut wire = support::protobuf_request(
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &request,
+        "actor",
+        "actor",
+    )?;
+    wire.headers_mut()
+        .insert("X-User-Id", "verified-user".parse()?);
+    assert_eq!(router.oneshot(wire).await?.status(), StatusCode::OK);
+
+    let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
+    let recorded = &state.idempotency_keys["cancel_req:cancel-target"];
+    let paths = storage
+        .list(arco_core::FlowPaths::ORCHESTRATION_LEDGER_PREFIX)
+        .await?;
+    let suffix = format!("{}.json", recorded.event_id);
+    let path = paths
+        .iter()
+        .find(|path| path.as_str().ends_with(&suffix))
+        .context("cancellation ledger path")?;
+    let event: OrchestrationEvent = serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
+    assert!(
+        matches!(event.data, OrchestrationEventData::RunCancelRequested { requested_by, .. }
+        if requested_by == "verified-user")
+    );
+    let timestamp = ulid::Ulid::from_string(&event.event_id)?.timestamp_ms();
+    assert_eq!(
+        recorded.recorded_at.timestamp_millis(),
+        i64::try_from(timestamp)?
+    );
+    assert_eq!(recorded.recorded_at, event.timestamp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_orchestration_batch_accepts_run_cancel_requested() -> Result<()> {
+    let router = test_router();
+    let request = orchestration_request("cancel", "cancel", "run-cancel");
     let (_, response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
         router,
         "/api/v1/transactions/commitOrchestrationBatch",
@@ -2212,104 +2351,6 @@ async fn commit_orchestration_batch_replays_semantically_equivalent_typed_events
     let replay_receipt = replay_response
         .receipt
         .context("replay typed orchestration receipt missing")?;
-    assert_eq!(first_receipt.tx_id, replay_receipt.tx_id);
-    assert_eq!(first_receipt.commit_id, replay_receipt.commit_id);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn commit_orchestration_batch_replays_semantically_equivalent_manual_trigger_request_id()
--> Result<()> {
-    let router = test_router();
-    let first = orchestration_request("idem-orch-typed-02", "req-orch-typed-03", "run-typed-02");
-    let mut replay =
-        orchestration_request("idem-orch-typed-02", "req-orch-typed-04", "run-typed-02");
-    let manual_trigger = replay
-        .events
-        .get_mut(0)
-        .and_then(|event| event.event.as_mut())
-        .and_then(|event| match event {
-            orchestration_event_envelope::Event::RunTriggered(event) => event.trigger.as_mut(),
-            _ => None,
-        })
-        .and_then(|trigger| trigger.trigger.as_mut())
-        .and_then(|trigger| match trigger {
-            trigger_info::Trigger::Manual(manual) => Some(manual),
-            _ => None,
-        })
-        .context("manual trigger missing from orchestration replay event")?;
-    manual_trigger.request_id = Some("manual-request-typed-02".to_string());
-
-    let (_status, first_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/commitOrchestrationBatch",
-        &first,
-        "idem-orch-typed-02",
-        "req-orch-typed-03",
-    )
-    .await?;
-    let (_status, replay_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
-        router,
-        "/api/v1/transactions/commitOrchestrationBatch",
-        &replay,
-        "idem-orch-typed-02",
-        "req-orch-typed-04",
-    )
-    .await?;
-
-    let first_receipt = first_response
-        .receipt
-        .context("first typed orchestration receipt missing")?;
-    let replay_receipt = replay_response
-        .receipt
-        .context("replay typed orchestration receipt missing")?;
-    assert_eq!(first_receipt.tx_id, replay_receipt.tx_id);
-    assert_eq!(first_receipt.commit_id, replay_receipt.commit_id);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn commit_orchestration_batch_replays_semantically_equivalent_run_requested_manual_trigger_request_id()
--> Result<()> {
-    let router = test_router();
-    let first = orchestration_run_requested_request(
-        "idem-orch-runreq-01",
-        "req-orch-runreq-01",
-        "manual:runreq-01",
-        "manual-request-runreq-01",
-    );
-    let replay = orchestration_run_requested_request(
-        "idem-orch-runreq-01",
-        "req-orch-runreq-02",
-        "manual:runreq-01",
-        "manual-request-runreq-02",
-    );
-
-    let (_status, first_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
-        router.clone(),
-        "/api/v1/transactions/commitOrchestrationBatch",
-        &first,
-        "idem-orch-runreq-01",
-        "req-orch-runreq-01",
-    )
-    .await?;
-    let (_status, replay_response): (_, CommitOrchestrationBatchResponse) = post_protobuf(
-        router,
-        "/api/v1/transactions/commitOrchestrationBatch",
-        &replay,
-        "idem-orch-runreq-01",
-        "req-orch-runreq-02",
-    )
-    .await?;
-
-    let first_receipt = first_response
-        .receipt
-        .context("first run_requested orchestration receipt missing")?;
-    let replay_receipt = replay_response
-        .receipt
-        .context("replay run_requested orchestration receipt missing")?;
     assert_eq!(first_receipt.tx_id, replay_receipt.tx_id);
     assert_eq!(first_receipt.commit_id, replay_receipt.commit_id);
 
@@ -2595,6 +2636,11 @@ async fn commit_root_transaction_replays_semantically_equivalent_typed_orchestra
 async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads() -> Result<()> {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let router = test_router_with_backend(backend.clone());
+    seed_transaction_runs(
+        &scoped_storage(backend.clone()),
+        &["run-root-read-01", "run-current-read-01"],
+    )
+    .await?;
     let request = root_request(
         "idem-root-read-01",
         "req-root-read-01",
@@ -2632,7 +2678,7 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
     let (_pinned_manifest, pinned_state) = compactor
         .load_state_for_root_token(&receipt.read_token)
         .await?;
-    assert!(pinned_state.runs.contains_key("run-root-read-01"));
+    assert!(pinned_state.runs["run-root-read-01"].cancel_requested);
 
     let current_catalog = catalog_create_default_schema_request(
         "idem-root-read-cat-current-01",
@@ -2680,8 +2726,8 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
     );
 
     let (_current_manifest, current_state) = compactor.load_state().await?;
-    assert!(current_state.runs.contains_key("run-root-read-01"));
-    assert!(current_state.runs.contains_key("run-current-read-01"));
+    assert!(current_state.runs["run-root-read-01"].cancel_requested);
+    assert!(current_state.runs["run-current-read-01"].cancel_requested);
 
     let pinned_namespaces_after_current = reader
         .list_namespaces_for_root_token(&receipt.read_token)
@@ -2697,16 +2743,8 @@ async fn commit_root_transaction_exposes_pinned_catalog_and_orchestration_reads(
     let (_pinned_manifest_after_current, pinned_state_after_current) = compactor
         .load_state_for_root_token(&receipt.read_token)
         .await?;
-    assert!(
-        pinned_state_after_current
-            .runs
-            .contains_key("run-root-read-01")
-    );
-    assert!(
-        !pinned_state_after_current
-            .runs
-            .contains_key("run-current-read-01")
-    );
+    assert!(pinned_state_after_current.runs["run-root-read-01"].cancel_requested);
+    assert!(!pinned_state_after_current.runs["run-current-read-01"].cancel_requested);
 
     Ok(())
 }
@@ -3465,6 +3503,47 @@ async fn transaction_event_ids_cannot_advance_compaction_frontier_outside_skew()
         manifest.watermarks.last_committed_event_id.as_deref(),
         Some(next.events[0].event_id.as_str())
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_upgrade_idempotency_marker_does_not_exempt_ulid_format() -> Result<()> {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let storage = scoped_storage(backend.clone());
+    let router = test_router_with_backend(backend);
+    let key = "pre-upgrade-marker";
+    let marker = ControlPlaneIdempotencyRecord {
+        tx_id: ulid::Ulid::new().to_string(),
+        kind: ControlPlaneTxKind::OrchestrationBatch,
+        request_id: key.into(),
+        idempotency_key: key.into(),
+        request_hash: "sha256:pre-upgrade".into(),
+        created_at: Utc::now(),
+        visible_at: None,
+        tx_record: None,
+    };
+    let path = ControlPlaneTxPaths::idempotency(ControlPlaneTxDomain::Orchestration, key);
+    let bytes = Bytes::from(serde_json::to_vec(&marker)?);
+    storage
+        .put_raw(&path, bytes.clone(), WritePrecondition::DoesNotExist)
+        .await?;
+    let mut request = orchestration_request(key, key, "cancel-target");
+    request.events[0].event_id = "pre-upgrade-id".into();
+    let (status, error) = post_error_json(
+        router,
+        "/api/v1/transactions/commitOrchestrationBatch",
+        &request,
+        key,
+        key,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("canonical ULID"))
+    );
+    assert_eq!(storage.get_raw(&path).await?, bytes);
     Ok(())
 }
 

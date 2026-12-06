@@ -44,8 +44,10 @@ use arco_proto::arco::controlplane::v1::{
 
 use super::{
     CatalogMutation, ControlPlaneTransactionService, OrchestrationBatchMutation,
-    RESERVED_ROOT_CHILD_KEY_PREFIX, ResolvedRequestMetadata, RootMutation,
-    root_domain_commit_from_catalog, root_domain_commit_from_orchestration, root_request_hash,
+    RESERVED_ROOT_CHILD_KEY_PREFIX, ResolvedRequestMetadata, RootMutation, canonical_event_id_time,
+    controller_owned_event, root_domain_commit_from_catalog, root_domain_commit_from_orchestration,
+    root_request_hash, stamp_cancellation_principal, validate_event_id_window,
+    validate_transaction_event_key,
 };
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -119,6 +121,8 @@ struct PersistedHandleMutation {
     ordinal: u64,
     kind: ControlPlaneTxKind,
     mutation: StagedMutation,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    orchestration_admitted: bool,
 }
 
 impl PersistedHandleMutation {
@@ -134,6 +138,7 @@ impl PersistedHandleMutation {
             scope: handle.scope.clone(),
             ordinal,
             kind: mutation.kind(),
+            orchestration_admitted: mutation.orchestration_events().is_some(),
             mutation,
         };
         record.validate(handle)?;
@@ -212,6 +217,17 @@ impl StagedMutation {
             ControlPlaneTxKind::CatalogDdl => ControlPlaneTxDomain::Catalog,
             ControlPlaneTxKind::OrchestrationBatch => ControlPlaneTxDomain::Orchestration,
             ControlPlaneTxKind::RootCommit => ControlPlaneTxDomain::Root,
+        }
+    }
+
+    fn orchestration_events(&self) -> Option<&[OrchestrationEvent]> {
+        match self {
+            Self::Catalog { .. } => None,
+            Self::Orchestration { events } => Some(events),
+            Self::Root { mutations } => mutations.iter().find_map(|mutation| match mutation {
+                StagedRootMutation::Orchestration { events } => Some(events.as_slice()),
+                StagedRootMutation::Catalog { .. } => None,
+            }),
         }
     }
 
@@ -415,6 +431,33 @@ impl HandleIdentityAuthorityRecord {
 }
 
 impl PersistedHandleMutation {
+    fn validate_orchestration_execution(&self) -> Result<(), ApiError> {
+        let Some(events) = self.mutation.orchestration_events() else {
+            return Ok(());
+        };
+        for event in events {
+            if !matches!(
+                event.data,
+                OrchestrationEventData::RunCancelRequested { .. }
+            ) {
+                return Err(controller_owned_event(event.data.event_type()));
+            }
+            validate_transaction_event_key(event)?;
+            if canonical_event_id_time(&event.event_id)? != event.timestamp {
+                return Err(ApiError::bad_request(
+                    "staged cancellation timestamp must match its event_id",
+                ));
+            }
+        }
+        // Only staging can attest that the immutable bytes passed the wall-clock check.
+        if !self.orchestration_admitted {
+            return Err(ApiError::conflict(
+                "orchestration handle predates current admission rules; restage in a new handle",
+            ));
+        }
+        Ok(())
+    }
+
     fn direct_identity(&self) -> String {
         format!("handle:{}:mutation:{:020}", self.handle_id, self.ordinal)
     }
@@ -832,6 +875,7 @@ fn validate_events(
     }
     let mut event_paths = BTreeSet::new();
     for event in events {
+        canonical_event_id_time(&event.event_id)?;
         if event.tenant_id != scope.tenant_id || event.workspace_id != scope.workspace_id {
             return Err(ApiError::bad_request(
                 "orchestration event scope does not match its handle",
@@ -1563,11 +1607,12 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         handle_id: &str,
         review_token: &str,
         ordinal: u64,
-        batch: OrchestrationBatchSpec,
+        mut batch: OrchestrationBatchSpec,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
         self.authorize_stage_request(handle_id, review_token)
             .await?;
+        stamp_cancellation_principal(&mut batch.events, &self.transaction_service.ctx);
         let batch = OrchestrationBatchMutation::from_spec(&batch)?;
         let events = batch
             .events(&self.handle_metadata("stage", "stage"))
@@ -1592,14 +1637,17 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
         handle_id: &str,
         review_token: &str,
         ordinal: u64,
-        mutations: Vec<DomainMutation>,
+        mut mutations: Vec<DomainMutation>,
         now: DateTime<Utc>,
     ) -> Result<ControlPlaneHandleRecord, ApiError> {
         self.authorize_stage_request(handle_id, review_token)
             .await?;
         let metadata = self.handle_metadata("stage-root", "stage-root");
         let mut staged = Vec::with_capacity(mutations.len());
-        for mutation in &mutations {
+        for mutation in &mut mutations {
+            if let Some(domain_mutation::Kind::Orchestration(batch)) = &mut mutation.kind {
+                stamp_cancellation_principal(&mut batch.events, &self.transaction_service.ctx);
+            }
             match RootMutation::from_proto(mutation).map_err(|error| {
                 if matches!(
                     mutation.kind.as_ref(),
@@ -1742,32 +1790,12 @@ impl<'a> ControlPlaneTransactionHandleService<'a> {
                     "staged mutation path contains conflicting immutable content",
                 ));
             }
-        } else {
-            let validate = |events: &[OrchestrationEvent]| -> Result<(), ApiError> {
-                let envelopes = events
-                    .iter()
-                    .map(event_to_proto_envelope)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| ApiError::bad_request("orchestration handle event is invalid"))?;
-                OrchestrationBatchMutation { events: envelopes }.validate_event_ids(
-                    Utc::now(),
-                    self.transaction_service
-                        .state
-                        .config
-                        .orchestration_event_id_max_skew_secs,
-                )
-            };
-            match &staged.mutation {
-                StagedMutation::Orchestration { events } => validate(events)?,
-                StagedMutation::Root { mutations } => {
-                    for mutation in mutations {
-                        if let StagedRootMutation::Orchestration { events } = mutation {
-                            validate(events)?;
-                        }
-                    }
-                }
-                StagedMutation::Catalog { .. } => {}
-            }
+        } else if let Some(events) = staged.mutation.orchestration_events() {
+            validate_event_id_window(
+                events.iter().map(|event| event.event_id.as_str()),
+                Utc::now(),
+                &self.transaction_service.state.config,
+            )?;
         }
 
         if let Some(authority) = load_exact_identity_authority(
@@ -2530,6 +2558,10 @@ impl ControlPlaneTransactionHandleService<'_> {
             return Err(ApiError::internal(
                 "prepared transaction handle participant set is inconsistent",
             ));
+        }
+
+        for mutation in &staged {
+            mutation.validate_orchestration_execution()?;
         }
 
         self.ensure_drive_revision_capacity(&stored.record)?;

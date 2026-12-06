@@ -62,7 +62,9 @@ use arco_proto::arco::controlplane::v1::{
     RootTxParticipant, RootTxReceipt as ProtoRootTxReceipt, RootTxStatus, ScopedMetastoreMutation,
     TransactionDomain, TransactionStatus, domain_mutation,
 };
-use arco_proto::arco::orchestration::v1::OrchestrationEventEnvelope;
+use arco_proto::arco::orchestration::v1::{
+    OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
+};
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
@@ -84,8 +86,10 @@ mod admission_tests {
     };
 
     #[test]
-    fn transaction_batches_accept_only_run_intents() {
+    fn transaction_batches_accept_only_run_cancellation() {
         let forbidden = vec![
+            Event::RunTriggered(proto::RunTriggered::default()),
+            Event::RunRequested(proto::RunRequested::default()),
             Event::PlanCreated(proto::PlanCreated::default()),
             Event::TaskStarted(proto::TaskStarted::default()),
             Event::TaskHeartbeat(proto::TaskHeartbeat::default()),
@@ -114,41 +118,58 @@ mod admission_tests {
             assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
             assert!(error.message().contains(&name), "{name}: {error:?}");
         }
-        for event in [
-            Event::RunRequested(proto::RunRequested::default()),
-            Event::RunTriggered(proto::RunTriggered::default()),
-            Event::RunCancelRequested(proto::RunCancelRequested::default()),
-        ] {
-            let envelope = OrchestrationEventEnvelope {
-                event: Some(event),
-                ..Default::default()
-            };
-            assert!(OrchestrationBatchMutation::from_parts(&[envelope]).is_ok());
-        }
+        let envelope = OrchestrationEventEnvelope {
+            event_id: ulid::Ulid::new().to_string(),
+            timestamp: super::chrono_to_timestamp(chrono::Utc::now()),
+            idempotency_key: "cancel_req:run".into(),
+            event: Some(Event::RunCancelRequested(proto::RunCancelRequested {
+                run_id: "run".into(),
+                reason: None,
+                requested_by: "principal".into(),
+            })),
+            ..Default::default()
+        };
+        assert!(OrchestrationBatchMutation::from_parts(&[envelope]).is_ok());
     }
 
     #[test]
     fn event_id_skew_checks_both_inclusive_boundaries() {
         let now = chrono::DateTime::from_timestamp(1_784_000_000, 0).expect("time");
         let now_ms = u64::try_from(now.timestamp_millis()).expect("positive time");
-        for (offset, accepted) in [
-            (-301_000, false),
-            (-300_000, true),
-            (300_000, true),
-            (301_000, false),
+        for (config, past_ms, future_ms) in [
+            (crate::config::Config::default(), 300_000, 10_000),
+            (
+                crate::config::Config {
+                    orchestration_event_id_max_skew_secs: 2,
+                    orchestration_event_id_max_future_skew_secs: 20,
+                    ..crate::config::Config::default()
+                },
+                2_000,
+                20_000,
+            ),
+            (
+                crate::config::Config {
+                    orchestration_event_id_max_future_skew_secs: 30,
+                    ..crate::config::Config::default()
+                },
+                300_000,
+                29_000,
+            ),
         ] {
-            let timestamp = u64::try_from(i128::from(now_ms) + offset).expect("positive time");
-            let batch = OrchestrationBatchMutation {
-                events: vec![OrchestrationEventEnvelope {
-                    event_id: ulid::Ulid::from_parts(timestamp, 1).to_string(),
-                    ..Default::default()
-                }],
-            };
-            assert_eq!(
-                batch.validate_event_ids(now, 300).is_ok(),
-                accepted,
-                "offset {offset}"
-            );
+            for (offset, accepted) in [
+                (-past_ms - 1, false),
+                (-past_ms, true),
+                (future_ms, true),
+                (future_ms + 1, false),
+            ] {
+                let timestamp = u64::try_from(i128::from(now_ms) + offset).expect("positive time");
+                let event_id = ulid::Ulid::from_parts(timestamp, 1).to_string();
+                assert_eq!(
+                    super::validate_event_id_window([event_id.as_str()], now, &config).is_ok(),
+                    accepted,
+                    "offset {offset}"
+                );
+            }
         }
     }
 }
@@ -226,10 +247,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
     /// Commits an orchestration batch and returns the visible receipt.
     pub async fn commit_orchestration_batch(
         &self,
-        request: CommitOrchestrationBatchRequest,
+        mut request: CommitOrchestrationBatchRequest,
     ) -> Result<CommitOrchestrationBatchResponse, ApiError> {
         crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
-        let batch = OrchestrationBatchMutation::from_request(&request)?;
+        stamp_cancellation_principal(&mut request.events, &self.ctx);
+        let batch = OrchestrationBatchMutation::from_parts(&request.events)?;
         request
             .validate_contract()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -298,12 +320,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
     async fn commit_root_transaction_with_policy(
         &self,
-        request: CommitRootTransactionRequest,
+        mut request: CommitRootTransactionRequest,
         claim_policy: IdempotencyClaimPolicy<'_>,
     ) -> Result<CommitRootTransactionResponse, ApiError> {
         crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
-        for mutation in &request.mutations {
-            if let Some(domain_mutation::Kind::Orchestration(batch)) = &mutation.kind {
+        for mutation in &mut request.mutations {
+            if let Some(domain_mutation::Kind::Orchestration(batch)) = &mut mutation.kind {
+                if !claim_policy.is_frozen() {
+                    stamp_cancellation_principal(&mut batch.events, &self.ctx);
+                }
                 OrchestrationBatchMutation::from_spec(batch)?;
             }
         }
@@ -2319,10 +2344,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 {
                     WriteOutcome::PreconditionFailed
                 } else {
-                    batch.validate_event_ids(
-                        Utc::now(),
-                        self.state.config.orchestration_event_id_max_skew_secs,
-                    )?;
+                    batch.validate_event_ids(Utc::now(), &self.state.config)?;
                     self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
                         .await?
                 }
@@ -3482,16 +3504,11 @@ struct OrchestrationBatchMutation {
 }
 
 impl OrchestrationBatchMutation {
-    fn from_request(request: &CommitOrchestrationBatchRequest) -> Result<Self, ApiError> {
-        Self::from_parts(&request.events)
-    }
-
     fn from_spec(spec: &OrchestrationBatchSpec) -> Result<Self, ApiError> {
         Self::from_parts(&spec.events)
     }
 
     fn from_parts(events: &[OrchestrationEventEnvelope]) -> Result<Self, ApiError> {
-        use arco_proto::arco::orchestration::v1::orchestration_event_envelope::Event;
         if events.is_empty() {
             return Err(ApiError::bad_request(
                 "orchestration batch must include at least one event",
@@ -3499,19 +3516,7 @@ impl OrchestrationBatchMutation {
         }
 
         for envelope in events {
-            match envelope.event.as_ref() {
-                Some(
-                    Event::RunRequested(_) | Event::RunTriggered(_) | Event::RunCancelRequested(_),
-                )
-                | None => {}
-                Some(event) => {
-                    let description = format!("{event:?}");
-                    let name = description.split('(').next().unwrap_or("unknown");
-                    return Err(ApiError::bad_request(format!(
-                        "orchestration event type {name} is not allowed in transaction batches; task facts must use task-token callbacks"
-                    )));
-                }
-            }
+            transaction_event_from_envelope("", "", envelope)?;
         }
 
         Ok(Self {
@@ -3519,27 +3524,16 @@ impl OrchestrationBatchMutation {
         })
     }
 
-    fn validate_event_ids(&self, now: DateTime<Utc>, max_skew_secs: u64) -> Result<(), ApiError> {
-        let now_ms = u64::try_from(now.timestamp_millis())
-            .map_err(|_| ApiError::internal("server clock predates ULID epoch"))?;
-        let max_skew_ms = max_skew_secs.clamp(1, 300) * 1000;
-        for envelope in &self.events {
-            let id = Ulid::from_string(&envelope.event_id).map_err(|_| {
-                ApiError::bad_request("orchestration event_id must be a canonical ULID")
-            })?;
-            if id.to_string() != envelope.event_id {
-                return Err(ApiError::bad_request(
-                    "orchestration event_id must be a canonical ULID",
-                ));
-            }
-            if id.timestamp_ms().abs_diff(now_ms) > max_skew_ms {
-                return Err(ApiError::bad_request(format!(
-                    "orchestration event_id must be within {} seconds of server time",
-                    max_skew_ms / 1000
-                )));
-            }
-        }
-        Ok(())
+    fn validate_event_ids(
+        &self,
+        now: DateTime<Utc>,
+        config: &crate::config::Config,
+    ) -> Result<(), ApiError> {
+        validate_event_id_window(
+            self.events.iter().map(|event| event.event_id.as_str()),
+            now,
+            config,
+        )
     }
 
     fn request_hash_value(
@@ -3573,7 +3567,7 @@ impl OrchestrationBatchMutation {
     fn events(&self, meta: &ResolvedRequestMetadata) -> Result<Vec<OrchestrationEvent>, ApiError> {
         self.events
             .iter()
-            .map(|event| envelope_to_event(meta, event))
+            .map(|event| transaction_event_from_envelope(&meta.tenant, &meta.workspace, event))
             .collect()
     }
 }
@@ -4075,12 +4069,101 @@ fn sanitize_runtime_events_for_request_hash(
         .collect()
 }
 
-fn envelope_to_event(
-    meta: &ResolvedRequestMetadata,
+fn stamp_cancellation_principal(events: &mut [OrchestrationEventEnvelope], ctx: &RequestContext) {
+    for envelope in events {
+        if let Some(ProtoEvent::RunCancelRequested(event)) = &mut envelope.event {
+            ctx.user_id
+                .as_deref()
+                .unwrap_or("api")
+                .clone_into(&mut event.requested_by);
+        }
+    }
+}
+
+fn transaction_event_from_envelope(
+    tenant: &str,
+    workspace: &str,
     envelope: &OrchestrationEventEnvelope,
 ) -> Result<OrchestrationEvent, ApiError> {
-    event_from_proto_envelope(&meta.tenant, &meta.workspace, envelope)
-        .map_err(|error| ApiError::bad_request(format!("invalid orchestration event: {error}")))
+    let kind = envelope
+        .event
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("orchestration event kind is required"))?;
+    let name = match kind {
+        ProtoEvent::RunCancelRequested(_) => None,
+        ProtoEvent::RunTriggered(_) => Some("RunTriggered"),
+        ProtoEvent::RunRequested(_) => Some("RunRequested"),
+        ProtoEvent::PlanCreated(_) => Some("PlanCreated"),
+        ProtoEvent::TaskStarted(_) => Some("TaskStarted"),
+        ProtoEvent::TaskHeartbeat(_) => Some("TaskHeartbeat"),
+        ProtoEvent::TaskFinished(_) => Some("TaskFinished"),
+        ProtoEvent::TaskCompletionRecorded(_) => Some("TaskCompletionRecorded"),
+        ProtoEvent::TaskOutputVisibilityChanged(_) => Some("TaskOutputVisibilityChanged"),
+        ProtoEvent::DispatchRequested(_) => Some("DispatchRequested"),
+        ProtoEvent::DispatchEnqueued(_) => Some("DispatchEnqueued"),
+        ProtoEvent::TimerRequested(_) => Some("TimerRequested"),
+        ProtoEvent::TimerEnqueued(_) => Some("TimerEnqueued"),
+        ProtoEvent::TimerFired(_) => Some("TimerFired"),
+        ProtoEvent::ScheduleDefinitionUpserted(_) => Some("ScheduleDefinitionUpserted"),
+        ProtoEvent::ScheduleTicked(_) => Some("ScheduleTicked"),
+        ProtoEvent::SensorEvaluated(_) => Some("SensorEvaluated"),
+        ProtoEvent::BackfillCreated(_) => Some("BackfillCreated"),
+        ProtoEvent::BackfillChunkPlanned(_) => Some("BackfillChunkPlanned"),
+        ProtoEvent::BackfillStateChanged(_) => Some("BackfillStateChanged"),
+    };
+    if let Some(name) = name {
+        return Err(controller_owned_event(name));
+    }
+    let mut event = event_from_proto_envelope(tenant, workspace, envelope)
+        .map_err(|error| ApiError::bad_request(format!("invalid orchestration event: {error}")))?;
+    validate_transaction_event_key(&event)?;
+    // The admitted ULID fixes ledger time without making identical retries depend on wall time.
+    event.timestamp = canonical_event_id_time(&event.event_id)?;
+    Ok(event)
+}
+
+fn controller_owned_event(name: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "orchestration event type {name} is controller-owned or worker-owned; transaction batches accept only RunCancelRequested"
+    ))
+}
+
+fn validate_transaction_event_key(event: &OrchestrationEvent) -> Result<(), ApiError> {
+    if event.idempotency_key != event.data.idempotency_key() {
+        return Err(ApiError::bad_request(
+            "orchestration idempotency_key must match the event's derived key",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_event_id_time(id: &str) -> Result<DateTime<Utc>, ApiError> {
+    Ulid::from_string(id)
+        .ok()
+        .filter(|parsed| parsed.to_string() == id)
+        .and_then(|parsed| i64::try_from(parsed.timestamp_ms()).ok())
+        .and_then(DateTime::from_timestamp_millis)
+        .ok_or_else(|| ApiError::bad_request("orchestration event_id must be a canonical ULID"))
+}
+
+fn validate_event_id_window<'a>(
+    event_ids: impl IntoIterator<Item = &'a str>,
+    now: DateTime<Utc>,
+    config: &crate::config::Config,
+) -> Result<(), ApiError> {
+    let (past_ms, future_ms) = config.orchestration_event_id_window_ms();
+    for event_id in event_ids {
+        let delta = canonical_event_id_time(event_id)?.timestamp_millis() - now.timestamp_millis();
+        let limit = if delta < 0 { past_ms } else { future_ms };
+        if delta.unsigned_abs() > limit {
+            return Err(ApiError::bad_request(format!(
+                "orchestration event_id must be at most {} seconds in the past or {} seconds in the future",
+                past_ms / 1000,
+                future_ms / 1000,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn chrono_to_timestamp(timestamp: DateTime<Utc>) -> Option<prost_types::Timestamp> {

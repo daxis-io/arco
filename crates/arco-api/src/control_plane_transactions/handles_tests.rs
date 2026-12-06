@@ -39,8 +39,8 @@ use arco_proto::arco::common::v1::{PartitionDimension, PartitionKey};
 use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
 use arco_proto::arco::controlplane::v1::{DomainMutation, OrchestrationBatchSpec, domain_mutation};
 use arco_proto::arco::orchestration::v1::{
-    ManualTrigger, OrchestrationEventEnvelope, RunTriggered, TaskCallbackOutput, TaskFinished,
-    TaskOutcome, TriggerInfo, orchestration_event_envelope, trigger_info,
+    OrchestrationEventEnvelope, RunCancelRequested, TaskCallbackOutput, TaskFinished, TaskOutcome,
+    orchestration_event_envelope,
 };
 
 use super::ControlPlaneTransactionService;
@@ -462,23 +462,14 @@ fn orchestration_batch(run_id: &str, event_id: &str) -> OrchestrationBatchSpec {
                 nanos: 0,
             }),
             source: format!("arco-flow/{TENANT}/{WORKSPACE}"),
-            idempotency_key: format!("event:{run_id}"),
+            idempotency_key: format!("cancel_req:{run_id}"),
             correlation_id: Some(run_id.to_string()),
             causation_id: None,
-            event: Some(orchestration_event_envelope::Event::RunTriggered(
-                RunTriggered {
+            event: Some(orchestration_event_envelope::Event::RunCancelRequested(
+                RunCancelRequested {
                     run_id: run_id.to_string(),
-                    plan_id: format!("plan-{run_id}"),
-                    trigger: Some(TriggerInfo {
-                        trigger: Some(trigger_info::Trigger::Manual(ManualTrigger {
-                            user_id: "handle-reviewer".to_string(),
-                            request_id: None,
-                        })),
-                    }),
-                    root_assets: Vec::new(),
-                    run_key: Some(format!("manual:{run_id}")),
-                    labels: Default::default(),
-                    code_version: None,
+                    reason: None,
+                    requested_by: "client-placeholder".into(),
                 },
             )),
         }],
@@ -4573,6 +4564,109 @@ async fn final_visible_handle_cas_loss_recovers_without_reexecuting_participant(
 }
 
 #[tokio::test]
+async fn handle_execution_rejects_pre_upgrade_orchestration_without_admission() {
+    for root in [false, true] {
+        for (case, expected) in [
+            ("legacy", "restage"),
+            ("type", "TaskFinished"),
+            ("key", "derived key"),
+            ("format", "canonical ULID"),
+            ("timestamp", "timestamp must match"),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let (state, ctx) = service(backend.clone());
+            let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
+                .expect("handle service");
+            let now = Utc::now();
+            let created = handles
+                .create_handle(Duration::from_secs(600), now)
+                .await
+                .expect("create handle");
+            let id = &created.handle.handle_id;
+            let token = created.review_token.expose();
+            let batch = orchestration_batch("run-upgrade", &ulid::Ulid::new().to_string());
+            if root {
+                handles
+                    .stage_root(
+                        id,
+                        token,
+                        1,
+                        vec![DomainMutation {
+                            kind: Some(domain_mutation::Kind::Orchestration(batch)),
+                        }],
+                        now,
+                    )
+                    .await
+                    .expect("stage root");
+            } else {
+                handles
+                    .stage_orchestration(id, token, 1, batch, now)
+                    .await
+                    .expect("stage orchestration");
+            }
+            let prepared = handles
+                .prepare_handle(id, token, now)
+                .await
+                .expect("prepare");
+            rewrite_staged_and_rebind(backend.clone(), id, 1, |wire| {
+                wire.as_object_mut()
+                    .expect("staged object")
+                    .remove("orchestration_admitted");
+                let events = if root {
+                    &mut wire["mutation"]["mutations"][0]["events"]
+                } else {
+                    &mut wire["mutation"]["events"]
+                };
+                let event = &mut events[0];
+                match case {
+                    "type" => {
+                        let fixture =
+                            task_finished_batch(&format!("arco-flow/{TENANT}/{WORKSPACE}"), None);
+                        let historical =
+                            arco_flow::orchestration::proto::event_from_proto_envelope(
+                                TENANT,
+                                WORKSPACE,
+                                &fixture.events[0],
+                            )
+                            .expect("legacy task event");
+                        event["event_type"] = serde_json::json!(historical.event_type);
+                        event["idempotency_key"] =
+                            serde_json::json!(historical.data.idempotency_key());
+                        event["data"] = serde_json::to_value(historical.data)
+                            .expect("encode legacy task event");
+                    }
+                    "key" => event["idempotency_key"] = serde_json::json!("finished:R:T:1"),
+                    "format" => event["event_id"] = serde_json::json!("legacy-non-ulid"),
+                    "timestamp" => event["timestamp"] = serde_json::json!("2100-01-01T00:00:00Z"),
+                    _ => {}
+                }
+            })
+            .await;
+            let error = handles
+                .commit_handle(id, token, now)
+                .await
+                .expect_err("fail closed");
+            assert!(
+                error.message().contains(expected),
+                "root={root} case={case}: {error:?}"
+            );
+            let participant = &prepared.participants[0];
+            let storage = ctx.scoped_storage(backend).expect("scoped storage");
+            assert!(
+                storage
+                    .head_raw(&ControlPlaneTxPaths::idempotency(
+                        participant.domain,
+                        &participant.idempotency_key,
+                    ))
+                    .await
+                    .expect("head participant claim")
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn staged_orchestration_replays_and_commits_after_event_id_skew_window() {
     for root in [false, true] {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
@@ -4697,7 +4791,7 @@ async fn orchestration_staging_persists_runtime_events_and_uses_existing_executo
         .expect("staged orchestration bytes");
     let wire = String::from_utf8_lossy(&staged);
     assert!(wire.contains("orchestration"));
-    assert!(wire.contains("run_triggered"));
+    assert!(wire.contains("run_cancel_requested"));
     assert!(!wire.contains("protoHex"));
     handles
         .prepare_handle(
@@ -4735,17 +4829,7 @@ async fn orchestration_durable_append_recovery_finishes_the_same_transaction() {
         .create_handle(Duration::from_secs(600), now)
         .await
         .expect("create orchestration recovery handle");
-    let mut reviewed_batch = orchestration_batch("run-handle-repair", "01KXHANDLEREPAIR0000000001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(run)) =
-        reviewed_batch.events[0].event.as_mut()
-    else {
-        panic!("run-triggered recovery fixture");
-    };
-    run.labels = BTreeMap::from([
-        ("zeta".to_string(), "last".to_string()),
-        ("alpha".to_string(), "first".to_string()),
-        ("middle".to_string(), "between".to_string()),
-    ]);
+    let reviewed_batch = orchestration_batch("run-handle-repair", "01KXHANDLEREPAIR0000000001");
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -5423,7 +5507,7 @@ async fn orchestration_receipt_conflict_must_match_the_reviewed_manifest_authori
 }
 
 #[tokio::test]
-async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() {
+async fn orchestration_staging_uses_canonical_bytes_and_server_actor() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let (state, ctx) = service(backend.clone());
     let handles = ControlPlaneTransactionHandleService::new(&state, ctx.clone())
@@ -5434,16 +5518,7 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
         .await
         .expect("create canonical handle");
 
-    let mut first = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(first_run)) =
-        first.events[0].event.as_mut()
-    else {
-        panic!("run-triggered fixture");
-    };
-    first_run.labels = BTreeMap::from([
-        ("zeta".to_string(), "last".to_string()),
-        ("alpha".to_string(), "first".to_string()),
-    ]);
+    let first = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -5453,7 +5528,7 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("stage first map order");
+        .expect("stage first cancellation");
 
     let path = ControlPlaneTxPaths::handle_mutation(&created.handle.handle_id, 1)
         .expect("canonical staged path");
@@ -5469,16 +5544,17 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
         "immutable staged bytes must use canonical JSON"
     );
 
+    assert_eq!(
+        value["mutation"]["events"][0]["data"]["requested_by"],
+        "user-handle-tests"
+    );
     let mut second = orchestration_batch("run-canonical", "01KXHANDLECANONICAL00001");
-    let Some(orchestration_event_envelope::Event::RunTriggered(second_run)) =
+    let Some(orchestration_event_envelope::Event::RunCancelRequested(cancel)) =
         second.events[0].event.as_mut()
     else {
-        panic!("run-triggered fixture");
+        panic!("run cancellation fixture");
     };
-    second_run.labels = BTreeMap::from([
-        ("alpha".to_string(), "first".to_string()),
-        ("zeta".to_string(), "last".to_string()),
-    ]);
+    cancel.requested_by = "different-untrusted-actor".to_string();
     handles
         .stage_orchestration(
             &created.handle.handle_id,
@@ -5488,7 +5564,7 @@ async fn orchestration_staging_uses_canonical_bytes_for_equivalent_map_orders() 
             now + chrono::Duration::seconds(1),
         )
         .await
-        .expect("equivalent map order is a byte-identical retry");
+        .expect("the authoritative actor makes this a byte-identical retry");
     assert_eq!(
         storage.get_raw(&path).await.expect("retried staged bytes"),
         first_bytes
@@ -5842,12 +5918,12 @@ async fn root_handle_rejects_duplicate_orchestration_event_paths_before_staging(
         &ulid::Ulid::new().to_string(),
     );
     batch.events.push(batch.events[0].clone());
-    let Some(orchestration_event_envelope::Event::RunTriggered(event)) =
+    let Some(orchestration_event_envelope::Event::RunCancelRequested(event)) =
         batch.events[1].event.as_mut()
     else {
-        panic!("run-triggered fixture");
+        panic!("run cancellation fixture");
     };
-    event.plan_id = "divergent-duplicate-plan".to_string();
+    event.reason = Some("divergent duplicate reason".to_string());
 
     let error = handles
         .stage_root(

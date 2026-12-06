@@ -48,6 +48,16 @@ pub(crate) mod projection_measurement;
 #[doc(hidden)]
 pub mod projection_measurement;
 
+#[cfg(feature = "test-utils")]
+tokio::task_local! {
+    /// Pauses a mounted request after the table object matches its name index.
+    #[doc(hidden)]
+    pub static AFTER_TABLE_RESOLVED: std::cell::Cell<Option<(
+        tokio::sync::oneshot::Sender<String>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>>;
+}
+
 const OBJECT_KEY_TAG: u8 = 1;
 const NAME_INDEX_KEY_TAG: u8 = 2;
 const IDEMPOTENCY_KEY_TAG: u8 = 3;
@@ -2703,6 +2713,11 @@ impl ControlCatalogAuthority {
             return Err(CatalogError::InvariantViolation {
                 message: format!("table name index does not match its object {id}"),
             });
+        }
+        #[cfg(feature = "test-utils")]
+        if let Ok(Some((resolved, resume))) = AFTER_TABLE_RESOLVED.try_with(std::cell::Cell::take) {
+            let _ = resolved.send(id);
+            let _ = resume.await;
         }
         Ok(Some(Table::from(record)))
     }

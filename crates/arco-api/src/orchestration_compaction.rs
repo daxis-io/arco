@@ -147,7 +147,9 @@ pub async fn append_events_and_compact_with_result(
             )))
         })?;
 
-        let publish_result = compact_orchestration_events_requiring(
+        // Boxed: an in-process compaction is a large future, and it would
+        // otherwise be inlined into every batch-commit future.
+        let publish_result = Box::pin(compact_orchestration_events_requiring(
             config,
             storage.clone(),
             event_paths.clone(),
@@ -155,7 +157,7 @@ pub async fn append_events_and_compact_with_result(
             lock_path,
             request_id,
             &required_fold_capabilities,
-        )
+        ))
         .await
         .map_err(|error| OrchestrationCommitError::AmbiguousAfterAppend {
             error,

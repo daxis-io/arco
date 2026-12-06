@@ -48,10 +48,11 @@ it in the shared manifest planner (`plan_manifest_tasks` in
 manual runs and automation both use. A selected key reaches only partitioned
 assets whose declaration accepts it. Unpartitioned upstreams and downstreams
 are planned, dispatched and recorded without a key, and a partitioned asset
-that does not accept the key rejects the plan. Reruns drop the inherited key
-from tasks whose frozen asset declaration is unpartitioned. Plans accepted
-before the change are frozen and recover with the keys they were accepted
-with. The contract is in the orchestration product contract's "Partition
+that does not accept the key rejects the plan. Reruns validate each inherited
+key against the task's frozen partition declaration: unpartitioned assets run
+without a key, and a key a partitioned asset does not accept rejects the
+rerun. Plans accepted before the change are frozen and recover with the keys
+they were accepted with. The contract is in the orchestration product contract's "Partition
 scope" section (`docs/guide/src/reference/orchestration-product-contract.md`).
 
 `g0_b_unpartitioned_upstreams_carry_no_partition_key` is no longer ignored. On

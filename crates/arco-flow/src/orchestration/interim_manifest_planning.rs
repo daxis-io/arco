@@ -670,27 +670,175 @@ pub fn plan_manifest_tasks(
     Ok(tasks)
 }
 
-/// Scopes partition keys that a rerun inherits from its parent's frozen plan.
+/// Returns the partition declaration frozen in one accepted task payload.
 ///
-/// A rerun keeps each task's accepted partition key, except that a task whose
-/// frozen asset declaration is unpartitioned runs unpartitioned. This removes
-/// the key that plans accepted before upstream scoping stamped on unpartitioned
-/// assets. A task whose frozen payload carries no partition declaration, such
-/// as one from a plan accepted before declarations were frozen, keeps the
-/// inherited key.
-pub fn scope_inherited_partition_keys(tasks: &mut [TaskDef], payloads: &BTreeMap<String, Value>) {
+/// Manifest-backed payloads freeze the asset declaration, whose
+/// `partitioning` is `null` for an unpartitioned asset. `None` means the
+/// payload froze no declaration at all.
+#[must_use]
+pub fn frozen_task_partitioning(payload: &Value) -> Option<&Value> {
+    payload.get("asset")?.get("partitioning")
+}
+
+/// Validates one partition key that a rerun inherits from its parent.
+///
+/// An unpartitioned asset runs without a key. For a partitioned asset the
+/// inherited key must be canonical and accepted by [`normalize_partition_key`]
+/// with every dimension, type and value check. Only the legacy time-string
+/// encoding cutoff is relaxed: a key accepted with a time string before the
+/// cutoff remains valid. The task keeps the key's accepted spelling.
+///
+/// # Errors
+/// Rejects a key the asset's frozen declaration does not accept.
+pub fn scope_inherited_partition_key(
+    partitioning: &PartitioningSpec,
+    inherited: &str,
+    evaluation_time: DateTime<Utc>,
+) -> std::result::Result<Option<String>, PartitionKeyError> {
+    if !partitioning.is_partitioned {
+        return Ok(None);
+    }
+    let key = PartitionKey::parse(inherited).map_err(|error| {
+        PartitionKeyError::invalid(format!("invalid inherited partition key: {error}"))
+    })?;
+    if key.canonical_string() != inherited {
+        return Err(PartitionKeyError::new(
+            "NonCanonicalPartitionKey",
+            "inherited partition key is not canonical",
+        ));
+    }
+    scope_partition_key(partitioning, &key, None, evaluation_time)?;
+    Ok(Some(inherited.to_string()))
+}
+
+/// Validates the partition keys a rerun inherits from its parent's frozen plan.
+///
+/// A rerun keeps its parent's frozen graph and each task's accepted key, but
+/// a new plan never carries a key its asset does not accept. Each key is
+/// checked with [`scope_inherited_partition_key`] against the task's frozen
+/// declaration in `declarations` (keyed by task key): an unpartitioned asset
+/// runs without a key, and a partitioned asset must accept the inherited key.
+/// A keyed task without a frozen declaration is rejected rather than run on
+/// an unchecked key.
+///
+/// # Errors
+/// Rejects an inherited key that is invalid for its task, or a keyed task
+/// whose declaration is unavailable.
+pub fn scope_inherited_partition_keys(
+    tasks: &mut [TaskDef],
+    declarations: &BTreeMap<String, Value>,
+    evaluation_time: DateTime<Utc>,
+) -> std::result::Result<(), PartitionKeyError> {
     for task in tasks {
-        let Some(partitioning) = payloads
-            .get(&task.key)
-            .and_then(|payload| payload.get("asset"))
-            .and_then(|asset| asset.get("partitioning"))
-        else {
+        let Some(inherited) = task.partition_key.as_deref() else {
             continue;
         };
-        if !PartitioningSpec::from_value(partitioning).is_partitioned {
-            task.partition_key = None;
+        let declaration = declarations.get(&task.key).ok_or_else(|| {
+            PartitionKeyError::new(
+                "FrozenDeclarationMissing",
+                format!(
+                    "task {} inherits a partition key, but its frozen partition declaration \
+                     is unavailable; start a new run instead",
+                    task.key
+                ),
+            )
+        })?;
+        task.partition_key = scope_inherited_partition_key(
+            &PartitioningSpec::from_value(declaration),
+            inherited,
+            evaluation_time,
+        )
+        .map_err(|error| {
+            PartitionKeyError::new(
+                error.reason,
+                format!(
+                    "inherited partition key does not apply to task {}: {}",
+                    task.key, error.message
+                ),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Collects the frozen partition declarations of a rerun's tasks.
+///
+/// Each declaration comes from the task's payload in the parent's accepted
+/// plan. A keyed task whose payload froze no declaration recovers it from the
+/// parent plan's frozen manifest when that manifest is still stored. A task
+/// whose declaration cannot be recovered has no entry.
+///
+/// # Errors
+/// Fails on a storage error, or on a frozen manifest that no longer matches
+/// the checksum its plan bound.
+pub async fn rerun_partition_declarations(
+    storage: &ScopedStorage,
+    parent: Option<&AcceptedRunPlan>,
+    tasks: &[TaskDef],
+) -> Result<BTreeMap<String, Value>> {
+    let mut declarations = BTreeMap::new();
+    let mut unresolved = Vec::new();
+    for task in tasks {
+        let frozen = parent
+            .and_then(|plan| plan.task_payloads.get(&task.key))
+            .and_then(frozen_task_partitioning);
+        if let Some(declaration) = frozen {
+            declarations.insert(task.key.clone(), declaration.clone());
+        } else if task.partition_key.is_some() {
+            unresolved.push(task);
         }
     }
+    let Some(manifest) = parent.and_then(|plan| plan.manifest.as_ref()) else {
+        return Ok(declarations);
+    };
+    if unresolved.is_empty() {
+        return Ok(declarations);
+    }
+    let Some(snapshot) = load_accepted_manifest(storage, manifest).await? else {
+        return Ok(declarations);
+    };
+    for task in unresolved {
+        let asset = task.asset_key.as_deref().unwrap_or(task.key.as_str());
+        if let Some(declaration) = snapshot.partitioning.get(asset) {
+            declarations.insert(task.key.clone(), declaration.clone());
+        }
+    }
+    Ok(declarations)
+}
+
+/// Loads the manifest an accepted plan froze, verified against its checksum.
+///
+/// Returns `None` when the manifest object no longer exists.
+///
+/// # Errors
+/// Fails on a storage error, an invalid identifier, or bytes that no longer
+/// match the frozen checksum.
+pub async fn load_accepted_manifest(
+    storage: &ScopedStorage,
+    manifest: &AcceptedManifestRef,
+) -> Result<Option<ManifestSnapshot>> {
+    if manifest.manifest_id.is_empty()
+        || !manifest
+            .manifest_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::configuration("invalid accepted manifest identifier"));
+    }
+    let path = ApiPaths::manifest_path(&manifest.manifest_id);
+    if storage.head_raw(&path).await?.is_none() {
+        return Ok(None);
+    }
+    let bytes = read_metadata(storage, &path).await?;
+    if hex::encode(Sha256::digest(&bytes)) != manifest.sha256 {
+        return Err(Error::configuration("accepted manifest checksum mismatch"));
+    }
+    Ok(Some(ManifestSnapshot::from_bytes(
+        storage.tenant_id(),
+        storage.workspace_id(),
+        &manifest.manifest_id,
+        &bytes,
+    )?))
 }
 
 /// Automation request to plan against one deployed manifest snapshot.
@@ -2070,33 +2218,197 @@ mod tests {
         );
     }
 
+    fn frozen_declarations(snapshot: &ManifestSnapshot) -> BTreeMap<String, Value> {
+        snapshot
+            .task_payloads
+            .iter()
+            .filter_map(|(key, payload)| {
+                frozen_task_partitioning(payload)
+                    .map(|declaration| (key.clone(), declaration.clone()))
+            })
+            .collect()
+    }
+
+    /// Tasks as the planner stamped them before upstream scoping.
+    fn old_shape_tasks(snapshot: &ManifestSnapshot, root: &str, key: &str) -> Vec<TaskDef> {
+        build_task_defs_for_selection(
+            &snapshot.graph,
+            &[root.into()],
+            SelectionOptions {
+                include_upstream: true,
+                include_downstream: false,
+            },
+            Some(key),
+        )
+        .unwrap()
+    }
+
+    fn daily_key(value: ScalarValue) -> String {
+        let mut key = PartitionKey::new();
+        key.insert("date", value);
+        key.canonical_string()
+    }
+
     #[test]
-    fn inherited_keys_drop_only_for_frozen_unpartitioned_declarations() {
+    fn inherited_keys_are_validated_against_frozen_declarations() {
         let snapshot = scope_snapshot();
+        let declarations = frozen_declarations(&snapshot);
         let east = east();
-        // An old-shape plan stamped the key on every task.
-        let mut tasks = build_task_defs_for_selection(
+        let mut tasks = old_shape_tasks(&snapshot, "g.totals", &east);
+        scope_inherited_partition_keys(&mut tasks, &declarations, Utc::now()).unwrap();
+        assert_eq!(
+            planned_keys(&tasks),
+            BTreeMap::from([
+                ("g.joined".to_string(), None),
+                ("g.regional".to_string(), Some(east.clone())),
+                ("g.src".to_string(), None),
+                ("g.totals".to_string(), Some(east.clone())),
+            ])
+        );
+
+        // The old planner stamped the region key on the daily upstream; a
+        // rerun must not freeze a key that asset does not accept.
+        let mut mixed = old_shape_tasks(&snapshot, "g.mixed", &east);
+        let error =
+            scope_inherited_partition_keys(&mut mixed, &declarations, Utc::now()).unwrap_err();
+        assert_eq!(error.reason, "DimensionMismatch");
+        assert!(error.message.contains("g.daily"), "{}", error.message);
+
+        // A keyed task without a frozen declaration fails closed; an unkeyed
+        // one needs none.
+        let mut missing = declarations;
+        missing.remove("g.regional");
+        let mut keyed = old_shape_tasks(&snapshot, "g.totals", &east);
+        let error = scope_inherited_partition_keys(&mut keyed, &missing, Utc::now()).unwrap_err();
+        assert_eq!(error.reason, "FrozenDeclarationMissing");
+        assert!(error.message.contains("g.regional"), "{}", error.message);
+        let mut unkeyed = build_task_defs_for_selection(
             &snapshot.graph,
             &["g.totals".into()],
             SelectionOptions {
                 include_upstream: true,
                 include_downstream: false,
             },
-            Some(&east),
+            None,
         )
         .unwrap();
-        let mut payloads = snapshot.task_payloads;
-        // A legacy payload without a frozen declaration keeps the inherited key.
-        payloads.insert("g.src".into(), serde_json::json!({}));
-        scope_inherited_partition_keys(&mut tasks, &payloads);
+        scope_inherited_partition_keys(&mut unkeyed, &BTreeMap::new(), Utc::now()).unwrap();
+        assert!(unkeyed.iter().all(|task| task.partition_key.is_none()));
+    }
+
+    #[test]
+    fn inherited_time_string_keeps_its_spelling_but_not_invalid_values() {
+        let snapshot = scope_snapshot();
+        let daily = PartitioningSpec::from_value(&snapshot.partitioning["g.daily"]);
+        let now = Utc::now();
+        let cutoff = Some(now - Duration::days(1));
+        let legacy = daily_key(ScalarValue::String("2025-01-01".into()));
+        // A fresh plan after the cutoff rejects the string encoding ...
         assert_eq!(
-            planned_keys(&tasks),
-            BTreeMap::from([
-                ("g.joined".to_string(), None),
-                ("g.regional".to_string(), Some(east.clone())),
-                ("g.src".to_string(), Some(east.clone())),
-                ("g.totals".to_string(), Some(east)),
-            ])
+            scope_partition_key(&daily, &PartitionKey::parse(&legacy).unwrap(), cutoff, now)
+                .unwrap_err()
+                .reason,
+            "TimeStringAfterCutoff"
+        );
+        // ... but a key accepted before the cutoff stays valid, spelled as accepted.
+        assert_eq!(
+            scope_inherited_partition_key(&daily, &legacy, now).unwrap(),
+            Some(legacy.clone())
+        );
+        let typed = daily_key(ScalarValue::Date("2025-01-01".into()));
+        assert_eq!(
+            scope_inherited_partition_key(&daily, &typed, now).unwrap(),
+            Some(typed)
+        );
+        // Value, dimension and type checks are not relaxed.
+        let invalid_value = daily_key(ScalarValue::String("2025-02-30".into()));
+        assert_eq!(
+            scope_inherited_partition_key(&daily, &invalid_value, now)
+                .unwrap_err()
+                .reason,
+            "InvalidPartitionKey"
+        );
+        assert_eq!(
+            scope_inherited_partition_key(&daily, &east(), now)
+                .unwrap_err()
+                .reason,
+            "DimensionMismatch"
+        );
+        let wrong_type = daily_key(ScalarValue::Int64(20_250_101));
+        assert_eq!(
+            scope_inherited_partition_key(&daily, &wrong_type, now)
+                .unwrap_err()
+                .reason,
+            "InvalidPartitionKey"
+        );
+        // An unpartitioned asset runs without the inherited key.
+        let src = PartitioningSpec::from_value(&snapshot.partitioning["g.src"]);
+        assert_eq!(
+            scope_inherited_partition_key(&src, &legacy, now).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rerun_declarations_recover_only_from_the_frozen_manifest() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        let snapshot = scope_snapshot();
+        let east = east();
+        let tasks = old_shape_tasks(&snapshot, "g.totals", &east);
+        // A parent plan that froze its manifest but no task declarations.
+        let mut parent = AcceptedRunPlan {
+            version: 1,
+            manifest: Some(snapshot.manifest.clone()),
+            native_delta: None,
+            events: vec![],
+            task_payloads: tasks
+                .iter()
+                .map(|task| (task.key.clone(), serde_json::json!({})))
+                .collect(),
+        };
+        // The frozen manifest is gone: nothing to recover from.
+        let declarations = rerun_partition_declarations(&storage, Some(&parent), &tasks)
+            .await
+            .unwrap();
+        assert!(declarations.is_empty());
+
+        storage
+            .put_raw(
+                &ApiPaths::manifest_path("m1"),
+                Bytes::from_static(SCOPE_MANIFEST),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let declarations = rerun_partition_declarations(&storage, Some(&parent), &tasks)
+            .await
+            .unwrap();
+        assert_eq!(
+            declarations.keys().cloned().collect::<Vec<_>>(),
+            vec!["g.joined", "g.regional", "g.src", "g.totals"]
+        );
+        let mut scoped = tasks.clone();
+        scope_inherited_partition_keys(&mut scoped, &declarations, Utc::now()).unwrap();
+        assert_eq!(planned_keys(&scoped)["g.src"], None);
+        assert_eq!(planned_keys(&scoped)["g.totals"], Some(east));
+
+        // A manifest that no longer matches the frozen checksum fails closed.
+        parent.manifest = Some(AcceptedManifestRef {
+            manifest_id: "m1".into(),
+            sha256: "0".repeat(64),
+        });
+        assert!(
+            rerun_partition_declarations(&storage, Some(&parent), &tasks)
+                .await
+                .is_err()
+        );
+        // Without a parent plan nothing is recovered.
+        assert!(
+            rerun_partition_declarations(&storage, None, &tasks)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -125,15 +125,31 @@ each planned task:
   mappings between differently partitioned assets are not defined, and the
   manifest's per-dependency `mapping` field is not read.
 - A task for an unpartitioned asset carries no key, even in a partitioned run.
-  Its dispatch envelope has no `partitionKey`, and its completion adds no
-  `partition_status` row under the run's key. A worker-reported Delta
-  partition in the task output is still recorded as before.
-- A rerun inherits each task's key from the parent run, except that a task
-  whose frozen asset declaration is unpartitioned runs without a key. A task
-  whose parent plan froze no asset declaration keeps the inherited key.
-- Accepted plans are frozen. Runs accepted before this scoping, whose plans
-  carry the key on unpartitioned upstream tasks, recover, replay and fold with
-  the keys they were accepted with, including their `partition_status` rows.
+  Its dispatch envelope has no `partitionKey`, and the run's selected key
+  creates no `partition_status` row for it. A row can still appear if the
+  worker reports a physical Delta partition (`deltaPartition`) in the task's
+  output. Such a row records what the worker wrote and is keyed by the
+  reported value, not by the run's key.
+- A rerun keeps the parent run's frozen task graph and inherits each task's
+  key, validated against that task's partition declaration frozen in the
+  parent's accepted plan:
+  - A task whose asset is unpartitioned runs without a key.
+  - A partitioned asset must accept the inherited key with the same
+    dimension, type and value checks as a new run. The only relaxation is
+    the time-string cutoff: a key accepted with a time string before the
+    cutoff stays valid and keeps its accepted spelling.
+  - When the parent's task payload froze no declaration, the declaration is
+    recovered from the parent plan's frozen manifest, read by identity and
+    checksum.
+  - A rerun with an inherited key that its asset does not accept, or whose
+    declaration cannot be recovered, is rejected with `400`.
+  - A retried rerun request whose run key is already reserved, with a
+    matching fingerprint, returns that rerun and recovers its frozen plan
+    before any of these checks run.
+- Accepted plans are frozen. Runs and reruns accepted before this scoping,
+  whose plans carry the key on unpartitioned upstream tasks, recover, replay
+  and fold with the keys they were accepted with, including their
+  `partition_status` rows.
 
 ## Run Code Version
 

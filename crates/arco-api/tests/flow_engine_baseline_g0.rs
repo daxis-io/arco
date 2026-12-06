@@ -1576,12 +1576,25 @@ async fn g0_b_unpartitioned_upstreams_carry_no_partition_key() {
         .filter(|(asset_key, _)| asset_key != TOTALS)
         .cloned()
         .collect();
+    // Every upstream is planned and delivered, each without a key.
+    let expected: BTreeMap<String, Option<String>> = [SRC_A, SRC_B, JOINED]
+        .into_iter()
+        .map(|task| (task.to_string(), None))
+        .collect();
+    // The partitioned aggregate keeps the selected key.
+    let aggregate = fold
+        .tasks
+        .values()
+        .find(|task| task.run_id == run_id && task.task_key == TOTALS)
+        .and_then(|task| task.partition_key.clone());
     assert!(
-        stamped.values().all(Option::is_none)
-            && envelope_keys.values().all(Option::is_none)
-            && partition_rows.is_empty(),
+        stamped == expected
+            && envelope_keys == expected
+            && partition_rows.is_empty()
+            && aggregate == Some(partition_key("east")),
         "observed: planned upstream keys {stamped:?}; envelope keys {envelope_keys:?}; \
-         partition-status rows for unpartitioned assets {partition_rows:?}"
+         partition-status rows for unpartitioned assets {partition_rows:?}; \
+         aggregate key {aggregate:?}"
     );
 }
 

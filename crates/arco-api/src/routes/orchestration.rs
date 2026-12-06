@@ -4712,6 +4712,35 @@ pub(crate) async fn rerun_run(
     let fingerprint_policy =
         FingerprintPolicy::from_cutoff(state.config.run_key_fingerprint_cutoff);
 
+    // A retried rerun recovers its frozen plan before anything about a new
+    // plan is validated: a rerun accepted before this release may carry a
+    // key that a new plan would reject.
+    if let Some(existing) = get_reservation(&storage, &run_key)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to read run_key reservation: {e}")))?
+    {
+        if !fingerprint_policy.matches_existing(&existing, request_fingerprint.as_deref()) {
+            return Err(run_key_conflict_error(
+                &existing,
+                request_fingerprint.as_deref(),
+            ));
+        }
+        let run_state = reconcile_reserved_plan(&state, &ctx, &storage, &existing).await?;
+        return Ok((
+            StatusCode::OK,
+            Json(RerunRunResponse {
+                run_id: existing.run_id,
+                plan_id: existing.plan_id,
+                state: run_state,
+                created: false,
+                created_at: existing.created_at,
+                parent_run_id,
+                rerun_kind,
+                rerun_reason: rerun_reason_for_kind(rerun_kind).to_string(),
+            }),
+        ));
+    }
+
     let run_event_id = Ulid::new().to_string();
     let plan_event_id = Ulid::new().to_string();
 
@@ -4732,15 +4761,33 @@ pub(crate) async fn rerun_run(
     } else {
         None
     };
-    if let Some(parent) = &parent_plan {
-        // A new plan never carries a key on an asset whose frozen declaration
-        // is unpartitioned, including a rerun of a run accepted before upstream
-        // scoping stamped one there.
-        arco_flow::orchestration::interim_manifest_planning::scope_inherited_partition_keys(
-            &mut tasks,
-            &parent.task_payloads,
-        );
-    }
+    // The rerun keeps the parent's frozen graph, but a new plan carries only
+    // keys its assets' frozen declarations accept. Unpartitioned assets run
+    // without a key, which drops the key that plans accepted before upstream
+    // scoping stamped on them.
+    let declarations =
+        arco_flow::orchestration::interim_manifest_planning::rerun_partition_declarations(
+            &storage,
+            parent_plan.as_ref(),
+            &tasks,
+        )
+        .await
+        .map_err(|error| match error {
+            FlowError::Configuration { .. } | FlowError::Serialization { .. } => {
+                ApiError::conflict(format!(
+                    "parent partition declarations unavailable: {error}"
+                ))
+            }
+            other => ApiError::internal(format!(
+                "failed to read parent partition declarations: {other}"
+            )),
+        })?;
+    arco_flow::orchestration::interim_manifest_planning::scope_inherited_partition_keys(
+        &mut tasks,
+        &declarations,
+        now,
+    )
+    .map_err(|error| ApiError::bad_request(error.message))?;
     let task_payloads = tasks
         .iter()
         .map(|task| {
@@ -10312,13 +10359,15 @@ mod tests {
         Ok(())
     }
 
-    // G0-PROPOSED-UPSTREAM-PARTITION: frozen plans accepted before upstream
-    // scoping recover and fold exactly as accepted; new plans, including a
-    // rerun of such a run, carry no key on unpartitioned assets.
-    #[tokio::test]
-    async fn old_shape_stamped_plan_recovers_as_frozen_and_reruns_scoped() -> Result<()> {
+    /// Workspace whose deployed manifest has an unpartitioned `src`, a
+    /// region-partitioned `totals` over it, a daily-partitioned `daily`, and a
+    /// region-partitioned `mixed` over `daily`.
+    async fn partition_scope_fixture(
+        partition_time_string_cutoff: Option<DateTime<Utc>>,
+    ) -> Result<(Arc<AppState>, RequestContext, ScopedStorage)> {
         let config = crate::config::Config {
             debug: true,
+            partition_time_string_cutoff,
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
@@ -10332,9 +10381,11 @@ mod tests {
         };
         let backend = state.storage_backend()?;
         let storage = ctx.scoped_storage(backend)?;
-
         let region = serde_json::json!({
             "dimensions": [{"name": "region", "kind": "static", "values": ["east", "west"]}]
+        });
+        let daily = serde_json::json!({
+            "dimensions": [{"name": "date", "kind": "time", "granularity": "day"}]
         });
         let manifest_id = Ulid::new().to_string();
         let stored_manifest = StoredManifest {
@@ -10347,7 +10398,9 @@ mod tests {
             git: GitContext::default(),
             assets: vec![
                 partition_scope_asset("src", serde_json::Value::Null, None),
-                partition_scope_asset("totals", region, Some("src")),
+                partition_scope_asset("totals", region.clone(), Some("src")),
+                partition_scope_asset("daily", daily, None),
+                partition_scope_asset("mixed", region, Some("daily")),
             ],
             schedules: vec![],
             deployed_at: Utc::now(),
@@ -10371,6 +10424,469 @@ mod tests {
                 WritePrecondition::None,
             )
             .await?;
+        Ok((state, ctx, storage))
+    }
+
+    fn scope_key(dimension: &str, value: ScalarValue) -> String {
+        let mut key = PartitionKey::new();
+        key.insert(dimension, value);
+        key.canonical_string()
+    }
+
+    fn scope_keys_of(folded: &FoldState, run_id: &str) -> BTreeMap<String, Option<String>> {
+        folded
+            .tasks
+            .values()
+            .filter(|row| row.run_id == run_id)
+            .map(|row| (row.task_key.clone(), row.partition_key.clone()))
+            .collect()
+    }
+
+    /// How an old-shape parent run froze its plan.
+    #[derive(Clone, Copy)]
+    enum OldShapePlan {
+        /// Accepted plan with the manifest's task declarations.
+        Frozen,
+        /// Accepted plan bound to the manifest, with no task declarations.
+        WithoutDeclarations,
+        /// No accepted plan at all.
+        Legacy,
+    }
+
+    /// Publishes a run as the planner accepted it before upstream scoping:
+    /// `key` stamped on `root` and every upstream, whatever its partitioning.
+    async fn publish_old_shape_run(
+        state: &AppState,
+        ctx: &RequestContext,
+        storage: &ScopedStorage,
+        root: &str,
+        key: &str,
+        shape: OldShapePlan,
+    ) -> Result<String> {
+        let request = TriggerRunRequest {
+            selection: vec![root.to_string()],
+            include_upstream: true,
+            include_downstream: false,
+            partitions: vec![],
+            partition_key: None,
+            run_key: None,
+            labels: HashMap::new(),
+        };
+        let context = load_run_plan_context(storage, &request)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        let tasks = arco_flow::orchestration::build_task_defs_for_selection(
+            &context.graph,
+            &context.root_assets,
+            arco_flow::orchestration::SelectionOptions {
+                include_upstream: true,
+                include_downstream: false,
+            },
+            Some(key),
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        let run_id = Ulid::new().to_string();
+        let plan_id = Ulid::new().to_string();
+        let task_payloads = match shape {
+            OldShapePlan::WithoutDeclarations => tasks
+                .iter()
+                .map(|task| (task.key.clone(), serde_json::json!({})))
+                .collect(),
+            _ => context.task_payloads.clone(),
+        };
+        let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+            version: 1,
+            manifest: Some(context.accepted_manifest.clone()),
+            native_delta: None,
+            task_payloads,
+            events: build_run_events(
+                &ctx.tenant,
+                &ctx.workspace,
+                user_id_for_events(ctx),
+                &run_id,
+                &plan_id,
+                Some(format!("old-shape-{run_id}")),
+                HashMap::new(),
+                Some("abc123".into()),
+                context.root_assets.clone(),
+                tasks,
+                None,
+            ),
+        };
+        let events = if matches!(shape, OldShapePlan::Legacy) {
+            accepted.events
+        } else {
+            let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
+                storage,
+                &run_id,
+                &plan_id,
+                &mut accepted,
+            )
+            .await?;
+            accepted.publication_events(&sha256)
+        };
+        append_events_and_compact(&state.config, storage.clone(), events, None)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+        Ok(run_id)
+    }
+
+    async fn rerun_from_failure(
+        state: &Arc<AppState>,
+        ctx: &RequestContext,
+        parent_run_id: &str,
+        run_key: Option<&str>,
+    ) -> Result<(StatusCode, serde_json::Value)> {
+        let response = match rerun_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path((ctx.workspace.clone(), parent_run_id.to_string())),
+            Json(RerunRunRequest {
+                mode: RerunMode::FromFailure,
+                selection: vec![],
+                include_upstream: false,
+                include_downstream: false,
+                run_key: run_key.map(str::to_string),
+                labels: HashMap::new(),
+            }),
+        )
+        .await
+        {
+            Ok(response) => response.into_response(),
+            Err(error) => error.into_response(),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+        Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    // G0-PROPOSED-UPSTREAM-PARTITION: a rerun never freezes a key its asset's
+    // frozen declaration does not accept, but a rerun accepted before this
+    // release still recovers its frozen plan.
+    #[tokio::test]
+    async fn rerun_rejects_an_inherited_key_the_frozen_declaration_does_not_accept() -> Result<()> {
+        let (state, ctx, storage) = partition_scope_fixture(None).await?;
+        let east = scope_key("region", ScalarValue::String("east".into()));
+        // The old planner stamped the region key on the daily upstream.
+        let parent = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.mixed",
+            &east,
+            OldShapePlan::Frozen,
+        )
+        .await?;
+        let stamped = BTreeMap::from([
+            ("scope.daily".to_string(), Some(east.clone())),
+            ("scope.mixed".to_string(), Some(east.clone())),
+        ]);
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(scope_keys_of(&folded, &parent), stamped);
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &parent,
+            "scope.daily",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(folded.runs[&parent].state, FoldRunState::Failed);
+        // History folds as accepted: the stamped key records the attempt.
+        assert!(
+            folded
+                .partition_status
+                .contains_key(&("scope.daily".to_string(), east.clone()))
+        );
+
+        // A rerun accepted before this release froze the parent's keys
+        // unchecked, and its publication had not landed yet.
+        let parent_row = folded.runs[&parent].clone();
+        let (tasks_by_key, upstream_by_task, _) = build_plan_graph_for_run(&folded, &parent);
+        let selected: BTreeSet<String> = tasks_by_key.keys().cloned().collect();
+        let partition_keys = BTreeSet::from([east.clone()]);
+        let roots: Vec<String> = selected.iter().cloned().collect();
+        let labels = HashMap::from([
+            (LABEL_PARENT_RUN_ID.to_string(), parent.clone()),
+            (LABEL_RERUN_KIND.to_string(), "FROM_FAILURE".to_string()),
+        ]);
+        let run_key = compute_rerun_run_key(
+            &parent,
+            RerunKindResponse::FromFailure,
+            &selected,
+            &partition_keys,
+        )
+        .map_err(|e| anyhow!("{e:?}"))?;
+        let parent_plan = arco_flow::orchestration::accepted_plan::load_accepted_run_plan(
+            &storage,
+            &parent,
+            &parent_row.plan_id,
+            &parent_row.labels[arco_flow::orchestration::accepted_plan::ACCEPTED_PLAN_SHA256_LABEL],
+        )
+        .await?;
+        let mut reservation = RunKeyReservation {
+            run_key: run_key.clone(),
+            run_id: Ulid::new().to_string(),
+            plan_id: Ulid::new().to_string(),
+            event_id: Ulid::new().to_string(),
+            plan_event_id: Some(Ulid::new().to_string()),
+            request_fingerprint: Some(
+                compute_rerun_request_fingerprint(
+                    &parent,
+                    RerunKindResponse::FromFailure,
+                    &roots,
+                    false,
+                    false,
+                    &selected,
+                    &partition_keys,
+                    &labels,
+                )
+                .map_err(|e| anyhow!("{e:?}"))?,
+            ),
+            accepted_plan_sha256: None,
+            created_at: Utc::now(),
+        };
+        let mut pre_upgrade = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+            version: 1,
+            manifest: parent_plan.manifest.clone(),
+            native_delta: None,
+            task_payloads: parent_plan.task_payloads.clone(),
+            events: build_run_events(
+                &ctx.tenant,
+                &ctx.workspace,
+                user_id_for_events(&ctx),
+                &reservation.run_id,
+                &reservation.plan_id,
+                Some(run_key.clone()),
+                labels,
+                parent_row.code_version.clone(),
+                roots,
+                task_defs_for_rerun(&tasks_by_key, &selected, &upstream_by_task),
+                Some(&RunEventOverrides {
+                    run_event_id: reservation.event_id.clone(),
+                    plan_event_id: reservation.plan_event_id.clone().expect("plan event"),
+                    created_at: reservation.created_at,
+                }),
+            ),
+        };
+        reservation.accepted_plan_sha256 = Some(
+            arco_flow::orchestration::interim_manifest_planning::persist_plan(
+                &storage,
+                &reservation.run_id,
+                &reservation.plan_id,
+                &mut pre_upgrade,
+            )
+            .await?,
+        );
+        assert!(matches!(
+            reserve_run_key(&storage, &reservation, FingerprintPolicy::lenient()).await?,
+            ReservationResult::Reserved
+        ));
+
+        // Its retry returns that rerun and recovers its frozen plan.
+        let (status, body) = rerun_from_failure(&state, &ctx, &parent, None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["runId"], reservation.run_id.as_str());
+        assert_eq!(body["created"], false);
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(scope_keys_of(&folded, &reservation.run_id), stamped);
+
+        // A new rerun of the same parent cannot freeze that key.
+        let (status, body) = rerun_from_failure(&state, &ctx, &parent, Some("new-rerun")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("scope.daily"), "{body}");
+        assert!(get_reservation(&storage, "new-rerun").await?.is_none());
+
+        // A new run of the same selection is rejected the same way.
+        let response = match trigger_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path(ctx.workspace.clone()),
+            Json(TriggerRunRequest {
+                selection: vec!["scope.mixed".to_string()],
+                include_upstream: true,
+                include_downstream: false,
+                partitions: vec![],
+                partition_key: Some(east),
+                run_key: Some("new-run".to_string()),
+                labels: HashMap::new(),
+            }),
+        )
+        .await
+        {
+            Ok(response) => response.into_response(),
+            Err(error) => error.into_response(),
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        Ok(())
+    }
+
+    // The only relaxation for inherited keys is the time-string cutoff.
+    #[tokio::test]
+    async fn rerun_keeps_a_pre_cutoff_time_string_but_not_an_invalid_value() -> Result<()> {
+        let cutoff = Utc::now() - Duration::days(1);
+        let (state, ctx, storage) = partition_scope_fixture(Some(cutoff)).await?;
+        let legacy = scope_key("date", ScalarValue::String("2025-01-01".into()));
+        let invalid = scope_key("date", ScalarValue::String("2025-02-30".into()));
+
+        // A new run after the cutoff rejects the time-string encoding.
+        let response = match trigger_run(
+            State(state.clone()),
+            ctx.clone(),
+            Path(ctx.workspace.clone()),
+            Json(TriggerRunRequest {
+                selection: vec!["scope.daily".to_string()],
+                include_upstream: false,
+                include_downstream: false,
+                partitions: vec![],
+                partition_key: Some(legacy.clone()),
+                run_key: Some("after-cutoff".to_string()),
+                labels: HashMap::new(),
+            }),
+        )
+        .await
+        {
+            Ok(response) => response.into_response(),
+            Err(error) => error.into_response(),
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // A run accepted with it before the cutoff reruns with its spelling.
+        let parent = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.daily",
+            &legacy,
+            OldShapePlan::Frozen,
+        )
+        .await?;
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &parent,
+            "scope.daily",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (status, body) = rerun_from_failure(&state, &ctx, &parent, None).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let rerun = body["runId"].as_str().expect("rerun id").to_string();
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(
+            scope_keys_of(&folded, &rerun),
+            BTreeMap::from([("scope.daily".to_string(), Some(legacy))])
+        );
+
+        // Value checks are not relaxed.
+        let parent = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.daily",
+            &invalid,
+            OldShapePlan::Frozen,
+        )
+        .await?;
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &parent,
+            "scope.daily",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (status, body) = rerun_from_failure(&state, &ctx, &parent, None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("scope.daily"),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    // A keyed rerun task needs its frozen declaration: recovered from the
+    // parent's frozen manifest when its payload froze none, else rejected.
+    #[tokio::test]
+    async fn rerun_recovers_a_missing_declaration_or_fails_closed() -> Result<()> {
+        let (state, ctx, storage) = partition_scope_fixture(None).await?;
+        let east = scope_key("region", ScalarValue::String("east".into()));
+
+        let parent = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.totals",
+            &east,
+            OldShapePlan::WithoutDeclarations,
+        )
+        .await?;
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &parent,
+            "scope.src",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (status, body) = rerun_from_failure(&state, &ctx, &parent, None).await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let rerun = body["runId"].as_str().expect("rerun id").to_string();
+        let (_, folded) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert_eq!(
+            scope_keys_of(&folded, &rerun),
+            BTreeMap::from([
+                ("scope.src".to_string(), None),
+                ("scope.totals".to_string(), Some(east.clone())),
+            ])
+        );
+
+        // A run with no accepted plan has no declaration to recover.
+        let legacy = publish_old_shape_run(
+            &state,
+            &ctx,
+            &storage,
+            "scope.totals",
+            &east,
+            OldShapePlan::Legacy,
+        )
+        .await?;
+        fold_terminal_attempt(
+            &state,
+            &storage,
+            &ctx,
+            &legacy,
+            "scope.src",
+            TaskOutcome::Failed,
+        )
+        .await?;
+        let (status, body) = rerun_from_failure(&state, &ctx, &legacy, None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("frozen partition declaration"),
+            "{body}"
+        );
+        Ok(())
+    }
+
+    // G0-PROPOSED-UPSTREAM-PARTITION: frozen plans accepted before upstream
+    // scoping recover and fold exactly as accepted; new plans, including a
+    // rerun of such a run, carry no key on unpartitioned assets.
+    #[tokio::test]
+    async fn old_shape_stamped_plan_recovers_as_frozen_and_reruns_scoped() -> Result<()> {
+        let (state, ctx, storage) = partition_scope_fixture(None).await?;
 
         let mut east = PartitionKey::new();
         east.insert("region", ScalarValue::String("east".into()));

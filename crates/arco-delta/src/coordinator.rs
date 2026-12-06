@@ -45,6 +45,14 @@ struct StoredCoordinatorState {
     canonical_log_sha256: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_append_batch: Option<OwnerAppendBatch>,
+    /// The exact request fingerprint of the current in-flight commit, when
+    /// its request came from a client that holds its staged object (the
+    /// native route) and the coordinator held the scope's new-format permit.
+    /// Recovery copies it into the receipt only when it equals the
+    /// fingerprint of the in-flight's own fields, so a stale value never
+    /// applies to another commit. Older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inflight_request_fingerprint: Option<String>,
 }
 
 /// Coordinator configuration.
@@ -73,6 +81,7 @@ pub struct DeltaCommitCoordinator {
     paths: DeltaPaths,
     config: DeltaCommitCoordinatorConfig,
     new_format_permit: Option<NewFormatPermit>,
+    server_managed_staging: bool,
 }
 
 impl std::fmt::Debug for DeltaCommitCoordinator {
@@ -102,6 +111,7 @@ impl DeltaCommitCoordinator {
             paths,
             config: DeltaCommitCoordinatorConfig::default(),
             new_format_permit: None,
+            server_managed_staging: false,
         }
     }
 
@@ -118,6 +128,24 @@ impl DeltaCommitCoordinator {
     pub fn with_config(mut self, config: DeltaCommitCoordinatorConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Marks this coordinator's fresh commits as server-staged: the server,
+    /// not the client, writes the staged object, and an identical retry
+    /// re-stages the same bytes at a new object version. Such commits record
+    /// no exact request fingerprint (it includes the staged object version),
+    /// so a retry replays through the payload hash. A native in-flight commit
+    /// this coordinator recovers still records its own fingerprint.
+    #[must_use]
+    pub const fn with_server_managed_staging(mut self) -> Self {
+        self.server_managed_staging = true;
+        self
+    }
+
+    /// Whether this coordinator's fresh commits record the exact request
+    /// fingerprint: with the scope's permit, for client-staged requests.
+    const fn records_exact_fingerprints(&self) -> bool {
+        self.new_format_permit.is_some() && !self.server_managed_staging
     }
 
     /// Enables exact request fingerprints on commit receipts in this catalog scope.
@@ -607,7 +635,8 @@ impl DeltaCommitCoordinator {
         self.write_idempotency_record(
             &req.idempotency_key,
             &request_hash,
-            &fingerprint,
+            self.records_exact_fingerprints()
+                .then_some(fingerprint.as_str()),
             &response,
             now,
         )
@@ -853,29 +882,34 @@ impl DeltaCommitCoordinator {
                         .await?;
                     None
                 } else {
+                    // The in-flight's own exact fingerprint, when its reservation
+                    // recorded one for this very commit (a client-staged
+                    // request). A server-staged or older reservation recorded
+                    // none, and its receipt replays through the payload hash.
                     let fingerprint = request_fingerprint(&CommitDeltaRequest {
                         read_version,
                         staged_path: inflight.staged_path.clone(),
                         staged_version: inflight.staged_version.clone(),
                         idempotency_key: inflight.commit_id.clone(),
                     })?;
+                    let recorded = (state.inflight_request_fingerprint.as_deref()
+                        == Some(fingerprint.as_str()))
+                    .then_some(fingerprint);
                     self.write_idempotency_record(
                         &inflight.commit_id,
                         &recovered_request_hash,
-                        &fingerprint,
+                        recorded.as_deref(),
                         &response,
                         now,
                     )
                     .await?;
-                    // The recovered request is identified by the inflight's
-                    // durable fields, whether or not the receipt could record
-                    // the fingerprint.
-                    Some(fingerprint)
+                    recorded
                 };
 
                 let mut updated = state.clone();
                 updated.core.latest_version = inflight.version.max(state.core.latest_version);
                 updated.core.inflight = None;
+                updated.inflight_request_fingerprint = None;
                 updated.owner_append_batch = None;
 
                 let put = self.store_state(&updated, Some(current_version)).await?;
@@ -987,6 +1021,15 @@ impl DeltaCommitCoordinator {
             let mut updated = state;
             updated.core.inflight = Some(inflight);
             updated.owner_append_batch = owner_append_batch.cloned();
+            // A client-staged request's exact fingerprint rides with its
+            // reservation, so whichever coordinator recovers the commit can
+            // write it into the receipt (ADR-045 section 7.2).
+            updated.inflight_request_fingerprint =
+                if owner_append_batch.is_none() && self.records_exact_fingerprints() {
+                    Some(request_fingerprint(req)?)
+                } else {
+                    None
+                };
             if new_version <= MAX_PINNED_DELTA_VERSION
                 && usize::try_from(new_version).ok() == Some(updated.canonical_log_sha256.len())
                 && self.is_canonical_root()
@@ -1056,6 +1099,7 @@ impl DeltaCommitCoordinator {
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(state.core.latest_version);
             updated.core.inflight = None;
+            updated.inflight_request_fingerprint = None;
             updated.owner_append_batch = None;
 
             let put = self.store_state(&updated, Some(&version)).await?;
@@ -1110,6 +1154,7 @@ impl DeltaCommitCoordinator {
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(inflight.version);
             updated.core.inflight = None;
+            updated.inflight_request_fingerprint = None;
 
             let put = self.store_state(&updated, Some(&version)).await?;
             match put {
@@ -1144,7 +1189,7 @@ impl DeltaCommitCoordinator {
         &self,
         key: &str,
         request_hash: &str,
-        request_fingerprint: &str,
+        request_fingerprint: Option<&str>,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Result<()> {
@@ -1153,9 +1198,9 @@ impl DeltaCommitCoordinator {
         let record = DeltaCommitIdempotencyRecord::new(
             key,
             request_hash,
-            self.new_format_permit
-                .is_some()
-                .then(|| request_fingerprint.to_string()),
+            request_fingerprint
+                .filter(|_| self.new_format_permit.is_some())
+                .map(str::to_string),
             response,
             now,
         );

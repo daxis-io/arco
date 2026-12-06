@@ -163,12 +163,17 @@ struct DeltaTarget {
 }
 
 impl DeltaTarget {
-    /// The target's coordinator. A write target's coordinator records the
-    /// request fingerprint on the receipts it writes, including a native
-    /// commit it recovers, once the scope's marker is active.
+    /// The target's coordinator. Its own commits replay through the payload
+    /// hash; a write target's coordinator holds the scope's permit after the
+    /// marker, so a native in-flight commit it recovers keeps its exact
+    /// fingerprint in the receipt.
     fn coordinator(&self, catalog: &ScopedStorage) -> UnityCatalogResult<DeltaCommitCoordinator> {
+        // UC preview commits stage on the server: an identical retry
+        // re-stages the same bytes at a new object version, so fresh commits
+        // replay through the payload hash, not the exact fingerprint.
         let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
-            .with_log_storage(self.log_storage.clone());
+            .with_log_storage(self.log_storage.clone())
+            .with_server_managed_staging();
         match &self.new_format_permit {
             Some(permit) => coordinator
                 .with_new_format_permit(permit)

@@ -2412,11 +2412,14 @@ async fn seed_run_awaiting_publication(
         let mut event = OrchestrationEvent::new(storage.tenant_id(), storage.workspace_id(), data);
         event.timestamp = timestamp;
         event.event_id = ulid::Ulid::from_parts(timestamp_ms + offset, 0).to_string();
+        if matches!(event.data, OrchestrationEventData::RunTriggered { .. }) {
+            // The server-authored binding on the frozen run event.
+            event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        }
         events.push(event);
     }
-    events[0]
-        .fold_capabilities
-        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
     append_events_and_compact(&LedgerWriter::new(storage.clone()), None, events).await?;
     Ok(())
 }

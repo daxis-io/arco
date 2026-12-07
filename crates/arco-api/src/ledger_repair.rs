@@ -17,7 +17,8 @@ use arco_core::{ControlPlaneScope, ScopedStorage};
 
 const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]";
 
-pub(super) async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
+/// Runs repair with the operator credentials configured for the storage bucket.
+pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
         writeln!(io::stdout().lock(), "{USAGE}")?;
@@ -80,7 +81,9 @@ async fn repair(
         },
     );
     let sink = DurableAuditSink::new(backend);
-    sink.submit(DecisionAuditClass::A, &attempt).await?;
+    sink.submit(DecisionAuditClass::A, &attempt)
+        .await
+        .context("audit_unavailable")?;
     let report = ledger.repair_slots().await;
     let outcome = match &report {
         Ok(report) if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved => {

@@ -626,6 +626,7 @@ mod tests {
             l0_count: 1,
             l0_limits: Default::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         };
 

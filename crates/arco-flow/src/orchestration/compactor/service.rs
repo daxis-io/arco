@@ -66,8 +66,8 @@ use super::fold::{
 use super::manifest::{
     BASE_SNAPSHOT_DELETE_CHANNEL_VERSION, BaseSnapshot, DeltaDeletions, EventRange, L0Delta,
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL, OrchestrationManifest,
-    OrchestrationManifestPointer, OrchestrationPublicationWitness, RowCounts, TableArtifact,
-    TablePaths, Watermarks, next_manifest_id,
+    OrchestrationManifestPointer, OrchestrationPublicationWitness, PublicationReplay, RowCounts,
+    TableArtifact, TablePaths, Watermarks, next_manifest_id,
 };
 use super::parquet_util::{
     read_partition_status, write_backfill_chunks, write_backfills, write_catalog_run_index,
@@ -395,6 +395,19 @@ impl MicroCompactor {
         }
     }
 
+    fn publication_replay(&self, from_genesis: bool, merged_to_base: bool) -> PublicationReplay {
+        PublicationReplay {
+            format_version: 1,
+            fold_version: 1,
+            from_genesis,
+            emit_tombstones: self.tombstone_mode.emits(),
+            terminal_run_days: self.retention_limits.terminal_run_days,
+            tenant_key_version: sha256_prefixed(self.tenant_secret.expose()),
+            merged_to_base,
+            visible_durability: self.durability_mode == DurabilityMode::Visible,
+        }
+    }
+
     /// Sets internal durability mode for compaction acknowledgements.
     #[must_use]
     pub const fn with_durability_mode(mut self, durability_mode: DurabilityMode) -> Self {
@@ -710,6 +723,13 @@ impl MicroCompactor {
             }
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
+            let from_genesis = previous_pointer.is_none()
+                && pull.is_none()
+                && self
+                    .storage
+                    .head_raw(arco_core::FlowPaths::orchestration_manifest_path())
+                    .await?
+                    .is_none();
             let has_lease_expiry =
                 super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
             let task_acceptance_ordered = has_lease_expiry || self.lease_expiry_fold_supported;
@@ -722,6 +742,11 @@ impl MicroCompactor {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
+                    if from_genesis {
+                        manifest.replay = Some(self.publication_replay(true, false));
+                        manifest.publication_witness =
+                            Some(OrchestrationPublicationWitness { events: Vec::new() });
+                    }
                     match self
                         .publish_manifest(
                             &manifest,
@@ -827,6 +852,15 @@ impl MicroCompactor {
 
             // Sort within this batch; selected manifest order governs batches.
             events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+            if events
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
+            {
+                return Err(Error::serialization(
+                    "ambiguous duplicate event ID in publication",
+                ));
+            }
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1046,8 +1080,10 @@ impl MicroCompactor {
                 authority.events.clone_from(&update.events);
                 manifest.worker_pull = Some(authority);
                 manifest.publication_witness = None;
+                manifest.replay = None;
                 manifest.watermarks.last_processed_file = None;
             } else if manifest_changed {
+                manifest.replay = Some(self.publication_replay(from_genesis, should_merge_to_base));
                 let witnessed_events = events
                     .iter()
                     .map(|(_, event)| event.clone())

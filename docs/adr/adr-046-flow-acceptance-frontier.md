@@ -87,3 +87,25 @@ sweeper, reconciler and compactors; then enable compactor advertisement and
 confirm the selected manifest before enabling dependent writers.
 Future fold changes add their own versioned capability name and reader support;
 unknown capabilities fail closed, and existing names are not repurposed.
+
+## Exact recovery through a selected cut
+
+A push cut pins the tenant, workspace, pointer bytes and immutable revision.
+Follow the selected parent links from verified genesis and fold each witnessed
+batch in event-ID order. Empty publications and repeated occurrences in separate
+publications retain their positions. Within a batch, distinct events with the
+same ID are ambiguous. The receipt witness keeps its original encoding.
+
+Version 1 records the fold version, delete-channel setting, terminal retention
+window, tenant key fingerprint, watermark durability and base replacement
+decision. The selected delta records its merge rule. A reader applies the same
+prune before each event and reconstructs the materialized predecessor before
+the next batch. Exact recovery requires the corresponding key and understood
+inputs throughout the chain. An older publication without these inputs requires
+a separately verified checkpoint or a new genesis.
+
+An independently retained cut bounds recovery after loss of the primary
+pointer. Preserve transaction records and root super-manifests alongside the
+cut for outstanding root read tokens. The cut retains the original selected
+manifest identities and referenced projection artifacts. Ledger-only salvage
+cannot establish which published claims won.

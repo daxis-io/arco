@@ -171,6 +171,10 @@ pub struct OrchestrationManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_witness: Option<OrchestrationPublicationWitness>,
 
+    /// Effective inputs for replay of this push publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PublicationReplay>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_pull: Option<PullState>,
 }
@@ -202,6 +206,7 @@ impl OrchestrationManifest {
             l0_count: 0,
             l0_limits: L0Limits::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         }
     }
@@ -437,6 +442,28 @@ impl OrchestrationManifest {
 
         Ok(())
     }
+}
+
+/// Versioned inputs that cannot be recovered from event envelopes alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationReplay {
+    /// Version of the replay contract and persisted-row encoding.
+    pub format_version: u32,
+    /// Version of the pre-event prune, fold, and materialization rules.
+    pub fold_version: u32,
+    /// First publication folded against a verified empty workspace.
+    pub from_genesis: bool,
+    /// Whether pre-event pruning and delta deletions were enabled.
+    pub emit_tombstones: bool,
+    /// Effective terminal run retention window; zero disables pruning those runs.
+    pub terminal_run_days: u32,
+    /// Stable fingerprint identifying the tenant HMAC key used by the fold.
+    pub tenant_key_version: String,
+    /// Whether this publication replaced the entire base.
+    pub merged_to_base: bool,
+    /// Whether an advancing committed watermark also advanced visibility.
+    pub visible_durability: bool,
 }
 
 /// Exact immutable evidence for the event batch processed by one manifest revision.

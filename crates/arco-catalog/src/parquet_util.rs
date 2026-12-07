@@ -2609,7 +2609,9 @@ mod tests {
 
         let rows = [audit_row_v1()];
         let first = write_audit_records(&rows).expect("first write");
-        // Redelivery must reproduce the 54.3.1 file, including its created_by footer.
+        // SHA-256 of the deterministic audit_row_v1() fixture written by Parquet 54.3.1,
+        // including the created_by footer. On redelivery, the materializer compares the
+        // actual stored bytes and quarantines the intent if they differ.
         assert_eq!(
             hex::encode(Sha256::digest(&first)),
             "e010a232eed59489f995c6388c27e36011d1eb74e741cd0f8984450feb70bba1"

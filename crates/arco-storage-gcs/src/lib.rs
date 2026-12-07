@@ -863,6 +863,8 @@ mod tests {
 
     #[test]
     fn upstream_config_additions_cannot_override_the_validated_endpoint_or_credentials() {
+        // object_store 0.11.2 already ignores these keys. Delegating to its 0.14.2
+        // parser would accept them, so this guard distinguishes the two paths on upgrade.
         let settings = super::google_settings(env(&[
             ("GOOGLE_BASE_URL", "https://storage.googleapis.com"),
             ("GOOGLE_BEARER_TOKEN", "unused-test-value"),

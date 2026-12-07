@@ -21,7 +21,7 @@ use arco_catalog::metastore::projections::ProjectionRegistry;
 use arco_catalog::metastore::publish::publish_current_metastore_projection;
 use arco_catalog::{CatalogError, CatalogReader, CatalogWriter, Tier1Compactor, WriteOptions};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
-use arco_core::{ControlPlaneScope, DeltaPaths, ScopedStorage};
+use arco_core::{CatalogDomain, CatalogPaths, ControlPlaneScope, DeltaPaths, ScopedStorage};
 use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use axum::Router;
@@ -279,23 +279,11 @@ async fn root_request(
     (status, body)
 }
 
-/// ADR-045 P2, Delta protocol: after the scope's format-capability marker a
-/// managed allocation records the allocating principal as the table's owner,
-/// in the same ledger event as the table, and binds its identical-intent
-/// marker. The options are the ones `ensure_managed_delta` builds.
-#[tokio::test]
-async fn managed_delta_allocation_records_its_owner_after_the_marker() {
+async fn publish_owner_format_marker(catalog: &ScopedStorage) {
     use arco_catalog::authz::formats::{
         FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
     };
-    use arco_catalog::authz::ownership::workspace_request_caller;
 
-    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
-    let uri = "s3://analytic-bucket/approved/managed";
-    let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
-    let root = ManagedDeltaStorage::open(uri, |_| Ok(Arc::new(MemoryBackend::new()))).unwrap();
-    let writer = CatalogWriter::new(catalog.clone())
-        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
     let marker = FormatCapabilityMarkerV1::new(
         catalog.scope(),
         MarkerAttestation {
@@ -305,7 +293,24 @@ async fn managed_delta_allocation_records_its_owner_after_the_marker() {
         },
     )
     .unwrap();
-    publish_format_marker(&catalog, &marker).await.unwrap();
+    publish_format_marker(catalog, &marker).await.unwrap();
+}
+
+/// ADR-045 P2, Delta protocol: after the scope's format-capability marker a
+/// managed allocation records the allocating principal as the table's owner,
+/// in the same ledger event as the table, and binds its identical-intent
+/// marker. The options are the ones `ensure_managed_delta` builds.
+#[tokio::test]
+async fn managed_delta_allocation_records_its_owner_after_the_marker() {
+    use arco_catalog::authz::ownership::workspace_request_caller;
+
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let uri = "s3://analytic-bucket/approved/managed";
+    let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
+    let root = ManagedDeltaStorage::open(uri, |_| Ok(Arc::new(MemoryBackend::new()))).unwrap();
+    let writer = CatalogWriter::new(catalog.clone())
+        .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
+    publish_owner_format_marker(&catalog).await;
     let intent = ManagedDeltaAllocation {
         operation_id: Uuid::now_v7(),
         owner: READER.to_string(),
@@ -355,6 +360,82 @@ async fn managed_delta_allocation_records_its_owner_after_the_marker() {
         ),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn production_managed_delta_ensure_binds_create_and_replay_after_marker() {
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let uri = "s3://analytic-bucket/approved/managed";
+    let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
+    publish_owner_format_marker(&catalog).await;
+    let root = ManagedDeltaStorage::open(uri, |_| Ok(Arc::new(MemoryBackend::new()))).unwrap();
+    let router = ServerBuilder::new()
+        .config(production_rs256_config("s3://catalog-bucket"))
+        .storage_backend(backend)
+        .managed_delta_storage(root)
+        .build()
+        .test_router();
+    let owner = table_read_rs256_jwt(TENANT, WORKSPACE, READER);
+    let operation_id = Uuid::now_v7().to_string();
+    let mut intent = json!({
+        "operation_id": operation_id,
+        "owner": READER,
+        "provisioning_fingerprint": "ensure-owner-after-marker",
+    });
+    let (status, created) = post_json(&router, ENSURE, &owner, intent.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let table_id = created["id"].as_str().unwrap();
+    let table = CatalogReader::new(catalog.clone())
+        .get_table_in_schema(CATALOG, SCHEMA, TABLE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(table.id, table_id);
+    assert_eq!(table.owner_principal_id.as_deref(), Some(READER));
+
+    let operation = CatalogOperation::RegisterTableInSchema;
+    let path = CatalogIdempotencyMarker::storage_path(
+        operation,
+        &CatalogIdempotencyMarker::hash_key(&operation_id),
+    );
+    let marker: CatalogIdempotencyMarker =
+        serde_json::from_slice(&catalog.get_raw(&path).await.unwrap()).unwrap();
+    assert_eq!(marker.status, IdempotencyStatus::Committed);
+    assert_eq!(marker.entity_id.as_deref(), Some(table_id));
+    let binding = marker.binding().unwrap();
+    assert!(binding.scope.is(catalog.scope()));
+    assert_eq!(binding.principal_id, READER);
+    assert_eq!(binding.operation_family, operation.as_str());
+    assert_eq!(binding.request_digest, marker.request_hash);
+
+    let (status, replayed) = post_json(&router, ENSURE, &owner, intent.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, created);
+
+    let intruder = table_read_rs256_jwt(TENANT, WORKSPACE, INTRUDER);
+    for (claimed_owner, reason) in [
+        (READER, "managed_delta_owner_must_match_principal"),
+        (INTRUDER, "managed_delta_create_table_required"),
+    ] {
+        intent["owner"] = json!(claimed_owner);
+        let (status, denied) = post_json(&router, ENSURE, &intruder, intent.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied, json!({"code": "FORBIDDEN", "message": reason}));
+    }
+
+    let mut registrations = 0;
+    let ledger = CatalogPaths::ledger_dir(CatalogDomain::Catalog);
+    for path in catalog.list(&ledger).await.unwrap() {
+        let event: Value =
+            serde_json::from_slice(&catalog.get_raw(path.as_str()).await.unwrap()).unwrap();
+        if event["payload"]["kind"] == "table_registered" {
+            assert_eq!(event["payload"]["table"]["id"], table_id);
+            assert_eq!(event["payload"]["table"]["owner_principal_id"], READER);
+            assert_eq!(event["source"], READER);
+            registrations += 1;
+        }
+    }
+    assert_eq!(registrations, 1);
 }
 
 #[tokio::test]
@@ -630,9 +711,6 @@ async fn revoke_and_probe(
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_removed_managed_placement_answers_from_the_replay_index() {
-    use arco_catalog::authz::formats::{
-        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
-    };
     use arco_catalog::authz::ownership::workspace_request_caller;
     use arco_catalog::delta_replay_index::{
         DELTA_COMMIT_OPERATION_FAMILY, DeltaReplayEntryState, DeltaReplayIndexEntryV1,
@@ -646,20 +724,7 @@ async fn a_removed_managed_placement_answers_from_the_replay_index() {
     let uri = "s3://analytic-bucket/approved/managed";
     let catalog = seed_scope(&backend, TENANT, WORKSPACE, Some(uri)).await;
     let open_root = || ManagedDeltaStorage::open(uri, |_| Ok(Arc::clone(&analytic))).unwrap();
-    publish_format_marker(
-        &catalog,
-        &FormatCapabilityMarkerV1::new(
-            catalog.scope(),
-            MarkerAttestation {
-                attested_by: "operator".into(),
-                drain_attestation: "drained".into(),
-                attested_at_ms: 1,
-            },
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+    publish_owner_format_marker(&catalog).await;
     let writer = CatalogWriter::new(catalog.clone())
         .with_sync_compactor(Arc::new(Tier1Compactor::new(catalog.clone())));
     let placement = writer

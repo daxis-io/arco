@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
         return Err("usage: moraine_one_put COMMAND WORKSPACE [KEY NAME DESCRIPTION]".into());
     };
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
-    let outcome = moraine::operation(storage, workspace, command, rest).await?;
+    let outcome = Box::pin(moraine::operation(storage, workspace, command, rest)).await?;
     #[allow(
         clippy::print_stdout,
         reason = "the runner reads the actor's JSON outcome"

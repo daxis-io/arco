@@ -115,7 +115,8 @@ pub struct TransactionRecord {
     /// Transaction ID (same as Idempotency-Key, must be `UUIDv7`).
     pub tx_id: String,
 
-    /// SHA256 hash of the canonical request body (RFC 8785 JCS).
+    /// SHA256 hash of the RFC 8785 canonical array of pre-stopgap typed table
+    /// changes, using legacy action spelling and excluding unmodeled metadata fields.
     ///
     /// Used for idempotency conflict detection: same `tx_id` with different
     /// `request_hash` returns 409 Conflict.

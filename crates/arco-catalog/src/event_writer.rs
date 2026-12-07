@@ -441,20 +441,24 @@ mod tests {
         const EVENT_VERSION: u32 = 2;
     }
 
-    /// ADR-045 P2a review round 6 (blocker 3): `EventWriter` appends go
-    /// through the Tier-1 writer's typed format admission. On this
-    /// writer-level-0 binary, an owner-bearing `CatalogDdlEventV2` has no
-    /// permit and is refused, before the scope's marker and under it, as are
-    /// a look-alike carrying a field the typed payload does not have and an
-    /// unclassified event type in a Tier-1 domain; nothing is written and no
-    /// sequence position is allocated. The unowned event is appended.
+    /// ADR-045 P2a review round 6 (blocker 3), on this writer-level-1
+    /// binary: `EventWriter` appends go through the Tier-1 writer's typed
+    /// format admission. Without the scope's marker there is no permit, so
+    /// an owner-bearing `CatalogDdlEventV2` is refused, as are a look-alike
+    /// carrying a field the typed payload does not have and an unclassified
+    /// event type in a Tier-1 domain; nothing is written and no sequence
+    /// position is allocated. The unowned event is appended, and under the
+    /// marker the owned one is too.
     #[tokio::test]
-    async fn an_owned_ledger_payload_is_never_appended_without_a_permit() {
+    async fn an_owned_ledger_payload_is_appended_only_under_the_marker() {
         let backend = Arc::new(MemoryBackend::new());
         let storage =
             ScopedStorage::new(backend.clone(), "acme", "production").expect("valid storage");
         let writer = EventWriter::new(storage.clone());
-        assert_eq!(crate::authz::formats::BINARY_FORMAT_CAPABILITIES.writer, 0);
+        assert_eq!(
+            crate::authz::formats::BINARY_FORMAT_CAPABILITIES.writer,
+            crate::authz::formats::ADR045_FORMAT_LEVEL_1
+        );
 
         let refused = [
             writer
@@ -492,7 +496,12 @@ mod tests {
             "nothing is written and no sequence position is allocated"
         );
 
-        // A marker is never a permit on its own: this binary writes level 0.
+        writer
+            .append(CatalogDomain::Catalog, &catalog_created(None))
+            .await
+            .expect("an unowned event needs no permit");
+
+        // Under the scope's marker this writer holds the permit.
         let mut marker = crate::authz::formats::FormatCapabilityMarkerV1::new(
             storage.scope(),
             crate::authz::formats::MarkerAttestation {
@@ -506,27 +515,17 @@ mod tests {
         crate::authz::formats::publish_format_marker(&storage, &marker)
             .await
             .expect("publish");
-        let before = storage.list("").await.expect("list");
-        let result = writer
-            .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
-            .await;
-        assert!(
-            matches!(result, Err(CatalogError::UnsupportedAuthorityFormat { .. })),
-            "{result:?}"
-        );
-        assert_eq!(storage.list("").await.expect("list"), before);
-
         writer
-            .append(CatalogDomain::Catalog, &catalog_created(None))
+            .append(CatalogDomain::Catalog, &catalog_created(Some("alice")))
             .await
-            .expect("an unowned event needs no permit");
+            .expect("an owned event under the marker");
         assert_eq!(
             writer
                 .list_events(CatalogDomain::Catalog)
                 .await
                 .expect("list")
                 .len(),
-            1
+            2
         );
     }
 

@@ -158,8 +158,15 @@ pub(super) async fn collect(
         if obj.etag.as_deref().is_none_or(str::is_empty) || obj.version.is_empty() {
             return Err("missing inventory identity".into());
         }
+        // ListObjectsV2 omits VersionId. Compare the metadata shared with HEAD;
+        // the final direct HEAD recheck below still compares the pinned version.
+        let matches_listing = |meta: &ObjectMeta| {
+            meta.etag == obj.etag
+                && meta.size == obj.size
+                && meta.last_modified == obj.last_modified
+        };
         if path == HEAD {
-            listed_head = obj.version == head.version && obj.last_modified == head.last_modified;
+            listed_head = matches_listing(head);
             continue;
         }
         let rel = path.strip_prefix(&base).ok_or("outside catalog")?;
@@ -180,10 +187,7 @@ pub(super) async fn collect(
         };
         if !live.contains(path) && !pending_render && elapsed > floor {
             let meta = store.head_raw(path).await?.ok_or("candidate missing")?;
-            if meta.version != obj.version
-                || meta.last_modified != obj.last_modified
-                || meta.size != obj.size
-            {
+            if meta.version.is_empty() || !matches_listing(&meta) {
                 return Err("candidate changed".into());
             }
             candidates.push(path.to_owned());

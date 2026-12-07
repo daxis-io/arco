@@ -93,6 +93,8 @@ class DiskFixture(Fixture):
                 assert key.startswith(prefix)
                 if self.fault == ("omit", key):
                     continue
+                if self.fault == ("etag", key):
+                    etag = '"different-listing-etag"'
                 obj = ET.SubElement(result, "Contents")
                 for tag, value in [
                     ("Key", key),
@@ -237,6 +239,11 @@ def exercise(fixture, executable, layout, concurrent_gc):
                     ("inline-collect", [], "NotFound"),
                     ("inline-exact", [json.dumps(ticket)], "NotFound"),
                 ],
+            ),
+            (
+                "etag",
+                head,
+                [("inline-collect", [], "collection HEAD changed or missing")],
             ),
             ("omit", manifest, [("inline-collect", [], "incomplete live inventory")]),
         ]:

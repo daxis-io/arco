@@ -73,6 +73,9 @@ def rehearsal(evidence, *, gc_workspace=None):
                     status, headers, data = fixture.list_objects(actor, row, root + "/")
                 else:
                     status, headers, data = fixture.dispatch(actor, row, body)
+                    if gc_workspace and "ETag" in headers:
+                        # Versioned S3 returns an object version on reads and writes, but omits it from ListObjectsV2.
+                        headers["x-amz-version-id"] = "v-" + headers["ETag"].strip('"')
                 with fixture.lock:
                     observed[self.command, status] += 1
                 self.send_response(status)

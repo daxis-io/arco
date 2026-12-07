@@ -163,8 +163,14 @@ def verdicts(record, initial, control):
     elif (
         replay["same_subject"] == replay["different_subject"] == 503
         and replay["errors_match"]
+        and not replay["disclosed_id"]
+        and replay["same_error"] == replay["different_error"]
     ):
-        isolation = "format refusal before replay"
+        isolation = (
+            "integrity refusal before replay"
+            if replay["same_error"]["code"] == "CATALOG_AUTHORITY_CORRUPT"
+            else "format refusal before replay"
+        )
     else:
         isolation = check(
             replay["same_subject"] == 201
@@ -503,12 +509,29 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
                             "same_error": clean_error(same) if status >= 400 else None,
                             "different_subject": "untested",
                         }
-                        # Exercise binding on the writer and the marker-aware reader's refusal.
-                        if role == "writer" or (
-                            role == "reader"
+                        # A tagged control/v1 refusal can be compared for both subjects once
+                        # the same immutable V2 state refused independent read and write controls.
+                        integrity_refusal = (
+                            role == "tagged"
+                            and control
                             and status == 503
-                            and same.get("code")
-                            == "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT"
+                            and same.get("code") == "CATALOG_AUTHORITY_CORRUPT"
+                            and all(
+                                record[operation]["status"] == 503
+                                and record[operation]["body"].get("code")
+                                == same["code"]
+                                for operation in ("read", "mutate")
+                            )
+                        )
+                        if (
+                            role == "writer"
+                            or integrity_refusal
+                            or (
+                                role == "reader"
+                                and status == 503
+                                and same.get("code")
+                                == "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT"
+                            )
                         ):
                             other_status, other = http(
                                 "POST", CAT, secret, BODY, key, "fixture-peer"
@@ -545,7 +568,12 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
             observation = record[name]
             if observation["different_subject"] == "untested":
                 outcome = "untested"
-            elif observation["same_status"] == observation["different_subject"] == 503:
+            elif (
+                observation["same_status"] == observation["different_subject"] == 503
+                and observation["errors_match"]
+                and clean_error(observation["same_body"])
+                == observation["different_error"]
+            ):
                 outcome = "format refusal before replay"
             else:
                 same, original_body = (

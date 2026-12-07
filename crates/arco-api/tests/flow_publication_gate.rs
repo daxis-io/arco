@@ -46,6 +46,7 @@ use arco_flow::orchestration::dispatcher_service::{
 };
 use arco_flow::orchestration::events::OrchestrationEvent;
 use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+use arco_flow::orchestration::sweeper_service::{self, SweeperServiceConfig, SweeperServiceState};
 use arco_worker_contract::{
     ErrorCategory, PublicationDescriptor, TaskCompletedRequest, TaskError, TaskOutput,
     TaskStartedRequest, WorkerDispatchEnvelope, WorkerOutcome,
@@ -234,16 +235,48 @@ fn asset(name: &str, upstreams: &[&str]) -> Value {
     })
 }
 
+fn task_token_config() -> TaskTokenConfig {
+    TaskTokenConfig {
+        hs256_secret: "gate-task-token-secret-at-least-32-bytes".into(),
+        issuer: Some("https://issuer.gate".into()),
+        audience: Some("arco-worker-callback".into()),
+        ttl_seconds: 3600,
+    }
+}
+
+fn api_router(backend: Arc<dyn StorageBackend>) -> axum::Router {
+    ServerBuilder::new()
+        .debug(true)
+        .storage_backend(backend)
+        .build()
+        .test_router()
+}
+
+fn task_object_request(
+    envelope: &WorkerDispatchEnvelope,
+    method: Method,
+    route: &str,
+) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(format!(
+            "/api/v1/tasks/{}/{route}?attempt={}&attemptId={}",
+            envelope.task_id, envelope.attempt, envelope.attempt_id
+        ))
+        .header("X-Tenant-Id", TENANT)
+        .header("X-Workspace-Id", WORKSPACE)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", envelope.task_token),
+        )
+}
+
 impl Harness {
     /// A workspace with `raw -> report` and an independent `other` asset.
     async fn new() -> Self {
         let backend = Arc::new(FlakyOutputs::default());
         let shared: Arc<dyn StorageBackend> = backend.clone();
-        let api = ServerBuilder::new()
-            .debug(true)
-            .storage_backend(Arc::clone(&shared))
-            .build()
-            .test_router();
+        let api = api_router(Arc::clone(&shared));
         let h = Self {
             api,
             backend,
@@ -436,12 +469,7 @@ impl Harness {
                     dispatch_target_url: "http://gate-worker.invalid/dispatch".into(),
                     dispatch_target_audience: "http://gate-worker.invalid".into(),
                     callback_base_url: "http://gate-api.invalid".into(),
-                    task_token_config: TaskTokenConfig {
-                        hs256_secret: "gate-task-token-secret-at-least-32-bytes".into(),
-                        issuer: Some("https://issuer.gate".into()),
-                        audience: Some("arco-worker-callback".into()),
-                        ttl_seconds: 3600,
-                    },
+                    task_token_config: task_token_config(),
                     task_timeout_secs: 1800,
                     timer_target_url: None,
                     timer_target_audience: None,
@@ -464,6 +492,75 @@ impl Harness {
         let mut handed: Vec<_> = self.queue.pending.lock().unwrap().drain(..).collect();
         handed.sort_by(|a, b| a.task_key.cmp(&b.task_key));
         handed
+    }
+
+    /// One activation of the packaged sweeper route, built fresh as after a
+    /// process restart. Returns its status and summary.
+    async fn sweep(&self) -> (StatusCode, Value) {
+        let state = SweeperServiceState::new(
+            self.storage.clone(),
+            self.queue.clone(),
+            SweeperServiceConfig {
+                orch_compactor_url: None,
+                worker_dispatch_headers: arco_core::Redacted::default(),
+                dispatch_target_url: "http://gate-worker.invalid/dispatch".into(),
+                dispatch_target_audience: "http://gate-worker.invalid".into(),
+                callback_base_url: "http://gate-api.invalid".into(),
+                task_token_config: task_token_config(),
+                task_timeout_secs: 1800,
+            },
+        )
+        .unwrap();
+        let response = sweeper_service::router(state)
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/run")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Replaces the API process: a new server over the same object store, with
+    /// no in-process state carried over.
+    fn restart_api(&mut self) {
+        self.api = api_router(self.backend.clone());
+    }
+
+    /// Reads the input bound to `upstream` through the task input route.
+    async fn read_input(
+        &self,
+        envelope: &WorkerDispatchEnvelope,
+        upstream: &str,
+    ) -> (StatusCode, Bytes) {
+        let name = &envelope
+            .inputs
+            .as_ref()
+            .expect("accepted input bindings")
+            .bindings
+            .iter()
+            .find(|binding| binding.task_key == upstream)
+            .expect("binding for the upstream")
+            .name;
+        let request = task_object_request(envelope, Method::GET, &format!("inputs/{name}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = self.api.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, bytes)
     }
 
     async fn callback(
@@ -536,7 +633,7 @@ impl Harness {
         .0
     }
 
-    async fn fail_terminally(&self, envelope: &WorkerDispatchEnvelope) {
+    async fn fail(&self, envelope: &WorkerDispatchEnvelope, category: ErrorCategory) {
         let completed = TaskCompletedRequest {
             attempt: envelope.attempt,
             attempt_id: envelope.attempt_id.clone(),
@@ -546,10 +643,10 @@ impl Harness {
             completed_at: Some(Utc::now()),
             output: None,
             error: Some(TaskError {
-                category: ErrorCategory::Configuration,
-                message: "gate injected terminal failure".into(),
+                category,
+                message: "gate injected failure".into(),
                 stack_trace: None,
-                retryable: Some(false),
+                retryable: None,
             }),
             metrics: None,
             cancelled_during_phase: None,
@@ -571,19 +668,7 @@ impl Harness {
         envelope: &WorkerDispatchEnvelope,
         body: Vec<u8>,
     ) -> (StatusCode, Value) {
-        let uri = format!(
-            "/api/v1/tasks/{}/output?attempt={}&attemptId={}",
-            envelope.task_id, envelope.attempt, envelope.attempt_id
-        );
-        let request = Request::builder()
-            .method(Method::PUT)
-            .uri(uri)
-            .header("X-Tenant-Id", TENANT)
-            .header("X-Workspace-Id", WORKSPACE)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", envelope.task_token),
-            )
+        let request = task_object_request(envelope, Method::PUT, "output")
             .header(header::CONTENT_TYPE, "application/vnd.apache.parquet")
             .body(Body::from(body))
             .unwrap();
@@ -826,7 +911,7 @@ async fn rerun_from_failure_includes_an_unverified_upstream_alongside_other_fail
     let handed = h.dispatch_pass().await;
     assert_eq!(keys(&handed), [OTHER, RAW]);
     h.start(&handed[0]).await;
-    h.fail_terminally(&handed[0]).await;
+    h.fail(&handed[0], ErrorCategory::Configuration).await;
     h.run_raw_with_forged_output(&handed[1]).await;
 
     let run = h.run(&run_id).await;
@@ -866,10 +951,170 @@ async fn transient_verification_failure_stays_pending_until_a_replay_verifies_it
     assert_eq!(run["state"], "RUNNING", "{run}");
     assert!(h.dispatch_pass().await.is_empty());
 
+    // The claim names an object outside the reserved task output keys, so the
+    // sweeper does not read it: only a completion replay verifies it.
+    let (status, summary) = h.sweep().await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "PENDING", "{run}");
+    assert!(h.dispatch_pass().await.is_empty());
+
     assert_eq!(h.complete(raw, Some(publication)).await, StatusCode::OK);
     let run = h.run(&run_id).await;
     assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
     assert_eq!(keys(&h.dispatch_pass().await), [REPORT]);
+}
+
+/// Restart over the same store after attempt two completes with verification unavailable.
+#[tokio::test]
+async fn sweeper_verifies_a_pending_winning_publication_without_a_completion_replay() {
+    let mut h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let run_id = h.trigger(&[REPORT], "gate-autonomous-verification").await;
+    assert!(h.bound(&run_id).await);
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [RAW]);
+    let first = &handed[0];
+    h.start(first).await;
+    let (status, orphan) = h.upload(first, parquet_output("first attempt")).await;
+    assert_eq!(status, StatusCode::CREATED, "{orphan}");
+    h.fail(first, ErrorCategory::Infrastructure).await;
+    let deadline = h.fold().await.tasks[&(run_id.clone(), RAW.to_owned())]
+        .retry_not_before
+        .expect("durable retry deadline");
+    tokio::time::sleep((deadline - Utc::now()).to_std().unwrap_or_default()).await;
+    assert_eq!(h.sweep().await.0, StatusCode::OK);
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [RAW]);
+    let raw = &handed[0];
+    assert_eq!(raw.attempt, 2);
+    assert_ne!(raw.attempt_id, first.attempt_id);
+    h.start(raw).await;
+    let winner = parquet_output("winner");
+    let (status, uploaded) = h.upload(raw, winner.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let claim: PublicationDescriptor =
+        serde_json::from_value(uploaded["publication"].clone()).unwrap();
+
+    // Owner reads of task outputs fail until storage recovers.
+    h.backend.failing_reads.store(usize::MAX, Ordering::SeqCst);
+    let status = h.complete(raw, Some(claim.clone())).await;
+    assert!(status.is_server_error(), "{status}");
+
+    h.restart_api();
+    for _ in 0..2 {
+        let before = h.backend.failing_reads.load(Ordering::SeqCst);
+        let (status, summary) = h.sweep().await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+        assert_eq!(
+            summary["errors"][0]["kind"], "publication_verification_unavailable",
+            "{summary}"
+        );
+        assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), before - 1);
+        assert!(
+            h.dispatch_pass().await.is_empty(),
+            "the join waits for owner verification"
+        );
+    }
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["state"], "SUCCEEDED", "{run}");
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "PENDING", "{run}");
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    assert_eq!(verdicts_for(&h, &claim).await, 0);
+
+    // Storage recovers. No completion replay and no rerun: the next wake
+    // verifies the bound claim and releases the join.
+    h.backend.failing_reads.store(0, Ordering::SeqCst);
+    h.backend.paused_lock_writes.store(2, Ordering::SeqCst);
+    let wakes = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join_all([h.sweep(), h.sweep()]),
+    )
+    .await
+    .expect("both sweeps reach verdict admission");
+    let mut recorded = 0;
+    for (status, summary) in wakes {
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        recorded += summary["publication_verdicts_recorded"].as_u64().unwrap();
+    }
+    assert_eq!(recorded, 1, "racing wakes record one verdict");
+    let run = h.run(&run_id).await;
+    assert_eq!(task(&run, RAW)["outputVisibilityState"], "VISIBLE", "{run}");
+    let fold = h.fold().await;
+    let bound = fold.tasks[&(run_id.clone(), RAW.to_string())]
+        .publication
+        .clone()
+        .expect("bound claim");
+    assert!(bound.same_immutable_claim(&claim));
+    assert!(bound.owner_evidence.is_some(), "{bound:?}");
+
+    let handed = h.dispatch_pass().await;
+    assert_eq!(keys(&handed), [REPORT]);
+    for _ in 0..2 {
+        let (status, summary) = h.sweep().await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["publication_verdicts_recorded"], 0, "{summary}");
+        assert!(h.dispatch_pass().await.is_empty(), "the join runs once");
+    }
+    assert_eq!(verdicts_for(&h, &claim).await, 1);
+
+    // The join reads exactly the winning bytes.
+    let report = &handed[0];
+    h.start(report).await;
+    let (status, bytes) = h.read_input(report, RAW).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes, winner);
+    let (status, uploaded) = h.upload(report, parquet_output("report")).await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+    let report_claim: PublicationDescriptor =
+        serde_json::from_value(uploaded["publication"].clone()).unwrap();
+    assert_eq!(h.complete(report, Some(report_claim)).await, StatusCode::OK);
+    assert_eq!(h.run(&run_id).await["state"], "SUCCEEDED");
+}
+
+#[tokio::test]
+async fn sweep_limits_owner_reads_and_records_definitive_rejections() {
+    let h = Harness::new().await;
+    h.publish_initial_manifest().await;
+    let mut runs = Vec::new();
+    for i in 0..5 {
+        let run = h.trigger(&[RAW], &format!("gate-batch-{i}")).await;
+        let handed = h.dispatch_pass().await;
+        assert_eq!(keys(&handed), [RAW]);
+        let raw = &handed[0];
+        h.start(raw).await;
+        let (status, uploaded) = h.upload(raw, parquet_output("batch")).await;
+        assert_eq!(status, StatusCode::CREATED, "{uploaded}");
+        let mut claim: PublicationDescriptor =
+            serde_json::from_value(uploaded["publication"].clone()).unwrap();
+        if i == 0 {
+            claim.object_version = "wrong-version".into();
+        }
+        h.backend.failing_reads.store(1, Ordering::SeqCst);
+        assert!(h.complete(raw, Some(claim)).await.is_server_error());
+        runs.push(run);
+    }
+    h.backend.failing_reads.store(5, Ordering::SeqCst);
+    let (status, summary) = h.sweep().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+    assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(summary["publication_verdicts_recorded"], 0);
+
+    h.backend.failing_reads.store(0, Ordering::SeqCst);
+    for count in [4, 1, 0] {
+        let (status, summary) = h.sweep().await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["publication_verdicts_recorded"], count, "{summary}");
+    }
+    for (i, run) in runs.iter().enumerate() {
+        let expected = if i == 0 { "FAILED" } else { "SUCCEEDED" };
+        assert_eq!(h.run(run).await["state"], expected);
+    }
 }
 
 /// A definitive rejection is final: replaying the same claim cannot turn the

@@ -16,17 +16,25 @@ use ulid::Ulid;
 use crate::dispatch::{EnqueueResult, HttpTaskEnqueuer, enqueue_worker_dispatch};
 use crate::error::Error;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
+use crate::orchestration::callbacks::{
+    ScopedStoragePublicationVerifier, mint_after, publication_verdict, task_output_path,
+};
 use crate::orchestration::compactor::fold::DispatchOutboxRow;
+use crate::orchestration::compactor::{
+    FoldState, MicroCompactor, OrchestrationManifest, RunRow, TaskRow, TaskState,
+};
 use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
-use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
+use crate::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
+};
 use crate::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness, refresh_lease_expiry_support,
+    append_checked_events_and_compact, append_events_and_compact, orchestration_ledger_freshness,
+    refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
 use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
-use arco_worker_contract::callback_task_id;
+use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 /// Operator-selected Flow sweeper endpoints and authentication settings.
 #[derive(Clone)]
@@ -147,6 +155,7 @@ struct RunError {
 
 #[derive(Debug, Serialize)]
 struct RunSummary {
+    publication_verdicts_recorded: usize,
     repairs_created: usize,
     redispatch_attempted: usize,
     redispatch_enqueued: usize,
@@ -488,7 +497,10 @@ async fn run_handler(
         .await?;
     }
 
+    let publication_verdicts_recorded =
+        retry_pending_publications(&state, &manifest, &fold_state, &mut errors).await?;
     let summary = RunSummary {
+        publication_verdicts_recorded,
         repairs_created,
         redispatch_attempted,
         redispatch_enqueued,
@@ -503,6 +515,108 @@ async fn run_handler(
     } else {
         Err(ApiError::from_summary(summary))
     }
+}
+
+/// Only the winner's own upload key delegates an autonomous owner read.
+fn pending_output<'a>(
+    run: &RunRow,
+    task: &'a TaskRow,
+) -> Option<(&'a str, &'a PublicationDescriptor)> {
+    if task.state != TaskState::Succeeded
+        || task.output_visibility_state != Some(OutputVisibilityState::Pending)
+        || run.state.is_terminal()
+    {
+        return None;
+    }
+    let attempt_id = task.attempt_id.as_deref()?;
+    let claim = task.publication.as_ref()?;
+    (claim.object_path == task_output_path(&task.run_id, &task.task_key, task.attempt, attempt_id))
+        .then_some((attempt_id, claim))
+}
+
+async fn retry_pending_publications(
+    state: &SweeperServiceState,
+    manifest: &OrchestrationManifest,
+    fold: &FoldState,
+    errors: &mut Vec<RunError>,
+) -> Result<usize, Error> {
+    const MAX_VERIFICATIONS: usize = 4;
+    let verifier = ScopedStoragePublicationVerifier::new(state.storage.clone());
+    // The projection's freshly seeded map avoids always taking the same unavailable prefix.
+    let pending = fold
+        .tasks
+        .iter()
+        .filter_map(|(key, task)| {
+            let (id, claim) = pending_output(fold.runs.get(&task.run_id)?, task)?;
+            let verifier = &verifier;
+            Some(async move {
+                let result = publication_verdict(
+                    Some(verifier),
+                    &task.run_id,
+                    &task.task_key,
+                    task.attempt,
+                    id,
+                    claim.clone(),
+                )
+                .await;
+                (key, task, result)
+            })
+        })
+        .take(MAX_VERIFICATIONS);
+    let mut verdicts = Vec::new();
+    for (key, task, result) in futures::future::join_all(pending).await {
+        match result {
+            Ok(data) => verdicts.push((key, task, data)),
+            Err(message) => errors.push(RunError {
+                kind: "publication_verification_unavailable".to_owned(),
+                id: callback_task_id(&task.run_id, &task.task_key),
+                message,
+            }),
+        }
+    }
+    if verdicts.is_empty() {
+        return Ok(0);
+    }
+    // Owner I/O runs outside the lock. Recheck the winner under the append fence.
+    append_checked_events_and_compact(
+        &state.ledger,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        async |_| {
+            let selected = state.compactor.load_current_manifest_only().await?;
+            if selected.uses_worker_pull() {
+                return Err(Error::configuration(
+                    "use the worker-pull host for this workspace",
+                ));
+            }
+            let current = if selected.revision_ulid == manifest.revision_ulid {
+                fold
+            } else {
+                &state.compactor.load_manifest_projection(&selected).await?
+            };
+            Ok(verdicts
+                .into_iter()
+                .filter_map(|(key, observed, data)| {
+                    let task = current.tasks.get(key)?;
+                    let run = current.runs.get(&task.run_id)?;
+                    let (id, bound) = pending_output(run, task)?;
+                    if task.attempt != observed.attempt
+                        || observed.attempt_id.as_deref() != Some(id)
+                        || !observed.publication.as_ref()?.same_immutable_claim(bound)
+                    {
+                        return None;
+                    }
+                    let mut event =
+                        OrchestrationEvent::new(&state.tenant_id, &state.workspace_id, data);
+                    mint_after(
+                        &mut event,
+                        std::slice::from_ref((&task.row_version).max(&run.row_version)),
+                    );
+                    Some(event)
+                })
+                .collect())
+        },
+    )
+    .await
 }
 
 fn redispatch_cloud_task_id(original_dispatch_id: &str, repair_epoch: &str) -> String {

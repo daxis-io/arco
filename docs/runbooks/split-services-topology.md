@@ -131,6 +131,9 @@ Storage access:
   `locks/orchestration.compaction.lock.json`. The record sits at the root of
   the storage bucket, outside every tenant and workspace prefix, and every
   workspace in the bucket shares it.
+- Reads metadata and byte ranges under the workspace’s `outputs/` prefix to
+  verify pending task uploads. Owner read errors leave the claim pending and
+  appear as `publication_verification_unavailable` in the `/run` summary.
 - Never lists. To tell an idle workspace from a lagging one, the sweeper reads
   the lock record by exact key: the projection is current when the lock is
   free and its `sequenceNumber` equals the `epoch` of the workspace's visible
@@ -138,7 +141,7 @@ Storage access:
   list permission.
 - If that read fails or finds no record, or the lock was taken after the
   workspace's last publish, the sweeper keeps its compaction-lag guard: while
-  compaction looks more than five minutes stale it skips every repair. Where
+  compaction looks more than five minutes stale it skips dispatch repairs. Where
   the ledger listing that 0.3.0 sweepers used instead was denied, they always
   did this. Because the record is shared, acquisitions for other workspaces in
   the bucket, cancels that append nothing (an unknown, terminal or already

@@ -227,11 +227,19 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   on only one of them is refused when frozen and fails closed when recovered.
   The task projection gains four nullable columns, and `partition_status`
   gains `last_materialization_version`, so attempts and materializations are
-  ordered independently for facts of bound runs and on rows that already
-  record a materialization version: a later failed attempt does not supersede
-  a materialization, a later materialization at completion still does, and a
-  rejection records the attempt it judges as failed. Rows touched only by
-  unbound runs never record the version and keep the single ordering. `fold_capabilities` carries
+  ordered independently: a later failed attempt does not supersede a
+  materialization, a later materialization at completion still does, and a
+  rejection records the attempt it judges as failed. Once a workspace's
+  selected manifest carries the capability, this applies to every partition
+  fact, including facts of unbound runs, so a bound run's verified
+  materialization is ordered against the earlier materialization even when an
+  unbound run's failure folds first. In such a workspace an unbound run's
+  successful completion that folds after a later failure is now recorded as
+  the latest materialization instead of being dropped. Workspaces that never
+  enable the capability keep the single ordering and never record the version.
+  A row whose materialization predates the capability and whose version a
+  later attempt had already moved past has lost that version; it is ordered
+  by its row version at its first fact under the capability. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
   `materialization_code_version` and `materialization_event_id` keep the code

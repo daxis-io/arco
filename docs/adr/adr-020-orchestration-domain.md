@@ -168,7 +168,8 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   released and no materialization is recorded before verification in any fold
   order. The two events carry the identical binding, both bound or both
   unbound: a plan bound on only one of them is refused when it is frozen and
-  fails closed when it is recovered. Unbound plans fold exactly as before. A
+  fails closed when it is recovered. Unbound plans fold exactly as before,
+  except for the partition ordering described below. A
   deferred materialization records the code version the task's successful
   completion reported, kept on the task row until verification, and is
   versioned by that completion's event ID rather than the verdict's. A bound
@@ -182,14 +183,28 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   create-only ledger, and re-mints if the ledger reports the ID as taken. The
   fold holds a verdict or claim that still arrives before its attempt's
   completion until that completion folds, for the attempt in flight and the
-  next one only. The partition row orders attempts and materializations
-  independently for facts of bound runs and on rows that already record a
-  `last_materialization_version`: every materialization is ordered against
-  the latest materialization and records its version, and an attempt that
-  moves the row's version past a materialization first records that
-  materialization's version. Rows touched only by unbound runs keep the single
-  ordering, so their replay is unchanged. Partition rows, task rows, edges and run state do
-  not depend on fold order.
+  next one only. Once the workspace's selected manifest, or the batch being
+  folded, carries the capability, the partition row orders attempts and
+  materializations independently for every fact, bound run or not; it also
+  does for facts of bound runs and on rows that already record a
+  `last_materialization_version`. Every materialization is then ordered
+  against the latest materialization and records its version, and an attempt
+  that moves the row's version past a materialization first records that
+  materialization's version. An unbound attempt records it too, because once
+  any attempt has moved the row's version past an unrecorded materialization,
+  that materialization's version is gone from the row and a bound
+  materialization folded later could only be ordered against the attempt. The
+  compactor derives this from the durable capability marker for each batch
+  and does not persist it. Workspaces that never enable the capability keep
+  the single ordering, so their replay is unchanged. A row last written by the
+  single ordering, whose version a later attempt had already moved past its
+  materialization before the capability was enabled, no longer records that
+  materialization's version, and no persisted fact recovers it. Such a row is
+  ordered by its row version at its first independent fact, an upper bound
+  that is recorded then: a later materialization replaces it, and one that
+  sorts below the bound is dropped, as the single ordering would drop it.
+  Task rows, edges and run state do not depend on fold order, and neither do
+  partition rows for facts folded after the capability is enabled.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it
   cannot, the plan keeps the legacy rule. Once the capability is enabled, every

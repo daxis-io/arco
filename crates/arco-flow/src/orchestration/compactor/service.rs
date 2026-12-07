@@ -969,6 +969,15 @@ impl MicroCompactor {
             let task_acceptance_ordered = lease_expiry_enabled
                 || !manifest.fold_capabilities.is_empty()
                 || !required_capabilities.is_empty();
+            // Once the workspace enables the verified-output rule, partition
+            // rows order attempts and materializations independently for every
+            // fact, bound run or not, so an unbound attempt keeps the version
+            // of the materialization it moves past. The flag is derived from
+            // the selected manifest and this batch, never persisted, and
+            // cleared after the batch folds.
+            let verified_output = fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+            state.verified_output_workspace = manifest.fold_capabilities.contains(verified_output)
+                || required_capabilities.contains(verified_output);
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1004,6 +1013,7 @@ impl MicroCompactor {
                     state.idempotency_keys.remove(&event.idempotency_key);
                 }
             }
+            state.verified_output_workspace = false;
 
             // Compute delta state (rows changed by this batch) and the
             // tombstones for rows deleted by this batch.

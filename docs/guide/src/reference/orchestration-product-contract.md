@@ -244,13 +244,20 @@ Under this rule:
   flight and the next one are held, and they are discarded when that attempt
   ends without success, its lease expires or the run is cancelled.
 - `partition_status` orders attempts and materializations independently for
-  every fact of a bound run, and for any fact on a row that already records a
-  materialization version. A later attempt on the partition, even a failed
-  one, owns `last_attempt_*` but does not supersede a materialization; only a
-  later materialization does, whether recorded at completion or after
-  verification. Rows touched only by runs without the binding keep the single
-  ordering they always had. A definitive rejection records the attempt it judges
-  as failed even when its event ID sorts below that attempt's completion.
+  every fact once the workspace has enabled the verified-output capability,
+  whether or not the fact's run is bound, as well as for every fact of a bound
+  run and for any fact on a row that already records a materialization
+  version. A later attempt on the partition, even a failed one or one by an
+  unbound run, owns `last_attempt_*` but does not supersede a materialization;
+  only a later materialization does, whether recorded at completion or after
+  verification. Workspaces that never enable the capability keep the single
+  ordering they always had. A row whose materialization was recorded before
+  the workspace enabled the capability, and whose version a later attempt had
+  already moved past, no longer knows that materialization's version; it is
+  ordered by the row's version at its first fact under the capability, so a
+  materialization that sorts below that version is dropped as before. A
+  definitive rejection records the attempt it judges as failed even when its
+  event ID sorts below that attempt's completion.
 
 In the worker-pull pilot, native Delta publication records the output as
 `Visible` together with the completion, so it releases dependents in the same

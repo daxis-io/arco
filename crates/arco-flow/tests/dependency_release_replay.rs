@@ -25,7 +25,7 @@ use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::accepted_plan::{AcceptedRunPlan, load_accepted_run_plan};
 use arco_flow::orchestration::compactor::{
     FoldState, LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES,
-    MANIFEST_SCHEMA_VERSION_WORKER_PULL, MicroCompactor, RunState, TaskState,
+    MANIFEST_SCHEMA_VERSION_WORKER_PULL, MicroCompactor, PartitionStatusRow, RunState, TaskState,
 };
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, OutputVisibilityUpdate,
@@ -912,4 +912,237 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
     .unwrap();
     assert_eq!(selected["manifest_path"], pointer["manifest_path"]);
     assert!(compactor.load_state().await.is_err());
+}
+
+/// Moves a fact of `RUN` to `run`; a completion records `code` as its code
+/// version.
+fn on_run(mut event: OrchestrationEvent, run: &str, code: &str) -> OrchestrationEvent {
+    match &mut event.data {
+        OrchestrationEventData::DispatchRequested {
+            run_id,
+            dispatch_id,
+            ..
+        } => {
+            *dispatch_id = dispatch_id.replacen(RUN, run, 1);
+            *run_id = run.into();
+        }
+        OrchestrationEventData::TaskCompletionRecorded {
+            run_id,
+            code_version,
+            ..
+        } => {
+            *run_id = run.into();
+            *code_version = Some(code.into());
+        }
+        OrchestrationEventData::TaskStarted { run_id, .. }
+        | OrchestrationEventData::TaskOutputVisibilityChanged { run_id, .. } => {
+            *run_id = run.into();
+        }
+        _ => {}
+    }
+    event.idempotency_key = event.data.idempotency_key();
+    event
+}
+
+/// Run `run` with one task on `UP`, triggered, planned, dispatched and started
+/// from `seq`. A bound run carries the verified-output binding on both its run
+/// and plan events, and its task requires a visible output.
+fn single_task_run(run: &str, bound: bool, seq: u64) -> Vec<OrchestrationEvent> {
+    let plan_id = format!("plan-{run}");
+    let mut facts = vec![
+        event(
+            seq,
+            OrchestrationEventData::RunTriggered {
+                run_id: run.into(),
+                plan_id: plan_id.clone(),
+                trigger: TriggerInfo::Manual {
+                    user_id: "user".into(),
+                },
+                root_assets: vec![UP.into()],
+                run_key: None,
+                labels: HashMap::new(),
+                code_version: Some(format!("code-{run}")),
+            },
+        ),
+        event(
+            seq + 1,
+            OrchestrationEventData::PlanCreated {
+                run_id: run.into(),
+                plan_id,
+                tasks: vec![task(UP, &[], bound)],
+            },
+        ),
+    ];
+    if bound {
+        for fact in &mut facts {
+            fact.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        }
+    }
+    facts.push(on_run(dispatched(seq + 2, UP, 1), run, ""));
+    facts.push(on_run(started(seq + 3, UP, 1), run, ""));
+    facts
+}
+
+/// Facts of a mixed history on `UP`: unbound run `p` materializes at 10,
+/// bound run `a` completes at 40 awaiting verification and is verified at 60,
+/// and unbound run `b` fails terminally at 50.
+struct MixedFacts {
+    p_completed: OrchestrationEvent,
+    a_completed: OrchestrationEvent,
+    a_verified: OrchestrationEvent,
+    b_failed: OrchestrationEvent,
+}
+
+fn mixed_facts() -> MixedFacts {
+    let mut b_failed = on_run(
+        completed(50, UP, 1, TaskOutcome::Failed, None, false),
+        "b",
+        "code-b",
+    );
+    if let OrchestrationEventData::TaskCompletionRecorded {
+        error: Some(error), ..
+    } = &mut b_failed.data
+    {
+        error.retryable = Some(false);
+    }
+    MixedFacts {
+        p_completed: on_run(
+            completed(10, UP, 1, TaskOutcome::Succeeded, None, false),
+            "p",
+            "code-p",
+        ),
+        a_completed: on_run(
+            completed(40, UP, 1, TaskOutcome::Succeeded, None, true),
+            "a",
+            "code-a",
+        ),
+        a_verified: on_run(
+            visibility(60, UP, 1, OutputVisibilityState::Visible, None),
+            "a",
+            "",
+        ),
+        b_failed,
+    }
+}
+
+fn up_partition(state: &FoldState) -> PartitionStatusRow {
+    state
+        .partition_status
+        .get(&(UP.to_string(), PARTITION.to_string()))
+        .cloned()
+        .expect("partition row")
+}
+
+/// Compacts the mixed history in a fresh workspace: `p`'s run before the
+/// verified-output barrier, then the runs of `a` and `b`, then `b`'s failure
+/// and `a`'s facts in separate commits, `b`'s first when `b_first`. Every
+/// compaction reloads the projection from its Parquet deltas. Returns the
+/// reloaded partition row after checking that the deltas after the barrier
+/// keep acceptance order and that a clean rebuild of the same ledger events
+/// reaches the same row.
+async fn compact_mixed_history(facts: &MixedFacts, b_first: bool) -> PartitionStatusRow {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let ledger = LedgerWriter::new(storage.clone());
+    let load = || async {
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(false)
+            .load_state()
+            .await
+            .unwrap()
+    };
+
+    let mut ledger_events = single_task_run("p", false, 1);
+    ledger_events.push(facts.p_completed.clone());
+    commit(&ledger, &compactor, ledger_events.clone()).await;
+    assert_eq!(
+        up_partition(&load().await.1).last_materialization_version,
+        None,
+        "a row folded before the barrier records no version"
+    );
+
+    compactor
+        .require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()
+        ]))
+        .await
+        .unwrap();
+    let setup = [
+        single_task_run("a", true, 11),
+        single_task_run("b", false, 21),
+    ]
+    .concat();
+    let a_facts = vec![facts.a_completed.clone(), facts.a_verified.clone()];
+    let b_facts = vec![facts.b_failed.clone()];
+    let batches = if b_first {
+        [setup, b_facts, a_facts]
+    } else {
+        [setup, a_facts, b_facts]
+    };
+    for batch in batches {
+        let after_b = batch
+            .iter()
+            .any(|fact| fact.event_id == facts.b_failed.event_id);
+        ledger_events.extend(batch.clone());
+        commit(&ledger, &compactor, batch).await;
+        if b_first && after_b {
+            let row = up_partition(&load().await.1);
+            assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
+            assert_eq!(
+                row.last_materialization_version.as_deref(),
+                Some(facts.p_completed.event_id.as_str()),
+                "the failure records p's version and the reload keeps it"
+            );
+            assert_eq!(row.row_version, facts.b_failed.event_id);
+        }
+    }
+
+    let (manifest, state) = load().await;
+    assert!(manifest_supports(
+        &manifest,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert!(manifest.l0_deltas.len() >= 4, "{:?}", manifest.l0_deltas);
+    let (legacy_delta, ordered_deltas) = manifest.l0_deltas.split_first().unwrap();
+    assert!(!legacy_delta.task_acceptance_ordered);
+    assert!(
+        ordered_deltas
+            .iter()
+            .all(|delta| delta.task_acceptance_ordered)
+    );
+    let rebuilt = rebuild(ledger_events).await;
+    assert_eq!(rebuilt.partition_status, state.partition_status);
+    up_partition(&state)
+}
+
+/// Mixed history across compactions and reloads. Unbound run `b`'s failure,
+/// compacted before bound run `a`'s completion and verification, keeps the
+/// version of `p`'s earlier materialization, so `a` owns the materialization,
+/// with its version, code version and verification time, and `b` the attempt,
+/// whichever of them compacts first.
+#[tokio::test]
+async fn mixed_partition_history_does_not_depend_on_compaction_order() {
+    let facts = mixed_facts();
+    let b_first = compact_mixed_history(&facts, true).await;
+    let a_first = compact_mixed_history(&facts, false).await;
+    for row in [&b_first, &a_first] {
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some("a"));
+        assert_eq!(
+            row.last_materialization_code_version.as_deref(),
+            Some("code-a")
+        );
+        assert_eq!(
+            row.last_materialization_version.as_deref(),
+            Some(facts.a_completed.event_id.as_str())
+        );
+        assert_eq!(
+            row.last_materialization_at,
+            Some(base_time() + Duration::hours(1))
+        );
+        assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+        assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
+        assert_eq!(row.row_version, facts.b_failed.event_id);
+    }
+    assert_eq!(b_first, a_first);
 }

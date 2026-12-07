@@ -1,0 +1,124 @@
+//! Isolated lost-ack, successor and collection actors.
+use super::{Result, SCOPE, TENANT, emit, inline, keyed_create, moraine};
+use arco_catalog::{ControlCatalogAuthority, StateScope};
+use arco_core::ScopedStorage;
+use arco_core::storage::{WritePrecondition, WriteResult};
+use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+
+pub static COMMAND: OnceLock<String> = OnceLock::new();
+const WORKSPACE: &str = "inline-proof-retention-combined";
+const CATALOG: &str = "control/v1/domains/catalog/";
+const HEAD: &str = "control/v1/domains/catalog/head/current.json";
+const ORPHAN: &str = "control/v1/domains/catalog/indexes/qualification-orphan.idx";
+
+pub fn admit(
+    command: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    prefix: Option<&str>,
+    if_match: bool,
+) -> Result<()> {
+    let (expected, root) = SCOPE.get().ok_or("missing scope")?;
+    let (bucket, workspace) = root
+        .trim_start_matches('/')
+        .split_once('/')
+        .ok_or("scope")?;
+    if host != expected {
+        return Err("host".into());
+    }
+    let object = if matches!(command, "snapshot" | "collect")
+        && method == "GET"
+        && path.trim_end_matches('/') == format!("/{bucket}")
+        && prefix == Some(&format!("{}{CATALOG}", workspace.replace("%3D", "=")))
+    {
+        "LIST"
+    } else {
+        let object = path
+            .strip_prefix(root)
+            .filter(|p| {
+                p.starts_with(CATALOG)
+                    || (command == "seed"
+                        && method == "HEAD"
+                        && *p == "manifests/format-capability-marker.json")
+            })
+            .ok_or("catalog path")?;
+        let allowed = match (method, command) {
+            ("GET" | "HEAD", _) | ("PUT", "seed" | "successor") => true,
+            ("PUT", "first") => object == HEAD && if_match,
+            ("PUT", "orphan") | ("DELETE", "collect") => object == ORPHAN,
+            _ => false,
+        };
+        if !allowed {
+            return Err("method or object".into());
+        }
+        object
+    };
+    Ok(emit(
+        &json!({"dispatch":method,"object":object,"if_match":if_match}),
+    )?)
+}
+
+pub async fn run(
+    store: ScopedStorage,
+    workspace: &str,
+    command: &str,
+    args: &[String],
+) -> Result<Value> {
+    if workspace != WORKSPACE {
+        return Err("dedicated combined workspace required".into());
+    }
+    let command = command.strip_prefix("combined-").ok_or("command")?;
+    COMMAND
+        .set(command.into())
+        .map_err(|_| "duplicate command")?;
+    match (command, args) {
+        ("seed", [key, name, description]) => {
+            let authority =
+                ControlCatalogAuthority::new(store, StateScope::new(TENANT, workspace, "catalog"))?
+                    .with_projection_notifier(Arc::new(moraine::NoDelivery));
+            Ok(
+                json!({"status":"returned","value":keyed_create(&authority,key,name,description).await?}),
+            )
+        }
+        ("orphan", []) => {
+            if !matches!(
+                store
+                    .put_raw(
+                        ORPHAN,
+                        "disposable qualification orphan".into(),
+                        WritePrecondition::DoesNotExist
+                    )
+                    .await?,
+                WriteResult::Success { .. }
+            ) {
+                return Err("orphan already exists".into());
+            }
+            Ok(json!({"status":"created"}))
+        }
+        ("snapshot", []) => {
+            let page = store.list_page_meta(CATALOG, None, 64).await?;
+            if page.next_start_after.is_some() {
+                return Err("incomplete inventory".into());
+            }
+            let mut objects = serde_json::Map::new();
+            for o in page.objects {
+                objects.insert(o.path.to_string(), json!({"etag":o.etag,"size":o.size,"modified":o.last_modified,"version":o.version}));
+            }
+            let image = serde_json::from_slice::<Value>(&store.get_raw(HEAD).await?)?;
+            Ok(json!({"status":"snapshot","objects":objects,"head":image}))
+        }
+        _ => {
+            let operation = match command {
+                "first" => "inline-retention-first",
+                "successor" => "inline-successor",
+                "exact" => "inline-exact",
+                "replay" => "inline-replay",
+                "collect" => "inline-collect",
+                _ => return Err("unknown operation".into()),
+            };
+            Box::pin(inline::operation(store, workspace, operation, args)).await
+        }
+    }
+}

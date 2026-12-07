@@ -114,7 +114,7 @@ def aws(args, env, profile=None):
 class Staging:
     mode = "staging"
 
-    def __init__(self, path, evidence):
+    def __init__(self, path, evidence, *, disposable_key=None):
         target = json.loads(path.read_text())
         required = {
             "profile",
@@ -177,6 +177,19 @@ class Staging:
                 },
             ],
         }
+        if disposable_key is not None:
+            require(
+                re.fullmatch(r"[a-z0-9=/.-]+", disposable_key)
+                and ".." not in disposable_key,
+                "invalid disposable object key",
+            )
+            self.policy["Statement"].append(
+                {
+                    "Effect": "Allow",
+                    "Action": ["s3:DeleteObject"],
+                    "Resource": f"{base}/{self.prefix}/{disposable_key}",
+                }
+            )
         require(
             json.loads((path.parent / target["session_policy"]).read_text())
             == self.policy,
@@ -332,6 +345,8 @@ class Run:
             "session": self.target.generation,
             "elapsed_ns": result.get("elapsed_ns"),
         }
+        if "ARCO_FIXTURE_NOW_SECONDS" in env and command.startswith("combined-"):
+            record["clock"] = int(env["ARCO_FIXTURE_NOW_SECONDS"])
         self.trials.append(record)
         save(path.with_suffix(".json"), record)
         require(http, f"{path.name}: no observed HTTP")
@@ -342,6 +357,14 @@ class Run:
             )
         else:
             require(code == 0, f"{path.name}: actor failed ({code})")
+        if command.startswith("combined-"):
+            if fault == "lost":
+                require(
+                    not any("outcome" in r for r in rows), "fault delivered an outcome"
+                )
+                return None
+            require(result["outcome"]["status"] == want, "unexpected combined outcome")
+            return result["outcome"]
         if command in {"warm-pair", "warm-verify"}:
             outcome = result["outcome"]
             require(outcome["status"] == want, "unexpected warm actor result")

@@ -79,10 +79,8 @@ class DiskFixture(Fixture):
             "SELECT modified FROM objects WHERE key=?", (key,)
         ).fetchone()[0]
 
-    def list_objects(self, actor, row):
-        prefix = (
-            f"tenant={TENANT}/workspace={actor.workspace}/control/v1/domains/catalog/"
-        )
+    def list_objects(self, actor, row, run_prefix=""):
+        prefix = f"{run_prefix}tenant={TENANT}/workspace={actor.workspace}/control/v1/domains/catalog/"
         query = parse_qs(row["query"])
         assert query["list-type"] == ["2"] and query["prefix"] == [prefix], query
         assert "continuation-token" not in query

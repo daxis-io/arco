@@ -213,3 +213,29 @@ python3 -B scripts/tests/catalog_inline_warm_s3.py --verify --evidence "$hosted_
 The older fresh-client study measured a single create against its original
 one-object experiment. A cold versus warm comparison on the same format-9002
 writer would require a separate matched experiment.
+
+### Combined lost acknowledgement, successor and collection
+
+Use Python 3.11 or newer. Each run uses a new private evidence directory. The
+staging target uses a fresh sibling of the previously admitted prefix and the
+same session policy as the warm runner, with one additional Allow statement.
+Its only action is `s3:DeleteObject` on the exact object
+`<run-prefix>/tenant=moraine/workspace=inline-proof-retention-combined/control/v1/domains/catalog/indexes/qualification-orphan.idx`.
+The actor creates that object with a create-only PUT. Only the collector may
+send DELETE, and the HTTP observer checks the exact destination before dispatch.
+
+```sh
+python3 -B scripts/tests/catalog_inline_combined_s3.py --rehearse --evidence "$local_evidence"
+python3 -B scripts/tests/catalog_inline_combined_s3.py --target "$private_target" --evidence "$hosted_evidence"
+python3 -B scripts/tests/catalog_inline_combined_s3.py --verify --evidence "$hosted_evidence"
+```
+
+The first writer exits at the HTTP response boundary after its one conditional
+HEAD PUT succeeds. A separate actor reads the applied ticket. An inline
+successor displaces it. Collection first runs at the successor HEAD's provider
+timestamp, then eight logical days later. Inventory and the original and
+current exact reads are retained alongside the read-only replay. The positive
+DELETE gate concerns the current object namespace. Historical object versions,
+physical byte reclamation, real elapsed retention and projection delivery are
+outside this experiment. Offline verification reads local receipts, hashes the
+retained executable and checks the recorded hosted sources against Git.

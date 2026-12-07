@@ -276,10 +276,18 @@ impl RetryableRequest {
 
             #[cfg(feature = "qualification-http-observer")]
             if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                let mut query = request.url().query_pairs();
+                let prefix = match (query.next(), query.next(), query.next()) {
+                    (Some((k, v)), Some((p, prefix)), None)
+                        if k == "list-type" && v == "2" && p == "prefix" => Some(prefix),
+                    _ => None,
+                };
                 (observer.before)(
                     request.method().as_str(),
                     request.url().host_str().unwrap_or_default(),
                     request.url().path(),
+                    prefix.as_deref(),
+                    request.headers().contains_key(reqwest::header::IF_MATCH),
                 );
             }
             let response = self.client.execute(request).await;

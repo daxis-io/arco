@@ -530,8 +530,8 @@ mod client;
 #[cfg(feature = "qualification-http-observer")]
 #[derive(Clone, Copy, Debug)]
 pub struct QualificationHttpObserver {
-    /// Validate method, host, and encoded path before dispatch.
-    pub before: fn(&str, &str, &str),
+    /// Validate method, host, encoded path, ListObjectsV2 prefix and If-Match presence.
+    pub before: fn(&str, &str, &str, Option<&str>, bool),
     /// Observe method, zero-based retry index, and status (None on transport failure).
     pub after: fn(&str, usize, Option<u16>),
 }

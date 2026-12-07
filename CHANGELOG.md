@@ -223,7 +223,11 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `dependency_release.verified_output.v1` on the frozen run and plan events,
   never by a run label. Both events carry the identical binding: a plan bound
   on only one of them is refused when frozen and fails closed when recovered.
-  The task projection gains four nullable columns. `fold_capabilities` carries
+  The task projection gains four nullable columns, and `partition_status`
+  gains `last_materialization_version`, set only by a deferred
+  materialization, so attempts and materializations are ordered
+  independently: a later failed attempt does not supersede a verified
+  materialization, and a rejection records the attempt it judges as failed. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
   `materialization_code_version` and `materialization_event_id` keep the code
@@ -234,7 +238,9 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   attempt's completion, and applies it when the completion folds. The server
   now mints each verdict and late claim with an event ID strictly after the
   completion or claim it follows and the latest facts it observed for the task
-  and run, so a rebuild by event ID folds them in acceptance order. A bound
+  and run, with fresh random bits and a bounded re-mint if the ledger reports
+  the ID as taken, so a rebuild by event ID folds them in acceptance order.
+  Held facts are bounded to the attempt in flight and the next one. A bound
   `SUCCEEDED` run completes at the latest of its tasks' completion times and
   verified outputs' publication times; a `FAILED` or `CANCELLED` one at its
   latest task completion, with cancelled tasks recording the cancel time. These

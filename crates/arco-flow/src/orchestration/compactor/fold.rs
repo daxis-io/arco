@@ -509,13 +509,30 @@ pub struct DepSatisfactionRow {
     pub row_version: String,
 }
 
+/// How a materialization is ordered against what the partition row records.
+#[derive(Clone, Copy)]
+enum MaterializationOrder<'a> {
+    /// Recorded with its completion (this event ID), which also records the
+    /// attempt: ordered by the row's version.
+    AtCompletion(&'a str),
+    /// Recorded when a verified output is released, versioned by the
+    /// completion that produced it: ordered only against the latest
+    /// materialization.
+    Deferred(&'a str),
+}
+
+/// Most visibility facts a task row holds: a late claim and a verdict for the
+/// attempt in flight and for the next one.
+const MAX_HELD_OUTPUT_VISIBILITY: usize = 4;
+
 /// Holds `held` on `task` until its attempt's completion folds, in event-ID
 /// order. Returns whether the fact was new.
 fn hold_output_visibility(task: &mut TaskRow, held: HeldOutputVisibility) -> bool {
-    if task
-        .held_output_visibility
-        .iter()
-        .any(|existing| existing.event_id == held.event_id)
+    if task.held_output_visibility.len() >= MAX_HELD_OUTPUT_VISIBILITY
+        || task
+            .held_output_visibility
+            .iter()
+            .any(|existing| existing.event_id == held.event_id)
     {
         return false;
     }
@@ -985,6 +1002,17 @@ pub struct PartitionStatusRow {
     /// Code version used (success only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_materialization_code_version: Option<String>,
+    /// Version of the latest materialization when it differs from the row's:
+    /// the event ID of the completion whose output was verified after it.
+    ///
+    /// Attempts and materializations are ordered independently. A
+    /// materialization recorded at its completion shares the row's version
+    /// and leaves this `None`, so rows written without deferred
+    /// materializations serialize as before. A deferred materialization keeps
+    /// its completion's ID here, so a later attempt on the partition, even a
+    /// failed one, does not supersede it; only a later materialization does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_materialization_version: Option<String>,
     /// Most recent attempt run (any outcome).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_attempt_run_id: Option<String>,
@@ -2424,6 +2452,7 @@ impl FoldState {
         for task_key in tasks_to_cancel {
             if let Some(task) = self.tasks.get_mut(&task_key) {
                 task.state = TaskState::Cancelled;
+                task.held_output_visibility.clear();
                 if verified_output_release {
                     task.completed_at = Some(timestamp);
                 }
@@ -3042,6 +3071,12 @@ impl FoldState {
                 && task.output_visibility_state != Some(OutputVisibilityState::Visible);
             // The deferred materialization records the completion's code
             // version, as a materialization recorded at completion does.
+            // An attempt that ended without success can no longer be
+            // verified: drop the facts held for it (lease expiry included).
+            if outcome != TaskOutcome::Succeeded {
+                task.held_output_visibility
+                    .retain(|held| held.attempt > attempt);
+            }
             let defers_materialization =
                 outcome == TaskOutcome::Succeeded && awaits_verified_output;
             task.materialization_code_version = defers_materialization
@@ -3080,7 +3115,7 @@ impl FoldState {
                         metadata.delta_partition.as_deref(),
                         Some(lineage_ref.as_str()),
                         &timestamp,
-                        event_id,
+                        MaterializationOrder::AtCompletion(event_id),
                     );
                 }
             } else if outcome == TaskOutcome::Failed && new_state == TaskState::Failed {
@@ -3158,7 +3193,9 @@ impl FoldState {
             task.attempt == attempt && task.attempt_id.as_deref() == Some(attempt_id);
         // A fact for an attempt whose completion has not folded yet: hold it
         // under the verified-output rule and apply it after that completion.
-        let completion_pending = attempt > task.attempt
+        // Only the attempt in flight and the next one can still complete, so
+        // facts for later attempt numbers are not held.
+        let completion_pending = attempt == task.attempt.saturating_add(1)
             || (is_current_attempt
                 && matches!(task.state, TaskState::Dispatched | TaskState::Running));
         if verified_output_release && task.requires_visible_output && completion_pending {
@@ -3335,6 +3372,12 @@ impl FoldState {
         task.retry_not_before = None;
         task.row_version = event_id.to_string();
         let partition = task.asset_key.clone().zip(task.partition_key.clone());
+        // The verdict judges the attempt its completion recorded, so the
+        // failed outcome replaces that attempt's record, versioned by it.
+        let attempt_version = task
+            .materialization_event_id
+            .clone()
+            .unwrap_or_else(|| event_id.to_string());
         if let Some(run) = self.runs.get_mut(run_id) {
             run.tasks_succeeded = run.tasks_succeeded.saturating_sub(1);
             run.tasks_failed = run.tasks_failed.saturating_add(1);
@@ -3349,7 +3392,7 @@ impl FoldState {
                 run_id,
                 TaskOutcome::Failed,
                 &timestamp,
-                event_id,
+                &attempt_version,
             );
         }
         self.propagate_unverified_output(run_id, task_key, event_id, timestamp);
@@ -3399,7 +3442,9 @@ impl FoldState {
             task.execution_lineage_ref.as_deref(),
             &task.published_at.unwrap_or(timestamp),
             // Versioned by the completion that produced it.
-            task.materialization_event_id.as_deref().unwrap_or(event_id),
+            MaterializationOrder::Deferred(
+                task.materialization_event_id.as_deref().unwrap_or(event_id),
+            ),
         );
     }
 
@@ -4427,7 +4472,7 @@ impl FoldState {
         delta_partition: Option<&str>,
         execution_lineage_ref: Option<&str>,
         materialized_at: &DateTime<Utc>,
-        event_id: &str,
+        order: MaterializationOrder<'_>,
     ) {
         let key = (asset_key.to_string(), partition_key.to_string());
 
@@ -4440,6 +4485,7 @@ impl FoldState {
                 last_materialization_run_id: None,
                 last_materialization_at: None,
                 last_materialization_code_version: None,
+                last_materialization_version: None,
                 last_attempt_run_id: None,
                 last_attempt_at: None,
                 last_attempt_outcome: None,
@@ -4455,10 +4501,32 @@ impl FoldState {
             }
         });
 
-        // Only update if this event is newer (ULID comparison - lexicographic)
-        // Use < (not <=) because the same event may update both materialization and attempt fields
-        if event_id < row.row_version.as_str() {
-            return;
+        match order {
+            MaterializationOrder::AtCompletion(event_id) => {
+                // Only update if this event is newer (ULID comparison - lexicographic)
+                // Use < (not <=) because the same event may update both materialization and attempt fields
+                if event_id < row.row_version.as_str() {
+                    return;
+                }
+                row.last_materialization_version = None;
+                row.row_version = event_id.to_string();
+            }
+            MaterializationOrder::Deferred(completion_id) => {
+                // Only a later materialization supersedes this one; a
+                // materialization without its own version is as new as the row.
+                let latest_materialization = row.last_materialization_run_id.is_some().then(|| {
+                    row.last_materialization_version
+                        .as_deref()
+                        .unwrap_or(row.row_version.as_str())
+                });
+                if latest_materialization.is_some_and(|latest| completion_id < latest) {
+                    return;
+                }
+                row.last_materialization_version = Some(completion_id.to_string());
+                if completion_id > row.row_version.as_str() {
+                    row.row_version = completion_id.to_string();
+                }
+            }
         }
 
         // Update materialization fields (success only - P0-5)
@@ -4472,7 +4540,6 @@ impl FoldState {
         // Clear staleness since we just materialized
         row.stale_since = None;
         row.stale_reason_code = None;
-        row.row_version = event_id.to_string();
     }
 
     /// Update partition attempt status on any task completion.
@@ -4500,6 +4567,7 @@ impl FoldState {
                 last_materialization_run_id: None,
                 last_materialization_at: None,
                 last_materialization_code_version: None,
+                last_materialization_version: None,
                 last_attempt_run_id: None,
                 last_attempt_at: None,
                 last_attempt_outcome: None,

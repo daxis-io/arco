@@ -1305,3 +1305,211 @@ fn gated_projection_does_not_depend_on_fold_order() {
         );
     }
 }
+
+/// Retargets an event to `run` and recomputes its idempotency key, so a test
+/// can fold a second run's facts on the same asset and partition.
+fn for_run(mut event: OrchestrationEvent, run: &str) -> OrchestrationEvent {
+    match &mut event.data {
+        OrchestrationEventData::RunTriggered { run_id, .. }
+        | OrchestrationEventData::PlanCreated { run_id, .. }
+        | OrchestrationEventData::TaskStarted { run_id, .. }
+        | OrchestrationEventData::TaskCompletionRecorded { run_id, .. }
+        | OrchestrationEventData::TaskOutputVisibilityChanged { run_id, .. } => {
+            *run_id = run.into();
+        }
+        OrchestrationEventData::DispatchRequested {
+            run_id,
+            dispatch_id,
+            ..
+        } => {
+            *run_id = run.into();
+            *dispatch_id = format!("{dispatch_id}:{run}");
+        }
+        _ => {}
+    }
+    event.idempotency_key = event.data.idempotency_key();
+    event
+}
+
+fn partition_of<'a>(state: &'a FoldState, asset_key: &str) -> &'a PartitionStatusRow {
+    &state.partition_status[&(asset_key.to_string(), PARTITION.to_string())]
+}
+
+/// Run A completes `up` at 40 with its output awaiting verification; run B
+/// then fails on the same partition at 50; A's output is verified afterwards.
+/// B owns the latest attempt and A the latest materialization, whichever of
+/// A's completion and B's failure folds first, and freshness sees A's verified
+/// data.
+#[test]
+fn a_later_failed_attempt_does_not_supersede_a_verified_materialization() {
+    use crate::orchestration::controllers::partition_status::{
+        FreshnessPolicy, StalenessReason, compute_staleness,
+    };
+
+    let mut a_plan = with_id(plan_created(&[("up", &[], true)]), 2);
+    a_plan
+        .fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    let a_trigger = with_id(run_triggered(true, HashMap::new()), 1);
+    let [a_dispatched, a_started] = start_events("up", 1);
+    let a_completed = with_id(
+        completion_event(
+            "up",
+            1,
+            TaskOutcome::Succeeded,
+            Some(OutputVisibilityState::Pending),
+        ),
+        40,
+    );
+    let b_setup = [
+        with_id(for_run(run_triggered(false, HashMap::new()), "b"), 5),
+        with_id(for_run(plan_created(&[("up", &[], false)]), "b"), 6),
+    ];
+    let [b_dispatched, b_started] = start_events("up", 1);
+    let mut b_failed = with_id(
+        for_run(completion_event("up", 1, TaskOutcome::Failed, None), "b"),
+        50,
+    );
+    if let OrchestrationEventData::TaskCompletionRecorded {
+        error: Some(error), ..
+    } = &mut b_failed.data
+    {
+        error.retryable = Some(false);
+    }
+    let a_verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 60);
+    let a_events = [
+        a_trigger,
+        a_plan,
+        with_id(a_dispatched, 3),
+        with_id(a_started, 4),
+    ];
+    let b_events = [
+        b_setup[0].clone(),
+        b_setup[1].clone(),
+        with_id(for_run(b_dispatched, "b"), 7),
+        with_id(for_run(b_started, "b"), 8),
+    ];
+    let a_first =
+        fold_all(
+            a_events
+                .iter()
+                .chain(&b_events)
+                .chain([&a_completed, &b_failed, &a_verified]),
+        );
+    let b_first =
+        fold_all(
+            a_events
+                .iter()
+                .chain(&b_events)
+                .chain([&b_failed, &a_completed, &a_verified]),
+        );
+    for (order, state) in [
+        ("A's completion first", &a_first),
+        ("B's failure first", &b_first),
+    ] {
+        let partition = partition_of(state, "up");
+        assert_eq!(
+            partition.last_attempt_run_id.as_deref(),
+            Some("b"),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_attempt_outcome,
+            Some(TaskOutcome::Failed),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some(RUN),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_at,
+            Some(a_verified.timestamp),
+            "{order}"
+        );
+        let staleness = compute_staleness(
+            partition,
+            &FreshnessPolicy {
+                maximum_lag_minutes: u32::MAX,
+            },
+            Some("code-v1"),
+            a_verified.timestamp,
+        );
+        assert_ne!(
+            staleness.reason,
+            Some(StalenessReason::NeverMaterialized),
+            "{order}"
+        );
+        assert!(!staleness.is_stale, "{order}");
+    }
+    assert_eq!(a_first.partition_status, b_first.partition_status);
+}
+
+/// A rejection with an event ID below the completion it judges still records
+/// the attempt as failed: the attempt outcome is versioned by that completion.
+#[test]
+fn a_lower_id_rejection_records_the_failed_attempt() {
+    let mut plan = with_id(plan_created(UP_DOWN), 2);
+    plan.fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    let [dispatched, started] = start_events("up", 1);
+    let completed = with_id(
+        completion_event(
+            "up",
+            1,
+            TaskOutcome::Succeeded,
+            Some(OutputVisibilityState::Pending),
+        ),
+        40,
+    );
+    let state = fold_all([
+        &with_id(run_triggered(true, HashMap::new()), 1),
+        &plan,
+        &with_id(dispatched, 3),
+        &with_id(started, 4),
+        &completed,
+        &with_id(claimed_visibility("up", OutputVisibilityState::Failed), 30),
+    ]);
+    assert_eq!(task(&state, "up").state, TaskState::Failed);
+    let partition = partition_of(&state, "up");
+    assert_eq!(partition.last_attempt_outcome, Some(TaskOutcome::Failed));
+    assert_eq!(partition.last_materialization_run_id, None);
+}
+
+/// Held facts are fenced to the attempt in flight and the next one, so facts
+/// for far-off attempt numbers cannot accumulate on a task row, and a held
+/// fact is discarded when its attempt ends without success.
+#[test]
+fn held_facts_are_bounded_and_discarded_with_their_attempt() {
+    let mut state = run(true, &[("leaf", &[], true)]);
+    start(&mut state, "leaf", 1);
+    for attempt in 1..=20 {
+        verify(&mut state, "leaf", attempt, OutputVisibilityState::Visible);
+    }
+    let held = &task(&state, "leaf").held_output_visibility;
+    assert!(
+        held.iter().all(|fact| fact.attempt <= 2),
+        "{:?}",
+        held.iter().map(|fact| fact.attempt).collect::<Vec<_>>()
+    );
+    assert!(held.len() <= 2, "{}", held.len());
+
+    // The attempt ends without success: its held facts are discarded.
+    complete(&mut state, "leaf", 1, TaskOutcome::Failed, None);
+    assert!(
+        task(&state, "leaf")
+            .held_output_visibility
+            .iter()
+            .all(|fact| fact.attempt > 1)
+    );
+
+    // Cancelling the run discards whatever is still held.
+    let mut state = run(true, &[("leaf", &[], true)]);
+    state.fold_event(&start_events("leaf", 1)[0].clone());
+    verify(&mut state, "leaf", 1, OutputVisibilityState::Visible);
+    assert_eq!(task(&state, "leaf").held_output_visibility.len(), 1);
+    cancel(&mut state);
+    assert_eq!(task(&state, "leaf").state, TaskState::Cancelled);
+    assert!(task(&state, "leaf").held_output_visibility.is_empty());
+}

@@ -236,9 +236,18 @@ Under this rule:
   accepted the facts, in a ledger rebuild that folds them by event ID, and in a
   replay that folds the run's own trigger event last. The server mints each
   verdict and late claim with an event ID strictly after the completion or
-  claim it follows and the latest facts it had observed for the task and run.
-  A verdict or claim that still folds before its attempt's completion is held
-  on the task row and applied when that completion folds.
+  claim it follows and the latest facts it had observed for the task and run,
+  drawing fresh random bits so two callbacks never mint the same ID; if the
+  ledger still reports an ID as taken, the fact is minted again. A verdict or
+  claim that still folds before its attempt's completion is held on the task
+  row and applied when that completion folds. Only facts for the attempt in
+  flight and the next one are held, and they are discarded when that attempt
+  ends without success, its lease expires or the run is cancelled.
+- `partition_status` orders attempts and materializations independently. A
+  later attempt on the partition, even a failed one, owns `last_attempt_*`
+  but does not supersede a verified materialization; only a later
+  materialization does. A definitive rejection records the attempt it judges
+  as failed even when its event ID sorts below that attempt's completion.
 
 In the worker-pull pilot, native Delta publication records the output as
 `Visible` together with the completion, so it releases dependents in the same

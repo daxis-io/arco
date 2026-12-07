@@ -177,9 +177,15 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   completion. Live compaction folds facts in acceptance order, while a ledger
   rebuild folds them by event ID, and IDs are minted per process. The server
   therefore mints each verdict and late claim strictly after the completion or
-  claim it follows and the latest task and run facts it observed, and the fold
-  holds a verdict or claim that still arrives before its attempt's completion
-  until that completion folds. Partition rows, task rows, edges and run state do
+  claim it follows and the latest task and run facts it observed, with fresh
+  random bits above that floor so concurrent callbacks do not collide in the
+  create-only ledger, and re-mints if the ledger reports the ID as taken. The
+  fold holds a verdict or claim that still arrives before its attempt's
+  completion until that completion folds, for the attempt in flight and the
+  next one only. The partition row orders attempts and materializations
+  independently (`last_materialization_version` for deferred
+  materializations), so a later failed attempt does not supersede a verified
+  materialization. Partition rows, task rows, edges and run state do
   not depend on fold order.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it

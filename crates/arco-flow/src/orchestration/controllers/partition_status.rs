@@ -218,6 +218,7 @@ mod tests {
             last_materialization_run_id: last_mat_at.as_ref().map(|_| "run_123".into()),
             last_materialization_at: last_mat_at,
             last_materialization_code_version: code_version.map(ToString::to_string),
+            last_materialization_version: None,
             last_attempt_run_id: None,
             last_attempt_at: None,
             last_attempt_outcome: None,

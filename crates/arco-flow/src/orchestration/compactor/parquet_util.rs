@@ -269,6 +269,7 @@ fn partition_status_schema() -> Arc<Schema> {
         Field::new("delta_partition", DataType::Utf8, true),
         Field::new("execution_lineage_ref", DataType::Utf8, true),
         Field::new("row_version", DataType::Utf8, false),
+        Field::new("last_materialization_version", DataType::Utf8, true),
     ]))
 }
 
@@ -1665,6 +1666,11 @@ pub fn write_partition_status(rows: &[PartitionStatusRow]) -> Result<Bytes> {
             .map(|r| Some(r.row_version.as_str()))
             .collect::<Vec<_>>(),
     );
+    let last_materialization_versions = StringArray::from(
+        rows.iter()
+            .map(|r| r.last_materialization_version.as_deref())
+            .collect::<Vec<_>>(),
+    );
 
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -1687,6 +1693,7 @@ pub fn write_partition_status(rows: &[PartitionStatusRow]) -> Result<Bytes> {
             Arc::new(delta_partitions),
             Arc::new(execution_lineage_refs),
             Arc::new(row_versions),
+            Arc::new(last_materialization_versions),
         ],
     )
     .map_err(|e| Error::parquet(format!("record batch build failed: {e}")))?;
@@ -3077,6 +3084,7 @@ pub fn read_partition_status(bytes: &Bytes) -> Result<Vec<PartitionStatusRow>> {
         let last_materialization_at = col_i64_opt(&batch, "last_materialization_at");
         let last_materialization_code_version =
             col_string_opt(&batch, "last_materialization_code_version");
+        let last_materialization_version = col_string_opt(&batch, "last_materialization_version");
         let last_attempt_run_id = col_string_opt(&batch, "last_attempt_run_id");
         let last_attempt_at = col_i64_opt(&batch, "last_attempt_at");
         let last_attempt_outcome = col_string_opt(&batch, "last_attempt_outcome");
@@ -3140,6 +3148,15 @@ pub fn read_partition_status(bytes: &Bytes) -> Result<Vec<PartitionStatusRow>> {
                             Some(col.value(row).to_string())
                         }
                     }),
+                last_materialization_version: last_materialization_version.as_ref().and_then(
+                    |col| {
+                        if col.is_null(row) {
+                            None
+                        } else {
+                            Some(col.value(row).to_string())
+                        }
+                    },
+                ),
                 last_attempt_run_id: last_attempt_run_id.as_ref().and_then(|col| {
                     if col.is_null(row) {
                         None
@@ -3938,6 +3955,7 @@ mod tests {
             last_materialization_run_id: Some("run_01".to_string()),
             last_materialization_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap()),
             last_materialization_code_version: Some("v1".to_string()),
+            last_materialization_version: Some("01HQXYZ700".to_string()),
             last_attempt_run_id: Some("run_02".to_string()),
             last_attempt_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 11, 0, 0).unwrap()),
             last_attempt_outcome: Some(TaskOutcome::Failed),
@@ -3969,6 +3987,11 @@ mod tests {
             parsed[0].partition_values.get("date").map(String::as_str),
             Some("2025-01-15")
         );
+        assert_eq!(
+            parsed[0].last_materialization_version.as_deref(),
+            Some("01HQXYZ700")
+        );
+        assert_eq!(parsed[0].row_version, "01HQXYZ789");
     }
 
     #[test]

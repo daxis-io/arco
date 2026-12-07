@@ -170,8 +170,56 @@ fn mint_after(event: &mut OrchestrationEvent, after: &[String]) {
     if ulid::Ulid::from_string(&event.event_id).is_ok_and(|minted| minted > floor) {
         return;
     }
-    if let Some(next) = floor.increment() {
-        event.event_id = next.to_string();
+    event.event_id = fresh_ulid_above(floor).to_string();
+}
+
+/// A ULID strictly above `floor` with fresh random bits, following ULID
+/// monotonic semantics: the floor's millisecond with a random component drawn
+/// uniformly above the floor's, or the next millisecond when none is left.
+///
+/// Callbacks that mint above the same floor draw independently, so they do
+/// not mint the same ID, as a deterministic increment would.
+fn fresh_ulid_above(floor: ulid::Ulid) -> ulid::Ulid {
+    const RANDOM_MAX: u128 = (1 << 80) - 1;
+    let entropy = ulid::Ulid::new().random();
+    let headroom = RANDOM_MAX - floor.random();
+    if headroom == 0 {
+        return ulid::Ulid::from_parts(floor.timestamp_ms().saturating_add(1), entropy);
+    }
+    ulid::Ulid::from_parts(
+        floor.timestamp_ms(),
+        floor.random() + 1 + entropy % headroom,
+    )
+}
+
+/// How many times a handler mints a fact again when the ledger reports its ID
+/// as taken by another payload.
+const MINT_ATTEMPTS: usize = 4;
+
+/// Appends a visibility fact minted above `after`. When the create-only ledger
+/// reports the ID as taken by a different payload, the fact is minted again
+/// above the same facts and the taken ID, and the append is retried a bounded
+/// number of times.
+async fn write_minted<L: OrchestrationLedgerWriter>(
+    ledger: &L,
+    event: &mut OrchestrationEvent,
+    after: &[String],
+) -> Result<(), String> {
+    mint_after(event, after);
+    let mut attempt = 1;
+    loop {
+        match ledger.write_event(event).await {
+            Err(error)
+                if attempt < MINT_ATTEMPTS
+                    && error.contains(crate::orchestration::ledger::EVENT_ID_TAKEN) =>
+            {
+                attempt += 1;
+                let mut floor = after.to_vec();
+                floor.push(event.event_id.clone());
+                mint_after(event, &floor);
+            }
+            result => return result,
+        }
     }
 }
 
@@ -963,14 +1011,13 @@ where
                         publication: Some(publication.clone()),
                     },
                 );
-                mint_after(&mut pending, &after);
-                after.push(pending.event_id.clone());
-                if let Err(error) = ctx.ledger.write_event(&pending).await {
+                if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut pending, &after).await {
                     return finish_callback(
                         "task_completed",
                         CallbackResult::InternalError(format!("Failed to write event: {error}")),
                     );
                 }
+                after.push(pending.event_id.clone());
                 // A concurrent late publication may have bound another claim
                 // first; only the bound claim is verified or acknowledged.
                 if let Some(rejection) = confirm_bound_claim(lookup, task_id, publication).await {
@@ -996,8 +1043,7 @@ where
                     publication: Some(publication.clone()),
                 },
             );
-            mint_after(&mut event, &after);
-            if let Err(error) = ctx.ledger.write_event(&event).await {
+            if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
                 return finish_callback(
                     "task_completed",
                     CallbackResult::InternalError(format!("Failed to write event: {error}")),
@@ -1152,8 +1198,7 @@ where
         );
         let mut after = floor.into_iter().collect::<Vec<_>>();
         after.push(event.event_id.clone());
-        mint_after(&mut visibility_event, &after);
-        if let Err(error) = ctx.ledger.write_event(&visibility_event).await {
+        if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut visibility_event, &after).await {
             return finish_callback(
                 "task_completed",
                 CallbackResult::InternalError(format!("Failed to write event: {error}")),
@@ -1191,19 +1236,43 @@ mod tests {
     struct MockLedger {
         events: Mutex<Vec<OrchestrationEvent>>,
         fail_after_writes: Mutex<Option<usize>>,
+        /// IDs to report as already taken by a different payload.
+        taken: Mutex<Vec<String>>,
+        /// Number of writes still to refuse as an ID collision, recording the
+        /// refused ID in `taken`.
+        collide_writes: Mutex<usize>,
     }
 
     impl MockLedger {
         fn fail_after_writes(writes: usize) -> Self {
             Self {
-                events: Mutex::new(Vec::new()),
                 fail_after_writes: Mutex::new(Some(writes)),
+                ..Self::default()
+            }
+        }
+
+        fn colliding_writes(writes: usize) -> Self {
+            Self {
+                collide_writes: Mutex::new(writes),
+                ..Self::default()
             }
         }
     }
 
     impl OrchestrationLedgerWriter for MockLedger {
         async fn write_event(&self, event: &OrchestrationEvent) -> Result<(), String> {
+            {
+                let mut collide = self.collide_writes.lock().unwrap();
+                if *collide > 0 {
+                    *collide -= 1;
+                    self.taken.lock().unwrap().push(event.event_id.clone());
+                    return Err(format!(
+                        "orchestration event '{}' {}",
+                        event.event_id,
+                        crate::orchestration::ledger::EVENT_ID_TAKEN
+                    ));
+                }
+            }
             let mut events = self.events.lock().unwrap();
             if self
                 .fail_after_writes
@@ -3264,6 +3333,217 @@ mod tests {
             "verdict {} after completion {completion}",
             ids[0]
         );
+    }
+
+    /// Two late claims for different tasks of one run, minted against the same
+    /// projection floor while this replica's clock lags it, get distinct event
+    /// IDs above the floor: both append to the create-only ledger, and both
+    /// fold.
+    #[tokio::test]
+    async fn late_claims_minted_against_one_floor_both_append_and_fold() {
+        use crate::orchestration::compactor::FoldState;
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use crate::orchestration::events::{TaskDef, TriggerInfo};
+        use crate::orchestration::ledger::LedgerWriter;
+        use arco_core::{MemoryBackend, ScopedStorage};
+
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant-1", "workspace-1")
+            .expect("storage");
+        let ctx = CallbackContext::new(
+            Arc::new(LedgerWriter::new(storage.clone())),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+        // A floor two minutes ahead of this replica's clock, within the
+        // ledger's append horizon.
+        let ahead = u64::try_from((Utc::now() + chrono::Duration::minutes(2)).timestamp_millis())
+            .expect("millis");
+        let floor = ulid::Ulid::from_parts(ahead, 42).to_string();
+        let mut lookup = MockTaskLookup::new();
+        for task in ["task-1", "task-2"] {
+            lookup.add_task(
+                task,
+                TaskState {
+                    task_key: task.to_string(),
+                    ..succeeded_attempt(true, "SUCCEEDED")
+                },
+            );
+            lookup.set_current(
+                task,
+                BoundPublication::Bound(Box::new(publication_descriptor())),
+            );
+        }
+        lookup.causal_floor = Some(floor.clone());
+        for task in ["task-1", "task-2"] {
+            let result = handle_task_completed(
+                &ctx,
+                task,
+                "token",
+                completion_with(publication_descriptor()),
+                &lookup,
+            )
+            .await;
+            assert!(
+                matches!(result, CallbackResult::Ok(_)),
+                "{task}: {result:?}"
+            );
+        }
+
+        let mut appended = Vec::new();
+        for path in storage.list("ledger/orchestration").await.expect("list") {
+            let bytes = storage.get_raw(path.as_str()).await.expect("read");
+            appended.push(serde_json::from_slice::<OrchestrationEvent>(&bytes).expect("event"));
+        }
+        assert_eq!(appended.len(), 4, "two claims and two verdicts");
+        let ids: std::collections::BTreeSet<_> = appended
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        assert_eq!(ids.len(), 4, "distinct event IDs");
+        assert!(ids.iter().all(|id| *id > floor), "{ids:?} above {floor}");
+
+        // Both tasks' facts fold: each output becomes visible.
+        let event = |data| OrchestrationEvent::new("tenant-1", "workspace-1", data);
+        let mut fold = FoldState::new();
+        let mut triggered = event(OrchestrationEventData::RunTriggered {
+            run_id: "run-1".into(),
+            plan_id: "plan-1".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "user".into(),
+            },
+            root_assets: vec![],
+            run_key: None,
+            labels: HashMap::new(),
+            code_version: None,
+        });
+        triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        fold.fold_event(&triggered);
+        fold.fold_event(&event(OrchestrationEventData::PlanCreated {
+            run_id: "run-1".into(),
+            plan_id: "plan-1".into(),
+            tasks: ["task-1", "task-2"]
+                .into_iter()
+                .map(|key| TaskDef {
+                    key: key.into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 1,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: true,
+                })
+                .collect(),
+        }));
+        for task in ["task-1", "task-2"] {
+            fold.fold_event(&event(OrchestrationEventData::DispatchRequested {
+                run_id: "run-1".into(),
+                task_key: task.into(),
+                attempt: 1,
+                attempt_id: "att-1".into(),
+                worker_queue: "default".into(),
+                dispatch_id: format!("dispatch:{task}"),
+            }));
+            fold.fold_event(&event(OrchestrationEventData::TaskStarted {
+                run_id: "run-1".into(),
+                task_key: task.into(),
+                attempt: 1,
+                attempt_id: "att-1".into(),
+                worker_id: "worker-1".into(),
+            }));
+            fold.fold_event(&event(OrchestrationEventData::TaskFinished {
+                run_id: "run-1".into(),
+                task_key: task.into(),
+                attempt: 1,
+                attempt_id: "att-1".into(),
+                worker_id: "worker-1".into(),
+                outcome: TaskOutcome::Succeeded,
+                materialization_id: None,
+                error_message: None,
+                output: None,
+                error: None,
+                metrics: None,
+                cancelled_during_phase: None,
+                partial_progress_json: None,
+                asset_key: None,
+                partition_key: None,
+                code_version: None,
+            }));
+        }
+        appended.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+        for fact in &appended {
+            fold.fold_event(fact);
+        }
+        for task in ["task-1", "task-2"] {
+            assert_eq!(
+                fold.tasks[&("run-1".to_string(), task.to_string())].output_visibility_state,
+                Some(OutputVisibilityState::Visible),
+                "{task}"
+            );
+        }
+    }
+
+    /// IDs minted above one floor are strictly above it and draw fresh random
+    /// bits, so independent callers do not mint the same ID; a floor with no
+    /// random headroom moves to the next millisecond.
+    #[test]
+    fn ids_minted_above_one_floor_are_distinct() {
+        let floor = ulid::Ulid::from_parts(1_800_000_000_000, 5);
+        let minted: std::collections::BTreeSet<_> =
+            (0..64).map(|_| fresh_ulid_above(floor)).collect();
+        assert_eq!(minted.len(), 64);
+        assert!(minted.iter().all(|id| *id > floor));
+        assert!(
+            minted
+                .iter()
+                .all(|id| id.timestamp_ms() == floor.timestamp_ms())
+        );
+
+        let full = ulid::Ulid::from_parts(1_800_000_000_000, (1 << 80) - 1);
+        let next = fresh_ulid_above(full);
+        assert!(next > full);
+        assert_eq!(next.timestamp_ms(), full.timestamp_ms() + 1);
+    }
+
+    /// A minted fact whose ID the ledger reports as already taken by another
+    /// payload is minted again above the same floor and appended.
+    #[tokio::test]
+    async fn a_minted_fact_whose_id_is_taken_is_minted_again() {
+        let ledger = Arc::new(MockLedger::colliding_writes(1));
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", succeeded_attempt(true, "SUCCEEDED"));
+        lookup.set_current(
+            "task-1",
+            BoundPublication::Bound(Box::new(publication_descriptor())),
+        );
+        let floor = ulid::Ulid::from_parts(1 << 46, 7).to_string();
+        lookup.causal_floor = Some(floor.clone());
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(matches!(result, CallbackResult::Ok(_)), "{result:?}");
+        let taken = ledger.taken.lock().expect("taken").clone();
+        assert_eq!(taken.len(), 1);
+        let events = ledger.events.lock().expect("events");
+        assert_eq!(events.len(), 2, "the claim, minted again, and its verdict");
+        assert_ne!(events[0].event_id, taken[0]);
+        assert!(events[0].event_id > floor);
+        assert!(events[1].event_id > events[0].event_id);
     }
 
     fn completion_with(publication: PublicationDescriptor) -> TaskCompletedRequest {

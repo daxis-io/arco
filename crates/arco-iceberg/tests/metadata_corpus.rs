@@ -33,7 +33,7 @@
 //! or a field it drops, adds or reads differently, is therefore a reviewed and
 //! named finding rather than a silent pass. Run with `--nocapture` to print
 //! the report. Set `ARCO_ICEBERG_METADATA_CORPUS_DUMP=<dir>` to write the live
-//! Arco-written files to `<dir>` (that is how the frozen copies were made).
+//! Arco-written files to a new directory. Its parent must already exist.
 
 #![allow(
     clippy::expect_used,
@@ -47,6 +47,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1017,8 +1018,7 @@ fn compare(entry: &Entry, expected: &Expectation, outcome: &Outcome) -> Vec<Stri
                 outcome.iceberg_output_omits
             ));
         }
-        // Arco's model must fail on the output exactly when a required key is
-        // missing; any other failure is a finding the omissions do not cover.
+        // Check the raw output before restoring any omitted fields.
         if outcome.iceberg_output_omits.is_empty() != outcome.arco_rejects_iceberg_output.is_none()
         {
             mismatches.push(format!(
@@ -1370,8 +1370,8 @@ struct Harness {
     backend: Arc<dyn StorageBackend>,
     app: Router,
     entries: Vec<Entry>,
-    /// Scenarios Arco now refuses, with the refusal message.
-    refused: Vec<(String, String)>,
+    /// Historical corpus files whose commits Arco now refuses.
+    refused: Vec<&'static str>,
 }
 
 impl Harness {
@@ -1467,9 +1467,8 @@ impl Harness {
         self.record(name, &location).await;
     }
 
-    /// Sends a commit that Arco must refuse with a 400 whose message names
-    /// `reason`, and records the refusal under `name` in place of a file.
-    async fn refuse(&mut self, name: &str, table: &str, updates: Value, reason: &str) {
+    async fn assert_commit_refused(&self, table: &str, updates: Value, message: &str) {
+        let before = self.current_location(table).await;
         let body = json!({"requirements": [], "updates": updates});
         let (status, response) = self
             .send(
@@ -1478,17 +1477,13 @@ impl Harness {
                 Some(&body),
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {response}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{table}: {response}");
         assert_eq!(
-            response["error"]["type"], "BadRequestException",
-            "{name}: {response}"
+            response,
+            json!({"error": {"code": 400, "type": "BadRequestException", "message": message}}),
+            "{table}"
         );
-        let message = response["error"]["message"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{name}: no error message: {response}"))
-            .to_string();
-        assert!(message.contains(reason), "{name}: {message}");
-        self.refused.push((name.to_string(), message));
+        assert_eq!(self.current_location(table).await, before, "{table}");
     }
 
     async fn stage(&self, path: &str, metadata: &Value) {
@@ -1522,21 +1517,6 @@ impl Harness {
             )
             .await;
         location_of(&response)
-    }
-
-    fn dump(&self) {
-        let Some(dir) = std::env::var_os(DUMP_ENV) else {
-            return;
-        };
-        let dir = PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).expect("create dump directory");
-        for entry in self.entries.iter().filter(|e| e.origin == Origin::Live) {
-            std::fs::write(
-                dir.join(format!("{}.metadata.json", entry.name)),
-                &entry.bytes,
-            )
-            .expect("write dumped metadata");
-        }
     }
 }
 
@@ -1629,8 +1609,25 @@ fn set_ref(name: &str, kind: &str, snapshot_id: i64) -> Value {
 struct LiveCorpus {
     /// The files Arco wrote, plus the register inputs.
     entries: Vec<Entry>,
-    /// Scenarios Arco refused, with the refusal message.
-    refused: Vec<(String, String)>,
+    /// Historical corpus files whose commits Arco now refuses.
+    refused: Vec<&'static str>,
+}
+
+impl LiveCorpus {
+    fn dump(&self) {
+        let Some(dir) = std::env::var_os(DUMP_ENV) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir(&dir).expect("dump requires a new directory in an existing parent");
+        for entry in self.entries.iter().filter(|e| e.origin == Origin::Live) {
+            let path = dir.join(format!("{}.metadata.json", entry.name));
+            std::fs::File::create_new(path)
+                .expect("create new dump file")
+                .write_all(&entry.bytes)
+                .expect("write dumped metadata");
+        }
+    }
 }
 
 /// Scenarios the interim stopgap (#566) refuses with a 400 naming ADR-047.
@@ -1644,7 +1641,6 @@ async fn live_corpus() -> LiveCorpus {
     create_and_commit_scenarios(&mut h).await;
     register_scenarios(&mut h).await;
     transaction_scenarios(&mut h).await;
-    h.dump();
     LiveCorpus {
         entries: h.entries,
         refused: h.refused,
@@ -1801,20 +1797,19 @@ async fn create_and_commit_scenarios(h: &mut Harness) {
         json!({"name": "upgraded", "schema": simple_schema()}),
     )
     .await;
-    h.refuse(
-        "commit-upgrade-to-v3",
+    h.assert_commit_refused(
         "upgraded",
         json!([{"action": "upgrade-format-version", "format-version": 3}]),
-        "ADR-047",
+        "Upgrading to Iceberg v3 or higher requires row-lineage support (ADR-047)",
     )
     .await;
+    h.refused.push("commit-upgrade-to-v3");
 }
 
 /// Register v1, v2, v3 and schemaless files, and commits on the registered
 /// tables.
 async fn register_scenarios(h: &mut Harness) {
-    // Register rewrites the engine file through Arco's model, dropping what
-    // it does not model, then commits keep the reduced shape.
+    // Commit a property update on the metadata published by register.
     let v2 = engine_v2_input();
     h.entries
         .push(Entry::json("engine-v2-input", Origin::EngineInput, &v2));
@@ -1889,6 +1884,19 @@ async fn register_scenarios(h: &mut Harness) {
     h.entries
         .push(Entry::json("engine-v3-input", Origin::EngineInput, &v3));
     h.register("register-v3", "imported_v3", &v3).await;
+    let mut append = snapshot(2, Some(1), Some(2), json!({"operation": "append"}));
+    append["timestamp-ms"] = json!(1_700_000_101_000_i64);
+    append["first-row-id"] = v3["next-row-id"].clone();
+    append["added-rows"] = json!(1);
+    h.assert_commit_refused(
+        "imported_v3",
+        json!([
+            {"action": "add-snapshot", "snapshot": append},
+            set_ref("main", "branch", 2)
+        ]),
+        "Adding snapshots to Iceberg v3 or higher requires row-lineage support (ADR-047)",
+    )
+    .await;
 
     // Register does not check that the current schema exists.
     h.register(
@@ -1979,9 +1987,9 @@ fn existing_fixture_shapes_match_iceberg_rust() {
 #[tokio::test]
 async fn arco_written_metadata_matches_iceberg_rust() {
     let live = live_corpus().await;
-    let refused: Vec<&str> = live.refused.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(refused, STOPGAP_REFUSED);
+    assert_eq!(live.refused, STOPGAP_REFUSED);
     assert_corpus(&live.entries);
+    live.dump();
 }
 
 /// Pre-adoption files keep parsing after the writers change. The frozen set
@@ -1996,7 +2004,7 @@ async fn frozen_pre_adoption_metadata_matches_iceberg_rust() {
         .into_iter()
         .filter(|entry| entry.origin == Origin::Live)
         .map(|entry| entry.name)
-        .chain(live.refused.into_iter().map(|(name, _)| name))
+        .chain(live.refused.into_iter().map(str::to_owned))
         .collect();
     let names: BTreeSet<String> = frozen.iter().map(|entry| entry.name.clone()).collect();
     assert_eq!(
@@ -2171,14 +2179,30 @@ async fn live_writes_keep_unmodeled_fields() {
     let created = live_json(&live, "create-partitioned-sorted");
     assert_eq!(doc(&created), "order id");
     assert_eq!(identifiers(&created), json!([1]));
+    assert_eq!(
+        live_json(&live, "commit-partition-and-sort-evolution")["properties"],
+        json!({"owner": "data-eng", "write.format.default": "parquet"})
+    );
+    assert_eq!(
+        live_json(&live, "commit-properties")["properties"],
+        json!({"commit.retry.num-retries": "4", "write.format.default": "parquet"})
+    );
 
     let branched = live_json(&live, "commit-branch-and-tag");
     assert_eq!(refs(&branched, "audit", "min-snapshots-to-keep"), 3);
     assert_eq!(refs(&branched, "audit", "max-snapshot-age-ms"), 86_400_000);
     assert_eq!(refs(&branched, "v1", "max-ref-age-ms"), 604_800_000);
 
-    for name in ["register-v2", "commit-after-register-v2"] {
+    for (name, owner) in [
+        ("register-v2", "engine"),
+        ("commit-after-register-v2", "arco"),
+    ] {
         let written = live_json(&live, name);
+        assert_eq!(
+            written["properties"],
+            json!({"owner": owner, "write.parquet.compression-codec": "zstd"}),
+            "{name}"
+        );
         assert_eq!(doc(&written), "order id", "{name}");
         assert_eq!(identifiers(&written), json!([1]), "{name}");
         assert_eq!(
@@ -2208,6 +2232,17 @@ async fn live_writes_keep_unmodeled_fields() {
     assert_eq!(region["name"], "region");
     assert_eq!(region["initial-default"], "unknown");
     assert_eq!(region["write-default"], "unknown");
+
+    // The raw round trip fails the Arco reader in the corpus check. Restore
+    // only its two expected omissions to expose any other incompatibility.
+    let mut round_trip = serde_json::to_value(parsed).expect("serialize registered v3 metadata");
+    for key in ["metadata-log", "properties"] {
+        assert!(round_trip.get(key).is_none(), "{key}");
+        round_trip[key] = v3.get(key).expect("key in registered v3 metadata").clone();
+    }
+    serde_json::from_value::<ArcoMetadata>(round_trip).expect(
+        "Arco reads the registered v3 round trip after restoring metadata-log and properties",
+    );
 }
 
 /// The checker itself reports a dropped, a changed and an added field.

@@ -34,8 +34,7 @@ use crate::commit::{CommitError, CommitService};
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::{
-    TableLocationGovernance, validate_client_supplied_location,
-    validate_location_bearing_table_properties,
+    validate_client_supplied_location, validate_location_bearing_table_properties,
 };
 use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
@@ -511,15 +510,14 @@ async fn load_table(
     if let Some(if_none_match) = headers
         .get("If-None-Match")
         .and_then(|value| value.to_str().ok())
+        && etag_matches(if_none_match, &pointer_etag)
     {
-        if etag_matches(if_none_match, &pointer_etag) {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .body(axum::body::Body::empty())
-                .map_err(|e| IcebergError::Internal {
-                    message: format!("Failed to build response: {e}"),
-                });
-        }
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(axum::body::Body::empty())
+            .map_err(|e| IcebergError::Internal {
+                message: format!("Failed to build response: {e}"),
+            });
     }
 
     let pointer_bytes =
@@ -540,7 +538,7 @@ async fn load_table(
             message: err.to_string(),
         })?;
 
-    let tx_store = TransactionStoreImpl::new(Arc::new(storage.clone()));
+    let tx_store = TransactionStoreImpl::scoped(Arc::new(storage.clone()));
     let effective = resolve_effective_metadata_location(&pointer, &tx_store).await?;
 
     let metadata_path =
@@ -777,8 +775,7 @@ async fn commit_table(
         principal: None,
     };
 
-    let governance = TableLocationGovernance::new(storage.clone(), ctx.workspace.clone());
-    let commit_service = CommitService::new(Arc::new(storage), governance);
+    let commit_service = CommitService::new(Arc::new(storage));
 
     let result = commit_service
         .commit_table(

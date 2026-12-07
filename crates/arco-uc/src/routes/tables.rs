@@ -4,7 +4,6 @@
 //! catalog ledger and manifest-published snapshot path.
 
 use arco_catalog::authz::privileges::Privilege;
-use arco_catalog::{CatalogAuthority, CatalogError};
 use arco_catalog::{ColumnDefinition, RegisterTableInSchemaRequest};
 use arco_core::IcebergPaths;
 use axum::Json;
@@ -151,29 +150,12 @@ fn column_value(column: arco_catalog::writer::Column) -> Value {
         "position": column.ordinal,
         "nullable": column.is_nullable,
     });
-    if let Some(comment) = column.description {
-        if let Some(object) = value.as_object_mut() {
-            object.insert("comment".to_string(), Value::String(comment));
-        }
+    if let Some(comment) = column.description
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("comment".to_string(), Value::String(comment));
     }
     value
-}
-
-async fn table_info_with_columns(
-    reader: &CatalogAuthority,
-    catalog_name: &str,
-    schema_name: &str,
-    table: arco_catalog::writer::Table,
-) -> Result<TableInfo, CatalogError> {
-    let columns = reader
-        .get_columns(&table.id)
-        .await?
-        .into_iter()
-        .map(column_value)
-        .collect::<Vec<_>>();
-    let mut info = table_info_base(catalog_name, schema_name, table);
-    info.columns = Some(columns);
-    Ok(info)
 }
 
 fn column_definitions(columns: &[Value]) -> UnityCatalogResult<Vec<ColumnDefinition>> {
@@ -489,17 +471,16 @@ pub(crate) async fn get_table(
         .ok_or_else(|| UnityCatalogError::NotFound {
             message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
         })?;
-    let table = reader
-        .get_table(&catalog_name, &schema_name, &table_name)
+    let (table, columns) = reader
+        .get_table_with_columns(&catalog_name, &schema_name, &table_name)
         .await
         .map_err(common::map_catalog_error)?
         .ok_or_else(|| UnityCatalogError::NotFound {
             message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
         })?;
-    let table = table_info_with_columns(&reader, &catalog_name, &schema_name, table)
-        .await
-        .map_err(common::map_catalog_error)?;
-    Ok(Json(table))
+    let mut info = table_info_base(&catalog_name, &schema_name, table);
+    info.columns = Some(columns.into_iter().map(column_value).collect());
+    Ok(Json(info))
 }
 
 /// Deletes a table.
@@ -554,18 +535,18 @@ pub(crate) async fn delete_table(
         .await
         .map_err(common::map_catalog_error)?;
 
-    if is_iceberg_table(table.format.as_deref()) {
-        if let Ok(uuid) = Uuid::parse_str(&table.id) {
-            let pointer_path = IcebergPaths::pointer_path(&uuid);
-            let storage = common::scoped_storage(&state, &ctx)?;
-            if let Err(err) = storage.delete(&pointer_path).await {
-                tracing::warn!(
-                    error = %err,
-                    path = %pointer_path,
-                    table_uuid = %uuid,
-                    "Failed to delete Iceberg pointer file during UC table drop"
-                );
-            }
+    if is_iceberg_table(table.format.as_deref())
+        && let Ok(uuid) = Uuid::parse_str(&table.id)
+    {
+        let pointer_path = IcebergPaths::pointer_path(&uuid);
+        let storage = common::scoped_storage(&state, &ctx)?;
+        if let Err(err) = storage.delete(&pointer_path).await {
+            tracing::warn!(
+                error = %err,
+                path = %pointer_path,
+                table_uuid = %uuid,
+                "Failed to delete Iceberg pointer file during UC table drop"
+            );
         }
     }
 

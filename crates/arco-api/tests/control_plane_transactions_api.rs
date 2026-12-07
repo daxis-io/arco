@@ -2064,7 +2064,7 @@ async fn commit_root_transaction_takes_its_lock_inside_the_request_scope() -> Re
     let bucket_root_lock =
         arco_core::DistributedLock::new(backend.clone(), root_lock_path.as_str());
     let bucket_root_guard = bucket_root_lock
-        .acquire(Duration::from_secs(3600), 1)
+        .acquire(Duration::from_hours(1), 1)
         .await
         .context("hold the bucket-root root lock")?;
 

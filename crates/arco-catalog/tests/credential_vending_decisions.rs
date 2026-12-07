@@ -31,7 +31,7 @@ fn credential_vending_allows_governed_gcs_path_with_clamped_ttl_and_audit_id() -
             request_id: "request-allow".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(7200),
+            requested_ttl: Duration::from_hours(2),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -50,7 +50,7 @@ fn credential_vending_allows_governed_gcs_path_with_clamped_ttl_and_audit_id() -
     // Clamped to MAX_CREDENTIAL_TTL measured from the freshness observation,
     // not from the decision instant: a 7200s request is cut to at most 3600s,
     // minus whatever elapsed since the watermark was observed.
-    assert!(decision.max_ttl <= Duration::from_secs(3600));
+    assert!(decision.max_ttl <= Duration::from_hours(1));
     assert!(decision.max_ttl > Duration::from_secs(3599));
     assert!(!decision.audit_event_id.is_empty());
 
@@ -74,7 +74,7 @@ fn credential_vending_denies_without_authorization_context() -> Result<()> {
             request_id: "request-no-authz".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -102,7 +102,7 @@ fn credential_vending_denies_stale_authorization_watermark() -> Result<()> {
             request_id: "request-stale-authz".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -137,7 +137,7 @@ fn credential_vending_denies_unsupported_authorization_object_type() -> Result<(
             request_id: "request-unsupported-authz-object".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -168,7 +168,7 @@ fn credential_vending_denies_ungoverned_paths_with_audit_id() -> Result<()> {
             request_id: "request-deny".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/unowned/orders/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -179,7 +179,7 @@ fn credential_vending_denies_ungoverned_paths_with_audit_id() -> Result<()> {
     assert_eq!(decision.decision, CredentialDecision::Deny);
     assert_eq!(decision.reason_code, "path_not_governed");
     assert!(decision.authorized_path_prefixes.is_empty());
-    assert_eq!(decision.max_ttl, Duration::from_secs(300));
+    assert_eq!(decision.max_ttl, Duration::from_mins(5));
     assert!(!decision.audit_event_id.is_empty());
     Ok(())
 }
@@ -198,7 +198,7 @@ fn credential_vending_denies_unsupported_operations_closed() -> Result<()> {
             request_id: "request-delete".to_string(),
             operation: CredentialOperation::Delete,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -248,7 +248,7 @@ fn credential_vending_denies_external_locations_backed_by_disabled_credentials()
             request_id: "request-disabled".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -280,7 +280,7 @@ fn revocation_freshness_budget_is_projection_staleness_plus_max_ttl() -> Result<
     );
     // The documented worst-case number: 0s staleness + 3600s max TTL.
     assert_eq!(MAX_PROJECTION_STALENESS, Duration::ZERO);
-    assert_eq!(MAX_CREDENTIAL_TTL, Duration::from_secs(3600));
+    assert_eq!(MAX_CREDENTIAL_TTL, Duration::from_hours(1));
     assert_eq!(REVOCATION_FRESHNESS_BUDGET_SECS, 3600);
     // The default engine's exposure budget equals the documented budget.
     assert_eq!(
@@ -300,7 +300,7 @@ fn revocation_freshness_budget_is_projection_staleness_plus_max_ttl() -> Result<
             request_id: "request-budget-clamp".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(7 * 24 * 3600),
+            requested_ttl: Duration::from_hours(168),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),
@@ -313,7 +313,11 @@ fn revocation_freshness_budget_is_projection_staleness_plus_max_ttl() -> Result<
     // `MAX_CREDENTIAL_TTL - elapsed`: never above the budget, and no lower
     // than the budget minus the in-test decision latency.
     assert!(decision.max_ttl <= MAX_CREDENTIAL_TTL);
-    assert!(decision.max_ttl > MAX_CREDENTIAL_TTL - Duration::from_secs(1));
+    assert!(
+        MAX_CREDENTIAL_TTL
+            .checked_sub(Duration::from_secs(1))
+            .is_some_and(|minimum| decision.max_ttl > minimum)
+    );
     Ok(())
 }
 
@@ -328,7 +332,7 @@ fn revoked_external_location_with_fresh_state_cannot_be_vended() -> Result<()> {
     };
     use arco_catalog::metastore::replay::replay_events;
 
-    let events = vec![
+    let events = [
         MetastoreEvent::new(
             "event_001",
             1,
@@ -400,7 +404,7 @@ fn revoked_external_location_with_fresh_state_cannot_be_vended() -> Result<()> {
             request_id: "request-revoked".to_string(),
             operation: CredentialOperation::Read,
             requested_path: "gs://bucket/warehouse/orders/day=1/".to_string(),
-            requested_ttl: Duration::from_secs(300),
+            requested_ttl: Duration::from_mins(5),
             client_kind: "uc".to_string(),
             catalog_snapshot_version: "event_004".to_string(),
             freshness_observed_at: Utc::now(),

@@ -294,7 +294,7 @@ pub(super) fn allocated<T>(slot: usize, operation: impl FnOnce() -> T) -> T {
             usize::try_from(info.count_total).unwrap_or(usize::MAX),
         );
         record(
-            slot.checked_add(1).unwrap_or(usize::MAX),
+            slot.saturating_add(1),
             usize::try_from(info.bytes_total).unwrap_or(usize::MAX),
         );
         return match result.expect("allocation measurement invokes its closure") {

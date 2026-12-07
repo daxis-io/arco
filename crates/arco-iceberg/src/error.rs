@@ -424,19 +424,17 @@ impl IntoResponse for IcebergError {
             retry_after_seconds: Some(seconds),
             ..
         } = &self
+            && let Ok(value) = seconds.to_string().parse()
         {
-            if let Ok(value) = seconds.to_string().parse() {
-                response.headers_mut().insert("Retry-After", value);
-            }
+            response.headers_mut().insert("Retry-After", value);
         }
         if let Self::TooManyRequests {
             retry_after_seconds: Some(seconds),
             ..
         } = &self
+            && let Ok(value) = seconds.to_string().parse()
         {
-            if let Ok(value) = seconds.to_string().parse() {
-                response.headers_mut().insert("Retry-After", value);
-            }
+            response.headers_mut().insert("Retry-After", value);
         }
 
         response

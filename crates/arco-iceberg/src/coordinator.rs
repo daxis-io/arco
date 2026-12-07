@@ -10,6 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use arco_core::ScopedStorage;
 use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 
 use crate::commit::{apply_updates, validate_requirements};
@@ -148,39 +149,31 @@ pub struct MultiTableTransactionCoordinator<S, P> {
     governance: TableLocationGovernance,
 }
 
-impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> {
-    /// Creates a new coordinator with default configuration.
+impl<P: PointerStore> MultiTableTransactionCoordinator<ScopedStorage, P> {
+    /// Creates a coordinator over one request's scoped storage, with default
+    /// configuration.
     ///
-    /// `governance` is required: the multi-table prepare phase is a second
-    /// authoritative write path into table metadata, so #358 enforcement must
-    /// be structural here too rather than left to the calling route.
+    /// Governance is always enforced: the multi-table prepare phase is a
+    /// second authoritative write path into table metadata, so #358
+    /// enforcement is structural here rather than left to the calling route.
+    /// The governance and the transaction store's scope (ADR-045 section
+    /// 14.3) both come from `storage`, so they cannot disagree with the
+    /// storage the coordinator writes.
     #[must_use]
-    pub fn new(
-        storage: Arc<S>,
-        pointer_store: Arc<P>,
-        governance: TableLocationGovernance,
-    ) -> Self {
-        Self::with_config(
-            storage,
-            pointer_store,
-            governance,
-            CoordinatorConfig::default(),
-        )
+    pub fn new(storage: Arc<ScopedStorage>, pointer_store: Arc<P>) -> Self {
+        Self::with_config(storage, pointer_store, CoordinatorConfig::default())
     }
 
-    /// Creates a new coordinator with custom configuration.
+    /// Creates a coordinator over scoped storage with custom configuration.
     #[must_use]
     pub fn with_config(
-        storage: Arc<S>,
+        storage: Arc<ScopedStorage>,
         pointer_store: Arc<P>,
-        governance: TableLocationGovernance,
         config: CoordinatorConfig,
     ) -> Self {
-        // The transaction store writes into the request's storage scope: a
-        // binding is introduced only with a permit for that scope (ADR-045
-        // section 14.3).
-        let tx_store =
-            TransactionStoreImpl::new(Arc::clone(&storage)).with_scope(governance.scope().clone());
+        let governance =
+            TableLocationGovernance::new((*storage).clone(), storage.workspace_id().to_string());
+        let tx_store = TransactionStoreImpl::scoped(Arc::clone(&storage));
         Self {
             storage,
             pointer_store,
@@ -189,7 +182,9 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             governance,
         }
     }
+}
 
+impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> {
     /// Commits changes to multiple tables atomically.
     ///
     /// # Protocol
@@ -276,10 +271,16 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                 }
                 TransactionStatus::Preparing => {
                     if existing.is_stale(self.config.transaction_timeout) {
-                        let aborted = existing.abort("Stale transaction aborted by retry");
+                        // The store builds the abort from the record it holds,
+                        // keeping any binding byte for byte.
                         if let TransactionCasResult::Success { .. } = self
                             .tx_store
-                            .compare_and_swap(&aborted, &existing_version)
+                            .abort_stale_preparing(
+                                &existing.tx_id,
+                                &existing_version,
+                                self.config.transaction_timeout,
+                                "Stale transaction aborted by retry",
+                            )
                             .await?
                         {
                             tracing::info!(
@@ -379,20 +380,20 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
             TransactionCasResult::Success { .. } => {}
             TransactionCasResult::Conflict { .. } => {
                 // CAS failed - check if someone else committed it
-                if let Some((current, _)) = self.tx_store.load(&tx_id).await? {
-                    if current.status == TransactionStatus::Committed {
-                        // Already committed - return success
-                        return Ok(MultiTableCommitResult {
-                            tx_id,
-                            tables: prepared
-                                .iter()
-                                .map(|p| TableCommitOutput {
-                                    table_uuid: p.table_uuid,
-                                    metadata_location: p.new_metadata_location.clone(),
-                                })
-                                .collect(),
-                        });
-                    }
+                if let Some((current, _)) = self.tx_store.load(&tx_id).await?
+                    && current.status == TransactionStatus::Committed
+                {
+                    // Already committed - return success
+                    return Ok(MultiTableCommitResult {
+                        tx_id,
+                        tables: prepared
+                            .iter()
+                            .map(|p| TableCommitOutput {
+                                table_uuid: p.table_uuid,
+                                metadata_location: p.new_metadata_location.clone(),
+                            })
+                            .collect(),
+                    });
                 }
                 return Err(MultiTableCommitError::RetryAfter { seconds: 5 });
             }
@@ -476,11 +477,16 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                                 table_uuid = %input.table_uuid,
                                 "Aborting stale transaction during prepare"
                             );
-                            let aborted =
-                                other_tx.abort("Stale transaction aborted during prepare");
+                            // The store builds the abort from the record it holds,
+                            // keeping any binding byte for byte.
                             if let TransactionCasResult::Success { .. } = self
                                 .tx_store
-                                .compare_and_swap(&aborted, &other_tx_version)
+                                .abort_stale_preparing(
+                                    &other_tx.tx_id,
+                                    &other_tx_version,
+                                    self.config.transaction_timeout,
+                                    "Stale transaction aborted during prepare",
+                                )
                                 .await?
                             {
                                 let cleared = pointer.clone().without_pending();
@@ -679,18 +685,17 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Best-effort clear pending from pointers
         for prep in prepared {
-            if let Ok(Some((pointer, ver))) = self.pointer_store.load(&prep.table_uuid).await {
-                if pointer
+            if let Ok(Some((pointer, ver))) = self.pointer_store.load(&prep.table_uuid).await
+                && pointer
                     .pending
                     .as_ref()
                     .is_some_and(|p| p.tx_id == record.tx_id)
-                {
-                    let cleared = pointer.clone().without_pending();
-                    let _ = self
-                        .pointer_store
-                        .compare_and_swap(&prep.table_uuid, &ver, &cleared)
-                        .await;
-                }
+            {
+                let cleared = pointer.clone().without_pending();
+                let _ = self
+                    .pointer_store
+                    .compare_and_swap(&prep.table_uuid, &ver, &cleared)
+                    .await;
             }
         }
     }
@@ -702,14 +707,14 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         source: &UpdateSource,
     ) {
         for prep in prepared {
-            if let Ok(Some((pointer, version))) = self.pointer_store.load(&prep.table_uuid).await {
-                if pointer.pending.as_ref().is_some_and(|p| p.tx_id == tx_id) {
-                    let finalized = pointer.finalize_pending_with_source(source.clone());
-                    let _ = self
-                        .pointer_store
-                        .compare_and_swap(&prep.table_uuid, &version, &finalized)
-                        .await;
-                }
+            if let Ok(Some((pointer, version))) = self.pointer_store.load(&prep.table_uuid).await
+                && pointer.pending.as_ref().is_some_and(|p| p.tx_id == tx_id)
+            {
+                let finalized = pointer.finalize_pending_with_source(source.clone());
+                let _ = self
+                    .pointer_store
+                    .compare_and_swap(&prep.table_uuid, &version, &finalized)
+                    .await;
             }
         }
     }

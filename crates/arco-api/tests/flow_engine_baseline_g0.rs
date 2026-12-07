@@ -13,7 +13,8 @@
 //!
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
-//! The harness composes controllers itself and does not run the reconciler binary.
+//! The harness composes the controllers itself. The packaged reconciler also sweeps
+//! cancelled backfills for executing children and rechecks admissions under the append lock.
 //! A deterministic in-process worker receives dispatch envelopes from the
 //! queue seam, records the definition identity and code entry point named by
 //! each envelope's payload into its Parquet output, and answers through the
@@ -607,11 +608,9 @@ impl Harness {
         state.delivered[before..].to_vec()
     }
 
-    /// One automation activation. The automation reconciler's request handler
-    /// is private to its binary, so this composes the same controllers and
-    /// shared manifest resolver against one loaded state: schedules, backfills, then run
-    /// requests. Sensors are omitted (every packaged evaluator is a no-op) and
-    /// no timers fire in these cases.
+    /// Drives schedules, backfills and run requests against one snapshot using the
+    /// shared manifest resolver. The reconciler binary tests cover the child-cancel
+    /// sweep and the admission recheck, both outside this controller harness.
     async fn automation_activation(&self) -> usize {
         let compactor = MicroCompactor::new(self.storage.clone());
         let (manifest, fold) = compactor.load_state().await.expect("load state");
@@ -753,7 +752,7 @@ impl Harness {
         panic!("workflow did not quiesce within 16 dispatch rounds");
     }
 
-    async fn execute(&self, envelope: &WorkerDispatchEnvelope, behavior: Behavior) {
+    async fn start(&self, envelope: &WorkerDispatchEnvelope) {
         let auth = [("Authorization", format!("Bearer {}", envelope.task_token))];
         let started = TaskStartedRequest {
             attempt: envelope.attempt,
@@ -771,7 +770,11 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "started callback: {body}");
+    }
 
+    async fn execute(&self, envelope: &WorkerDispatchEnvelope, behavior: Behavior) {
+        self.start(envelope).await;
+        let auth = [("Authorization", format!("Bearer {}", envelope.task_token))];
         // The worker executes the entry point its payload names, under the
         // definition identity its payload names, and records both.
         let (manifest_id, entrypoint) = payload_identity(&envelope.payload);
@@ -1915,6 +1918,103 @@ async fn g0_e_missing_publication_cannot_complete_run() {
         "observed: run {} task {} visibility {}",
         run["state"], totals["state"], totals["outputVisibilityState"]
     );
+}
+
+/// Cancellation stops computation but allows an already computed partition to publish.
+#[tokio::test]
+async fn g0_backfill_cancel_while_one_child_is_awaiting_publication() {
+    let h = Harness::new();
+    h.deploy(Definition::A, false).await;
+    let (status, body) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills"),
+            Some(json!({
+                "assetSelection": [TOTALS], "partitionSelector": {"type": "explicit",
+                    "partitions": REGIONS.map(partition_key)},
+                "chunkSize": 1, "maxConcurrentRuns": 2, "clientRequestId": "cancel-children",
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["backfillId"].as_str().unwrap();
+    h.automation_activation().await;
+    h.automation_activation().await;
+    let envelopes = h.dispatch_pass().await;
+    let [executing, publishing] = envelopes.as_slice() else {
+        panic!(
+            "expected two admitted partition runs, got {}",
+            envelopes.len()
+        );
+    };
+    h.start(executing).await;
+    h.start(publishing).await;
+    let (status, row) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills/{id}/pause"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["state"], "PAUSED");
+    assert!(
+        h.fold()
+            .await
+            .runs
+            .values()
+            .all(|run| !run.cancel_requested)
+    );
+    let mut output = h.publish(publishing, false).await;
+    let publication = output.publication.take().unwrap();
+    let completion_path = format!("/api/v1/tasks/{}/completed", publishing.task_id);
+    let auth = [("Authorization", format!("Bearer {}", publishing.task_token))];
+    let mut completion = json!({"attempt":publishing.attempt, "attemptId":publishing.attempt_id,
+        "outcome":"SUCCEEDED", "workerId":"g0-worker", "output":output});
+    let (status, body) = h
+        .request(
+            Method::POST,
+            &completion_path,
+            Some(completion.clone()),
+            &auth,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending = h.api_run(&publishing.run_id).await;
+    assert_eq!(pending["state"], "RUNNING");
+    assert_eq!(api_task(&pending, TOTALS)["state"], "SUCCEEDED");
+
+    let (status, row) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills/{id}/cancel"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["state"], "CANCELLED");
+    let fold = h.fold().await;
+    assert!(fold.runs[&executing.run_id].cancel_requested);
+    assert!(!fold.runs[&publishing.run_id].cancel_requested);
+
+    completion["output"]["publication"] = json!(publication);
+    let (status, body) = h
+        .request(Method::POST, &completion_path, Some(completion), &auth)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(h.api_run(&publishing.run_id).await["state"], "SUCCEEDED");
+    assert_eq!(h.automation_activation().await, 0);
+    let fold = h.fold().await;
+    assert_eq!(
+        fold.backfills[id].state,
+        arco_flow::orchestration::events::BackfillState::Cancelled
+    );
+    assert_eq!(fold.backfills[id].completed_chunks, 1);
+    assert_eq!(fold.backfill_chunks.len(), 2);
+    assert_eq!(fold.runs.len(), 2);
 }
 
 /// A forged publication claim is rejected by owner verification and cannot

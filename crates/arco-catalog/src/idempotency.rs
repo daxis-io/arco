@@ -272,38 +272,12 @@ impl CatalogIdempotencyMarker {
                 .is_none_or(|binding| binding.admits(request).is_ok())
     }
 
-    /// The store's write check for this marker's binding (ADR-045 section
-    /// 14.3), into a store for `destination`:
-    ///
-    /// - an unbound marker is always written;
-    /// - a binding this process introduced ([`Self::bind`]) needs a permit
-    ///   for the destination's scope, which must also be the binding's;
-    /// - a binding decoded from storage is written only by a version-matched
-    ///   rewrite of its own record (`rewrite`), which keeps it byte for byte
-    ///   and introduces nothing; it is never written by a create, and never
-    ///   into another scope.
-    fn require_binding_write(
-        &self,
-        destination: Option<&arco_core::AuthorityScope>,
-        rewrite: bool,
-    ) -> Result<()> {
-        let Some(binding) = self.binding.as_deref() else {
-            return Ok(());
-        };
-        let allowed = self.binding_permit.as_ref().map_or_else(
-            || rewrite && destination.is_none_or(|destination| binding.scope.is(destination)),
-            |permit| {
-                destination.is_some_and(|destination| {
-                    permit.covers(destination) && binding.scope.is(destination)
-                })
-            },
-        );
-        if allowed {
-            Ok(())
-        } else {
-            Err(CatalogError::UnsupportedAuthorityFormat {
-                message: "a bound idempotency marker is introduced only with a new-format permit for its store's scope, and otherwise only rewritten in place".into(),
-            })
+    /// Whether this marker carries a binding introduced in this process
+    /// with a permit for `scope`, which must also be the binding's scope.
+    fn binding_introduced_for(&self, scope: &arco_core::AuthorityScope) -> bool {
+        match (self.binding.as_deref(), &self.binding_permit) {
+            (Some(binding), Some(permit)) => permit.covers(scope) && binding.scope.is(scope),
+            _ => false,
         }
     }
 
@@ -367,6 +341,83 @@ impl CatalogIdempotencyMarker {
     #[must_use]
     pub fn is_stale(&self, timeout: chrono::Duration) -> bool {
         self.status == IdempotencyStatus::InProgress && self.started_at + timeout < Utc::now()
+    }
+
+    /// Whether this marker claims the same request as `stored`: the same
+    /// key, operation and request hash.
+    fn claims(&self, stored: &Self) -> bool {
+        self.idempotency_key == stored.idempotency_key
+            && self.idempotency_key_hash == stored.idempotency_key_hash
+            && self.operation == stored.operation
+            && self.request_hash == stored.request_hash
+    }
+
+    /// The marker a finalize makes of this one for the outcome `next`
+    /// names (ADR-045 section 14.3), or `None` when `next` names no
+    /// transition. Every transition leaves `InProgress` and sets only its
+    /// own fields:
+    ///
+    /// - committing sets the status, the commit time and the entity, which
+    ///   must be the reserved one when one is reserved;
+    /// - failing sets the status, the failure time and the error, and drops
+    ///   the reservation;
+    /// - reserving sets the entity, and only while none is reserved.
+    ///
+    /// Everything else (key, operation, request hash, start time and
+    /// binding) is this marker's.
+    fn transition_to(&self, next: &Self) -> Option<Self> {
+        if self.status != IdempotencyStatus::InProgress {
+            return None;
+        }
+        let reserved = match (&self.entity_id, &self.entity_name) {
+            (None, None) => None,
+            (Some(id), Some(name)) => Some((id, name)),
+            _ => return None,
+        };
+        let mut settled = self.clone();
+        settled.binding_permit = None;
+        match next.status {
+            IdempotencyStatus::Committed => {
+                let (Some(at), Some(id), Some(name)) =
+                    (next.committed_at, &next.entity_id, &next.entity_name)
+                else {
+                    return None;
+                };
+                if reserved.is_some_and(|reserved| reserved != (id, name)) {
+                    return None;
+                }
+                settled.status = IdempotencyStatus::Committed;
+                settled.committed_at = Some(at);
+                settled.failed_at = None;
+                settled.error_http_status = None;
+                settled.error_message = None;
+                settled.entity_id = Some(id.clone());
+                settled.entity_name = Some(name.clone());
+            }
+            IdempotencyStatus::Failed => {
+                let (Some(at), Some(status), Some(message)) =
+                    (next.failed_at, next.error_http_status, &next.error_message)
+                else {
+                    return None;
+                };
+                settled.status = IdempotencyStatus::Failed;
+                settled.failed_at = Some(at);
+                settled.error_http_status = Some(status);
+                settled.error_message = Some(message.clone());
+                settled.committed_at = None;
+                settled.entity_id = None;
+                settled.entity_name = None;
+            }
+            IdempotencyStatus::InProgress => {
+                let (None, Some(id), Some(name)) = (reserved, &next.entity_id, &next.entity_name)
+                else {
+                    return None;
+                };
+                settled.entity_id = Some(id.clone());
+                settled.entity_name = Some(name.clone());
+            }
+        }
+        Some(settled)
     }
 
     /// Returns the path for this marker.
@@ -522,6 +573,12 @@ pub enum TakeoverResult {
         /// Current version.
         current_version: ObjectVersion,
     },
+    /// The marker is not the claimant's to take over: it is not a stale
+    /// in-progress claim of the same request, or it is bound and the
+    /// claimant does not show the same binding with a permit for the
+    /// store's scope (ADR-045 section 7.1). Nothing about the marker is
+    /// returned.
+    Conflict,
 }
 
 /// Trait for idempotency marker storage operations.
@@ -537,31 +594,55 @@ pub trait IdempotencyStore: Send + Sync {
         idempotency_key_hash: &str,
     ) -> Result<Option<(CatalogIdempotencyMarker, ObjectVersion)>>;
 
-    /// Updates a marker with CAS (to finalize as committed/failed).
+    /// Updates a marker with CAS (to finalize as committed/failed, or to
+    /// record its reserved entity).
+    ///
+    /// `marker` names the outcome. The store writes the marker it builds
+    /// from the one it holds at `expected_version` and that outcome, which
+    /// must be a named transition out of `InProgress`, and refuses any other
+    /// edit. A conflict reports the version the marker is at now.
     async fn finalize(
         &self,
         marker: &CatalogIdempotencyMarker,
         expected_version: &ObjectVersion,
     ) -> Result<FinalizeResult>;
 
-    /// Takes over a stale InProgress marker using CAS.
+    /// Takes over a stale `InProgress` marker using CAS.
+    ///
+    /// `claimant` is the caller's claim: the store takes the marker over
+    /// only when it is stale under `stale_timeout` and claims the same
+    /// request, and, when it is bound, only for a claimant that shows the
+    /// same binding with a permit for the store's scope. Otherwise it
+    /// returns [`TakeoverResult::Conflict`].
     async fn takeover(
         &self,
-        stale_marker: &CatalogIdempotencyMarker,
+        claimant: &CatalogIdempotencyMarker,
         expected_version: &ObjectVersion,
+        stale_timeout: chrono::Duration,
     ) -> Result<TakeoverResult>;
+}
+
+/// Where a stored marker stands against the version a write expects.
+enum AtVersion {
+    /// The marker is at the expected version.
+    Held(CatalogIdempotencyMarker),
+    /// It is not: the version it is at now, empty when it is missing, as the
+    /// backend's own conditional write reports it.
+    Moved(ObjectVersion),
 }
 
 /// Implementation of `IdempotencyStore` using `StorageBackend`.
 pub struct IdempotencyStoreImpl<S> {
     storage: Arc<S>,
-    /// The scope the store writes into, for the binding check.
+    /// The scope of the storage the store writes into, taken from its
+    /// [`arco_core::ScopedStorage`] handle. A store without one refuses
+    /// every write of a bound marker.
     scope: Option<arco_core::AuthorityScope>,
 }
 
 impl<S: StorageBackend> IdempotencyStoreImpl<S> {
-    /// Creates a new idempotency store. Without [`Self::with_scope`] it
-    /// introduces no binding.
+    /// Creates an idempotency store over a backend whose scope it does not
+    /// know: it reads every marker, and refuses every write of a bound one.
     #[must_use]
     pub fn new(storage: Arc<S>) -> Self {
         Self {
@@ -570,19 +651,171 @@ impl<S: StorageBackend> IdempotencyStoreImpl<S> {
         }
     }
 
-    /// The scope the store writes into: a binding is introduced only with a
-    /// new-format permit for this scope.
+    /// The marker at exactly `expected_version`, or the version it is at
+    /// now.
+    async fn load_at(
+        &self,
+        operation: CatalogOperation,
+        idempotency_key_hash: &str,
+        expected_version: &ObjectVersion,
+    ) -> Result<AtVersion> {
+        Ok(match self.load(operation, idempotency_key_hash).await? {
+            Some((marker, version)) if &version == expected_version => AtVersion::Held(marker),
+            Some((_, version)) => AtVersion::Moved(version),
+            None => AtVersion::Moved(ObjectVersion::new(String::new())),
+        })
+    }
+
+    /// Whether `claimant` may take over, or learn about, the stored marker
+    /// (ADR-045 section 7.1): an unbound marker is any claimant's, and a
+    /// bound one only a claimant's that shows the same binding with a permit
+    /// for this store's scope, which is then the binding's scope too.
+    fn claimant_sees(
+        &self,
+        claimant: &CatalogIdempotencyMarker,
+        stored: &CatalogIdempotencyMarker,
+    ) -> bool {
+        stored.binding.as_deref().is_none_or(|binding| {
+            claimant.binding.as_deref() == Some(binding)
+                && self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| claimant.binding_introduced_for(scope))
+        })
+    }
+
+    /// The current marker after a lost takeover race, when it is a claim of
+    /// the claimant's own request that the claimant may see; otherwise the
+    /// conflict, which returns nothing about it. `reported` is the version the
+    /// backend's conditional write reported, if it got that far.
+    async fn race_detected(
+        &self,
+        claimant: &CatalogIdempotencyMarker,
+        reported: Option<ObjectVersion>,
+    ) -> Result<TakeoverResult> {
+        match self
+            .load(claimant.operation, &claimant.idempotency_key_hash)
+            .await?
+        {
+            // The winner is disclosed only to a claim of the same request
+            // that may see it, as on the version-matched path.
+            Some((current_marker, _))
+                if !self.claimant_sees(claimant, &current_marker)
+                    || !claimant.claims(&current_marker) =>
+            {
+                Ok(TakeoverResult::Conflict)
+            }
+            Some((current_marker, current_version)) => Ok(TakeoverResult::RaceDetected {
+                current_marker: Box::new(current_marker),
+                current_version: reported.unwrap_or(current_version),
+            }),
+            None => Err(CatalogError::InvariantViolation {
+                message: "Marker disappeared during takeover".to_string(),
+            }),
+        }
+    }
+
+    /// The marker a finalize writes, built by the store from the predecessor
+    /// it holds at the expected version and the outcome the caller's
+    /// `replacement` names (ADR-045 section 14.3). The caller supplies only
+    /// the outcome:
+    ///
+    /// - it must be a named transition out of `InProgress` (committing,
+    ///   failing, or reserving an entity while none is reserved);
+    /// - a binding is kept byte for byte, which needs no permit in this
+    ///   store's own scope, or introduced on an unbound marker with a permit
+    ///   for this store's scope, and is never erased or changed;
+    /// - the replacement must be exactly that marker, so any other edit (a
+    ///   reset start time, a swapped reservation, another request hash) is
+    ///   refused, as is any bound write in a store without a scope.
+    fn settle(
+        &self,
+        predecessor: &CatalogIdempotencyMarker,
+        replacement: &CatalogIdempotencyMarker,
+    ) -> Result<CatalogIdempotencyMarker> {
+        let mut settled = predecessor
+            .transition_to(replacement)
+            .ok_or_else(unnamed_transition)?;
+        match (
+            predecessor.binding.as_deref(),
+            replacement.binding.as_deref(),
+        ) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                if !self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| replacement.binding_introduced_for(scope))
+                {
+                    return Err(unpermitted_binding());
+                }
+                settled.binding.clone_from(&replacement.binding);
+                settled
+                    .binding_permit
+                    .clone_from(&replacement.binding_permit);
+            }
+            (Some(kept), Some(after)) => {
+                if kept != after
+                    || !self
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| kept.scope.is(scope))
+                {
+                    return Err(unpermitted_binding());
+                }
+            }
+            (Some(_), None) => return Err(unpermitted_binding()),
+        }
+        if encode_marker(&settled)? != encode_marker(replacement)? {
+            return Err(unnamed_transition());
+        }
+        Ok(settled)
+    }
+}
+
+fn encode_marker(marker: &CatalogIdempotencyMarker) -> Result<serde_json::Value> {
+    serde_json::to_value(marker).map_err(|e| CatalogError::InvariantViolation {
+        message: format!("Failed to serialize idempotency marker: {e}"),
+    })
+}
+
+fn unnamed_transition() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: "an idempotency marker is finalized only by committing, failing or reserving an entity for its in-progress request, changing nothing else".into(),
+    }
+}
+
+impl IdempotencyStoreImpl<arco_core::ScopedStorage> {
+    /// Creates an idempotency store over scoped storage. Its scope, the only
+    /// scope a binding may be introduced or rewritten in, is the storage's.
     #[must_use]
-    pub fn with_scope(mut self, scope: arco_core::AuthorityScope) -> Self {
-        self.scope = Some(scope);
-        self
+    pub fn scoped(storage: arco_core::ScopedStorage) -> Self {
+        let scope = Some(storage.scope().clone());
+        Self {
+            storage: Arc::new(storage),
+            scope,
+        }
+    }
+}
+
+fn unpermitted_binding() -> CatalogError {
+    CatalogError::UnsupportedAuthorityFormat {
+        message: "a binding is introduced only with a new-format permit for its store's scope, and is never erased or changed".into(),
     }
 }
 
 #[async_trait]
 impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
     async fn claim(&self, marker: &CatalogIdempotencyMarker) -> Result<ClaimResult> {
-        marker.require_binding_write(self.scope.as_ref(), false)?;
+        // A claim introduces whatever binding the marker carries.
+        if marker.binding.is_some()
+            && !self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| marker.binding_introduced_for(scope))
+        {
+            return Err(unpermitted_binding());
+        }
         let path = marker.path();
         let bytes = serde_json::to_vec(marker).map_err(|e| CatalogError::InvariantViolation {
             message: format!("Failed to serialize idempotency marker: {e}"),
@@ -639,13 +872,18 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
             return Ok(None);
         };
 
-        let bytes =
-            self.storage
-                .get(&path)
-                .await
-                .map_err(|e| CatalogError::InvariantViolation {
+        let bytes = match self.storage.get(&path).await {
+            Ok(bytes) => bytes,
+            // Deleted after the HEAD above: the marker is missing, which a
+            // version-matched write reports as a conflict at the empty
+            // version, as the backend's own conditional write does.
+            Err(arco_core::Error::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(CatalogError::InvariantViolation {
                     message: format!("Failed to read idempotency marker: {e}"),
-                })?;
+                });
+            }
+        };
 
         let marker: CatalogIdempotencyMarker =
             serde_json::from_slice(&bytes).map_err(|e| CatalogError::InvariantViolation {
@@ -660,9 +898,24 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
         marker: &CatalogIdempotencyMarker,
         expected_version: &ObjectVersion,
     ) -> Result<FinalizeResult> {
-        marker.require_binding_write(self.scope.as_ref(), true)?;
-        let path = marker.path();
-        let bytes = serde_json::to_vec(marker).map_err(|e| CatalogError::InvariantViolation {
+        let predecessor = match self
+            .load_at(
+                marker.operation,
+                &marker.idempotency_key_hash,
+                expected_version,
+            )
+            .await?
+        {
+            AtVersion::Held(predecessor) => predecessor,
+            AtVersion::Moved(current_version) => {
+                return Ok(FinalizeResult::Conflict { current_version });
+            }
+        };
+        // The store writes the marker it builds from what it holds, never
+        // the caller's copy.
+        let settled = self.settle(&predecessor, marker)?;
+        let path = settled.path();
+        let bytes = serde_json::to_vec(&settled).map_err(|e| CatalogError::InvariantViolation {
             message: format!("Failed to serialize idempotency marker: {e}"),
         })?;
 
@@ -689,27 +942,67 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
 
     async fn takeover(
         &self,
-        stale_marker: &CatalogIdempotencyMarker,
+        claimant: &CatalogIdempotencyMarker,
         expected_version: &ObjectVersion,
+        stale_timeout: chrono::Duration,
     ) -> Result<TakeoverResult> {
+        // The takeover is built from the predecessor the store holds at the
+        // expected version, never from the claimant's copy (ADR-045 section
+        // 7.1). The store itself checks that the predecessor is a stale claim
+        // of the claimant's request, and that a bound one is the claimant's:
+        // the same binding, shown with a permit for this store's scope. An
+        // unbound predecessor gains the claimant's binding only with such a
+        // permit.
+        let predecessor = match self
+            .load_at(
+                claimant.operation,
+                &claimant.idempotency_key_hash,
+                expected_version,
+            )
+            .await?
+        {
+            AtVersion::Held(predecessor) => predecessor,
+            AtVersion::Moved(_) => return self.race_detected(claimant, None).await,
+        };
+        if !self.claimant_sees(claimant, &predecessor)
+            || !claimant.claims(&predecessor)
+            || !predecessor.is_stale(stale_timeout)
+        {
+            return Ok(TakeoverResult::Conflict);
+        }
         let mut refreshed = CatalogIdempotencyMarker::new_in_progress(
-            stale_marker.idempotency_key.clone(),
-            stale_marker.operation,
-            stale_marker.request_hash.clone(),
+            predecessor.idempotency_key.clone(),
+            predecessor.operation,
+            predecessor.request_hash.clone(),
         )
         .reserve_entity_options(
-            stale_marker.entity_id.clone(),
-            stale_marker.entity_name.clone(),
+            predecessor.entity_id.clone(),
+            predecessor.entity_name.clone(),
         );
-        // The binding survives a takeover verbatim (ADR-045 section 7.1): a
-        // takeover never drops, changes or replaces it. Callers admit only a
-        // claimant whose binding equals it (`admits`).
-        refreshed.binding.clone_from(&stale_marker.binding);
-        refreshed
-            .binding_permit
-            .clone_from(&stale_marker.binding_permit);
-
-        refreshed.require_binding_write(self.scope.as_ref(), true)?;
+        match (&predecessor.binding, &claimant.binding) {
+            // The claimant showed this binding with a permit for this
+            // store's scope (`claimant_sees`); it is kept byte for byte.
+            (Some(stored), _) => {
+                refreshed.binding = Some(stored.clone());
+                refreshed
+                    .binding_permit
+                    .clone_from(&claimant.binding_permit);
+            }
+            (None, Some(_)) => {
+                if !self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| claimant.binding_introduced_for(scope))
+                {
+                    return Err(unpermitted_binding());
+                }
+                refreshed.binding.clone_from(&claimant.binding);
+                refreshed
+                    .binding_permit
+                    .clone_from(&claimant.binding_permit);
+            }
+            (None, None) => {}
+        }
         let path = refreshed.path();
         let bytes =
             serde_json::to_vec(&refreshed).map_err(|e| CatalogError::InvariantViolation {
@@ -728,18 +1021,8 @@ impl<S: StorageBackend> IdempotencyStore for IdempotencyStoreImpl<S> {
                 version: ObjectVersion::new(version),
             }),
             Ok(WriteResult::PreconditionFailed { current_version }) => {
-                let loaded = self
-                    .load(stale_marker.operation, &stale_marker.idempotency_key_hash)
-                    .await?;
-                match loaded {
-                    Some((current_marker, _)) => Ok(TakeoverResult::RaceDetected {
-                        current_marker: Box::new(current_marker),
-                        current_version: ObjectVersion::new(current_version),
-                    }),
-                    None => Err(CatalogError::InvariantViolation {
-                        message: "Marker disappeared during takeover".to_string(),
-                    }),
-                }
+                self.race_detected(claimant, Some(ObjectVersion::new(current_version)))
+                    .await
             }
             Err(e) => Err(CatalogError::InvariantViolation {
                 message: format!("Failed to takeover stale marker: {e}"),
@@ -851,7 +1134,10 @@ pub async fn check_idempotency<S: StorageBackend>(
                             started_at = %existing.started_at,
                             "Taking over stale in-progress idempotency marker"
                         );
-                        match store.takeover(&existing, &existing_version).await? {
+                        match store
+                            .takeover(&existing, &existing_version, stale_timeout)
+                            .await?
+                        {
                             TakeoverResult::Success {
                                 marker: refreshed,
                                 version,
@@ -872,6 +1158,11 @@ pub async fn check_idempotency<S: StorageBackend>(
                                 }
                                 record_idempotency_takeover(op_str, "race_detected");
                                 handle_marker_status_with_metrics(op_str, &current_marker)
+                            }
+                            TakeoverResult::Conflict => {
+                                record_idempotency_takeover(op_str, "conflict");
+                                record_idempotency_check(op_str, "conflict");
+                                Ok(IdempotencyCheck::Conflict)
                             }
                         }
                     } else {
@@ -934,6 +1225,9 @@ fn handle_marker_status_with_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A named edit of a stored record's JSON.
+    type Mutation = fn(&mut serde_json::Value);
     use arco_core::storage::MemoryBackend;
 
     #[test]
@@ -1242,24 +1536,65 @@ mod tests {
         assert_eq!(marker.binding(), Some(&binding));
     }
 
-    /// ADR-045 P2a review rounds 3 and 4: a binding is introduced only with
-    /// a new-format permit whose scope is the destination store's scope and
-    /// the binding's. A permit for another scope, a store for another scope,
-    /// a store that does not know its scope, or a decoded binding written by
-    /// a create are all refused, and nothing is written. A decoded binding is
-    /// rewritten in place only by a version-matched rewrite into its own
-    /// scope, which keeps it byte for byte.
+    /// Scoped storage for `workspace` over its own backend.
+    fn scoped_storage(workspace: &str) -> arco_core::ScopedStorage {
+        arco_core::ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", workspace)
+            .expect("scope")
+    }
+
+    fn analytics_binding(principal: &str) -> arco_core::ReplayBinding {
+        arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            principal,
+            "create_catalog",
+            "rh",
+        )
+        .expect("binding")
+    }
+
+    /// Writes `value` as a marker, as a writer-level binary would have.
+    async fn write_marker(
+        storage: &arco_core::ScopedStorage,
+        value: &serde_json::Value,
+    ) -> (String, ObjectVersion) {
+        let marker: CatalogIdempotencyMarker =
+            serde_json::from_value(value.clone()).expect("decode");
+        let path = marker.path();
+        let WriteResult::Success { version } = storage
+            .put_raw(
+                &path,
+                Bytes::from(serde_json::to_vec(value).expect("bytes")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("write marker")
+        else {
+            panic!("written");
+        };
+        (path, ObjectVersion::new(version))
+    }
+
+    /// ADR-045 P2a review rounds 3-5 (blockers 2 and 4): a binding is
+    /// introduced only with a new-format permit whose scope is the store's,
+    /// and the store's scope comes from its storage handle. With two
+    /// genuinely different scoped storages, a store over scope B refuses a
+    /// permit and binding for scope A; a store without a scope refuses every
+    /// bound write; a decoded binding is never created. Nothing is written.
     #[tokio::test]
-    async fn bindings_are_introduced_only_with_a_permit_for_the_destination() {
+    async fn bindings_are_introduced_only_into_a_store_of_their_own_scope() {
         let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
         let other = arco_core::AuthorityScope::workspace("acme", "other").expect("scope");
-        let binding = arco_core::ReplayBinding::new(&analytics, "alice", "create_catalog", "rh")
-            .expect("binding");
+        let binding = analytics_binding("alice");
         assert!(
             PermittedBinding::new(binding.clone(), &crate::authz::formats::test_permit(&other))
                 .is_err(),
             "a permit for another scope never admits the binding"
         );
+        let permitted = PermittedBinding::new(
+            binding.clone(),
+            &crate::authz::formats::test_permit(&analytics),
+        )
+        .expect("permitted");
         let marker = |key: &str| {
             CatalogIdempotencyMarker::new_in_progress(
                 key.into(),
@@ -1267,125 +1602,273 @@ mod tests {
                 "rh".into(),
             )
         };
-        let permitted = PermittedBinding::new(
-            binding.clone(),
-            &crate::authz::formats::test_permit(&analytics),
-        )
-        .expect("permitted");
+        let key = "01924a7c-8d9f-7000-8000-000000000002";
 
-        // A permitted binding into a store for another scope, or a store
-        // that does not know its scope, is refused.
-        let storage = Arc::new(MemoryBackend::new());
-        for store in [
-            IdempotencyStoreImpl::new(Arc::clone(&storage)).with_scope(other.clone()),
-            IdempotencyStoreImpl::new(Arc::clone(&storage)),
-        ] {
-            assert!(matches!(
-                store
-                    .claim(&marker("01924a7c-8d9f-7000-8000-000000000002").bind(permitted.clone()))
-                    .await,
-                Err(CatalogError::UnsupportedAuthorityFormat { .. })
-            ));
-        }
-        // A bound marker decoded from storage is never written by a create.
-        let mut value =
-            serde_json::to_value(marker("01924a7c-8d9f-7000-8000-000000000003")).expect("encode");
-        value["binding"] = serde_json::to_value(&binding).expect("binding");
-        let decoded: CatalogIdempotencyMarker = serde_json::from_value(value).expect("decode");
-        let analytics_store =
-            IdempotencyStoreImpl::new(Arc::clone(&storage)).with_scope(analytics.clone());
+        let other_storage = scoped_storage("other");
+        let other_store = IdempotencyStoreImpl::scoped(other_storage.clone());
         assert!(matches!(
-            analytics_store.claim(&decoded).await,
+            other_store
+                .claim(&marker(key).bind(permitted.clone()))
+                .await,
             Err(CatalogError::UnsupportedAuthorityFormat { .. })
         ));
-        assert!(
-            storage.list("").await.expect("list").is_empty(),
-            "nothing is written"
-        );
+        assert!(other_storage.list("").await.expect("list").is_empty());
 
-        // Into its own scope's store, the permitted binding is written; the
-        // decoded marker is then rewritten in place with the binding kept.
-        let ClaimResult::Success { version } = analytics_store
-            .claim(&marker("01924a7c-8d9f-7000-8000-000000000002").bind(permitted))
-            .await
-            .expect("claim")
-        else {
-            panic!("claimed");
-        };
-        let (stored, stored_version) = analytics_store
-            .load(
-                CatalogOperation::CreateCatalog,
-                &CatalogIdempotencyMarker::hash_key("01924a7c-8d9f-7000-8000-000000000002"),
-            )
-            .await
-            .expect("load")
-            .expect("marker");
-        assert_eq!(stored_version, version);
-        let other_store = IdempotencyStoreImpl::new(Arc::clone(&storage)).with_scope(other);
-        assert!(
-            other_store
-                .finalize(
-                    &stored
-                        .clone()
-                        .finalize_committed("cat".into(), "sales".into()),
-                    &stored_version,
-                )
+        let analytics_storage = scoped_storage("analytics");
+        let unscoped = IdempotencyStoreImpl::new(Arc::new(analytics_storage.clone()));
+        assert!(matches!(
+            unscoped.claim(&marker(key).bind(permitted.clone())).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        let mut value = serde_json::to_value(marker(key)).expect("encode");
+        value["binding"] = serde_json::to_value(&binding).expect("binding");
+        let decoded: CatalogIdempotencyMarker = serde_json::from_value(value).expect("decode");
+        let store = IdempotencyStoreImpl::scoped(analytics_storage.clone());
+        assert!(matches!(
+            store.claim(&decoded).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        assert!(analytics_storage.list("").await.expect("list").is_empty());
+
+        assert!(matches!(
+            store
+                .claim(&marker(key).bind(permitted))
                 .await
-                .is_err(),
-            "never into another scope"
-        );
-        analytics_store
-            .finalize(
-                &stored.finalize_committed("cat".into(), "sales".into()),
-                &stored_version,
-            )
-            .await
-            .expect("an in-place rewrite keeps the binding");
-        let (finalized, _) = analytics_store
-            .load(
-                CatalogOperation::CreateCatalog,
-                &CatalogIdempotencyMarker::hash_key("01924a7c-8d9f-7000-8000-000000000002"),
-            )
-            .await
-            .expect("load")
-            .expect("marker");
-        assert_eq!(finalized.binding(), Some(&binding));
+                .expect("claim into its own scope"),
+            ClaimResult::Success { .. }
+        ));
     }
 
-    /// ADR-045 P2a review round 4 (blocker 1): a stale bound marker (written
-    /// by a writer-level binary) is never replaced by an unbound one. This
-    /// reader's claimant has no binding, so it gets the conflict and nothing
-    /// is written; a takeover itself keeps the binding verbatim.
+    /// ADR-045 P2a review round 5 (blocker 1): the store checks a caller's
+    /// replacement against the marker it holds. A commit that adds a binding
+    /// without a permit, replaces one or erases one is refused with the
+    /// stored bytes unchanged, as is one for another request hash; one that
+    /// keeps the binding byte for byte while finalizing an in-progress
+    /// marker is a permit-free rewrite.
     #[tokio::test]
-    async fn a_stale_bound_marker_is_never_replaced_by_an_unbound_one() {
-        let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
-        let storage = Arc::new(MemoryBackend::new());
-        let store = IdempotencyStoreImpl::new(Arc::clone(&storage)).with_scope(analytics.clone());
+    async fn finalize_never_adds_replaces_or_erases_a_binding() {
+        let storage = scoped_storage("analytics");
+        let store = IdempotencyStoreImpl::scoped(storage.clone());
+        let key = "01924a7c-8d9f-7000-8000-0000000000f2";
+        let mut bound = serde_json::to_value(CatalogIdempotencyMarker::new_in_progress(
+            key.into(),
+            CatalogOperation::CreateCatalog,
+            "rh".into(),
+        ))
+        .expect("encode");
+        bound["binding"] = serde_json::to_value(analytics_binding("alice")).expect("binding");
+        let (path, version) = write_marker(&storage, &bound).await;
+        let before = storage.get_raw(&path).await.expect("bytes");
+        let (decoded, _) = store
+            .load(
+                CatalogOperation::CreateCatalog,
+                &CatalogIdempotencyMarker::hash_key(key),
+            )
+            .await
+            .expect("load")
+            .expect("marker");
+        let committed = serde_json::to_value(
+            decoded
+                .clone()
+                .finalize_committed("cat".into(), "sales".into()),
+        )
+        .expect("encode");
+        let mutations: [(&str, Mutation); 3] = [
+            ("replace the binding", |v| {
+                v["binding"]["principalId"] = "bob".into();
+            }),
+            ("erase the binding", |v| {
+                v.as_object_mut().expect("object").remove("binding");
+            }),
+            ("change the request hash", |v| {
+                v["request_hash"] = "other".into();
+            }),
+        ];
+        for (what, mutate) in mutations {
+            let mut replacement = committed.clone();
+            mutate(&mut replacement);
+            let replacement: CatalogIdempotencyMarker =
+                serde_json::from_value(replacement).expect("decode");
+            assert!(
+                store.finalize(&replacement, &version).await.is_err(),
+                "{what}"
+            );
+            assert_eq!(
+                storage.get_raw(&path).await.expect("bytes"),
+                before,
+                "{what}"
+            );
+        }
+
+        // An unbound marker cannot gain a binding without a permit.
+        let unbound_key = "01924a7c-8d9f-7000-8000-0000000000f3";
+        let unbound = serde_json::to_value(CatalogIdempotencyMarker::new_in_progress(
+            unbound_key.into(),
+            CatalogOperation::CreateCatalog,
+            "rh".into(),
+        ))
+        .expect("encode");
+        let (unbound_path, unbound_version) = write_marker(&storage, &unbound).await;
+        let unbound: CatalogIdempotencyMarker = serde_json::from_value(unbound).expect("decode");
+        let mut gains =
+            serde_json::to_value(unbound.finalize_committed("cat".into(), "sales".into()))
+                .expect("encode");
+        gains["binding"] = serde_json::to_value(analytics_binding("alice")).expect("binding");
+        let gains: CatalogIdempotencyMarker = serde_json::from_value(gains).expect("decode");
+        assert!(matches!(
+            store.finalize(&gains, &unbound_version).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        let stored: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(&unbound_path).await.expect("bytes"))
+                .expect("json");
+        assert!(stored.get("binding").is_none());
+
+        // Finalizing it with the binding kept byte for byte is permit-free.
+        assert!(matches!(
+            store
+                .finalize(
+                    &decoded.finalize_committed("cat".into(), "sales".into()),
+                    &version
+                )
+                .await
+                .expect("finalize in place"),
+            FinalizeResult::Success { .. }
+        ));
+        let stored: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(&path).await.expect("bytes")).expect("json");
+        assert_eq!(stored["binding"], bound["binding"]);
+    }
+
+    /// ADR-045 P2a review round 6 (blocker 1): a finalize of a bound marker
+    /// without a permit makes only a named transition out of `InProgress`,
+    /// built by the store from the marker it holds. A same-binding
+    /// replacement that resets `started_at`, swaps the reserved entity
+    /// (reserving another, or committing another), keeps the marker in
+    /// progress, or moves a settled marker back to `InProgress` is refused
+    /// with the stored bytes unchanged. Committing the reserved entity is the
+    /// one rewrite, and it keeps everything else byte for byte.
+    #[tokio::test]
+    async fn finalize_makes_only_a_named_transition_of_a_bound_marker() {
+        let storage = scoped_storage("analytics");
+        let store = IdempotencyStoreImpl::scoped(storage.clone());
+        let key = "01924a7c-8d9f-7000-8000-0000000000f4";
+        let mut value = serde_json::to_value(
+            CatalogIdempotencyMarker::new_in_progress(
+                key.into(),
+                CatalogOperation::CreateCatalog,
+                "rh".into(),
+            )
+            .reserve_entity("cat-1".into(), "sales".into()),
+        )
+        .expect("encode");
+        value["binding"] = serde_json::to_value(analytics_binding("alice")).expect("binding");
+        value["started_at"] =
+            serde_json::to_value(Utc::now() - chrono::Duration::minutes(1)).expect("started_at");
+        let (path, version) = write_marker(&storage, &value).await;
+        let before = storage.get_raw(&path).await.expect("bytes");
+        let load = || async {
+            store
+                .load(
+                    CatalogOperation::CreateCatalog,
+                    &CatalogIdempotencyMarker::hash_key(key),
+                )
+                .await
+                .expect("load")
+                .expect("marker")
+        };
+        let (decoded, _) = load().await;
+        assert!(decoded.binding().is_some());
+
+        let mut reset = decoded
+            .clone()
+            .finalize_committed("cat-1".into(), "sales".into());
+        reset.started_at = Utc::now();
+        let mut restarted = decoded.clone();
+        restarted.started_at = Utc::now();
+        let edits = [
+            ("reset started_at while committing", reset),
+            ("reset started_at in progress", restarted),
+            (
+                "reserve another entity",
+                decoded
+                    .clone()
+                    .reserve_entity("cat-2".into(), "sales".into()),
+            ),
+            (
+                "commit another entity",
+                decoded
+                    .clone()
+                    .finalize_committed("cat-2".into(), "other".into()),
+            ),
+            ("stay in progress unchanged", decoded.clone()),
+        ];
+        for (what, replacement) in edits {
+            assert!(
+                matches!(
+                    store.finalize(&replacement, &version).await,
+                    Err(CatalogError::InvariantViolation { .. })
+                ),
+                "{what}"
+            );
+            assert_eq!(
+                storage.get_raw(&path).await.expect("bytes"),
+                before,
+                "{what}"
+            );
+        }
+
+        let committed = decoded
+            .clone()
+            .finalize_committed("cat-1".into(), "sales".into());
+        let FinalizeResult::Success { version: settled } = store
+            .finalize(&committed, &version)
+            .await
+            .expect("commit the reserved entity")
+        else {
+            panic!("committed");
+        };
+        let stored: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(&path).await.expect("bytes")).expect("json");
+        assert_eq!(stored, serde_json::to_value(&committed).expect("encode"));
+        assert_eq!(stored["binding"], value["binding"]);
+        assert_eq!(stored["started_at"], value["started_at"]);
+
+        // A settled marker is never moved back to a non-terminal status.
+        let after = storage.get_raw(&path).await.expect("bytes");
+        let (settled_marker, _) = load().await;
+        let mut reopened = settled_marker;
+        reopened.status = IdempotencyStatus::InProgress;
+        reopened.committed_at = None;
+        assert!(store.finalize(&reopened, &settled).await.is_err());
+        assert_eq!(storage.get_raw(&path).await.expect("bytes"), after);
+    }
+
+    /// ADR-045 P2a review rounds 4 to 6 (blockers 1 and 2): a stale bound
+    /// marker is taken over only by its own caller. This reader's claimant
+    /// has no binding, so it gets the conflict and nothing is written. The
+    /// public takeover refuses, with a conflict that returns nothing about
+    /// the marker, a claimant without the binding, with another one, with
+    /// the same binding but no permit (a copy of the stored marker), or with
+    /// a binding of another scope, and the same caller while the marker is
+    /// not stale. The same binding shown with a permit for the store's scope
+    /// takes it over and keeps the binding verbatim.
+    #[tokio::test]
+    async fn a_stale_bound_marker_is_taken_over_only_by_its_own_caller() {
+        let storage = scoped_storage("analytics");
+        let store = IdempotencyStoreImpl::scoped(storage.clone());
         let key = "01924a7c-8d9f-7000-8000-0000000000f1";
-        let binding = arco_core::ReplayBinding::new(&analytics, "alice", "create_catalog", "rh")
-            .expect("binding");
         let mut value = serde_json::to_value(CatalogIdempotencyMarker::new_in_progress(
             key.into(),
             CatalogOperation::CreateCatalog,
             "rh".into(),
         ))
         .expect("encode");
-        value["binding"] = serde_json::to_value(&binding).expect("binding");
+        value["binding"] = serde_json::to_value(analytics_binding("alice")).expect("binding");
         value["started_at"] =
             serde_json::to_value(Utc::now() - chrono::Duration::hours(1)).expect("started_at");
-        let path = CatalogIdempotencyMarker::storage_path(
-            CatalogOperation::CreateCatalog,
-            &CatalogIdempotencyMarker::hash_key(key),
-        );
-        storage
-            .put(
-                &path,
-                Bytes::from(serde_json::to_vec(&value).expect("bytes")),
-                WritePrecondition::DoesNotExist,
-            )
-            .await
-            .expect("stale bound marker");
-        let before = storage.get(&path).await.expect("bytes");
+        let (path, version) = write_marker(&storage, &value).await;
+        let before = storage.get_raw(&path).await.expect("bytes");
 
         let result = check_idempotency(
             &store,
@@ -1397,9 +1880,24 @@ mod tests {
         .await
         .expect("check");
         assert!(matches!(result, IdempotencyCheck::Conflict), "{result:?}");
-        assert_eq!(storage.get(&path).await.expect("bytes"), before);
+        assert_eq!(storage.get_raw(&path).await.expect("bytes"), before);
 
-        let (stale, version) = store
+        let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
+        let other = arco_core::AuthorityScope::workspace("acme", "other").expect("scope");
+        let claim = || {
+            CatalogIdempotencyMarker::new_in_progress(
+                key.into(),
+                CatalogOperation::CreateCatalog,
+                "rh".into(),
+            )
+        };
+        let permitted = |binding: arco_core::ReplayBinding, scope| {
+            claim().bind(
+                PermittedBinding::new(binding, &crate::authz::formats::test_permit(scope))
+                    .expect("permitted"),
+            )
+        };
+        let (stored_copy, _) = store
             .load(
                 CatalogOperation::CreateCatalog,
                 &CatalogIdempotencyMarker::hash_key(key),
@@ -1407,26 +1905,294 @@ mod tests {
             .await
             .expect("load")
             .expect("marker");
-        let TakeoverResult::Success { marker, .. } =
-            store.takeover(&stale, &version).await.expect("takeover")
+        let other_binding = arco_core::ReplayBinding::new(&other, "alice", "create_catalog", "rh")
+            .expect("binding");
+        let refused = [
+            ("no binding", claim()),
+            (
+                "another principal",
+                permitted(analytics_binding("bob"), &analytics),
+            ),
+            ("a copy of the stored marker, without a permit", stored_copy),
+            (
+                "a binding of another scope",
+                permitted(other_binding, &other),
+            ),
+        ];
+        for (what, claimant) in refused {
+            let result = store
+                .takeover(&claimant, &version, DEFAULT_STALE_TIMEOUT)
+                .await
+                .expect("takeover");
+            assert!(matches!(result, TakeoverResult::Conflict), "{what}");
+            assert_eq!(
+                storage.get_raw(&path).await.expect("bytes"),
+                before,
+                "{what}"
+            );
+        }
+
+        // Its own caller, while the marker is not stale: the conflict.
+        let alice = permitted(analytics_binding("alice"), &analytics);
+        let result = store
+            .takeover(&alice, &version, chrono::Duration::hours(2))
+            .await
+            .expect("takeover");
+        assert!(matches!(result, TakeoverResult::Conflict));
+        assert_eq!(storage.get_raw(&path).await.expect("bytes"), before);
+
+        let TakeoverResult::Success { marker, .. } = store
+            .takeover(&alice, &version, DEFAULT_STALE_TIMEOUT)
+            .await
+            .expect("takeover")
         else {
             panic!("took over");
         };
-        assert_eq!(marker.binding(), Some(&binding));
+        assert_eq!(marker.binding(), Some(&analytics_binding("alice")));
         let stored: serde_json::Value =
-            serde_json::from_slice(&storage.get(&path).await.expect("bytes")).expect("json");
+            serde_json::from_slice(&storage.get_raw(&path).await.expect("bytes")).expect("json");
         assert_eq!(
             stored["binding"], value["binding"],
             "the binding is kept verbatim"
         );
     }
 
+    /// ADR-045 P2a review round 6 (blocker 4): a version-matched write that
+    /// loses its race reports the winner's version, as the backend's own
+    /// conditional write did before the store checked replacements, and a
+    /// missing marker reports the backend's empty version.
+    #[tokio::test]
+    async fn a_stale_finalize_reports_the_winners_version() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = IdempotencyStoreImpl::new(storage.clone());
+        let key = "01924a7c-8d9f-7000-8000-0000000000f5";
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            key.into(),
+            CatalogOperation::CreateNamespace,
+            "rh".into(),
+        );
+        let ClaimResult::Success { version: claimed } = store.claim(&marker).await.expect("claim")
+        else {
+            panic!("claimed");
+        };
+        let FinalizeResult::Success { version: winner } = store
+            .finalize(
+                &marker.clone().reserve_entity("ns-1".into(), "sales".into()),
+                &claimed,
+            )
+            .await
+            .expect("reserve")
+        else {
+            panic!("reserved");
+        };
+        assert_ne!(winner, claimed);
+        let result = store
+            .finalize(
+                &marker
+                    .clone()
+                    .finalize_committed("ns-1".into(), "sales".into()),
+                &claimed,
+            )
+            .await
+            .expect("finalize");
+        let FinalizeResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, winner);
+
+        let missing = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-0000000000f6".into(),
+            CatalogOperation::CreateNamespace,
+            "rh".into(),
+        );
+        let result = store
+            .finalize(
+                &missing.finalize_committed("ns-1".into(), "sales".into()),
+                &claimed,
+            )
+            .await
+            .expect("finalize");
+        let FinalizeResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, ObjectVersion::new(String::new()));
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 1): a lost takeover race
+    /// discloses the winner only to a claim of the same request. The winner
+    /// here is an unbound marker, committed with its entity; a claimant of
+    /// another request hash under the same key, whose expected version is
+    /// stale, gets the conflict and nothing about it, while the winner's own
+    /// request still learns its outcome.
+    #[tokio::test]
+    async fn a_lost_takeover_race_discloses_the_winner_only_to_its_own_request() {
+        let store = IdempotencyStoreImpl::new(Arc::new(MemoryBackend::new()));
+        let key = "01924a7c-8d9f-7000-8000-0000000000f7";
+        let claim = |request_hash: &str| {
+            let mut marker = CatalogIdempotencyMarker::new_in_progress(
+                key.into(),
+                CatalogOperation::CreateNamespace,
+                request_hash.into(),
+            );
+            marker.started_at = Utc::now() - chrono::Duration::minutes(10);
+            marker
+        };
+        let winner = claim("rh");
+        let ClaimResult::Success { version: claimed } = store.claim(&winner).await.expect("claim")
+        else {
+            panic!("claimed");
+        };
+        let FinalizeResult::Success { .. } = store
+            .finalize(
+                &winner
+                    .clone()
+                    .finalize_committed("ns-1".into(), "sales".into()),
+                &claimed,
+            )
+            .await
+            .expect("finalize")
+        else {
+            panic!("the winner commits");
+        };
+
+        let result = store
+            .takeover(&claim("other"), &claimed, DEFAULT_STALE_TIMEOUT)
+            .await
+            .expect("takeover");
+        assert!(matches!(result, TakeoverResult::Conflict), "{result:?}");
+
+        let TakeoverResult::RaceDetected { current_marker, .. } = store
+            .takeover(&winner, &claimed, DEFAULT_STALE_TIMEOUT)
+            .await
+            .expect("takeover")
+        else {
+            panic!("the same request learns the winner");
+        };
+        assert_eq!(current_marker.entity_id.as_deref(), Some("ns-1"));
+    }
+
+    /// Memory storage that deletes one armed object just before the next
+    /// `GET` of it, as a concurrent delete between a `HEAD` and the `GET`
+    /// that follows it would.
+    #[derive(Debug, Default)]
+    struct VanishingBackend {
+        inner: MemoryBackend,
+        armed: std::sync::Mutex<Option<String>>,
+    }
+
+    impl VanishingBackend {
+        fn vanish_before_next_get(&self, path: &str) {
+            *self.armed.lock().expect("lock") = Some(path.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for VanishingBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            let armed = {
+                let mut armed = self.armed.lock().expect("lock");
+                if armed.as_deref() == Some(path) {
+                    armed.take()
+                } else {
+                    None
+                }
+            };
+            if armed.is_some() {
+                self.inner.delete(path).await?;
+            }
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<arco_core::storage::ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 4): a marker deleted between the
+    /// store's `HEAD` and its `GET` is a missing marker, so a version-matched
+    /// finalize reports the conflict at the empty version, as the backend's
+    /// own conditional write does, and never an internal error.
+    #[tokio::test]
+    async fn a_marker_deleted_between_head_and_get_is_a_conflict() {
+        let backend = Arc::new(VanishingBackend::default());
+        let store = IdempotencyStoreImpl::new(Arc::clone(&backend));
+        let marker = CatalogIdempotencyMarker::new_in_progress(
+            "01924a7c-8d9f-7000-8000-0000000000f8".into(),
+            CatalogOperation::CreateNamespace,
+            "rh".into(),
+        );
+        let ClaimResult::Success { version } = store.claim(&marker).await.expect("claim") else {
+            panic!("claimed");
+        };
+        backend.vanish_before_next_get(&marker.path());
+        let result = store
+            .finalize(
+                &marker
+                    .clone()
+                    .finalize_committed("ns-1".into(), "sales".into()),
+                &version,
+            )
+            .await
+            .expect("a conflict, not an error");
+        let FinalizeResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, ObjectVersion::new(String::new()));
+    }
+
     /// ADR-045 section 7.1: a bound marker never answers a retry that cannot
     /// show the same principal, and the answer is the plain conflict.
     #[tokio::test]
     async fn bound_markers_answer_unbound_retries_with_a_conflict() {
-        let storage = Arc::new(MemoryBackend::new());
-        let store = IdempotencyStoreImpl::new(storage);
+        let store = IdempotencyStoreImpl::scoped(scoped_storage("analytics"));
         let key = "01924a7c-8d9f-7000-8000-000000000001";
         let mut marker = CatalogIdempotencyMarker::new_in_progress(
             key.to_string(),
@@ -1442,7 +2208,6 @@ mod tests {
             )
             .expect("permitted"),
         );
-        let store = store.with_scope(scope.clone());
         let ClaimResult::Success { version } = store.claim(&marker).await.expect("claim") else {
             panic!("expected success");
         };
@@ -1688,7 +2453,7 @@ mod tests {
 
         let stale_version = ObjectVersion::new("stale_version");
         let takeover_result = store
-            .takeover(&marker, &stale_version)
+            .takeover(&marker, &stale_version, DEFAULT_STALE_TIMEOUT)
             .await
             .expect("takeover");
 
@@ -1697,7 +2462,7 @@ mod tests {
                 assert_eq!(current_marker.status, IdempotencyStatus::Committed);
                 assert_eq!(current_marker.entity_id, Some("ns_001".to_string()));
             }
-            TakeoverResult::Success { .. } => {
+            TakeoverResult::Success { .. } | TakeoverResult::Conflict => {
                 panic!("CAS should fail when marker was already finalized");
             }
         }

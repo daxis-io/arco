@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 use super::{
     CompactionResult, CompactionVisibility, DeltaTombstoneMode, DurabilityMode, FoldState,
-    MicroCompactor, OrchestrationManifest, RetentionLimits, TableArtifact, TablePaths,
-    catalog_run_index_org_file, hash_suffixed_artifact_path, sha256_prefixed,
+    MicroCompactor, OrchestrationManifest, PublicationMode, PublicationOrigin, RetentionLimits,
+    TableArtifact, TablePaths, catalog_run_index_org_file, hash_suffixed_artifact_path,
+    sha256_prefixed,
 };
 use crate::error::{Error, Result};
 use crate::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
@@ -102,6 +103,15 @@ impl MicroCompactor {
                 .replay
                 .as_ref()
                 .ok_or_else(|| invalid("missing replay inputs"))?;
+            match inputs.origin {
+                Some(PublicationOrigin::Live) => {}
+                Some(PublicationOrigin::LedgerSalvage) => {
+                    return Err(invalid(
+                        "selected history contains a legacy salvage publication",
+                    ));
+                }
+                None => return Err(invalid("publication origin is unknown")),
+            }
             if inputs.tenant_id != self.storage.tenant_id()
                 || inputs.workspace_id != self.storage.workspace_id()
             {
@@ -220,6 +230,14 @@ impl MicroCompactor {
             return Err(invalid("unselected objects in inventory"));
         }
         let head = chain.last().ok_or_else(|| invalid("empty history"))?;
+        if fence < head.epoch {
+            return Err(Error::from(arco_core::Error::PreconditionFailed {
+                message: format!(
+                    "destination fence {fence} is behind selected epoch {}; restore the compaction lock sequence before installing the cut",
+                    head.epoch
+                ),
+            }));
+        }
         if originals.cold_digest(head).await? != cut.projection_sha256 {
             return Err(invalid("sealed projection digest mismatch"));
         }
@@ -323,7 +341,7 @@ impl MicroCompactor {
                 None,
                 None,
                 None,
-                Some(selected),
+                PublicationMode::Replay(selected),
             ))
             .await?;
             events_processed = events_processed.saturating_add(result.events_processed);
@@ -338,6 +356,8 @@ impl MicroCompactor {
                 )));
             }
         }
+        self.validate_fencing_lock(Some(fence), Some(lock_path))
+            .await?;
         if installed {
             // A reply may have been lost after the CAS. Recheck the observed head
             // after verification before acknowledging the existing publication.

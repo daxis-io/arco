@@ -123,7 +123,8 @@ families, operations and conditional-write requirements for each component.
   `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`); enforcement is on once configured, and
   `ARCO_INTERNAL_AUTH_ENFORCE=false` is rejected. Their mutation routes (for
   example `/compact`, `/internal/sync-compact`, `/internal/reconcile` and the
-  orchestration compactor's `/restore`) then require an OIDC bearer token
+  orchestration compactor's `/export`, `/restore` and `/legacy/salvage-rebuild`) then
+  require an OIDC bearer token
   signed by the keys at `ARCO_INTERNAL_AUTH_JWKS_URL`. That URL defaults to
   Google's public JWKS endpoint; point it at your identity provider's keys.
 - The API authenticates to the catalog compactor with

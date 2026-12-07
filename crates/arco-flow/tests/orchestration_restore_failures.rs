@@ -14,7 +14,10 @@ use arco_core::{
 };
 use arco_flow::error::Result;
 use arco_flow::orchestration::accepted_plan::AcceptedRunPlan;
-use arco_flow::orchestration::compactor::{MicroCompactor, OrchestrationManifest};
+use arco_flow::orchestration::compactor::{
+    CompactionVisibility, DurabilityMode, LedgerRebuildManifest, MicroCompactor,
+    OrchestrationManifest, PublicationOrigin,
+};
 use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
 };
@@ -480,6 +483,74 @@ async fn restore_same_fence_retry_succeeds_after_lost_pointer_reply() -> Result<
 }
 
 #[tokio::test]
+async fn export_refuses_salvage_ancestors_from_both_entry_points() -> Result<()> {
+    for fenced in [false, true] {
+        let (source, storage) = empty_destination()?;
+        let event = source_event();
+        let salvage = LedgerRebuildManifest {
+            event_paths: vec![LedgerWriter::event_path(&event)],
+        };
+        LedgerWriter::new(storage.clone()).append(event).await?;
+        if fenced {
+            let path = orchestration_compaction_lock_path();
+            let guard = DistributedLock::new(storage.backend().clone(), path)
+                .acquire(Duration::from_secs(30), 1)
+                .await?;
+            source
+                .salvage_from_ledger_manifest_fenced(
+                    salvage,
+                    guard.fencing_token().sequence(),
+                    path,
+                )
+                .await?;
+            guard.release().await?;
+        } else {
+            source.salvage_from_ledger_manifest(salvage).await?;
+        }
+        let (salvaged, _) = source.load_state().await?;
+        assert_eq!(
+            salvaged.replay.as_ref().unwrap().origin,
+            Some(PublicationOrigin::LedgerSalvage)
+        );
+        publish_empty_boundary(&source, &storage).await?;
+        let (successor, _) = source.load_state().await?;
+        assert_eq!(
+            successor.replay.as_ref().unwrap().origin,
+            Some(PublicationOrigin::Live)
+        );
+        let error = source
+            .export_selected_cut()
+            .await
+            .expect_err("a live successor cannot certify salvaged ancestry");
+        assert!(
+            error.to_string().contains("legacy salvage publication"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
+    let (source, storage) = cas_loser_destination()?;
+    let source = source.with_durability_mode(DurabilityMode::Persisted);
+    let event = source_event();
+    let path = LedgerWriter::event_path(&event);
+    LedgerWriter::new(storage.clone()).append(event).await?;
+    let result = source.compact_events(vec![path]).await?;
+    assert_eq!(
+        result.visibility_status,
+        CompactionVisibility::PersistedNotVisible
+    );
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    source
+        .export_selected_cut()
+        .await
+        .expect_err("unselected snapshot cannot be exported");
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_cas_loser_leaves_destination_unpublished() -> Result<()> {
     let (_source, _source_storage, cut) = populated_source().await?;
     let (destination, storage) = cas_loser_destination()?;
@@ -613,6 +684,18 @@ async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> 
     assert!(storage.head_raw(&first_path).await?.is_some());
     assert!(storage.head_raw(&second_path).await?.is_none());
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    let source = MicroCompactor::new(storage.clone());
+    publish_empty_boundary(&source, &storage).await?;
+    let (destination, target) = empty_destination()?;
+    restore_fenced(
+        &destination,
+        &target,
+        &source.export_selected_cut().await?,
+        None,
+    )
+    .await?;
+    assert!(target.head_raw(&first_path).await?.is_none());
+    assert!(destination.load_state().await?.1.runs.is_empty());
     Ok(())
 }
 
@@ -697,7 +780,7 @@ async fn restore_rejects_missing_witness_and_unknown_policy_before_install() -> 
         .remove("publication_witness");
     replace_head_manifest(&mut missing_witness, &manifest, &path);
     let (destination, storage) = empty_destination()?;
-    restore_fenced(
+    let error = restore_fenced(
         &destination,
         &storage,
         &serde_json::to_vec(&missing_witness).expect("cut serializes"),
@@ -705,13 +788,35 @@ async fn restore_rejects_missing_witness_and_unknown_policy_before_install() -> 
     )
     .await
     .expect_err("missing witness must reject the cut");
+    assert!(
+        error.to_string().contains("missing publication witness"),
+        "{error}"
+    );
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+
+    let mut unknown_origin: serde_json::Value = serde_json::from_slice(&cut).unwrap();
+    let (mut manifest, path) = head_manifest(&unknown_origin);
+    manifest["replay"].as_object_mut().unwrap().remove("origin");
+    replace_head_manifest(&mut unknown_origin, &manifest, &path);
+    let error = restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&unknown_origin).unwrap(),
+        None,
+    )
+    .await
+    .expect_err("unmarked live and salvaged inputs cannot be distinguished");
+    assert!(
+        error.to_string().contains("publication origin is unknown"),
+        "{error}"
+    );
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
 
     let mut unknown_policy: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
     let (mut manifest, path) = head_manifest(&unknown_policy);
     manifest["replay"]["fold_version"] = 99.into();
     replace_head_manifest(&mut unknown_policy, &manifest, &path);
-    restore_fenced(
+    let error = restore_fenced(
         &destination,
         &storage,
         &serde_json::to_vec(&unknown_policy).expect("cut serializes"),
@@ -719,13 +824,19 @@ async fn restore_rejects_missing_witness_and_unknown_policy_before_install() -> 
     )
     .await
     .expect_err("unknown replay policy must reject the cut");
+    assert!(
+        error.to_string().contains("unsupported replay policy"),
+        "{error}"
+    );
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
     Ok(())
 }
 
 #[tokio::test]
 async fn restore_rejects_missing_event_broken_parent_and_occupied_snapshot() -> Result<()> {
-    let (_source, _source_storage, cut) = populated_source().await?;
+    let (source, source_storage, _) = populated_source().await?;
+    publish_empty_boundary(&source, &source_storage).await?;
+    let cut = source.export_selected_cut().await?;
     let mut missing_event: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
     let event_path = missing_event["objects"]
         .as_object()
@@ -751,10 +862,12 @@ async fn restore_rejects_missing_event_broken_parent_and_occupied_snapshot() -> 
 
     let mut broken_parent: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
     let (mut manifest, path) = head_manifest(&broken_parent);
-    manifest["previous_manifest_path"] =
-        "state/orchestration/manifests/99999999999999999999.json".into();
+    assert_eq!(manifest["replay"]["from_genesis"], false);
+    let missing_parent = "state/orchestration/manifests/00000000000000000000.json";
+    assert!(broken_parent["objects"].get(missing_parent).is_none());
+    manifest["previous_manifest_path"] = missing_parent.into();
     replace_head_manifest(&mut broken_parent, &manifest, &path);
-    restore_fenced(
+    let error = restore_fenced(
         &destination,
         &storage,
         &serde_json::to_vec(&broken_parent).expect("cut serializes"),
@@ -762,6 +875,7 @@ async fn restore_rejects_missing_event_broken_parent_and_occupied_snapshot() -> 
     )
     .await
     .expect_err("broken selected parent must reject the cut");
+    assert!(error.to_string().contains(missing_parent), "{error}");
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
 
     let (_manifest, path) = head_manifest(&serde_json::from_slice(&cut).expect("cut is JSON"));
@@ -865,7 +979,7 @@ async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Re
         .await?
         .expect("sibling head exists")
         .version;
-    restore_fenced(
+    let error = restore_fenced(
         &sibling,
         &sibling_storage,
         &second_cut,
@@ -873,6 +987,83 @@ async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Re
     )
     .await
     .expect_err("sibling destination cursor must not be replayed over");
+    assert!(
+        error.to_string().contains("destination prefix diverges"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_requires_a_fence_at_least_as_high_as_the_selected_epoch() -> Result<()> {
+    let (source, source_storage, _) = populated_source().await?;
+    publish_empty_boundary(&source, &source_storage).await?;
+    publish_empty_boundary(&source, &source_storage).await?;
+    let (head, _) = source.load_state().await?;
+    assert_eq!(head.epoch, 2);
+    let cut = source.export_selected_cut().await?;
+    let (destination, storage) = empty_destination()?;
+    let err = restore_fenced(&destination, &storage, &cut, None)
+        .await
+        .expect_err("a current lock can still be behind the source");
+    assert!(
+        err.to_string()
+            .contains("destination fence 1 is behind selected epoch 2"),
+        "{err}"
+    );
+    assert!(storage.list_meta("state/orchestration/").await?.is_empty());
+    assert!(storage.list_meta("ledger/orchestration/").await?.is_empty());
+
+    // Acquisition two equals the cut epoch. Acquisition three must publish its successor.
+    restore_fenced(&destination, &storage, &cut, None).await?;
+    assert_eq!(
+        storage.get_raw(POINTER_PATH).await?,
+        source_storage.get_raw(POINTER_PATH).await?
+    );
+    publish_empty_boundary(&destination, &storage).await?;
+    let (child, _) = destination.load_state().await?;
+    assert_eq!(child.epoch, 3);
+    assert!(child.validate_succession(&head).is_ok());
+    assert_eq!(
+        child.previous_manifest_path,
+        Some(format!(
+            "state/orchestration/manifests/{}.json",
+            head.manifest_id
+        ))
+    );
+    destination.export_selected_cut().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_replay_and_sealed_digest_have_independent_rejection_paths() -> Result<()> {
+    let (_, _, bytes) = populated_source().await?;
+    let cut: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (mut head, path) = head_manifest(&cut);
+    let id = head["manifest_id"].as_str().unwrap().to_owned();
+    assert_eq!(head["replay"]["visible_durability"], true);
+    assert!(head["watermarks"]["last_visible_event_id"].is_string());
+    head["replay"]["visible_durability"] = false.into();
+    let mut divergent = cut.clone();
+    replace_head_manifest(&mut divergent, &head, &path);
+    let mut bad_digest = cut;
+    bad_digest["projection_sha256"] = format!("sha256:{}", "0".repeat(64)).into();
+    let (destination, storage) = empty_destination()?;
+    for (cut, expected) in [
+        (divergent, format!("replay diverged at manifest {id}")),
+        (bad_digest, "sealed projection digest mismatch".into()),
+    ] {
+        let error = restore_fenced(
+            &destination,
+            &storage,
+            &serde_json::to_vec(&cut).unwrap(),
+            None,
+        )
+        .await
+        .expect_err("altered cut must be rejected before publication");
+        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    }
     Ok(())
 }
 

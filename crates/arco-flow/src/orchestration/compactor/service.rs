@@ -66,8 +66,8 @@ use super::fold::{
 use super::manifest::{
     BASE_SNAPSHOT_DELETE_CHANNEL_VERSION, BaseSnapshot, DeltaDeletions, EventRange, L0Delta,
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL, OrchestrationManifest,
-    OrchestrationManifestPointer, OrchestrationPublicationWitness, PublicationReplay, RowCounts,
-    TableArtifact, TablePaths, Watermarks, next_manifest_id,
+    OrchestrationManifestPointer, OrchestrationPublicationWitness, PublicationOrigin,
+    PublicationReplay, RowCounts, TableArtifact, TablePaths, Watermarks, next_manifest_id,
 };
 use super::parquet_util::{
     read_partition_status, write_backfill_chunks, write_backfills, write_catalog_run_index,
@@ -78,6 +78,13 @@ use super::parquet_util::{
 };
 
 mod replay;
+
+#[derive(Clone, Copy)]
+enum PublicationMode<'a> {
+    Live,
+    Salvage,
+    Replay(&'a OrchestrationManifest),
+}
 
 const SENSOR_EVAL_RETENTION_DAYS: i64 = 30;
 const IDEMPOTENCY_KEY_RETENTION_DAYS: i64 = 30;
@@ -391,12 +398,21 @@ impl MicroCompactor {
         }
     }
 
-    fn publication_replay(&self, from_genesis: bool, merged_to_base: bool) -> PublicationReplay {
+    fn publication_replay(
+        &self,
+        mode: PublicationMode<'_>,
+        from_genesis: bool,
+        merged_to_base: bool,
+    ) -> PublicationReplay {
         PublicationReplay {
             tenant_id: self.storage.tenant_id().into(),
             workspace_id: self.storage.workspace_id().into(),
             format_version: 1,
             fold_version: 1,
+            origin: Some(match mode {
+                PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
+                PublicationMode::Live | PublicationMode::Replay(_) => PublicationOrigin::Live,
+            }),
             from_genesis,
             emit_tombstones: self.tombstone_mode.emits(),
             terminal_run_days: self.retention_limits.terminal_run_days,
@@ -505,7 +521,7 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None, None)
+        self.compact_events_internal(event_paths, None, None, None, None, PublicationMode::Live)
             .await
     }
 
@@ -527,7 +543,15 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events(event_paths).await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Salvage,
+        )
+        .await
     }
 
     /// Rebuilds orchestration projection state from a stored rebuild manifest JSON.
@@ -596,7 +620,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
-            None,
+            PublicationMode::Salvage,
         )
         .await
     }
@@ -622,7 +646,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
-            None,
+            PublicationMode::Live,
         )
         .await
     }
@@ -646,13 +670,13 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
-                None,
+                PublicationMode::Live,
             )
             .await?;
         Ok((result, projection))
     }
 
-    #[tracing::instrument(skip(self, event_paths, pull, projection, replay), fields(event_count = event_paths.len()))]
+    #[tracing::instrument(skip(self, event_paths, pull, projection, mode), fields(event_count = event_paths.len()))]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -661,8 +685,12 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         pull: Option<&PullUpdate<'_>>,
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
-        replay: Option<&OrchestrationManifest>,
+        mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
+        let replay = match mode {
+            PublicationMode::Replay(selected) => Some(selected),
+            PublicationMode::Live | PublicationMode::Salvage => None,
+        };
         let ack_started = Instant::now();
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
@@ -746,7 +774,7 @@ impl MicroCompactor {
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
                     if from_genesis {
-                        manifest.replay = Some(self.publication_replay(true, false));
+                        manifest.replay = Some(self.publication_replay(mode, true, false));
                         manifest.publication_witness =
                             Some(OrchestrationPublicationWitness { events: Vec::new() });
                     } else {
@@ -863,9 +891,9 @@ impl MicroCompactor {
                 .windows(2)
                 .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
             {
-                return Err(Error::serialization(
-                    "ambiguous duplicate event ID in publication",
-                ));
+                return Err(Error::from(arco_core::Error::InvalidInput(
+                    "ambiguous duplicate event ID in publication".into(),
+                )));
             }
 
             // Fold events into state, advancing the retention frontier at
@@ -1097,7 +1125,8 @@ impl MicroCompactor {
                 manifest.replay = None;
                 manifest.watermarks.last_processed_file = None;
             } else if manifest_changed {
-                manifest.replay = Some(self.publication_replay(from_genesis, should_merge_to_base));
+                manifest.replay =
+                    Some(self.publication_replay(mode, from_genesis, should_merge_to_base));
                 let witnessed_events = events
                     .iter()
                     .map(|(_, event)| event.clone())

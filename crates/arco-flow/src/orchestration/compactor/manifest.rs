@@ -444,6 +444,16 @@ impl OrchestrationManifest {
     }
 }
 
+/// How the publishing compactor obtained the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationOrigin {
+    /// The selected writer supplied the batch directly.
+    Live,
+    /// An operator supplied paths without the original publication boundaries.
+    LedgerSalvage,
+}
+
 /// Versioned inputs that cannot be recovered from event envelopes alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -457,6 +467,9 @@ pub struct PublicationReplay {
     pub format_version: u32,
     /// Version of the pre-event prune, fold, and materialization rules.
     pub fold_version: u32,
+    /// Origin of this batch. Older manifests can lack provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PublicationOrigin>,
     /// First publication folded against a verified empty workspace.
     pub from_genesis: bool,
     /// Whether pre-event pruning and delta deletions were enabled.

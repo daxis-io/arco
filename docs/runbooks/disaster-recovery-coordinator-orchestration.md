@@ -89,10 +89,18 @@ Expected:
 ## 2) Orchestration Exact Recovery
 
 Run recovery on an offline compactor sized for the retained history in memory.
-Preserve the bucket-wide compaction lock sequence during control-plane recovery
-so future acquisitions advance beyond the epoch in the restored pointer.
-A version 1 cut starts at recorded genesis and requires the matching tenant key
-for each batch replayed. Supply the current key through `ARCO_TENANT_SECRET_B64`.
+Quiesce writers, in-process compactors, controllers and destructive repair on the
+destination. Keep the bucket-wide lock renewed through replay and installation.
+The held destination sequence must be at least the selected pointer epoch.
+Equality permits installation. Restore a regressed lock from its authoritative
+backup before retrying.
+
+Version 1 requires recorded push inputs back to genesis and the matching tenant
+key for each replayed batch. It cannot export a chain containing a pre-format
+revision or a legacy salvage publication. There is no legacy checkpoint importer
+in version 1. Cuts from preview writers that omitted batch origin also lack
+provenance. Retain a compatible compactor binary with the backup.
+Supply the current key through `ARCO_TENANT_SECRET_B64`.
 For rotations, supply earlier keys to the recovery compactor as a JSON array
 of base64 strings in `ARCO_FLOW_REPLAY_KEYS_B64`. The cut carries fingerprints.
 
@@ -121,7 +129,10 @@ effective fold inputs, and the baseline required to replay that history. Upload
 the verified cut beneath `state/orchestration/recovery-cuts/` and acquire
 `locks/orchestration.compaction.lock.json` through the normal distributed-lock
 operation. Record its current fencing sequence and read the destination pointer
-version before recovery.
+version from the storage backend's object metadata before recovery. Omit the
+version for an empty destination. The reconciler protects selected ancestors
+and their base and L0 artifacts across merges. Keep the witnessed ledger
+objects for that same history when configuring storage lifecycle policies.
 
 Back up root transaction records and immutable super-manifests through the
 control-plane DR procedure with the retained cut. Push projection manifests
@@ -152,6 +163,14 @@ The service verifies the trusted digest, authority, scope, profile, ancestry,
 witnesses, events, policies and staged projection before fenced conditional
 installation. A changed destination pointer, missing authority, or corrupt cut
 fails before installation. Repeating an installed cut succeeds without replay.
+Before resuming writers, compare the installed pointer bytes, revision and
+watermarks with the retained cut. A successful `visible` response confirms
+pointer installation. A persisted-mode source may have a committed event beyond
+its visible watermark, and restore preserves that lag. A CAS-losing source
+snapshot is outside the selected cut.
+
+For a divergent prefix or conflicting immutable bytes, preserve the existing
+destination and use a clean destination with the same tenant and workspace IDs.
 
 ### 2.3 Fenced legacy salvage
 
@@ -199,8 +218,9 @@ MANIFEST_PATH=$(printf '%s' "$POINTER" | jq -r '.manifest_path')
 Read `${WORKSPACE_ROOT}/${MANIFEST_PATH}` and check it with `jq '.watermarks'`.
 
 Expected:
-- `last_visible_event_id` advances to the newest replayed event visible to readers.
-- `last_processed_at` updates to current recovery run time.
+- When salvage advances the committed event watermark, `last_processed_at`
+  records that processing time. Visible durability also advances
+  `last_visible_event_id`. Persisted durability preserves its prior value.
 
 ## 3) Post-Recovery Validation Checklist
 

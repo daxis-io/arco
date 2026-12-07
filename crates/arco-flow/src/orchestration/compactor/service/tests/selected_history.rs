@@ -222,6 +222,105 @@ async fn terminal_completions_cross_retention_boundary() -> Result<()> {
 }
 
 #[tokio::test]
+async fn restore_replays_pruning_and_a_nondefault_base_merge_after_aged_repair() -> Result<()> {
+    use crate::orchestration::compactor::OrchestrationReconciler;
+
+    let (live, storage) = create_test_compactor().await?;
+    let live = live
+        .with_delta_tombstones(DeltaTombstoneMode::Understand)
+        .with_durability_mode(DurabilityMode::Visible)
+        .with_lease_expiry_fold_support(false);
+    // L0 limits live on the manifest. Seed a witnessed empty genesis with a
+    // two-delta limit; replay on an empty destination starts with the default ten.
+    let mut genesis = OrchestrationManifest::new(Ulid::new().to_string());
+    genesis.l0_limits.max_count = 2;
+    genesis.publication_witness = Some(OrchestrationPublicationWitness { events: vec![] });
+    genesis.replay = Some(live.publication_replay(PublicationMode::Live, true, false));
+    live.publish_manifest(&genesis, None, None, None, None, None, None, None)
+        .await?;
+    live.compact_events(
+        write_events(&storage, make_completed_run_events("expired", at(0), 10)).await?,
+    )
+    .await?;
+    let (first, state) = live.load_state().await?;
+    assert!(state.runs.contains_key("expired"));
+    assert_eq!(first.l0_count, 1);
+    assert!(first.watermarks.last_visible_event_id.is_some());
+
+    let live = live
+        .with_retention_limits(RetentionLimits {
+            terminal_run_days: 1,
+        })
+        .with_delta_tombstones(DeltaTombstoneMode::Emit)
+        .with_durability_mode(DurabilityMode::Persisted);
+    let tick = make_run_triggered_event_at("survivor", None, at(2 * 86_400_000), 1);
+    live.compact_events(write_events(&storage, vec![tick.clone()]).await?)
+        .await?;
+    let (head, expected) = live.load_state().await?;
+    assert!(!expected.runs.contains_key("expired"));
+    assert!(expected.runs.contains_key("survivor"));
+    assert!(head.base_snapshot.snapshot_id.is_some());
+    assert_eq!(head.l0_count, 0);
+    assert_eq!(
+        head.watermarks.last_committed_event_id.as_ref(),
+        Some(&tick.event_id)
+    );
+    assert_eq!(
+        head.watermarks.last_visible_event_id,
+        first.watermarks.last_visible_event_id
+    );
+
+    let orphan = orchestration_manifest_snapshot_path("00000000000000000099");
+    storage
+        .put_raw(
+            &orphan,
+            Bytes::from_static(b"abandoned"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    let reconciler = OrchestrationReconciler::new(storage.clone());
+    let mut report = reconciler.check().await?;
+    assert_eq!(report.orphan_manifest_snapshots, vec![orphan]);
+    assert!(report.orphan_l0_dirs.is_empty());
+    report.checked_at -= chrono::Duration::days(1);
+    assert_eq!(reconciler.repair(&report).await?.deleted_objects, 1);
+
+    let (exact, target) = create_test_compactor().await?;
+    let exact = exact
+        .with_delta_tombstones(DeltaTombstoneMode::Understand)
+        .with_retention_limits(RetentionLimits {
+            terminal_run_days: 90,
+        })
+        .with_durability_mode(DurabilityMode::Visible);
+    let path = orchestration_compaction_lock_path();
+    let guard = DistributedLock::new(target.backend().clone(), path)
+        .acquire(Duration::from_secs(30), 1)
+        .await?;
+    let result = exact
+        .restore_selected_cut(
+            &live.export_selected_cut().await?,
+            None,
+            guard.fencing_token().sequence(),
+            path,
+        )
+        .await?;
+    guard.release().await?;
+    assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+    let (restored, actual) = exact.load_state().await?;
+    assert_eq!(result.manifest_id, head.manifest_id);
+    assert_eq!(
+        restored.watermarks.last_visible_event_id,
+        first.watermarks.last_visible_event_id
+    );
+    assert_ne!(
+        restored.watermarks.last_committed_event_id,
+        restored.watermarks.last_visible_event_id
+    );
+    assert_fold_states_equivalent(&expected, &actual);
+    Ok(())
+}
+
+#[tokio::test]
 async fn backfill_pause_then_lower_id_cancel() -> Result<()> {
     let created = event(
         OrchestrationEventData::BackfillCreated {
@@ -304,11 +403,13 @@ async fn restore_resolves_rotated_key_for_each_selected_batch() -> Result<()> {
     let guard = DistributedLock::new(target.backend().clone(), path)
         .acquire(Duration::from_secs(30), 1)
         .await?;
+    let error = missing
+        .restore_selected_cut(&cut, None, guard.fencing_token().sequence(), path)
+        .await
+        .expect_err("historical key is required");
     assert!(
-        missing
-            .restore_selected_cut(&cut, None, guard.fencing_token().sequence(), path)
-            .await
-            .is_err()
+        error.to_string().contains("unavailable tenant key version"),
+        "{error}"
     );
     assert!(
         target
@@ -319,6 +420,23 @@ async fn restore_resolves_rotated_key_for_each_selected_batch() -> Result<()> {
     guard.release().await?;
     let exact = missing.with_historical_replay_key(vec![1; 32]);
     assert_restores(&new, &exact).await
+}
+
+#[tokio::test]
+async fn repeated_identical_path_has_one_witness_and_one_fold() -> Result<()> {
+    let (live, storage) = create_test_compactor().await?;
+    let event = make_run_triggered_event();
+    let paths = write_events(&storage, vec![event.clone()]).await?;
+    let path = paths.into_iter().next().unwrap();
+    let result = live.compact_events(vec![path.clone(), path]).await?;
+    assert_eq!(result.events_processed, 1);
+    let (head, _) = live.load_state().await?;
+    assert_eq!(
+        head.publication_witness,
+        Some(OrchestrationPublicationWitness::for_events(&[event]).unwrap())
+    );
+    let (exact, _) = create_test_compactor().await?;
+    assert_restores(&live, &exact).await
 }
 
 #[tokio::test]

@@ -102,7 +102,8 @@ decision. The selected delta records its merge rule. A reader applies the same
 prune before each event and reconstructs the materialized predecessor before
 the next batch. Exact recovery requires the corresponding key and understood
 inputs throughout the chain. An older publication without these inputs requires
-a separately verified checkpoint or a new genesis.
+a new genesis for version 1. This format has no legacy checkpoint importer.
+A salvage publication disqualifies its descendants from exact export.
 
 An independently retained cut bounds recovery after loss of the primary
 pointer. Preserve transaction records and root super-manifests alongside the

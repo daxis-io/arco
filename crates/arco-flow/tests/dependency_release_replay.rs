@@ -761,7 +761,7 @@ async fn rebuild(events: Vec<OrchestrationEvent>) -> FoldState {
     let event_paths = events.iter().map(LedgerWriter::event_path).collect();
     LedgerWriter::new(storage).append_all(events).await.unwrap();
     compactor
-        .rebuild_from_ledger_manifest(LedgerRebuildManifest { event_paths })
+        .salvage_from_ledger_manifest(LedgerRebuildManifest { event_paths })
         .await
         .unwrap();
     compactor.load_state().await.unwrap().1
@@ -836,7 +836,7 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
     assert_eq!(again.manifest_id, barrier.manifest_id);
 
     let replayed = compactor
-        .rebuild_from_ledger_manifest(ledger_paths)
+        .salvage_from_ledger_manifest(ledger_paths)
         .await
         .unwrap();
     assert_eq!(replayed.events_processed, 8);
@@ -892,7 +892,7 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
 
     let compactor = MicroCompactor::new(storage.clone());
     let error = compactor
-        .rebuild_from_ledger_manifest(ledger_paths)
+        .salvage_from_ledger_manifest(ledger_paths)
         .await
         .unwrap_err();
     assert!(

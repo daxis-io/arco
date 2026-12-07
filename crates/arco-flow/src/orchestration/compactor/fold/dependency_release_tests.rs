@@ -1005,10 +1005,10 @@ fn fold_order_does_not_change_the_materialization_or_the_run_completion() {
     }
 }
 
-/// Sets an event's ID to the `seq`-th ULID of a fixed millisecond, so a test
+/// Sets an event's ID within a fixed historical time range, so a test
 /// can give causally related facts IDs in any order.
 fn with_id(mut event: OrchestrationEvent, seq: u64) -> OrchestrationEvent {
-    event.event_id = Ulid::from_parts(1_800_000_000_000 + seq, u128::from(seq)).to_string();
+    event.event_id = Ulid::from_parts(1_700_000_000_000 + seq, u128::from(seq)).to_string();
     event
 }
 
@@ -1663,6 +1663,177 @@ fn a_populated_partition_orders_attempts_and_materializations_independently() {
     assert!(
         !compute_staleness(partition, &policy, Some("code-v1"), c_completed.timestamp).is_stale
     );
+}
+
+mod exact_recovery {
+    use super::*;
+    use crate::orchestration::compactor::{MicroCompactor, OrchestrationManifest};
+    use crate::orchestration::ledger::LedgerWriter;
+    use crate::orchestration::state::validate_selected_orchestration_publication;
+    use crate::paths::orchestration_compaction_lock_path;
+    use arco_core::{DistributedLock, MemoryBackend, ScopedStorage, WritePrecondition};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    async fn publish(
+        compactor: &MicroCompactor,
+        storage: &ScopedStorage,
+        mut batch: Vec<OrchestrationEvent>,
+    ) -> crate::error::Result<()> {
+        for event in &mut batch {
+            let millis = Ulid::from_string(&event.event_id).unwrap().timestamp_ms();
+            event.timestamp =
+                DateTime::from_timestamp_millis(i64::try_from(millis).unwrap()).unwrap();
+        }
+        let paths = batch.iter().map(LedgerWriter::event_path).collect();
+        LedgerWriter::new(storage.clone()).append_all(batch).await?;
+        compactor.compact_events(paths).await?;
+        Ok(())
+    }
+
+    async fn assert_shipped_history_readable(
+        storage: &ScopedStorage,
+        pending_head: &OrchestrationManifest,
+        restored: &FoldState,
+    ) -> crate::error::Result<()> {
+        // Recreate the shipped #547 manifest shape, which predates replay inputs.
+        for object in storage.list_meta("state/orchestration/manifests/").await? {
+            let path = object.path.to_string();
+            let mut manifest: OrchestrationManifest =
+                serde_json::from_slice(&storage.get_raw(&path).await?).unwrap();
+            manifest.replay = None;
+            storage
+                .put_raw(
+                    &path,
+                    serde_json::to_vec_pretty(&manifest).unwrap().into(),
+                    WritePrecondition::MatchesVersion(object.version),
+                )
+                .await?;
+        }
+        let legacy = MicroCompactor::new(storage.clone());
+        assert_eq!(&legacy.load_state().await?.1, restored);
+        validate_selected_orchestration_publication(
+            storage,
+            &pending_head.manifest_id,
+            &pending_head.revision_ulid,
+            pending_head.epoch,
+            None,
+            pending_head.publication_witness.as_ref().unwrap(),
+        )
+        .await?;
+        let error = legacy
+            .export_selected_cut()
+            .await
+            .expect_err("pre-format history lacks replay inputs");
+        assert!(
+            error.to_string().contains("missing replay inputs"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_restore_preserves_pending_then_verified_output_across_a_later_failed_attempt()
+    -> crate::error::Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let live = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        let mut populated = run_on_up("p", false, false, 1);
+        populated.push(with_id(
+            for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), "p"),
+            10,
+        ));
+        publish(&live, &storage, populated).await?;
+        assert_eq!(
+            materialized_by(&live.load_state().await?.1, "up").as_deref(),
+            Some("p")
+        );
+        live.require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()
+        ]))
+        .await?;
+        publish(&live, &storage, run_on_up(RUN, true, true, 11)).await?;
+        publish(&live, &storage, run_on_up("b", true, true, 21)).await?;
+        let completed = with_id(
+            completion_event(
+                "up",
+                1,
+                TaskOutcome::Succeeded,
+                Some(OutputVisibilityState::Pending),
+            ),
+            40,
+        );
+        publish(&live, &storage, vec![completed.clone()]).await?;
+        let failed = failed_terminally("b", 50);
+        publish(&live, &storage, vec![failed.clone()]).await?;
+
+        let target = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let exact = MicroCompactor::new(target.clone()).with_lease_expiry_fold_support(true);
+        let path = orchestration_compaction_lock_path();
+        let guard = DistributedLock::new(target.backend().clone(), path)
+            .acquire(Duration::from_secs(30), 1)
+            .await?;
+        let fence = guard.fencing_token().sequence();
+        let prefix = exact
+            .restore_selected_cut(&live.export_selected_cut().await?, None, fence, path)
+            .await?;
+        let (pending_head, pending) = exact.load_state().await?;
+        assert_eq!(pending, live.load_state().await?.1);
+        assert_eq!(
+            task(&pending, "up").output_visibility_state,
+            Some(OutputVisibilityState::Pending)
+        );
+        assert_eq!(materialized_by(&pending, "up").as_deref(), Some("p"));
+        assert_eq!(
+            partition_of(&pending, "up").last_attempt_run_id.as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            pending_head.fold_capabilities,
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()])
+        );
+
+        // Verification arrives after B's failure, with an ID below both completions.
+        let mut verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 35);
+        let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+            &mut verified.data
+        else {
+            unreachable!("expected an output visibility fact");
+        };
+        // Owner publication time differs from envelope time and has sub-millisecond precision.
+        *published_at = DateTime::from_timestamp(1_700_000_123, 546_467_319);
+        publish(&live, &storage, vec![verified]).await?;
+        let result = exact
+            .restore_selected_cut(
+                &live.export_selected_cut().await?,
+                Some(&prefix.pointer_version),
+                fence,
+                path,
+            )
+            .await?;
+        guard.release().await?;
+        assert_eq!(result.events_processed, 1);
+        let (_, restored) = exact.load_state().await?;
+        assert_eq!(restored, live.load_state().await?.1);
+        assert_eq!(
+            task(&restored, "up").output_visibility_state,
+            Some(OutputVisibilityState::Visible)
+        );
+        let row = partition_of(&restored, "up");
+        assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+        assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
+        assert_eq!(row.row_version, failed.event_id);
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some(RUN));
+        assert_eq!(
+            row.last_materialization_version.as_ref(),
+            Some(&completed.event_id)
+        );
+        assert_eq!(
+            row.last_materialization_at,
+            DateTime::from_timestamp_millis(1_700_000_123_546)
+        );
+
+        assert_shipped_history_readable(&storage, &pending_head, &restored).await
+    }
 }
 
 /// Scoping: a partition touched only by runs without the binding keeps the

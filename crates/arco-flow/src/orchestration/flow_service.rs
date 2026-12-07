@@ -147,6 +147,20 @@ pub async fn append_events_and_compact(
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
 ) -> Result<()> {
+    append_events_and_compact_from_snapshot(ledger, orch_compactor_url, events, None).await
+}
+
+/// Publishes automation decisions under the append lock. If the planning snapshot
+/// has changed, recheck chunk and child-run admissions before writing the batch.
+///
+/// # Errors
+/// Returns a retryable error if a parent stopped before admission, or if append or compaction fails.
+pub async fn append_events_and_compact_from_snapshot(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    planned_from: Option<&OrchestrationManifest>,
+) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
@@ -156,6 +170,12 @@ pub async fn append_events_and_compact(
     let guard = orchestration_compaction_lock(&storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
+    if let Some(manifest) = planned_from
+        && let Err(error) = check_backfill_admissions(&storage, manifest, &events).await
+    {
+        guard.release().await?;
+        return Err(error);
+    }
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
     ledger.append_all(events).await?;
 
@@ -192,6 +212,49 @@ pub async fn append_events_and_compact(
             error = %error,
             "failed to release orchestration compaction lock after successful compaction; relying on TTL cleanup"
         );
+    }
+    Ok(())
+}
+
+async fn check_backfill_admissions(
+    storage: &ScopedStorage,
+    planned_from: &OrchestrationManifest,
+    events: &[OrchestrationEvent],
+) -> Result<()> {
+    use crate::orchestration::events::{OrchestrationEventData, SourceRef};
+    fn admission(event: &OrchestrationEvent) -> Option<(&str, Option<&str>)> {
+        match &event.data {
+            OrchestrationEventData::BackfillChunkPlanned { backfill_id, .. }
+            | OrchestrationEventData::RunRequested {
+                trigger_source_ref: SourceRef::Backfill { backfill_id, .. },
+                ..
+            } => Some((backfill_id, None)),
+            OrchestrationEventData::RunTriggered { labels, run_id, .. } => {
+                Some((labels.get("arco.backfill_id")?, Some(run_id)))
+            }
+            _ => None,
+        }
+    }
+    if !events.iter().any(|event| admission(event).is_some()) {
+        return Ok(());
+    }
+    let compactor = MicroCompactor::new(storage.clone());
+    let current = compactor.load_current_manifest_only().await?;
+    if current.revision_ulid == planned_from.revision_ulid {
+        return Ok(());
+    }
+    let state = compactor.load_manifest_projection(&current).await?;
+    for (id, run_id) in events.iter().filter_map(admission) {
+        let run_exists = run_id.is_some_and(|id| state.runs.contains_key(id));
+        let allowed = state
+            .backfills
+            .get(id)
+            .map_or(run_exists, |row| row.state.admits_child(run_exists));
+        if !allowed {
+            return Err(crate::error::Error::dispatch(format!(
+                "backfill {id} stopped before admission; retry reconciliation"
+            )));
+        }
     }
     Ok(())
 }

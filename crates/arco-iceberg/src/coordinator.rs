@@ -140,6 +140,18 @@ struct PreparedTable {
     new_last_sequence_number: i64,
 }
 
+/// Binds a new record to the request's caller when the request carries a
+/// permitted binding.
+fn bind_record(
+    record: TransactionRecord,
+    binding: Option<arco_catalog::authz::formats::PermittedBinding>,
+) -> TransactionRecord {
+    match binding {
+        Some(binding) => record.bind(binding),
+        None => record,
+    }
+}
+
 /// Coordinator for multi-table atomic transactions.
 pub struct MultiTableTransactionCoordinator<S, P> {
     storage: Arc<S>,
@@ -199,7 +211,6 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
     /// # Errors
     ///
     /// Returns `MultiTableCommitError` on validation failure, conflicts, or storage errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn commit(
         &self,
         tx_id: String,
@@ -208,6 +219,40 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         source: UpdateSource,
         tenant: &str,
         workspace: &str,
+    ) -> Result<MultiTableCommitResult, MultiTableCommitError> {
+        self.commit_with_bindings(
+            tx_id,
+            request_hash,
+            tables,
+            source,
+            tenant,
+            workspace,
+            arco_catalog::ReplayBindings::default(),
+        )
+        .await
+    }
+
+    /// Commits a multi-table transaction with caller bindings
+    /// (ADR-045 section 7.1).
+    ///
+    /// An existing bound transaction record answers only `bindings.request`;
+    /// any other retry gets the same conflict as a reused key with a different
+    /// request. A new record carries `bindings.record`, which is set only after
+    /// the scope's format-capability marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MultiTableCommitError` on validation failure, conflicts, or storage errors.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub async fn commit_with_bindings(
+        &self,
+        tx_id: String,
+        request_hash: String,
+        tables: Vec<TableCommitInput>,
+        source: UpdateSource,
+        tenant: &str,
+        workspace: &str,
+        bindings: arco_catalog::ReplayBindings,
     ) -> Result<MultiTableCommitResult, MultiTableCommitError> {
         // Step 1: Validate inputs
         IdempotencyMarker::validate_uuidv7(&tx_id).map_err(|e| IcebergError::BadRequest {
@@ -248,7 +293,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
 
         // Step 2: Check idempotency
         if let Some((existing, existing_version)) = self.tx_store.load(&tx_id).await? {
-            admit_existing(&existing, &request_hash, None)?;
+            admit_existing(&existing, &request_hash, bindings.request.as_ref())?;
 
             match existing.status {
                 TransactionStatus::Committed => {
@@ -296,7 +341,10 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
         }
 
         // Step 3: Create TransactionRecord in Preparing status
-        let mut tx_record = TransactionRecord::new_preparing(tx_id.clone(), request_hash);
+        let mut tx_record = bind_record(
+            TransactionRecord::new_preparing(tx_id.clone(), request_hash),
+            bindings.record,
+        );
         let create_result = self.tx_store.create(&tx_record).await?;
         let mut tx_version = match create_result {
             CreateTransactionResult::Success { version } => version,
@@ -304,7 +352,7 @@ impl<S: StorageBackend, P: PointerStore> MultiTableTransactionCoordinator<S, P> 
                 // Race: another request created it first. The same digest and
                 // binding admission as a found record applies before anything
                 // about it is disclosed.
-                admit_existing(&record, &tx_record.request_hash, None)?;
+                admit_existing(&record, &tx_record.request_hash, bindings.request.as_ref())?;
                 return Self::handle_existing_transaction(*record);
             }
         };
@@ -783,6 +831,7 @@ fn finalize_metadata(
         .is_none_or(|entry| entry.metadata_file != previous)
     {
         metadata.metadata_log.push(MetadataLogEntry {
+            extra: serde_json::Map::new(),
             metadata_file: previous,
             timestamp_ms: base_metadata.last_updated_ms,
         });

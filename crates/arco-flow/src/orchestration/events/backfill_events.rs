@@ -31,6 +31,11 @@ impl BackfillState {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 
+    /// Existing children can finish receiving their accepted plan until cancellation.
+    pub(crate) const fn admits_child(self, run_exists: bool) -> bool {
+        matches!(self, Self::Running) || (run_exists && !matches!(self, Self::Cancelled))
+    }
+
     /// Validates a state transition.
     #[must_use]
     pub fn is_valid_transition(from: Self, to: Self) -> bool {
@@ -91,6 +96,15 @@ pub enum ChunkState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_distinguishes_existing_children_from_new_work() {
+        use BackfillState::{Cancelled, Failed, Paused, Pending, Running, Succeeded};
+        for state in [Pending, Running, Paused, Succeeded, Failed, Cancelled] {
+            assert_eq!(state.admits_child(false), state == Running);
+            assert_eq!(state.admits_child(true), state != Cancelled);
+        }
+    }
 
     #[test]
     fn test_backfill_state_transitions() {

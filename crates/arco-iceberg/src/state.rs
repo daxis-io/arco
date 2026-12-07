@@ -114,6 +114,10 @@ pub struct IcebergState {
     pub compactor_factory: Option<Arc<dyn SyncCompactorFactory>>,
     /// Optional audit emitter for security event logging.
     pub audit_emitter: Option<AuditEmitter>,
+    /// Optional decision sink for the best-effort shadow records of catalog
+    /// writes, such as the `would_deny` of a create without a principal
+    /// (ADR-045 sections 4.1 and 15.3).
+    pub decision_sink: Option<arco_catalog::write_options::DecisionSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
 }
@@ -128,6 +132,7 @@ impl IcebergState {
             credential_provider: None,
             compactor_factory: None,
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
         }
     }
@@ -141,6 +146,7 @@ impl IcebergState {
             credential_provider: None,
             compactor_factory: None,
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
         }
     }
@@ -163,6 +169,13 @@ impl IcebergState {
     #[must_use]
     pub fn with_audit_emitter(mut self, emitter: AuditEmitter) -> Self {
         self.audit_emitter = Some(emitter);
+        self
+    }
+
+    /// Attaches the decision sink for the shadow records of catalog writes.
+    #[must_use]
+    pub fn with_decision_sink(mut self, sink: arco_catalog::write_options::DecisionSink) -> Self {
+        self.decision_sink = Some(sink);
         self
     }
 

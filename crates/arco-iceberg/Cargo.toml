@@ -15,6 +15,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[[example]]
+name = "scan_metadata"
+test = true
+
 [features]
 default = ["jwt-aws-lc"]
 full = ["gcp", "aws", "azure"]
@@ -41,7 +45,7 @@ http = { workspace = true }
 
 # Iceberg table metadata (ADR-047). iceberg 0.11 has no optional features
 # (`default = []`). Until the commit, create and register paths move onto it,
-# only the metadata corpus test (tests/metadata_corpus.rs) uses it.
+# only the metadata corpus test and local scan_metadata example use it.
 iceberg = { workspace = true }
 
 # Serialization

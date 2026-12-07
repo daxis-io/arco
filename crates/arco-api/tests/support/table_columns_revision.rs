@@ -156,10 +156,10 @@ async fn interleave(drop_table: bool) -> Result<()> {
 
 #[tokio::test]
 async fn mounted_get_keeps_original_columns_across_metadata_commit() -> Result<()> {
-    interleave(false).await
+    Box::pin(interleave(false)).await
 }
 
 #[tokio::test]
 async fn mounted_get_keeps_original_columns_across_drop() -> Result<()> {
-    interleave(true).await
+    Box::pin(interleave(true)).await
 }

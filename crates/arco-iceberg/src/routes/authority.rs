@@ -9,6 +9,41 @@ use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::state::IcebergState;
 
+/// Write options for an Iceberg catalog mutation.
+///
+/// They carry the request's verified principal as the catalog caller
+/// (ADR-045 phase P2): the write records it as actor and, after the scope's
+/// format-capability marker, as the owner of a create, and binds the receipt.
+/// They change no allow or deny decision.
+pub(super) fn write_options(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> arco_catalog::write_options::WriteOptions {
+    let mut options = arco_catalog::write_options::WriteOptions::default()
+        .with_actor(format!("iceberg-api:{}", ctx.tenant))
+        .with_request_id(&ctx.request_id);
+    if let Some(caller) = caller(ctx) {
+        options = options.with_caller(caller);
+    }
+    if let Some(sink) = state.decision_sink.clone() {
+        options = options.with_decision_sink(sink);
+    }
+    options
+}
+
+/// The verified caller of the request, when the hosting server injected a
+/// principal.
+pub(super) fn caller(
+    ctx: &IcebergRequestContext,
+) -> Option<arco_catalog::authz::enforce::CatalogCaller> {
+    arco_catalog::authz::ownership::workspace_request_caller(
+        &ctx.tenant,
+        &ctx.workspace,
+        ctx.user_id.as_deref(),
+        &ctx.request_id,
+    )
+}
+
 pub(super) fn is_control_v1(state: &IcebergState, ctx: &IcebergRequestContext) -> bool {
     state
         .catalog_authority_bindings

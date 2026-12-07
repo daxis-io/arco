@@ -403,6 +403,17 @@ async fn compact_handler(
     );
     let request =
         parse_request::<OrchestrationCompactRequest>(CompactorEndpoint::Compact, raw_request)?;
+    if let Some(capability) = arco_flow::orchestration::fold_capabilities::first_unsupported(
+        &request.required_fold_capabilities,
+    ) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "compaction requires fold capability '{capability}', which this compactor does \
+                 not implement"
+            ),
+        });
+    }
 
     let CompactionResult {
         events_processed,
@@ -414,8 +425,9 @@ async fn compact_handler(
         repair_pending,
     } = state
         .compactor
-        .compact_events_fenced(
+        .compact_events_fenced_requiring(
             request.event_paths,
+            &request.required_fold_capabilities.into_iter().collect(),
             request.fencing_token,
             &request.lock_path,
         )
@@ -1606,6 +1618,79 @@ mod tests {
         let (manifest, _) = on.compactor.load_state().await.expect("published manifest");
         assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
         assert!(manifest.epoch > 0);
+    }
+
+    /// B2 (review r4): the generic fenced `/compact` route cannot first enable
+    /// `lease_expiry.v1` while `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` is off, and
+    /// it keeps a marker that a ready compactor already published.
+    #[tokio::test]
+    async fn compact_route_enables_lease_expiry_only_on_a_ready_compactor() {
+        use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+        use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+        use arco_flow::orchestration_compaction_lock_path;
+
+        let mut off = test_state();
+        off.compactor = off.compactor.with_lease_expiry_fold_support(false);
+        off.compactor
+            .compact_events(Vec::new())
+            .await
+            .expect("initial manifest");
+        let router = build_router(off.clone(), test_report_only_internal_auth_state());
+        let lock = DistributedLock::new(
+            off.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let fenced_lease_request = |fence: u64| {
+            Request::builder()
+                .method("POST")
+                .uri("/compact")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "event_paths": [],
+                        "fencing_token": fence,
+                        "lock_path": orchestration_compaction_lock_path(),
+                        "required_fold_capabilities": [LEASE_EXPIRY_V1],
+                    })
+                    .to_string(),
+                ))
+                .expect("request build failed")
+        };
+
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.expect("lock");
+        let response = router
+            .clone()
+            .oneshot(fenced_lease_request(guard.fencing_token().sequence()))
+            .await
+            .expect("request failed");
+        guard.release().await.expect("release");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(LEASE_EXPIRY_V1) && body.contains("not ready"),
+            "{body}"
+        );
+        let (manifest, _) = off.compactor.load_state().await.expect("manifest");
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+
+        // A ready compactor publishes the marker; the readiness-off route keeps it.
+        MicroCompactor::new(off.storage.clone())
+            .with_lease_expiry_fold_support(true)
+            .compact_events(Vec::new())
+            .await
+            .expect("ready compactor publishes the marker");
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.expect("lock");
+        let response = router
+            .oneshot(fenced_lease_request(guard.fencing_token().sequence()))
+            .await
+            .expect("request failed");
+        guard.release().await.expect("release");
+        assert_eq!(response.status(), StatusCode::OK);
+        let (manifest, _) = off.compactor.load_state().await.expect("manifest");
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
     }
 
     #[tokio::test]

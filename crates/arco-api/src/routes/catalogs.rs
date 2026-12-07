@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 
 use arco_catalog::idempotency::{
     CatalogOperation, IdempotencyCheck, IdempotencyStore, IdempotencyStoreImpl,
-    calculate_retry_after, canonical_request_hash, check_idempotency,
+    calculate_retry_after, canonical_request_hash, check_idempotency_bound,
 };
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
@@ -41,8 +41,8 @@ use crate::routes::catalog_authority;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 
-fn authority_write_options(ctx: &RequestContext) -> arco_catalog::WriteOptions {
-    let options = arco_catalog::WriteOptions::default()
+fn authority_write_options(state: &AppState, ctx: &RequestContext) -> arco_catalog::WriteOptions {
+    let options = crate::context::catalog_write_options(state, ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
     let Some(key) = ctx.idempotency_key.as_deref() else {
@@ -373,7 +373,7 @@ pub(crate) async fn create_catalog(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -395,12 +395,21 @@ pub(crate) async fn create_catalog(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
-    let idempotency_check = check_idempotency(
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::CreateCatalog.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::CreateCatalog,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -452,7 +461,7 @@ pub(crate) async fn create_catalog(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -674,7 +683,7 @@ pub(crate) async fn create_schema(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -698,12 +707,21 @@ pub(crate) async fn create_schema(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
-    let idempotency_check = check_idempotency(
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::CreateSchema.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::CreateSchema,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -758,7 +776,7 @@ pub(crate) async fn create_schema(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -985,7 +1003,7 @@ pub(crate) async fn register_table_in_schema(
                     properties: None,
                     columns,
                 },
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -1016,12 +1034,21 @@ pub(crate) async fn register_table_in_schema(
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
     let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
-    let idempotency_check = check_idempotency(
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::RegisterTableInSchema.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::RegisterTableInSchema,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -1077,7 +1104,7 @@ pub(crate) async fn register_table_in_schema(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

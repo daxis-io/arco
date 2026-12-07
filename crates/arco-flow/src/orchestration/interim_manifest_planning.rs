@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use super::accepted_plan::{
     AcceptedManifestRef, AcceptedRunPlan, load_accepted_run_plan, plan_path, read_metadata,
 };
-use super::compactor::FoldState;
 use super::compactor::fold::BackfillRow;
+use super::compactor::{FoldState, MicroCompactor};
 use super::controllers::{BackfillController, PartitionResolver};
 use super::events::{
     BackfillState, OrchestrationEvent, OrchestrationEventData, PartitionSelector, TaskDef,
@@ -1664,6 +1664,93 @@ pub async fn load_frozen_plan(
     Ok(Some((plan, sha256)))
 }
 
+/// How a plan frozen through [`persist_plan`] selects the verified-output
+/// dependency-release rule (`dependency_release.verified_output.v1`).
+///
+/// Every writer that freezes a run plan (manual runs, reruns and automation)
+/// passes one, so all new runs get the same server-authored binding.
+#[derive(Clone, Copy)]
+pub enum DependencyRelease<'a> {
+    /// Bind once the selected manifest supports the capability. If it does
+    /// not yet, first establish the shared fold-capability barrier through the
+    /// workspace compactor: in process with `compactor`, or remotely at
+    /// `orch_compactor_url`. If the barrier cannot be established, the plan
+    /// keeps the legacy rule.
+    Barrier {
+        /// In-process compactor used when no remote compactor is configured.
+        compactor: &'a MicroCompactor,
+        /// Remote compactor that owns this workspace's compaction, if any.
+        orch_compactor_url: Option<&'a str>,
+    },
+    /// Bind unconditionally: accepting the plan publishes the capability
+    /// together with the plan's events (the worker-pull pilot).
+    Atomic,
+}
+
+/// Binds the verified-output dependency-release rule to a plan about to be
+/// frozen, establishing the rollout barrier first when needed.
+async fn bind_dependency_release(
+    storage: &ScopedStorage,
+    plan: &mut AcceptedRunPlan,
+    release: DependencyRelease<'_>,
+) -> Result<()> {
+    use super::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY, manifest_supports, visible_manifest,
+    };
+    if plan.binds_verified_output_release() {
+        return Ok(());
+    }
+    let bind = match release {
+        DependencyRelease::Atomic => true,
+        DependencyRelease::Barrier {
+            compactor,
+            orch_compactor_url,
+        } => {
+            let supported = |manifest: Option<super::compactor::OrchestrationManifest>| {
+                manifest.is_some_and(|manifest| manifest_supports(&manifest, CAPABILITY))
+            };
+            if supported(visible_manifest(storage).await) {
+                true
+            } else {
+                let capabilities = BTreeSet::from([CAPABILITY.to_string()]);
+                // Boxed: a barrier is a full compaction, rare, and would
+                // otherwise inflate every plan-freeze future.
+                match Box::pin(super::flow_service::establish_fold_capability_barrier(
+                    storage,
+                    compactor,
+                    orch_compactor_url,
+                    &capabilities,
+                ))
+                .await
+                {
+                    Ok(()) => {
+                        let established = supported(visible_manifest(storage).await);
+                        if !established {
+                            tracing::warn!(
+                                capability = CAPABILITY,
+                                "fold-capability barrier is not visible; the run keeps the legacy rule"
+                            );
+                        }
+                        established
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            capability = CAPABILITY,
+                            "fold-capability barrier was not established; the run keeps the legacy rule"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    };
+    if bind {
+        plan.bind_verified_output_release()?;
+    }
+    Ok(())
+}
+
 /// Persists an accepted plan before publication, recovering a concurrent winner.
 ///
 /// # Errors
@@ -1673,8 +1760,9 @@ pub async fn freeze_plan(
     run_id: &str,
     plan_id: &str,
     mut plan: AcceptedRunPlan,
+    release: DependencyRelease<'_>,
 ) -> Result<(AcceptedRunPlan, String)> {
-    match persist_plan(storage, run_id, plan_id, &mut plan).await {
+    match persist_plan(storage, run_id, plan_id, &mut plan, release).await {
         Ok(sha256) => Ok((plan, sha256)),
         Err(error) => load_frozen_plan(storage, run_id, plan_id)
             .await?
@@ -1684,15 +1772,21 @@ pub async fn freeze_plan(
 
 /// Persists accepted plan bytes before publishing their events.
 ///
+/// This is the one freeze path for run plans. It first applies the
+/// server-authored verified-output dependency-release binding as `release`
+/// directs, so manual runs, reruns and automation-created runs are bound the
+/// same way.
+///
 /// # Errors
 /// Returns an error if the plan cannot be validated or persisted.
-#[allow(clippy::needless_pass_by_ref_mut)] // Admission policies can amend the plan before it is frozen.
 pub async fn persist_plan(
     storage: &ScopedStorage,
     run_id: &str,
     plan_id: &str,
     plan: &mut AcceptedRunPlan,
+    release: DependencyRelease<'_>,
 ) -> Result<String> {
+    bind_dependency_release(storage, plan, release).await?;
     plan.persist(storage, run_id, plan_id).await
 }
 

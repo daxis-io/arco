@@ -295,8 +295,7 @@ impl ControlPlaneTransactionGrpc for GrpcControlPlaneTransactionService {
             let _guard = span.enter();
             let service = ControlPlaneTransactionService::new(self.state.as_ref(), ctx.clone())
                 .map_err(api_error_to_status)?;
-            let response = service
-                .apply_catalog_ddl(request.into_inner())
+            let response = Box::pin(service.apply_catalog_ddl(request.into_inner()))
                 .await
                 .map_err(api_error_to_status)?;
             let mut response = Response::new(response);

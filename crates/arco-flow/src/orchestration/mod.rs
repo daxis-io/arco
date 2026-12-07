@@ -37,12 +37,14 @@ pub mod accepted_plan;
 pub mod callbacks;
 pub mod compactor;
 pub mod controllers;
+pub mod dependency_release;
 /// Operator-hosted Flow dispatcher routes.
 pub mod dispatcher_service;
 pub mod event_log;
 pub mod events;
 /// Helpers for flow controller services.
 pub mod flow_service;
+pub mod fold_capabilities;
 pub mod ids;
 pub mod interim_manifest_planning;
 pub mod ledger;

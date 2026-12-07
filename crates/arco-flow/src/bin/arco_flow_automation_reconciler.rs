@@ -373,7 +373,13 @@ async fn run_handler(
     let (run_manifest, refreshed) = state.compactor.load_state().await?;
     let run_request_processor = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
-        .with_orphan_request_grace(state.orphan_request_grace);
+        .with_orphan_request_grace(state.orphan_request_grace)
+        .with_orch_compactor_url(
+            state
+                .orch_compactor_url
+                .as_ref()
+                .map(|url| url.expose_str().to_string()),
+        );
     let run_request_events = run_request_processor
         .reconcile_accepted(&state.ledger.storage(), &refreshed)
         .await?;

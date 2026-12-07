@@ -48,6 +48,7 @@ use metrics::{counter, gauge, histogram};
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+use crate::orchestration::fold_capabilities;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::worker_pull::{PULL_RECHECK, PullUpdate};
 use crate::paths::{
@@ -81,7 +82,7 @@ mod replay;
 
 #[derive(Clone, Copy)]
 enum PublicationMode<'a> {
-    Live,
+    Live(&'a BTreeSet<String>),
     Salvage,
     Replay(&'a OrchestrationManifest),
 }
@@ -411,7 +412,7 @@ impl MicroCompactor {
             fold_version: 1,
             origin: Some(match mode {
                 PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
-                PublicationMode::Live | PublicationMode::Replay(_) => PublicationOrigin::Live,
+                PublicationMode::Live(_) | PublicationMode::Replay(_) => PublicationOrigin::Live,
             }),
             from_genesis,
             emit_tombstones: self.tombstone_mode.emits(),
@@ -457,6 +458,21 @@ impl MicroCompactor {
     #[must_use]
     pub const fn lease_expiry_fold_enabled(&self) -> bool {
         self.lease_expiry_fold_supported
+    }
+
+    /// Returns whether this compactor may first enable `capability` on the
+    /// selected manifest (ADR-046, "Fold capability barrier").
+    ///
+    /// `lease_expiry.v1` is enabled only by compactors configured as ready.
+    /// `dependency_release.verified_output.v1` is enabled when its writer
+    /// requests the barrier or bound work is folded. A marker the manifest
+    /// already carries is never subject to this check.
+    fn fold_capability_ready(&self, capability: &str) -> bool {
+        match capability {
+            fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
+            fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            _ => false,
+        }
     }
 
     /// Loads the current manifest and fold state (base snapshot + L0 deltas).
@@ -521,8 +537,66 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None, PublicationMode::Live)
-            .await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(&BTreeSet::new()),
+        )
+        .await
+    }
+
+    /// Publishes a manifest that records `capabilities` as required, before any
+    /// work that depends on them is written.
+    ///
+    /// This is the fold-capability rollout barrier: the published manifest has
+    /// schema version [`super::manifest::MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`],
+    /// which compactors released before the barrier refuse on every compaction
+    /// and rebuild path. It is a no-op when the visible manifest already
+    /// requires every capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this build does not implement a capability, the
+    /// visible manifest cannot be validated, or publication fails.
+    pub async fn require_fold_capabilities(
+        &self,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(capabilities),
+        )
+        .await
+    }
+
+    /// Fenced form of [`Self::require_fold_capabilities`] for callers that hold
+    /// the orchestration compaction lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::require_fold_capabilities`], or if the fencing token is stale.
+    pub async fn require_fold_capabilities_fenced(
+        &self,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            Some(fencing_token),
+            Some(lock_path),
+            None,
+            None,
+            PublicationMode::Live(capabilities),
+        )
+        .await
     }
 
     /// Salvages explicit ledger paths in global ID order, without live-state equivalence.
@@ -640,13 +714,35 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
+        self.compact_events_fenced_requiring(
+            event_paths,
+            &BTreeSet::new(),
+            fencing_token,
+            lock_path,
+        )
+        .await
+    }
+
+    /// Fenced compaction that also records `capabilities` as required.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compact_events_fenced`], or if this build does not implement
+    /// a requested capability.
+    pub async fn compact_events_fenced_requiring(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
         self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
-            PublicationMode::Live,
+            PublicationMode::Live(capabilities),
         )
         .await
     }
@@ -670,7 +766,7 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
-                PublicationMode::Live,
+                PublicationMode::Live(&BTreeSet::new()),
             )
             .await?;
         Ok((result, projection))
@@ -687,10 +783,20 @@ impl MicroCompactor {
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
         mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
-        let replay = match mode {
-            PublicationMode::Replay(selected) => Some(selected),
-            PublicationMode::Live | PublicationMode::Salvage => None,
+        let empty = BTreeSet::new();
+        let (replay, requested_capabilities) = match mode {
+            PublicationMode::Live(capabilities) => (None, capabilities),
+            PublicationMode::Salvage => (None, &empty),
+            PublicationMode::Replay(selected) => (Some(selected), &selected.fold_capabilities),
         };
+        if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "compaction requires fold capability '{capability}', which this compactor \
+                     does not implement"
+                ),
+            }));
+        }
         let ack_started = Instant::now();
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
@@ -762,13 +868,18 @@ impl MicroCompactor {
                     .is_none();
             let has_lease_expiry =
                 super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
-            let task_acceptance_ordered = has_lease_expiry || self.lease_expiry_fold_supported;
+            // Compactors configured as ready publish the lease-expiry marker.
+            // Once published, it is never removed.
+            let lease_expiry_enabled = has_lease_expiry || self.lease_expiry_fold_supported;
 
+            // A capability-only request still publishes, so the barrier exists
+            // before any work that depends on it is written.
             if pull.is_none()
-                && has_lease_expiry == task_acceptance_ordered
+                && has_lease_expiry == lease_expiry_enabled
                 && event_paths.is_empty()
                 && fencing_token.is_none()
                 && replay.is_none_or(|m| m.manifest_id == super::manifest::INITIAL_MANIFEST_ID)
+                && requested_capabilities.is_subset(&manifest.fold_capabilities)
             {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
@@ -895,6 +1006,46 @@ impl MicroCompactor {
                     "ambiguous duplicate event ID in publication".into(),
                 )));
             }
+
+            // Fold-capability barrier: never fold work whose semantics this
+            // build does not implement, and record what accepted work depends on.
+            let mut required_capabilities =
+                fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+            required_capabilities.extend(requested_capabilities.iter().cloned());
+            if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "orchestration events require fold capability '{capability}', which \
+                         this compactor does not implement; refusing to fold them"
+                    ),
+                }));
+            }
+            // Each capability is first enabled only under its own readiness
+            // rule (ADR-046). A marker the selected manifest already carries is
+            // kept whatever this compactor's configuration.
+            if let Some(capability) = required_capabilities.iter().find(|capability| {
+                !manifest.fold_capabilities.contains(*capability)
+                    && !self.fold_capability_ready(capability)
+            }) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "fold capability '{capability}' is not ready on this compactor; \
+                         refusing to enable it{}",
+                        fold_capability_readiness_hint(capability)
+                    ),
+                }));
+            }
+            // Deltas keep acceptance (chain) order in every workspace whose
+            // selected manifest carries the fold-capability barrier, whether or
+            // not lease expiry is enabled. Only readers that implement the
+            // barrier can read such a manifest, and they all merge ordered
+            // deltas, so a later accepted row survives a reload even when its
+            // event ID sorts below the row it replaced. Workspaces without a
+            // capability keep the original merge rule, so their histories
+            // reload unchanged.
+            let task_acceptance_ordered = lease_expiry_enabled
+                || !manifest.fold_capabilities.is_empty()
+                || !required_capabilities.is_empty();
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1108,11 +1259,20 @@ impl MicroCompactor {
             if watermark_changed && let Some(selected) = replay {
                 manifest.watermarks.last_processed_at = selected.watermarks.last_processed_at;
             }
-            let feature_changed = !has_lease_expiry && task_acceptance_ordered;
+            let feature_changed = !has_lease_expiry && lease_expiry_enabled;
+            // Work that depends on a fold capability enables it on the same
+            // barrier as every other capability.
+            let requirements_changed = required_capabilities
+                .iter()
+                .any(|capability| !manifest.fold_capabilities.contains(capability));
+            for capability in &required_capabilities {
+                manifest.enable_fold_capability(capability);
+            }
             let manifest_changed = storage_changed
                 || watermark_changed
                 || pull.is_some()
                 || feature_changed
+                || requirements_changed
                 || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
                 manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
@@ -1136,7 +1296,7 @@ impl MicroCompactor {
                         .map_err(|message| Error::Serialization { message })?,
                 );
             }
-            if task_acceptance_ordered {
+            if lease_expiry_enabled {
                 manifest.enable_fold_capability(super::manifest::LEASE_EXPIRY_V1);
             }
 
@@ -1460,6 +1620,17 @@ impl MicroCompactor {
         let mut state = self.load_current_state(manifest).await?;
         state.tenant_secret.clone_from(&self.tenant_secret);
         Ok(state)
+    }
+
+    /// Returns the pointer-selected orchestration manifest, or `None` when the
+    /// workspace has not published one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or the manifest it selects cannot be read.
+    pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
+        Ok(pointer.is_some().then_some(manifest))
     }
 
     /// Loads the selected manifest without reading projection artifacts.
@@ -2138,6 +2309,15 @@ fn parse_root_read_token(read_token: &str) -> Result<&str> {
             "invalid root read token '{read_token}'"
         )))
     })
+}
+
+/// Explains how to make `capability` ready, for a refused enabling request.
+fn fold_capability_readiness_hint(capability: &str) -> &'static str {
+    if capability == fold_capabilities::LEASE_EXPIRY_V1 {
+        ". Only compactors with ARCO_FLOW_LEASE_EXPIRY_FOLD_READY set enable it"
+    } else {
+        ""
+    }
 }
 
 /// Merges selected deltas, preserving checked expiry effects in chain order.
@@ -3021,7 +3201,7 @@ mod tests {
     async fn unsupported_fold_capability_cannot_be_loaded_for_controller_decisions() -> Result<()> {
         let (compactor, _) = create_test_compactor().await?;
         let mut manifest = OrchestrationManifest::new("revision");
-        manifest.enable_fold_capability("dependency_release.verified_output.v1");
+        manifest.enable_fold_capability("future_area.feature.v9");
         assert!(compactor.load_current_state(&manifest).await.is_err());
         Ok(())
     }
@@ -3293,6 +3473,67 @@ mod tests {
             super::super::manifest::LEASE_EXPIRY_V1
         ));
         assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        Ok(())
+    }
+
+    /// B2 (review r4): a generic compaction request cannot first enable
+    /// `lease_expiry.v1` on a compactor that is not configured as ready, and it
+    /// refuses the whole request. Once a ready compactor has published the
+    /// marker, a readiness-off compactor keeps it.
+    #[tokio::test]
+    async fn lease_marker_is_first_enabled_only_by_a_ready_compactor() -> Result<()> {
+        use super::super::manifest::{LEASE_EXPIRY_V1, manifest_supports};
+        use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let (_, storage) = create_test_compactor().await?;
+        let lease = BTreeSet::from([LEASE_EXPIRY_V1.to_string()]);
+        let dependency_release =
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
+        let off = || MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        off().compact_events(vec![]).await?;
+
+        for requested in [lease.clone(), &lease | &dependency_release] {
+            let error = off()
+                .require_fold_capabilities(&requested)
+                .await
+                .expect_err("an unready capability is refused");
+            assert!(
+                error.to_string().contains(LEASE_EXPIRY_V1)
+                    && error.to_string().contains("not ready"),
+                "{error}"
+            );
+            let (manifest, _) = off().load_state().await?;
+            assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+            assert!(
+                !manifest_supports(&manifest, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1),
+                "a refused request enables nothing"
+            );
+        }
+
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(true)
+            .require_fold_capabilities(&lease)
+            .await?;
+        assert!(manifest_supports(
+            &off().load_state().await?.0,
+            LEASE_EXPIRY_V1
+        ));
+
+        // Rollback to a readiness-off compactor: requests naming the published
+        // marker succeed, and no compaction removes it.
+        off().require_fold_capabilities(&lease).await?;
+        off()
+            .require_fold_capabilities(&(&lease | &dependency_release))
+            .await?;
+        off()
+            .compact_events(write_events(&storage, vec![make_run_triggered_event()]).await?)
+            .await?;
+        let (manifest, _) = off().load_state().await?;
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
         Ok(())
     }
 
@@ -6466,6 +6707,7 @@ mod tests {
             completed_at: Option<DateTime<Utc>>,
         ) -> RunRow {
             RunRow {
+                fold_capabilities: BTreeSet::default(),
                 run_id: run_id.to_string(),
                 plan_id: format!("{run_id}_plan"),
                 state,
@@ -6681,9 +6923,9 @@ mod tests {
     #[test]
     fn deletions_from_states_records_all_removed_keys_sorted() {
         use crate::orchestration::compactor::fold::{DispatchStatus, RunRow, RunState};
-
         let now = Utc::now();
         let run_row = RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_01".to_string(),
             plan_id: "plan_01".to_string(),
             state: RunState::Succeeded,

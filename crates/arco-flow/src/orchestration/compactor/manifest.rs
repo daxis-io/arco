@@ -46,11 +46,17 @@ pub const MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL: u32 = 2;
 /// Manifest schema version that makes the selected revision the worker-pull authority.
 pub const MANIFEST_SCHEMA_VERSION_WORKER_PULL: u32 = 3;
 
+/// Required-understanding marker for capability-dependent folds.
+///
+/// A manifest at this version lists its enabled
+/// [`OrchestrationManifest::fold_capabilities`] and keeps its delete-channel and
+/// worker-pull level in [`OrchestrationManifest::fold_capability_base_schema_version`].
+/// Compactors released before this version refuse it, which is the fold-capability
+/// rollout barrier (see [`crate::orchestration::fold_capabilities`]).
+pub const MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES: u32 = 4;
+
 /// Highest manifest schema version this build knows how to reconstruct.
 pub const MANIFEST_SCHEMA_VERSION_MAX: u32 = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
-
-/// Required-understanding marker for capability-dependent folds.
-pub const MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES: u32 = 4;
 
 /// Checked lease-expiry and versioned heartbeat folding.
 pub const LEASE_EXPIRY_V1: &str = "lease_expiry.v1";
@@ -316,12 +322,13 @@ impl OrchestrationManifest {
             {
                 return Err("invalid fold capability manifest barrier".to_string());
             }
-            if self
-                .fold_capabilities
-                .iter()
-                .any(|cap| cap != LEASE_EXPIRY_V1)
+            if let Some(capability) =
+                crate::orchestration::fold_capabilities::first_unsupported(&self.fold_capabilities)
             {
-                return Err("manifest requires an unsupported fold capability".to_string());
+                return Err(format!(
+                    "manifest requires an unsupported fold capability '{capability}'; refusing \
+                     to fold forward. Deploy a compactor that implements it."
+                ));
             }
         } else if !self.fold_capabilities.is_empty()
             || self.fold_capability_base_schema_version.is_some()
@@ -1304,13 +1311,12 @@ mod tests {
                 base >= MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
             );
         }
+        // Every registered capability is supported; an unregistered one fails closed.
         let mut manifest = OrchestrationManifest::new("revision");
-        manifest.enable_fold_capability("dependency_release.verified_output.v1");
-        assert!(!manifest_supports(
-            &manifest,
-            "dependency_release.verified_output.v1"
-        ));
-        assert!(manifest.validate_delete_channel().is_err());
+        manifest.enable_fold_capability("future_area.feature.v9");
+        assert!(!manifest_supports(&manifest, "future_area.feature.v9"));
+        let error = manifest.validate_delete_channel().unwrap_err();
+        assert!(error.contains("future_area.feature.v9"), "{error}");
     }
     #[test]
     fn test_manifest_serialization() {
@@ -1694,6 +1700,60 @@ mod tests {
             .validate_delete_channel()
             .expect_err("an unknown future manifest schema must fail closed");
         assert!(error.contains("newer than this build supports"), "{error}");
+    }
+
+    #[test]
+    fn dependency_release_shares_the_capability_barrier_with_lease_expiry() {
+        use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let mut manifest = tombstone_bearing_manifest();
+        manifest.enable_fold_capability(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1);
+        // Compactors released before the barrier accepted at most version 3.
+        assert_eq!(
+            manifest.schema_version,
+            MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+        );
+        assert_eq!(
+            manifest.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
+        );
+        assert!(manifest.declares_delete_channel());
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+
+        // Both capabilities share one barrier and one base schema level.
+        manifest.enable_fold_capability(LEASE_EXPIRY_V1);
+        manifest.promote_base_schema(MANIFEST_SCHEMA_VERSION_LEGACY);
+        assert_eq!(
+            manifest.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
+        );
+        let round_trip: OrchestrationManifest =
+            serde_json::from_slice(&serde_json::to_vec(&manifest).expect("serialize"))
+                .expect("deserialize");
+        assert!(manifest_supports(
+            &round_trip,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(manifest_supports(&round_trip, LEASE_EXPIRY_V1));
+
+        // A barrier stripped of its capabilities, or capabilities without the
+        // barrier, fail closed.
+        let mut stripped = manifest.clone();
+        stripped.fold_capabilities.clear();
+        assert!(stripped.validate_delete_channel().is_err());
+        let mut unmarked = OrchestrationManifest::new("01HQXYZ123REV");
+        unmarked
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        assert!(unmarked.validate_delete_channel().is_err());
+        assert!(!manifest_supports(
+            &unmarked,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
     }
 
     #[test]

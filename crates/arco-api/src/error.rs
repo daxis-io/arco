@@ -108,6 +108,14 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
     }
 
+    /// Refuses to cancel a run that has finished executing and only awaits
+    /// owner verification of a required output (`409`, code
+    /// `run_awaiting_publication`). The verification settles the run; a
+    /// caller cancelling many runs can skip it as it skips a finished run.
+    pub fn run_awaiting_publication(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "run_awaiting_publication", message)
+    }
+
     /// Returns an error response when the request media type is not supported.
     pub fn unsupported_media_type(message: impl Into<String>) -> Self {
         Self::new(
@@ -134,6 +142,50 @@ impl ApiError {
     /// Returns an internal error response.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", message)
+    }
+
+    /// 503 `DELTA_REPLAY_INDEX_UNAVAILABLE`: the placement-independent Delta
+    /// replay index could not be read or written (ADR-045 section 7.2). For a
+    /// failed reservation nothing was committed; for a failed completion the
+    /// commit is durable and the key stays bound to its principal, whose
+    /// identical retry completes it.
+    #[must_use]
+    pub fn delta_replay_index_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DELTA_REPLAY_INDEX_UNAVAILABLE",
+            "delta_replay_index_unavailable",
+        )
+    }
+
+    /// 409 `DELTA_COMMIT_OUTCOME_UNAVAILABLE`: a keyed Delta commit's
+    /// reservation is pending and its table or managed placement is gone, so
+    /// whether it committed cannot be determined (ADR-045 section 7.2). The
+    /// server never reports a completion it cannot prove; the outcome stays
+    /// unavailable for that key.
+    #[must_use]
+    pub fn delta_commit_outcome_unavailable() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "DELTA_COMMIT_OUTCOME_UNAVAILABLE",
+            "delta_commit_outcome_unavailable",
+        )
+    }
+
+    /// 409 `DELTA_IDEMPOTENCY_KEY_UNSETTLED`: an identical retry of a keyed
+    /// Delta commit was refused again while the key's reservation is pending
+    /// (ADR-045 section 7.2). A refusal does not prove that nothing commits
+    /// under the key, so the key stays bound to this request: the client
+    /// retries the identical request, or sends a corrected request (for
+    /// example a fresh `read_version`) with a new Idempotency-Key. A
+    /// different payload under this key stays an idempotency conflict.
+    #[must_use]
+    pub fn delta_idempotency_key_unsettled() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "DELTA_IDEMPOTENCY_KEY_UNSETTLED",
+            "delta_idempotency_key_unsettled: retry the identical request, or send a corrected request with a new Idempotency-Key",
+        )
     }
 
     /// Builds an API error from an HTTP status and message.

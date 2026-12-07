@@ -235,7 +235,8 @@ async fn restore_replays_pruning_and_a_nondefault_base_merge_after_aged_repair()
     let mut genesis = OrchestrationManifest::new(Ulid::new().to_string());
     genesis.l0_limits.max_count = 2;
     genesis.publication_witness = Some(OrchestrationPublicationWitness { events: vec![] });
-    genesis.replay = Some(live.publication_replay(PublicationMode::Live, true, false));
+    genesis.replay =
+        Some(live.publication_replay(PublicationMode::Live(&BTreeSet::new()), true, false));
     live.publish_manifest(&genesis, None, None, None, None, None, None, None)
         .await?;
     live.compact_events(

@@ -15,6 +15,7 @@
 //! That is an epoch comparison, not proof that every durable event is folded.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,9 @@ use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
-use crate::compaction_client::{compact_orchestration_events_fenced, refresh_remote_capability};
+use crate::compaction_client::{
+    compact_orchestration_events_fenced_requiring, refresh_remote_capability,
+};
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
 use crate::orchestration::compactor::manifest::OrchestrationManifest;
@@ -31,6 +34,7 @@ use crate::orchestration::compactor::{
 };
 use crate::orchestration::controllers::LedgerFreshness;
 use crate::orchestration::events::OrchestrationEvent;
+use crate::orchestration::fold_capabilities;
 use crate::orchestration_compaction_lock_path;
 
 static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +101,65 @@ pub async fn refresh_lease_expiry_support(
     tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
     metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL).increment(1);
     refreshed.ok()
+}
+
+/// Publishes the shared fold-capability barrier for `capabilities` before the
+/// caller writes work that depends on them (ADR-046, "Fold capability barrier").
+///
+/// Holds the compaction lock and runs a capability-only fenced compaction:
+/// with `compactor` in process, or through the remote compactor at
+/// `orch_compactor_url`, whose request carries `required_fold_capabilities`.
+/// Compactors released before the barrier reject that request, so a workspace
+/// they compact keeps the legacy semantics.
+///
+/// # Errors
+///
+/// Returns an error if the lock, the compaction or its visibility fails. The
+/// caller then keeps the legacy fold semantics.
+pub async fn establish_fold_capability_barrier(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+    capabilities: &BTreeSet<String>,
+) -> Result<()> {
+    let lock_path = orchestration_compaction_lock_path();
+    let guard = orchestration_compaction_lock(storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let fence = guard.fencing_token().sequence();
+    let result = async {
+        let visible = if let Some(url) = orch_compactor_url {
+            compact_orchestration_events_fenced_requiring(
+                url,
+                Vec::new(),
+                fence,
+                lock_path,
+                None,
+                capabilities,
+            )
+            .await?
+            .visibility_status
+                == arco_core::VisibilityStatus::Visible
+        } else {
+            compactor
+                .require_fold_capabilities_fenced(capabilities, fence, lock_path)
+                .await?
+                .visibility_status
+                == CompactionVisibility::Visible
+        };
+        if visible {
+            Ok(())
+        } else {
+            Err(crate::error::Error::dispatch(
+                "fold-capability barrier did not become visible",
+            ))
+        }
+    }
+    .await;
+    if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after the fold-capability barrier");
+    }
+    result
 }
 
 /// Publishes the lease expiry marker with the configured compactor under a fence.
@@ -177,15 +240,19 @@ pub async fn append_events_and_compact_from_snapshot(
         return Err(error);
     }
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
+    // A remote compactor must see the fold capabilities the events depend on,
+    // so one that predates them refuses instead of mis-folding.
+    let required_fold_capabilities = fold_capabilities::required_by(&events);
     ledger.append_all(events).await?;
 
     if let Some(url) = orch_compactor_url {
-        let response = compact_orchestration_events_fenced(
+        let response = compact_orchestration_events_fenced_requiring(
             url,
             event_paths,
             guard.fencing_token().sequence(),
             lock_path,
             None,
+            &required_fold_capabilities,
         )
         .await?;
         if response.visibility_status != arco_core::VisibilityStatus::Visible {

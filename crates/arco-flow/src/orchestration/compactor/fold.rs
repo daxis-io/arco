@@ -433,6 +433,24 @@ pub struct TaskRow {
     /// materialization recorded at completion reads the completion directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materialization_code_version: Option<String>,
+    /// Event ID of the completion whose materialization awaits verification.
+    ///
+    /// Set with [`Self::materialization_code_version`]. The deferred
+    /// materialization is versioned by this completion, not by the verdict, so
+    /// a verdict whose event ID sorts below its completion still records it,
+    /// and only a later completion's materialization supersedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_event_id: Option<String>,
+    /// Visibility facts for an attempt of this task whose completion has not
+    /// folded yet, in event-ID order.
+    ///
+    /// A replay sorted by event ID can fold a verdict or a late claim before
+    /// the completion it follows. For a task under the verified-output rule
+    /// the fold holds such a fact here and applies it when that attempt's
+    /// successful completion folds, so the result matches acceptance order.
+    /// Facts for an attempt that does not succeed are discarded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_output_visibility: Vec<HeldOutputVisibility>,
     /// Materialization identifier from worker output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialization_id: Option<String>,
@@ -489,6 +507,47 @@ pub struct DepSatisfactionRow {
     pub satisfying_attempt: Option<u32>,
     /// ULID of satisfying event.
     pub row_version: String,
+}
+
+/// Holds `held` on `task` until its attempt's completion folds, in event-ID
+/// order. Returns whether the fact was new.
+fn hold_output_visibility(task: &mut TaskRow, held: HeldOutputVisibility) -> bool {
+    if task
+        .held_output_visibility
+        .iter()
+        .any(|existing| existing.event_id == held.event_id)
+    {
+        return false;
+    }
+    task.held_output_visibility.push(held);
+    task.held_output_visibility
+        .sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    true
+}
+
+/// A visibility fact held until its attempt's completion folds (see
+/// [`TaskRow::held_output_visibility`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutputVisibility {
+    /// Attempt the fact is about.
+    pub attempt: u32,
+    /// Attempt identifier the fact is about.
+    pub attempt_id: String,
+    /// Reported visibility state.
+    pub visibility_state: OutputVisibilityState,
+    /// Publication time, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<DateTime<Utc>>,
+    /// Publication error, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_error: Option<String>,
+    /// Publication claim, when the fact carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<arco_worker_contract::PublicationDescriptor>,
+    /// Event ID of the fact.
+    pub event_id: String,
+    /// Event timestamp of the fact.
+    pub timestamp: DateTime<Utc>,
 }
 
 /// Run row in the fold state.
@@ -1498,6 +1557,17 @@ impl FoldState {
                     &event.workspace_id,
                     false,
                 );
+                if changed {
+                    self.apply_held_output_visibility(
+                        run_id,
+                        task_key,
+                        *attempt,
+                        attempt_id,
+                        *outcome == TaskOutcome::Succeeded,
+                        &event.tenant_id,
+                        &event.workspace_id,
+                    );
+                }
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -1564,6 +1634,17 @@ impl FoldState {
                 } else {
                     false
                 };
+                if completion_applied {
+                    self.apply_held_output_visibility(
+                        run_id,
+                        task_key,
+                        *attempt,
+                        attempt_id,
+                        *outcome == TaskOutcome::Succeeded,
+                        &event.tenant_id,
+                        &event.workspace_id,
+                    );
+                }
                 applied = completion_applied || visibility_applied;
                 if completion_applied || visibility_applied {
                     self.refresh_catalog_run_index_for_run(
@@ -2086,6 +2167,55 @@ impl FoldState {
         }
     }
 
+    /// Applies the visibility facts held for `attempt` once its completion has
+    /// folded, in event-ID order, and discards facts for that attempt or
+    /// earlier ones. A completion that did not succeed discards them all.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_held_output_visibility(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        attempt: u32,
+        attempt_id: &str,
+        succeeded: bool,
+        tenant_id: &str,
+        workspace_id: &str,
+    ) -> bool {
+        let key = (run_id.to_string(), task_key.to_string());
+        let Some(task) = self.tasks.get_mut(&key) else {
+            return false;
+        };
+        if task.held_output_visibility.is_empty() {
+            return false;
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut task.held_output_visibility)
+            .into_iter()
+            .partition(|held| held.attempt <= attempt);
+        task.held_output_visibility = later;
+        if succeeded {
+            for held in due
+                .into_iter()
+                .filter(|held| held.attempt == attempt && held.attempt_id == attempt_id)
+            {
+                self.fold_task_output_visibility_changed(
+                    run_id,
+                    task_key,
+                    held.attempt,
+                    &held.attempt_id,
+                    held.visibility_state,
+                    held.published_at,
+                    held.publish_error.as_deref(),
+                    held.publication.as_ref(),
+                    &held.event_id,
+                    held.timestamp,
+                    tenant_id,
+                    workspace_id,
+                );
+            }
+        }
+        true
+    }
+
     /// Returns whether a run is held open only by owner verification of its
     /// outputs: it is bound to the verified-output rule, every task is
     /// terminal, and a successful task's required output is not yet
@@ -2143,19 +2273,25 @@ impl FoldState {
         }
     }
 
-    /// When a run bound to the verified-output rule finished: the latest of
-    /// its tasks' completion times and its verified required outputs'
-    /// publication times.
+    /// When a run bound to the verified-output rule finished, given the
+    /// terminal state it settles to: the latest of its tasks' completion
+    /// times and, only for a `Succeeded` run, its verified required outputs'
+    /// publication times. A `Failed` or `Cancelled` run finished when its last
+    /// task did; a publication verified after that does not move it.
     ///
-    /// Settling the run and rebuilding it from task rows both use this, so the
-    /// run's completion time does not depend on whether its `RunTriggered`
-    /// folded before or after the verification.
-    fn verified_output_run_completed_at(&self, run_id: &str) -> Option<DateTime<Utc>> {
+    /// Settling the run, cancelling it and rebuilding it from task rows all use
+    /// this, so its completion time does not depend on fold order.
+    fn verified_output_run_completed_at(
+        &self,
+        run_id: &str,
+        state: RunState,
+    ) -> Option<DateTime<Utc>> {
         self.tasks
             .values()
             .filter(|task| task.run_id == run_id)
             .flat_map(|task| {
-                let published = (task.requires_visible_output
+                let published = (state == RunState::Succeeded
+                    && task.requires_visible_output
                     && task.state == TaskState::Succeeded
                     && task.output_visibility_state == Some(OutputVisibilityState::Visible))
                 .then_some(task.published_at)
@@ -2279,10 +2415,18 @@ impl FoldState {
             .map(|(key, _)| key.clone())
             .collect();
 
+        // Under the verified-output rule a cancelled task records when it was
+        // cancelled, so the run's completion time, derived from its tasks, is
+        // the same whether the cancel folds before or after other facts.
+        let verified_output_release = self.releases_on_verified_output(run_id);
+
         // Cancel each task and update run counters
         for task_key in tasks_to_cancel {
             if let Some(task) = self.tasks.get_mut(&task_key) {
                 task.state = TaskState::Cancelled;
+                if verified_output_release {
+                    task.completed_at = Some(timestamp);
+                }
                 task.row_version = event_id.to_string();
                 changed = true;
             }
@@ -2295,11 +2439,17 @@ impl FoldState {
         }
 
         // Check if run is now complete (all tasks terminal)
+        let completed_at = if verified_output_release {
+            self.verified_output_run_completed_at(run_id, RunState::Cancelled)
+                .unwrap_or(timestamp)
+        } else {
+            timestamp
+        };
         if let Some(run) = self.runs.get_mut(run_id)
             && run.tasks_completed == run.tasks_total
         {
             run.state = RunState::Cancelled;
-            run.completed_at = Some(timestamp);
+            run.completed_at = Some(completed_at);
             run.row_version = event_id.to_string();
             changed = true;
         }
@@ -2375,7 +2525,7 @@ impl FoldState {
         run.state = self.settled_run_state(&run);
         if run.state.is_terminal() {
             run.completed_at = if dependency_release::releases_on_verified_output(&run) {
-                self.verified_output_run_completed_at(run_id)
+                self.verified_output_run_completed_at(run_id, run.state)
             } else {
                 completed_at
             };
@@ -2455,6 +2605,8 @@ impl FoldState {
                 requires_visible_output: task_def.requires_visible_output,
                 fold_capabilities: fold_capabilities.clone(),
                 materialization_code_version: None,
+                materialization_event_id: None,
+                held_output_visibility: Vec::new(),
                 materialization_id: None,
                 output_visibility_state: None,
                 published_at: None,
@@ -2890,10 +3042,12 @@ impl FoldState {
                 && task.output_visibility_state != Some(OutputVisibilityState::Visible);
             // The deferred materialization records the completion's code
             // version, as a materialization recorded at completion does.
-            task.materialization_code_version = (outcome == TaskOutcome::Succeeded
-                && awaits_verified_output)
+            let defers_materialization =
+                outcome == TaskOutcome::Succeeded && awaits_verified_output;
+            task.materialization_code_version = defers_materialization
                 .then(|| code_version.map(ToString::to_string))
                 .flatten();
+            task.materialization_event_id = defers_materialization.then(|| event_id.to_string());
 
             // Satisfy downstream dependencies (for success)
             if outcome == TaskOutcome::Succeeded {
@@ -3002,6 +3156,26 @@ impl FoldState {
 
         let is_current_attempt =
             task.attempt == attempt && task.attempt_id.as_deref() == Some(attempt_id);
+        // A fact for an attempt whose completion has not folded yet: hold it
+        // under the verified-output rule and apply it after that completion.
+        let completion_pending = attempt > task.attempt
+            || (is_current_attempt
+                && matches!(task.state, TaskState::Dispatched | TaskState::Running));
+        if verified_output_release && task.requires_visible_output && completion_pending {
+            return hold_output_visibility(
+                task,
+                HeldOutputVisibility {
+                    attempt,
+                    attempt_id: attempt_id.to_string(),
+                    visibility_state,
+                    published_at,
+                    publish_error: publish_error.map(ToString::to_string),
+                    publication: publication.cloned(),
+                    event_id: event_id.to_string(),
+                    timestamp,
+                },
+            );
+        }
         if !is_current_attempt || task.state != TaskState::Succeeded {
             return false;
         }
@@ -3121,7 +3295,7 @@ impl FoldState {
         }
         let state = self.settled_run_state(run);
         let completed_at = state.is_terminal().then(|| {
-            self.verified_output_run_completed_at(run_id)
+            self.verified_output_run_completed_at(run_id, state)
                 .unwrap_or(timestamp)
         });
         let Some(run) = self.runs.get_mut(run_id) else {
@@ -3224,7 +3398,8 @@ impl FoldState {
             task.delta_partition.as_deref(),
             task.execution_lineage_ref.as_deref(),
             &task.published_at.unwrap_or(timestamp),
-            event_id,
+            // Versioned by the completion that produced it.
+            task.materialization_event_id.as_deref().unwrap_or(event_id),
         );
     }
 
@@ -6525,6 +6700,8 @@ mod tests {
         TaskRow {
             fold_capabilities: BTreeSet::default(),
             materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run1".into(),
             task_key: task_key.into(),
             state,

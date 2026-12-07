@@ -170,10 +170,17 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   unbound: a plan bound on only one of them is refused when it is frozen and
   fails closed when it is recovered. Unbound plans fold exactly as before. A
   deferred materialization records the code version the task's successful
-  completion reported, kept on the task row until verification, and a bound
-  run's completion time is the latest of its tasks' completion and verified
-  publication times, so partition rows and run rows do not depend on fold
-  order.
+  completion reported, kept on the task row until verification, and is
+  versioned by that completion's event ID rather than the verdict's. A bound
+  `SUCCEEDED` run completes at the latest of its tasks' completion and verified
+  publication times; a `FAILED` or `CANCELLED` run at its latest task
+  completion. Live compaction folds facts in acceptance order, while a ledger
+  rebuild folds them by event ID, and IDs are minted per process. The server
+  therefore mints each verdict and late claim strictly after the completion or
+  claim it follows and the latest task and run facts it observed, and the fold
+  holds a verdict or claim that still arrives before its attempt's completion
+  until that completion folds. Partition rows, task rows, edges and run state do
+  not depend on fold order.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it
   cannot, the plan keeps the legacy rule. Once the capability is enabled, every

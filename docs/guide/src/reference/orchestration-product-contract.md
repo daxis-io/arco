@@ -228,10 +228,17 @@ Under this rule:
   successful completion reported (the run's code version, which partition
   freshness compares). A computation-only task keeps the behaviour described
   above.
-- The run finishes at the latest of its tasks' completion times and its
-  verified outputs' publication times.
-- These records are the same in any fold order, including a replay that folds
-  the verification before the run's own trigger event.
+- A `SUCCEEDED` run finishes at the latest of its tasks' completion times and
+  its verified outputs' publication times. A `FAILED` or `CANCELLED` run
+  finishes at its latest task completion; a publication verified after that
+  does not move it, and a task cancelled with its run records the cancel time.
+- These records are the same in any fold order: in the order compaction
+  accepted the facts, in a ledger rebuild that folds them by event ID, and in a
+  replay that folds the run's own trigger event last. The server mints each
+  verdict and late claim with an event ID strictly after the completion or
+  claim it follows and the latest facts it had observed for the task and run.
+  A verdict or claim that still folds before its attempt's completion is held
+  on the task row and applied when that completion folds.
 
 In the worker-pull pilot, native Delta publication records the output as
 `Visible` together with the completion, so it releases dependents in the same

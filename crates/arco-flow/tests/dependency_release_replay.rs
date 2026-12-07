@@ -664,14 +664,12 @@ async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readines
         // Replica A accepts the completion with no claim; its clock is ahead.
         completed(40, UP, 1, TaskOutcome::Succeeded, None, true),
     ]);
+    let mut ledger_events = first.clone();
     commit(&ledger, &compactor, first).await;
     // Replica B then accepts the late claim, pending, with a lower event ID.
-    commit(
-        &ledger,
-        &compactor,
-        vec![visibility(20, UP, 1, OutputVisibilityState::Pending, None)],
-    )
-    .await;
+    let claim = vec![visibility(20, UP, 1, OutputVisibilityState::Pending, None)];
+    ledger_events.extend(claim.clone());
+    commit(&ledger, &compactor, claim).await;
 
     let reloaded = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
     let (manifest, state) = reloaded.load_state().await.unwrap();
@@ -701,12 +699,9 @@ async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readines
 
     // Verification, again with an event ID below the completion's, releases
     // the dependent after another reload.
-    commit(
-        &ledger,
-        &reloaded,
-        vec![visibility(30, UP, 1, OutputVisibilityState::Visible, None)],
-    )
-    .await;
+    let verdict = vec![visibility(30, UP, 1, OutputVisibilityState::Visible, None)];
+    ledger_events.extend(verdict.clone());
+    commit(&ledger, &reloaded, verdict).await;
     let (_, state) = MicroCompactor::new(storage.clone())
         .with_lease_expiry_fold_support(false)
         .load_state()
@@ -722,6 +717,54 @@ async fn late_claim_with_a_lower_event_id_survives_reload_without_lease_readines
         state.tasks[&(RUN.to_string(), DOWN.to_string())].state,
         TaskState::Ready
     );
+    // The verified output is materialized, versioned by the completion that
+    // produced it rather than by the lower-ID verdict.
+    let partition = &state.partition_status[&(UP.to_string(), PARTITION.to_string())];
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some(RUN));
+    assert_eq!(
+        partition.last_materialization_at,
+        Some(base_time() + Duration::hours(1))
+    );
+    assert_eq!(
+        partition.last_materialization_code_version.as_deref(),
+        Some("legacy-v1")
+    );
+    assert_eq!(
+        partition.row_version,
+        completed(40, UP, 1, TaskOutcome::Succeeded, None, true).event_id
+    );
+
+    // A clean rebuild of exactly these ledger events folds them in event-ID
+    // order: the claim and the verdict before the completion they follow. It
+    // reaches the live projection.
+    let rebuilt = rebuild(ledger_events).await;
+    assert_eq!(rebuilt.tasks, state.tasks, "task rows");
+    assert_eq!(rebuilt.dep_satisfaction, state.dep_satisfaction, "edges");
+    assert_eq!(
+        rebuilt.partition_status, state.partition_status,
+        "partitions"
+    );
+}
+
+/// Rebuilds a projection from `events` in a fresh workspace with the
+/// dependency-release barrier, as a clean ledger rebuild does: one compaction
+/// that folds every event in event-ID order.
+async fn rebuild(events: Vec<OrchestrationEvent>) -> FoldState {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    compactor
+        .require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()
+        ]))
+        .await
+        .unwrap();
+    let event_paths = events.iter().map(LedgerWriter::event_path).collect();
+    LedgerWriter::new(storage).append_all(events).await.unwrap();
+    compactor
+        .rebuild_from_ledger_manifest(LedgerRebuildManifest { event_paths })
+        .await
+        .unwrap();
+    compactor.load_state().await.unwrap().1
 }
 
 /// Writes the barrier, then appends bound ledger events without compacting

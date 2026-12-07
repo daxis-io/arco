@@ -8271,6 +8271,8 @@ mod tests {
         TaskRow {
             fold_capabilities: BTreeSet::default(),
             materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run_123".to_string(),
             task_key: "analytics.daily".to_string(),
             state: FoldTaskState::Succeeded,

@@ -273,6 +273,8 @@ mod tests {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
             materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

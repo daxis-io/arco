@@ -1004,3 +1004,304 @@ fn fold_order_does_not_change_the_materialization_or_the_run_completion() {
         assert!(!compute_staleness(partition, &policy, Some("code-v1"), now).is_stale);
     }
 }
+
+/// Sets an event's ID to the `seq`-th ULID of a fixed millisecond, so a test
+/// can give causally related facts IDs in any order.
+fn with_id(mut event: OrchestrationEvent, seq: u64) -> OrchestrationEvent {
+    event.event_id = Ulid::from_parts(1_800_000_000_000 + seq, u128::from(seq)).to_string();
+    event
+}
+
+fn claim(task_key: &str) -> arco_worker_contract::PublicationDescriptor {
+    arco_worker_contract::PublicationDescriptor {
+        version: 1,
+        manifest_id: format!("sha256:{task_key}"),
+        object_path: format!("outputs/{task_key}.parquet"),
+        object_version: "v1".into(),
+        checksum_sha256: format!("{:064x}", task_key.len()),
+        byte_size: 64,
+        format: "parquet".into(),
+        schema_ref: format!("sha256:{task_key}#parquet-schema"),
+        owner_evidence: None,
+    }
+}
+
+/// A visibility fact for attempt 1 that carries `task_key`'s claim, as the
+/// server records a late claim and its verdict.
+fn claimed_visibility(task_key: &str, state: OutputVisibilityState) -> OrchestrationEvent {
+    let mut fact = verification_event(task_key, 1, state);
+    let at = fact.timestamp;
+    if let OrchestrationEventData::TaskOutputVisibilityChanged {
+        publication,
+        published_at,
+        ..
+    } = &mut fact.data
+    {
+        *publication = Some(claim(task_key));
+        *published_at = (state == OutputVisibilityState::Visible).then_some(at);
+    }
+    fact
+}
+
+fn fold_all<'a>(events: impl IntoIterator<Item = &'a OrchestrationEvent>) -> FoldState {
+    let mut state = FoldState::new();
+    for event in events {
+        state.fold_event(event);
+    }
+    state
+}
+
+/// A deferred materialization is versioned by the completion that produced
+/// it, so a verification whose event ID sorts below that completion still
+/// records it, while a materialization by a later completion is not
+/// overwritten by an earlier one verified afterwards.
+#[test]
+fn deferred_materialization_is_versioned_by_its_completion() {
+    let plan = with_id(
+        {
+            let mut plan = plan_created(UP_DOWN);
+            plan.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+            plan
+        },
+        2,
+    );
+    let trigger = with_id(run_triggered(true, HashMap::new()), 1);
+    let [dispatched, started] = start_events("up", 1);
+    let completed = with_id(
+        completion_event(
+            "up",
+            1,
+            TaskOutcome::Succeeded,
+            Some(OutputVisibilityState::Pending),
+        ),
+        40,
+    );
+    // Verified by a replica whose clock is behind: a lower event ID.
+    let verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 30);
+    let state = fold_all([
+        &trigger,
+        &plan,
+        &with_id(dispatched.clone(), 3),
+        &with_id(started.clone(), 4),
+        &completed,
+        &verified,
+    ]);
+    let partition = &state.partition_status[&("up".to_string(), PARTITION.to_string())];
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some(RUN));
+    assert_eq!(
+        partition.last_materialization_code_version.as_deref(),
+        Some("code-v1")
+    );
+    assert_eq!(partition.last_materialization_at, Some(verified.timestamp));
+    assert_eq!(partition.row_version, completed.event_id);
+    assert_eq!(task(&state, "down").state, TaskState::Ready);
+
+    // A later run materializes the same partition before this run's output is
+    // verified: the earlier completion's materialization does not overwrite it.
+    let mut later_run = with_id(completion_event("up", 1, TaskOutcome::Succeeded, None), 50);
+    if let OrchestrationEventData::TaskCompletionRecorded { run_id, .. } = &mut later_run.data {
+        *run_id = "later".into();
+    }
+    later_run.idempotency_key = later_run.data.idempotency_key();
+    let mut later_state = fold_all([&trigger, &plan]);
+    for event in [&with_id(dispatched, 3), &with_id(started, 4), &completed] {
+        later_state.fold_event(event);
+    }
+    // The later run's own plan and attempt.
+    let mut later_plan = with_id(plan_created(&[("up", &[], false)]), 45);
+    if let OrchestrationEventData::PlanCreated { run_id, .. } = &mut later_plan.data {
+        *run_id = "later".into();
+    }
+    later_plan.idempotency_key = later_plan.data.idempotency_key();
+    later_state.fold_event(&later_plan);
+    for (seq, mut event) in (46..).zip(start_events("up", 1)) {
+        match &mut event.data {
+            OrchestrationEventData::DispatchRequested {
+                run_id,
+                dispatch_id,
+                ..
+            } => {
+                *run_id = "later".into();
+                *dispatch_id = "dispatch:later:up:1".into();
+            }
+            OrchestrationEventData::TaskStarted { run_id, .. } => *run_id = "later".into(),
+            _ => {}
+        }
+        event.idempotency_key = event.data.idempotency_key();
+        later_state.fold_event(&with_id(event, seq));
+    }
+    later_state.fold_event(&later_run);
+    assert_eq!(
+        later_state.partition_status[&("up".to_string(), PARTITION.to_string())]
+            .last_materialization_run_id
+            .as_deref(),
+        Some("later"),
+        "the later run materializes at its completion"
+    );
+    later_state.fold_event(&with_id(
+        claimed_visibility("up", OutputVisibilityState::Visible),
+        60,
+    ));
+    let partition = &later_state.partition_status[&("up".to_string(), PARTITION.to_string())];
+    assert_eq!(
+        partition.last_materialization_run_id.as_deref(),
+        Some("later")
+    );
+    assert_eq!(partition.row_version, later_run.event_id);
+}
+
+/// With one task failed and another succeeded whose output is verified later,
+/// the run is Failed and completes at its latest task completion, whether its
+/// `RunTriggered` folds first, last, or in event-ID order.
+#[test]
+fn failed_run_completion_ignores_a_later_publication_in_any_fold_order() {
+    let mut plan = with_id(plan_created(&[("a", &[], false), ("b", &[], true)]), 2);
+    plan.fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    let trigger = with_id(run_triggered(true, HashMap::new()), 1);
+    let [a_dispatched, a_started] = start_events("a", 1);
+    let [b_dispatched, b_started] = start_events("b", 1);
+    let mut a_failed = with_id(completion_event("a", 1, TaskOutcome::Failed, None), 7);
+    // A non-retryable failure: the task fails and the run cannot retry it.
+    if let OrchestrationEventData::TaskCompletionRecorded {
+        error: Some(error), ..
+    } = &mut a_failed.data
+    {
+        error.retryable = Some(false);
+    }
+    let b_succeeded = with_id(
+        completion_event(
+            "b",
+            1,
+            TaskOutcome::Succeeded,
+            Some(OutputVisibilityState::Pending),
+        ),
+        8,
+    );
+    let b_verified = with_id(claimed_visibility("b", OutputVisibilityState::Visible), 9);
+    let history = [
+        with_id(a_dispatched, 3),
+        with_id(a_started, 4),
+        with_id(b_dispatched, 5),
+        with_id(b_started, 6),
+        a_failed,
+        b_succeeded,
+        b_verified,
+    ];
+    let trigger_first = fold_all(std::iter::once(&trigger).chain([&plan]).chain(&history));
+    let trigger_last = fold_all(std::iter::once(&plan).chain(&history).chain([&trigger]));
+    let mut by_id: Vec<&OrchestrationEvent> = std::iter::once(&trigger)
+        .chain([&plan])
+        .chain(&history)
+        .collect();
+    by_id.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    let rebuilt = fold_all(by_id);
+
+    let latest_completion = history[5].timestamp.max(history[4].timestamp);
+    for state in [&trigger_first, &trigger_last, &rebuilt] {
+        let run = &state.runs[RUN];
+        assert_eq!(run.state, RunState::Failed);
+        assert_eq!(run.completed_at, Some(latest_completion));
+        assert_eq!(
+            task(state, "b").output_visibility_state,
+            Some(OutputVisibilityState::Visible)
+        );
+    }
+}
+
+/// One fixed set of gated facts, folded in acceptance order, in event-ID order
+/// (a ledger rebuild) and with the run's trigger last, yields the same task
+/// rows, dependency edges, partition rows, run row and catalog run index. The
+/// late claim and its verdict were minted by a replica whose clock was behind,
+/// so their IDs sort below the completion they follow; the independent `side`
+/// task's facts also carry lower IDs.
+#[test]
+fn gated_projection_does_not_depend_on_fold_order() {
+    const TASKS: &[(&str, &[&str], bool)] = &[
+        ("up", &[], true),
+        ("side", &[], false),
+        ("down", &["up"], true),
+    ];
+    let trigger = with_id(run_triggered(true, HashMap::new()), 1);
+    let mut plan = with_id(plan_created(TASKS), 2);
+    plan.fold_capabilities
+        .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    let [up_dispatched, up_started] = start_events("up", 1);
+    let [side_dispatched, side_started] = start_events("side", 1);
+    let acceptance = vec![
+        trigger.clone(),
+        plan,
+        with_id(up_dispatched, 10),
+        with_id(up_started, 11),
+        with_id(side_dispatched, 5),
+        with_id(side_started, 6),
+        with_id(completion_event("side", 1, TaskOutcome::Succeeded, None), 7),
+        with_id(
+            completion_event(
+                "up",
+                1,
+                TaskOutcome::Succeeded,
+                Some(OutputVisibilityState::Pending),
+            ),
+            40,
+        ),
+        with_id(claimed_visibility("up", OutputVisibilityState::Pending), 20),
+        with_id(claimed_visibility("up", OutputVisibilityState::Visible), 30),
+    ];
+    let mut by_id = acceptance.clone();
+    by_id.sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    let mut trigger_last: Vec<_> = acceptance
+        .iter()
+        .filter(|event| event.event_id != trigger.event_id)
+        .cloned()
+        .collect();
+    trigger_last.push(trigger);
+
+    let live = fold_all(&acceptance);
+    assert_eq!(task(&live, "down").state, TaskState::Ready);
+    assert_eq!(materialized_by(&live, "up").as_deref(), Some(RUN));
+    for (order, state) in [
+        ("event-ID order", fold_all(&by_id)),
+        ("trigger last", fold_all(&trigger_last)),
+    ] {
+        assert_eq!(state.tasks, live.tasks, "{order}: task rows");
+        assert_eq!(
+            state.dep_satisfaction, live.dep_satisfaction,
+            "{order}: edges"
+        );
+        assert_eq!(
+            state.partition_status, live.partition_status,
+            "{order}: partitions"
+        );
+        // A row's version names the last event that touched it in fold order;
+        // every other field must agree.
+        let without_version = |run: &RunRow| RunRow {
+            row_version: String::new(),
+            ..run.clone()
+        };
+        assert_eq!(
+            without_version(&state.runs[RUN]),
+            without_version(&live.runs[RUN]),
+            "{order}: run row"
+        );
+        let catalog = |state: &FoldState| {
+            let mut rows: Vec<_> = state
+                .catalog_run_index
+                .values()
+                .map(|row| CatalogRunIndexRow {
+                    row_version: String::new(),
+                    updated_at: DateTime::<Utc>::MIN_UTC,
+                    ..row.clone()
+                })
+                .collect();
+            rows.sort_by(|left, right| left.task_key.cmp(&right.task_key));
+            rows
+        };
+        assert_eq!(
+            catalog(&state),
+            catalog(&live),
+            "{order}: catalog run index"
+        );
+    }
+}

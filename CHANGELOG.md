@@ -223,15 +223,23 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   `dependency_release.verified_output.v1` on the frozen run and plan events,
   never by a run label. Both events carry the identical binding: a plan bound
   on only one of them is refused when frozen and fails closed when recovered.
-  The task projection gains two nullable columns. `fold_capabilities` carries
+  The task projection gains four nullable columns. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
-  `materialization_code_version` keeps the code version a successful
-  completion reported until its output is verified, so the deferred
-  materialization records it in any fold order and partition freshness still
-  detects a code change. A bound run's completion time is the latest of its
-  tasks' completion times and its verified outputs' publication times, in any
-  fold order. Projections written without the columns read as unbound. Runs accepted before this release keep their previous behavior, as
+  `materialization_code_version` and `materialization_event_id` keep the code
+  version and the completion that a deferred materialization records once its
+  output is verified, so it is versioned by that completion in any fold order
+  and partition freshness still detects a code change. `held_output_visibility`
+  holds a verdict or late claim that a ledger rebuild folds before its
+  attempt's completion, and applies it when the completion folds. The server
+  now mints each verdict and late claim with an event ID strictly after the
+  completion or claim it follows and the latest facts it observed for the task
+  and run, so a rebuild by event ID folds them in acceptance order. A bound
+  `SUCCEEDED` run completes at the latest of its tasks' completion times and
+  verified outputs' publication times; a `FAILED` or `CANCELLED` one at its
+  latest task completion, with cancelled tasks recording the cancel time. These
+  hold in any fold order. Projections written without the columns read as
+  unbound. Runs accepted before this release keep their previous behavior, as
   do runs whose writer could not establish the barrier below.
   Migration: before any workspace gets a capability marker, upgrade every
   compactor first, then the dispatcher, sweeper and other controllers, and last

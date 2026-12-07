@@ -150,6 +150,31 @@ impl TaskState {
     }
 }
 
+/// Gives a server-authored visibility fact an event ID strictly after every
+/// fact in `after`: the completion or claim it follows and the latest facts
+/// the projection had folded for its task and run.
+///
+/// A ledger rebuild folds events in event-ID order, while live compaction
+/// folds them in acceptance order. Minting a verdict or a late claim after the
+/// facts it causally follows makes the two orders agree for it, even when this
+/// replica's clock lags the one that minted those facts. IDs that are not
+/// ULIDs set no floor.
+fn mint_after(event: &mut OrchestrationEvent, after: &[String]) {
+    let Some(floor) = after
+        .iter()
+        .filter_map(|id| ulid::Ulid::from_string(id).ok())
+        .max()
+    else {
+        return;
+    };
+    if ulid::Ulid::from_string(&event.event_id).is_ok_and(|minted| minted > floor) {
+        return;
+    }
+    if let Some(next) = floor.increment() {
+        event.event_id = next.to_string();
+    }
+}
+
 /// Trait for looking up task state.
 ///
 /// This is implemented by the state store (Parquet-based or in-memory for tests).
@@ -192,6 +217,20 @@ pub trait TaskStateLookup: Send + Sync {
         _task_id: &str,
     ) -> impl Future<Output = Result<BoundPublication, String>> + Send {
         async { Ok(BoundPublication::Untracked) }
+    }
+
+    /// The latest event ID the projection has folded for the task's row and
+    /// its run's row.
+    ///
+    /// A visibility fact the server records for the task is minted strictly
+    /// after it, so a ledger rebuild, which folds in event-ID order, folds the
+    /// fact after everything the server had observed when it recorded it. The
+    /// default, `None`, sets no floor beyond the facts a handler writes itself.
+    fn causal_floor(
+        &self,
+        _task_id: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>> + Send {
+        async { Ok(None) }
     }
 }
 
@@ -903,9 +942,14 @@ where
             // any owner I/O. If the owner is unavailable the claim stays
             // bound, so a replay must present the same claim (a changed one
             // conflicts) and the upload route sees it as bound.
+            let floor = match lookup.causal_floor(task_id).await {
+                Ok(floor) => floor,
+                Err(error) => return lookup_error("task_completed", task_id, error),
+            };
+            let mut after = floor.into_iter().collect::<Vec<_>>();
             if !already_bound {
                 publication.owner_evidence = None;
-                let pending = OrchestrationEvent::new(
+                let mut pending = OrchestrationEvent::new(
                     &ctx.tenant_id,
                     &ctx.workspace_id,
                     OrchestrationEventData::TaskOutputVisibilityChanged {
@@ -919,6 +963,8 @@ where
                         publication: Some(publication.clone()),
                     },
                 );
+                mint_after(&mut pending, &after);
+                after.push(pending.event_id.clone());
                 if let Err(error) = ctx.ledger.write_event(&pending).await {
                     return finish_callback(
                         "task_completed",
@@ -936,7 +982,7 @@ where
                     Ok(fact) => fact,
                     Err(error) => return verification_unavailable(&error),
                 };
-            let event = OrchestrationEvent::new(
+            let mut event = OrchestrationEvent::new(
                 &ctx.tenant_id,
                 &ctx.workspace_id,
                 OrchestrationEventData::TaskOutputVisibilityChanged {
@@ -950,6 +996,7 @@ where
                     publication: Some(publication.clone()),
                 },
             );
+            mint_after(&mut event, &after);
             if let Err(error) = ctx.ledger.write_event(&event).await {
                 return finish_callback(
                     "task_completed",
@@ -1085,7 +1132,11 @@ where
                 Ok(fact) => fact,
                 Err(error) => return verification_unavailable(&error),
             };
-        let visibility_event = OrchestrationEvent::new(
+        let floor = match lookup.causal_floor(task_id).await {
+            Ok(floor) => floor,
+            Err(error) => return lookup_error("task_completed", task_id, error),
+        };
+        let mut visibility_event = OrchestrationEvent::new(
             &ctx.tenant_id,
             &ctx.workspace_id,
             OrchestrationEventData::TaskOutputVisibilityChanged {
@@ -1099,6 +1150,9 @@ where
                 publication: Some(publication),
             },
         );
+        let mut after = floor.into_iter().collect::<Vec<_>>();
+        after.push(event.event_id.clone());
+        mint_after(&mut visibility_event, &after);
         if let Err(error) = ctx.ledger.write_event(&visibility_event).await {
             return finish_callback(
                 "task_completed",
@@ -1323,6 +1377,7 @@ mod tests {
         /// models a store that does not track bindings.
         current: HashMap<String, BoundPublication>,
         lease_expiry_supported: bool,
+        causal_floor: Option<String>,
     }
 
     impl MockTaskLookup {
@@ -1332,6 +1387,7 @@ mod tests {
                 publications: HashMap::new(),
                 current: HashMap::new(),
                 lease_expiry_supported: false,
+                causal_floor: None,
             }
         }
 
@@ -1374,6 +1430,10 @@ mod tests {
                 .get(task_id)
                 .cloned()
                 .unwrap_or(BoundPublication::Untracked))
+        }
+
+        async fn causal_floor(&self, _task_id: &str) -> Result<Option<String>, String> {
+            Ok(self.causal_floor.clone())
         }
     }
 
@@ -3106,6 +3166,104 @@ mod tests {
             cancel_requested: false,
             requires_visible_output,
         }
+    }
+
+    /// Every visibility fact the server records is minted strictly after the
+    /// facts it observed for the task and its run, and after the completion or
+    /// claim it follows, so a ledger rebuild in event-ID order folds it after
+    /// them however far this replica's clock lags.
+    #[tokio::test]
+    async fn visibility_facts_are_minted_after_the_facts_they_follow() {
+        // A projection folded by a replica whose clock is far ahead.
+        let floor = ulid::Ulid::from_parts(1 << 46, 7).to_string();
+        let visibility_ids = |events: &[OrchestrationEvent]| {
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.data,
+                        OrchestrationEventData::TaskOutputVisibilityChanged { .. }
+                    )
+                })
+                .map(|event| event.event_id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // A late claim: bound pending, then verified.
+        let ledger = Arc::new(MockLedger::default());
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", succeeded_attempt(true, "SUCCEEDED"));
+        lookup.set_current(
+            "task-1",
+            BoundPublication::Bound(Box::new(publication_descriptor())),
+        );
+        lookup.causal_floor = Some(floor.clone());
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(matches!(result, CallbackResult::Ok(_)), "{result:?}");
+        let ids = visibility_ids(&ledger.events.lock().expect("events"));
+        assert_eq!(ids.len(), 2, "the pending claim and its verdict");
+        assert!(ids[0] > floor, "claim {} after floor {floor}", ids[0]);
+        assert!(ids[1] > ids[0], "verdict {} after claim {}", ids[1], ids[0]);
+
+        // A completion that carries its claim, verified in the same callback.
+        let ledger = Arc::new(MockLedger::default());
+        let ctx = CallbackContext::new(
+            Arc::clone(&ledger),
+            Arc::new(MockTokenValidator::allow_all()),
+            "tenant-1",
+            "workspace-1",
+        )
+        .with_publication_verifier(Arc::new(MockPublicationVerifier::default()));
+        let mut lookup = MockTaskLookup::new();
+        lookup.add_task("task-1", succeeded_attempt(true, "RUNNING"));
+        lookup.set_current(
+            "task-1",
+            BoundPublication::Bound(Box::new(publication_descriptor())),
+        );
+        lookup.causal_floor = Some(floor.clone());
+        let result = handle_task_completed(
+            &ctx,
+            "task-1",
+            "token",
+            completion_with(publication_descriptor()),
+            &lookup,
+        )
+        .await;
+        assert!(matches!(result, CallbackResult::Ok(_)), "{result:?}");
+        let events = ledger.events.lock().expect("events");
+        let completion = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.data,
+                    OrchestrationEventData::TaskCompletionRecorded { .. }
+                )
+            })
+            .expect("completion")
+            .event_id
+            .clone();
+        let ids = visibility_ids(&events);
+        assert_eq!(ids.len(), 1, "the verdict");
+        assert!(ids[0] > floor, "verdict {} after floor {floor}", ids[0]);
+        assert!(
+            ids[0] > completion,
+            "verdict {} after completion {completion}",
+            ids[0]
+        );
     }
 
     fn completion_with(publication: PublicationDescriptor) -> TaskCompletedRequest {

@@ -282,6 +282,25 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         Ok(self.get_task_row(task_id)?.and_then(|row| row.publication))
     }
 
+    /// The later of the task row's and its run row's versions in the
+    /// request's projection: the latest facts this server has observed for the
+    /// task when it records a visibility fact.
+    async fn causal_floor(&self, task_id: &str) -> Result<Option<String>, String> {
+        let Some(row) = self.get_task_row(task_id)? else {
+            return Ok(None);
+        };
+        let run_version = self
+            .state
+            .runs
+            .get(&row.run_id)
+            .map(|run| run.row_version.clone());
+        let task_version = row.row_version;
+        Ok(Some(match run_version {
+            Some(run) => run.max(task_version),
+            None => task_version,
+        }))
+    }
+
     /// Reloads the visible projection: the request's snapshot predates the
     /// binding fact this handler has just made durable.
     async fn current_task_publication(&self, task_id: &str) -> Result<BoundPublication, String> {
@@ -1656,6 +1675,8 @@ mod tests {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
             materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state: FoldTaskState::Running,
@@ -2419,6 +2440,8 @@ mod tests {
         TaskRow {
             fold_capabilities: std::collections::BTreeSet::default(),
             materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

@@ -99,7 +99,8 @@ pub async fn validate_native_delta_append(
             let compatible = matches!(
                 (table.kind.as_str(), file.data_type()),
                 ("date", DataType::Date32)
-                    | ("long", DataType::Int64)
+                    // Parquet 60 restores the Arrow duration hint on a Parquet long.
+                    | ("long", DataType::Int64 | DataType::Duration(_))
                     | ("integer", DataType::Int32)
                     | ("string", DataType::Utf8 | DataType::LargeUtf8)
                     | ("boolean", DataType::Boolean)

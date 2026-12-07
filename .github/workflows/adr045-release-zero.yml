@@ -1,0 +1,122 @@
+name: ADR-045 release-zero evidence
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/adr045-release-zero.yml'
+      - 'scripts/release-zero/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: writer
+            revision: 1e6835867114f8ca0932f1c199ceaaef090e50e2
+            channel: '1.95.0'
+            lock: e1f078a999de98f464678b264f34843b0c91bac78074a04aebea29d2200f85f4
+            toolchain: b92c83714be2b9e2d73533f0de2fa3f4a55f31a3ba5ddf95ff13889536de81a8
+          - role: tagged
+            revision: 7eb60dcf1e8a3f3906b238d45ea66cf436ffd93b
+            channel: '1.88'
+            lock: f9045ac19d7aa85800e63709cd2424947c1f6cb42370a541ee5e1f165ff5a4d0
+            toolchain: 4ead1dab6070e04963977697ec6a1998975271d84d09e7ca9e48017a32d9f96c
+          - role: reader
+            revision: 5ab02089341ee5cb569ec288dc55e370c003c4e6
+            channel: '1.95.0'
+            lock: 9f19de0e4b11d406751881734dcb744e78b7b41bcdb24ede6feda12f1055b08a
+            toolchain: b92c83714be2b9e2d73533f0de2fa3f4a55f31a3ba5ddf95ff13889536de81a8
+    env:
+      CARGO_TARGET_DIR: /tmp/release-zero-target
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      REVISION: ${{ matrix.revision }}
+      ROLE: ${{ matrix.role }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ matrix.revision }}
+          path: source
+          fetch-tags: true
+          fetch-depth: 0
+      - name: Verify source inputs
+        working-directory: source
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          if [[ "$ROLE" == tagged ]]; then test "$(git rev-parse 'v0.3.0^{commit}')" = "$REVISION"; fi
+          echo '${{ matrix.lock }}  Cargo.lock' | sha256sum -c -
+          echo '${{ matrix.toolchain }}  rust-toolchain.toml' | sha256sum -c -
+          df -h .
+      - name: Install pinned compiler and protoc
+        run: |
+          rustup toolchain install ${{ matrix.channel }} --profile minimal
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Build and identify binaries from the clean checkout
+        working-directory: source
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.channel }}
+        run: |
+          mkdir ../bundle
+          {
+            git rev-parse HEAD
+            sha256sum Cargo.lock rust-toolchain.toml
+            rustc -vV
+            cargo -V
+            echo 'dev profile, default package features, dev debug=0, incremental=0'
+          } > ../bundle/identity.txt
+          cargo tree --locked -e features -p arco-api -p arco-compactor > ../bundle/features.txt
+          cargo build --locked -p arco-api --bin arco-api -p arco-compactor --bin arco-compactor
+          target_dir="$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
+          cp "$target_dir/debug/arco-api" "$target_dir/debug/arco-compactor" ../bundle/
+          test -z "$(git status --porcelain)"
+          if [[ "$ROLE" == writer ]]; then
+            mkdir -p crates/arco-api/examples
+            cp ../scripts/release-zero/fixture.rs crates/arco-api/examples/release_zero_fixture.rs
+            cargo build --locked -p arco-api --example release_zero_fixture
+            cp "$target_dir/debug/examples/release_zero_fixture" ../bundle/
+          fi
+          cd ../bundle
+          sha256sum ./* | tee SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: binary-${{ matrix.role }}
+          path: bundle/
+          retention-days: 7
+          if-no-files-found: error
+
+  observe:
+    needs: binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: binaries
+      - name: Verify executable digests before execution
+        run: |
+          for role in writer tagged reader; do
+            (cd "binaries/binary-$role" && sha256sum -c SHA256SUMS && chmod +x arco-api arco-compactor)
+          done
+          chmod +x binaries/binary-writer/release_zero_fixture
+      - name: Exercise fresh copies in the S3 emulator
+        run: |
+          docker compose up --detach --wait --wait-timeout 180 minio-init
+          python -m pip install 'boto3==1.43.110'
+          python scripts/release-zero/observe.py binaries evidence
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: release-zero-evidence
+          path: evidence/
+          if-no-files-found: error

@@ -33,7 +33,7 @@ use arco_flow::orchestration::events::{
 };
 use arco_flow::orchestration::flow_service::append_events_and_compact;
 use arco_flow::orchestration::fold_capabilities::{
-    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+    DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, PARTITION_MATERIALIZATION_ORDER_V1, manifest_supports,
 };
 use arco_worker_contract::{ErrorCategory, PublicationDescriptor, TaskError, TaskOutput};
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -869,13 +869,11 @@ async fn barrier_precedes_bound_events_and_a_capability_aware_rebuild_replays_th
 async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
     let ledger_paths = barrier_then_bound_ledger_events(&storage).await;
-    let pointer: Value = serde_json::from_slice(
-        &storage
-            .get_raw(arco_flow::orchestration_manifest_pointer_path())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let pointer_bytes = storage
+        .get_raw(arco_flow::orchestration_manifest_pointer_path())
+        .await
+        .unwrap();
+    let pointer: Value = serde_json::from_slice(&pointer_bytes).unwrap();
     let manifest_path = pointer["manifest_path"].as_str().unwrap().to_string();
     let mut manifest: Value =
         serde_json::from_slice(&storage.get_raw(&manifest_path).await.unwrap()).unwrap();
@@ -912,6 +910,19 @@ async fn rebuild_by_a_compactor_without_the_capability_fails_closed() {
     .unwrap();
     assert_eq!(selected["manifest_path"], pointer["manifest_path"]);
     assert!(compactor.load_state().await.is_err());
+    let error = compactor.compact_events(Vec::new()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("future_area.feature.v9"),
+        "{error}"
+    );
+    assert_eq!(
+        storage
+            .get_raw(arco_flow::orchestration_manifest_pointer_path())
+            .await
+            .unwrap()
+            .as_ref(),
+        pointer_bytes.as_ref()
+    );
 }
 
 /// Moves a fact of `RUN` to `run`; a completion records `code` as its code
@@ -1034,116 +1045,319 @@ fn up_partition(state: &FoldState) -> PartitionStatusRow {
         .expect("partition row")
 }
 
-/// Compacts the mixed history in a fresh workspace: `p`'s run before the
-/// verified-output barrier, then the runs of `a` and `b`, then `b`'s failure
-/// and `a`'s facts in separate commits, `b`'s first when `b_first`. Every
-/// compaction reloads the projection from its Parquet deltas. Returns the
-/// reloaded partition row after checking that the deltas after the barrier
-/// keep acceptance order and that a clean rebuild of the same ledger events
-/// reaches the same row.
-async fn compact_mixed_history(facts: &MixedFacts, b_first: bool) -> PartitionStatusRow {
-    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
-    let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
-    let ledger = LedgerWriter::new(storage.clone());
-    let load = || async {
-        MicroCompactor::new(storage.clone())
+/// Reapply the pointer-selected batches, including capability-only publications.
+async fn replay_partition_history(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    after_failure: (&str, &PartitionStatusRow),
+) {
+    let target = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let ledger = LedgerWriter::new(target.clone());
+    let (mut revision, live) = compactor.load_state().await.unwrap();
+    let mut history = Vec::new();
+    loop {
+        let previous = revision.previous_manifest_path.clone();
+        history.push(revision);
+        let Some(path) = previous else { break };
+        revision = serde_json::from_slice(&storage.get_raw(&path).await.unwrap()).unwrap();
+    }
+    for selected in history.iter().rev() {
+        let replay = MicroCompactor::new(target.clone())
             .with_lease_expiry_fold_support(false)
+            .with_partition_materialization_order_ready(manifest_supports(
+                selected,
+                PARTITION_MATERIALIZATION_ORDER_V1,
+            ));
+        let mut events = Vec::new();
+        for fact in &selected.publication_witness.as_ref().unwrap().events {
+            events
+                .push(serde_json::from_slice(&storage.get_raw(&fact.path).await.unwrap()).unwrap());
+        }
+        if events.is_empty() {
+            replay
+                .require_fold_capabilities(&selected.fold_capabilities)
+                .await
+                .unwrap();
+        } else {
+            commit(&ledger, &replay, events).await;
+        }
+        let (manifest, state) = replay.load_state().await.unwrap();
+        assert_eq!(manifest.fold_capabilities, selected.fold_capabilities);
+        if selected.manifest_id == after_failure.0 {
+            assert_eq!(&up_partition(&state), after_failure.1);
+        }
+    }
+    assert_eq!(
+        MicroCompactor::new(target)
             .load_state()
             .await
             .unwrap()
-    };
+            .1
+            .partition_status,
+        live.partition_status
+    );
+}
 
-    let mut ledger_events = single_task_run("p", false, 1);
-    ledger_events.push(facts.p_completed.clone());
-    commit(&ledger, &compactor, ledger_events.clone()).await;
+async fn publish_mixed_history_barrier(
+    ledger: &LedgerWriter,
+    off: &MicroCompactor,
+    ready: &MicroCompactor,
+    facts: &MixedFacts,
+    ready_at_barrier: bool,
+) -> BTreeSet<String> {
+    let mut setup = single_task_run("p", false, 1);
+    setup.push(facts.p_completed.clone());
+    setup.extend(single_task_run("b", false, 21));
+    setup.extend(single_task_run("c", false, 31));
+    commit(ledger, ready, setup).await;
+    let (legacy, legacy_state) = off.load_state().await.unwrap();
+    assert!(legacy.fold_capabilities.is_empty());
+    assert!(!legacy.l0_deltas.last().unwrap().task_acceptance_ordered);
     assert_eq!(
-        up_partition(&load().await.1).last_materialization_version,
-        None,
-        "a row folded before the barrier records no version"
+        up_partition(&legacy_state).last_materialization_version,
+        None
     );
 
-    compactor
+    let error = ready
         .require_fold_capabilities(&BTreeSet::from([
-            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()
+            PARTITION_MATERIALIZATION_ORDER_V1.to_owned()
+        ]))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    );
+    assert_eq!(
+        off.load_state().await.unwrap().0.manifest_id,
+        legacy.manifest_id
+    );
+
+    let publisher = if ready_at_barrier { ready } else { off };
+    publisher
+        .require_fold_capabilities(&BTreeSet::from([
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()
         ]))
         .await
         .unwrap();
-    let setup = [
-        single_task_run("a", true, 11),
-        single_task_run("b", false, 21),
-    ]
-    .concat();
-    let a_facts = vec![facts.a_completed.clone(), facts.a_verified.clone()];
-    let b_facts = vec![facts.b_failed.clone()];
-    let batches = if b_first {
-        [setup, b_facts, a_facts]
-    } else {
-        [setup, a_facts, b_facts]
-    };
-    for batch in batches {
-        let after_b = batch
-            .iter()
-            .any(|fact| fact.event_id == facts.b_failed.event_id);
-        ledger_events.extend(batch.clone());
-        commit(&ledger, &compactor, batch).await;
-        if b_first && after_b {
-            let row = up_partition(&load().await.1);
-            assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
-            assert_eq!(
-                row.last_materialization_version.as_deref(),
-                Some(facts.p_completed.event_id.as_str()),
-                "the failure records p's version and the reload keeps it"
-            );
-            assert_eq!(row.row_version, facts.b_failed.event_id);
-        }
-    }
-
-    let (manifest, state) = load().await;
+    let (barrier, _) = off.load_state().await.unwrap();
+    assert_ne!(legacy.manifest_id, barrier.manifest_id);
+    assert!(
+        barrier
+            .publication_witness
+            .as_ref()
+            .unwrap()
+            .events
+            .is_empty()
+    );
     assert!(manifest_supports(
-        &manifest,
+        &barrier,
         DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
     ));
-    assert!(manifest.l0_deltas.len() >= 4, "{:?}", manifest.l0_deltas);
-    let (legacy_delta, ordered_deltas) = manifest.l0_deltas.split_first().unwrap();
-    assert!(!legacy_delta.task_acceptance_ordered);
-    assert!(
-        ordered_deltas
-            .iter()
-            .all(|delta| delta.task_acceptance_ordered)
+    assert_eq!(
+        manifest_supports(&barrier, PARTITION_MATERIALIZATION_ORDER_V1),
+        ready_at_barrier
     );
-    let rebuilt = rebuild(ledger_events).await;
-    assert_eq!(rebuilt.partition_status, state.partition_status);
-    up_partition(&state)
+
+    barrier.fold_capabilities
 }
 
-/// Mixed history across compactions and reloads. Unbound run `b`'s failure,
-/// compacted before bound run `a`'s completion and verification, keeps the
-/// version of `p`'s earlier materialization, so `a` owns the materialization,
-/// with its version, code version and verification time, and `b` the attempt,
-/// whichever of them compacts first.
-#[tokio::test]
-async fn mixed_partition_history_does_not_depend_on_compaction_order() {
-    let facts = mixed_facts();
-    // Boxed: each history drives several compactions, a large future.
-    let b_first = Box::pin(compact_mixed_history(&facts, true)).await;
-    let a_first = Box::pin(compact_mixed_history(&facts, false)).await;
-    for row in [&b_first, &a_first] {
+async fn finish_mixed_history(
+    ledger: &LedgerWriter,
+    compactor: &MicroCompactor,
+    facts: &MixedFacts,
+    ready_at_barrier: bool,
+) {
+    commit(ledger, compactor, single_task_run("a", true, 11)).await;
+    commit(ledger, compactor, vec![facts.a_completed.clone()]).await;
+    commit(ledger, compactor, vec![facts.a_verified.clone()]).await;
+    let row = up_partition(&compactor.load_state().await.unwrap().1);
+    if ready_at_barrier {
         assert_eq!(row.last_materialization_run_id.as_deref(), Some("a"));
         assert_eq!(
-            row.last_materialization_code_version.as_deref(),
-            Some("code-a")
-        );
-        assert_eq!(
-            row.last_materialization_version.as_deref(),
-            Some(facts.a_completed.event_id.as_str())
+            row.last_materialization_version.as_ref(),
+            Some(&facts.a_completed.event_id)
         );
         assert_eq!(
             row.last_materialization_at,
             Some(base_time() + Duration::hours(1))
         );
-        assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
-        assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
-        assert_eq!(row.row_version, facts.b_failed.event_id);
+    } else {
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
+        assert_eq!(row.last_materialization_version, None);
     }
-    assert_eq!(b_first, a_first);
+    let c = on_run(
+        completed(45, UP, 1, TaskOutcome::Succeeded, None, false),
+        "c",
+        "code-c",
+    );
+    commit(ledger, compactor, vec![c.clone()]).await;
+    let (manifest, state) = compactor.load_state().await.unwrap();
+    assert!(manifest_supports(
+        &manifest,
+        PARTITION_MATERIALIZATION_ORDER_V1
+    ));
+    let row = up_partition(&state);
+    assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
+    assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+    assert_eq!(row.row_version, facts.b_failed.event_id);
+    if ready_at_barrier {
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some("c"));
+        assert_eq!(
+            row.last_materialization_code_version.as_deref(),
+            Some("code-c")
+        );
+        assert_eq!(row.last_materialization_version.as_ref(), Some(&c.event_id));
+    } else {
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
+        assert_eq!(
+            row.last_materialization_code_version.as_deref(),
+            Some("code-p")
+        );
+        assert_eq!(row.last_materialization_version, None);
+    }
+}
+
+/// Both histories have P/10 before the verified-output barrier and B/50 before
+/// the first bound envelope. The old cut has already lost P's completion ID.
+async fn compact_mixed_history(ready_at_barrier: bool) {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    let off = MicroCompactor::new(storage.clone())
+        .with_lease_expiry_fold_support(false)
+        .with_partition_materialization_order_ready(false);
+    let ready = off.clone().with_partition_materialization_order_ready(true);
+    let facts = mixed_facts();
+    let barrier = Box::pin(publish_mixed_history_barrier(
+        &ledger,
+        &off,
+        &ready,
+        &facts,
+        ready_at_barrier,
+    ))
+    .await;
+    commit(&ledger, &off, vec![facts.b_failed.clone()]).await;
+    let (cut, state) = off.load_state().await.unwrap();
+    assert_eq!(cut.fold_capabilities, barrier);
+    assert!(cut.l0_deltas.last().unwrap().task_acceptance_ordered);
+    let row = up_partition(&state);
+    assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
+    assert_eq!(
+        row.last_materialization_version.as_ref(),
+        ready_at_barrier.then_some(&facts.p_completed.event_id)
+    );
+    assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+    assert_eq!(row.row_version, facts.b_failed.event_id);
+    let after_failure = row;
+    if !ready_at_barrier {
+        assert!(
+            off.require_fold_capabilities(&BTreeSet::from([
+                PARTITION_MATERIALIZATION_ORDER_V1.to_owned()
+            ]))
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            off.load_state().await.unwrap().0.manifest_id,
+            cut.manifest_id
+        );
+        ready.compact_events(Vec::new()).await.unwrap();
+        let (enabled, state) = off.load_state().await.unwrap();
+        assert!(manifest_supports(
+            &enabled,
+            PARTITION_MATERIALIZATION_ORDER_V1
+        ));
+        assert_ne!(enabled.manifest_id, cut.manifest_id);
+        assert_eq!(up_partition(&state), after_failure);
+    }
+
+    Box::pin(finish_mixed_history(
+        &ledger,
+        &off,
+        &facts,
+        ready_at_barrier,
+    ))
+    .await;
+    Box::pin(replay_partition_history(
+        &storage,
+        &off,
+        (&cut.manifest_id, &after_failure),
+    ))
+    .await;
+    if !ready_at_barrier {
+        // An advancing attempt persists the historical bound before replacing row_version.
+        let mut later = single_task_run("d", false, 61);
+        let failure = event(70, on_run(facts.b_failed.clone(), "d", "code-d").data);
+        later.push(failure.clone());
+        commit(&ledger, &off, later).await;
+        let row = up_partition(&off.load_state().await.unwrap().1);
+        assert_eq!(row.row_version, failure.event_id);
+        assert_eq!(row.last_materialization_run_id.as_deref(), Some("p"));
+        assert_eq!(
+            row.last_materialization_version.as_ref(),
+            Some(&facts.b_failed.event_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_partition_order_barrier_before_unbound_failure_survives_replay() {
+    Box::pin(compact_mixed_history(true)).await;
+}
+
+#[tokio::test]
+async fn verified_output_cut_without_partition_order_keeps_the_failed_attempt_as_bound() {
+    Box::pin(compact_mixed_history(false)).await;
+}
+
+#[tokio::test]
+async fn marked_setup_activates_partition_order_and_a_later_failure_keeps_verified_output() {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).unwrap();
+    let ledger = LedgerWriter::new(storage.clone());
+    let ready = MicroCompactor::new(storage.clone())
+        .with_lease_expiry_fold_support(false)
+        .with_partition_materialization_order_ready(true);
+    let facts = mixed_facts();
+    let mut legacy = single_task_run("p", false, 1);
+    legacy.push(facts.p_completed);
+    legacy.extend(single_task_run("b", false, 21));
+    commit(&ledger, &ready, legacy).await;
+    commit(&ledger, &ready, single_task_run("a", true, 11)).await;
+    let (manifest, _) = ready.load_state().await.unwrap();
+    assert!(manifest_supports(
+        &manifest,
+        PARTITION_MATERIALIZATION_ORDER_V1
+    ));
+    assert!(manifest_supports(
+        &manifest,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    commit(
+        &ledger,
+        &ready,
+        vec![facts.a_completed.clone(), facts.a_verified],
+    )
+    .await;
+    commit(&ledger, &ready, vec![facts.b_failed.clone()]).await;
+    let (manifest, state) = ready.load_state().await.unwrap();
+    let row = up_partition(&state);
+    assert_eq!(row.last_materialization_run_id.as_deref(), Some("a"));
+    assert_eq!(
+        row.last_materialization_code_version.as_deref(),
+        Some("code-a")
+    );
+    assert_eq!(
+        row.last_materialization_version,
+        Some(facts.a_completed.event_id)
+    );
+    assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
+    assert_eq!(row.last_attempt_outcome, Some(TaskOutcome::Failed));
+    assert_eq!(row.row_version, facts.b_failed.event_id);
+    Box::pin(replay_partition_history(
+        &storage,
+        &ready,
+        (&manifest.manifest_id, &row),
+    ))
+    .await;
 }

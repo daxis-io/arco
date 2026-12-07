@@ -243,19 +243,18 @@ Under this rule:
   row and applied when that completion folds. Only facts for the attempt in
   flight and the next one are held, and they are discarded when that attempt
   ends without success, its lease expires or the run is cancelled.
-- `partition_status` orders attempts and materializations independently for
-  every fact once the workspace has enabled the verified-output capability,
-  whether or not the fact's run is bound, as well as for every fact of a bound
-  run and for any fact on a row that already records a materialization
-  version. A later attempt on the partition, even a failed one or one by an
-  unbound run, owns `last_attempt_*` but does not supersede a materialization;
-  only a later materialization does, whether recorded at completion or after
-  verification. Workspaces that never enable the capability keep the single
-  ordering they always had. A row whose materialization was recorded before
-  the workspace enabled the capability, and whose version a later attempt had
-  already moved past, no longer knows that materialization's version; it is
-  ordered by the row's version at its first fact under the capability, so a
-  materialization that sorts below that version is dropped as before. A
+- With verified-output v1, bound facts and rows with a recorded materialization
+  version order attempts and materializations independently. The additional
+  `partition_status.materialization_order.v1` marker extends that ordering to
+  unbound facts on unversioned rows. The latest attempt can fail while an earlier
+  completion owns the materialization. Upgrade every manifest reader and
+  compactor before setting `ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY=true`
+  on a compactor. It can then activate the marker at the verified-output barrier
+  or in an existing verified-output workspace. Disabling the setting stops new
+  activation and continues marked work. Older builds refuse marked manifests.
+  A row already advanced past an unversioned materialization, including under
+  verified-output v1 alone, uses the row version as a conservative upper bound.
+  A completion below the bound leaves the materialization in place. A
   definitive rejection records the attempt it judges as failed even when its
   event ID sorts below that attempt's completion.
 

@@ -346,6 +346,7 @@ pub struct MicroCompactor {
     retention_limits: RetentionLimits,
     tombstone_mode: DeltaTombstoneMode,
     lease_expiry_fold_supported: bool,
+    partition_materialization_order_ready: bool,
 }
 
 /// Result of a micro-compaction run.
@@ -371,15 +372,7 @@ impl MicroCompactor {
     /// Creates a new micro-compactor.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
-        Self {
-            storage,
-            tenant_secret: Redacted::default(),
-            durability_mode: DurabilityMode::Visible,
-            retention_limits: RetentionLimits::from_env_or_default(),
-            tombstone_mode: DeltaTombstoneMode::from_env(),
-            lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
-        }
+        Self::with_tenant_secret(storage, Vec::new())
     }
 
     /// Creates a new micro-compactor with a tenant HMAC secret.
@@ -391,6 +384,10 @@ impl MicroCompactor {
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
+            partition_materialization_order_ready: std::env::var(
+                "ARCO_FLOW_PARTITION_MATERIALIZATION_ORDER_READY",
+            )
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
             lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
                 .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
         }
@@ -427,6 +424,15 @@ impl MicroCompactor {
         self
     }
 
+    /// Allows first publication of the partition ordering marker in a verified-output
+    /// workspace after all manifest readers and compactors support it. Turning this
+    /// off still honors a marker on the selected manifest.
+    #[must_use]
+    pub const fn with_partition_materialization_order_ready(mut self, ready: bool) -> Self {
+        self.partition_materialization_order_ready = ready;
+        self
+    }
+
     /// Returns whether this compactor is configured to advertise lease expiry.
     #[must_use]
     pub const fn lease_expiry_fold_enabled(&self) -> bool {
@@ -444,6 +450,9 @@ impl MicroCompactor {
         match capability {
             fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
             fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1 => {
+                self.partition_materialization_order_ready
+            }
             _ => false,
         }
     }
@@ -813,9 +822,16 @@ impl MicroCompactor {
             // Once published, it is never removed.
             let lease_expiry_enabled = has_lease_expiry || self.lease_expiry_fold_supported;
 
+            let po = fold_capabilities::PARTITION_MATERIALIZATION_ORDER_V1;
+            let verified_output = fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+            let activate_existing_workspace = self.partition_materialization_order_ready
+                && manifest.fold_capabilities.contains(verified_output)
+                && !manifest.fold_capabilities.contains(po);
+
             // A capability-only request still publishes, so the barrier exists
             // before any work that depends on it is written.
             if pull.is_none()
+                && !activate_existing_workspace
                 && has_lease_expiry == lease_expiry_enabled
                 && event_paths.is_empty()
                 && fencing_token.is_none()
@@ -943,6 +959,16 @@ impl MicroCompactor {
                     ),
                 }));
             }
+            let verified_workspace = manifest.fold_capabilities.contains(verified_output)
+                || required_capabilities.contains(verified_output);
+            if required_capabilities.contains(po) && !verified_workspace {
+                return Err(Error::configuration(format!(
+                    "{po} requires {verified_output}"
+                )));
+            }
+            if self.partition_materialization_order_ready && verified_workspace {
+                required_capabilities.insert(po.to_owned());
+            }
             // Each capability is first enabled only under its own readiness
             // rule (ADR-046). A marker the selected manifest already carries is
             // kept whatever this compactor's configuration.
@@ -969,15 +995,8 @@ impl MicroCompactor {
             let task_acceptance_ordered = lease_expiry_enabled
                 || !manifest.fold_capabilities.is_empty()
                 || !required_capabilities.is_empty();
-            // Once the workspace enables the verified-output rule, partition
-            // rows order attempts and materializations independently for every
-            // fact, bound run or not, so an unbound attempt keeps the version
-            // of the materialization it moves past. The flag is derived from
-            // the selected manifest and this batch, never persisted, and
-            // cleared after the batch folds.
-            let verified_output = fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
-            state.verified_output_workspace = manifest.fold_capabilities.contains(verified_output)
-                || required_capabilities.contains(verified_output);
+            state.partition_materialization_order =
+                manifest.fold_capabilities.contains(po) || required_capabilities.contains(po);
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -1013,7 +1032,7 @@ impl MicroCompactor {
                     state.idempotency_keys.remove(&event.idempotency_key);
                 }
             }
-            state.verified_output_workspace = false;
+            state.partition_materialization_order = false;
 
             // Compute delta state (rows changed by this batch) and the
             // tombstones for rows deleted by this batch.

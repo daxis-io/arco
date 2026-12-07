@@ -1713,7 +1713,7 @@ fn permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
     orders
 }
 
-/// Folds `legacy` in a workspace that has not enabled the verified-output
+/// Folds `legacy` in a workspace that has not enabled the partition ordering
 /// rule, then `events` after it has, as the compactor folds batches on either
 /// side of that barrier.
 fn fold_across_barrier<'a>(
@@ -1721,7 +1721,7 @@ fn fold_across_barrier<'a>(
     events: impl IntoIterator<Item = &'a OrchestrationEvent>,
 ) -> FoldState {
     let mut state = fold_all(legacy);
-    state.verified_output_workspace = true;
+    state.partition_materialization_order = true;
     for event in events {
         state.fold_event(event);
     }
@@ -1730,7 +1730,7 @@ fn fold_across_barrier<'a>(
 
 /// A history on partition `up` that mixes bound and unbound runs.
 ///
-/// Before the workspace enables the verified-output rule, unbound run `p`
+/// Before the workspace enables the partition ordering rule, unbound run `p`
 /// materializes at 10 with `code-p`. After it, bound run A (`RUN`) completes
 /// at 40 with `code-a`, its output awaiting verification, and is verified at
 /// 60; unbound run `b` fails terminally at 50; and unbound, computation-only

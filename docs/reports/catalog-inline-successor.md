@@ -18,19 +18,23 @@ stdout, fixture setup, the stock seed, independent reads, and replay. The
 pair is the sum of the two measured calls in that arm and block. The
 fixture counted all HTTP attempts during each call.
 
-| Pair | First HEAD / GET / PUT | Second HEAD / GET / PUT | Pair HEAD / GET / PUT | Median first / second / pair (ms) |
-| --- | --- | --- | --- | --- |
-| Stock + stock | 17–19 / 6–7 / 5 | 31 / 9 / 5 | 48–50 / 15–16 / 10 | 23.113 / 34.216 / 57.223 |
-| Inline + inline | 2 / 5 / 1 | 2 / 4 / 5 | 4 / 9 / 6 | 14.578 / 20.733 / 35.379 |
-| Inline + canonical | 2 / 5 / 1 | 2 / 4 / 9 | 4 / 9 / 10 | 14.745 / 22.554 / 37.278 |
+| Pair | First HEAD / GET / PUT | Second HEAD / GET / PUT | Pair HEAD / GET / PUT | Immutable PUTs outstanding after first / second ack | Median first / second / pair (ms) |
+| --- | --- | --- | --- | --- | --- |
+| Stock + stock | 17–19 / 6–7 / 5 | 31 / 9 / 5 | 48–50 / 15–16 / 10 | 0 / 0 | 23.113 / 34.216 / 57.223 |
+| Inline + inline | 2 / 5 / 1 | 2 / 4 / 5 | 4 / 9 / 6 | 4 / 4 | 14.578 / 20.733 / 35.379 |
+| Inline + canonical | 2 / 5 / 1 | 2 / 4 / 9 | 4 / 9 / 10 | 4 / 0 | 14.745 / 22.554 / 37.278 |
 
-The first create defers four immutable writes. Both successors pay those
+The first inline create defers four immutable writes. Both successors pay those
 four. The inline successor leaves four of its own outstanding, for ten
 total if later materialized, before any separate fold CAS. The canonical
-successor finishes both closures by its acknowledgement. These measurements
-cover a debug binary, in-process candidate rendering, fixture ETags, a cold
-client and local HTTP. They do not establish a native API, steady-state or
-provider latency improvement.
+successor finishes both closures by its acknowledgement.
+
+The stock authority reads and validates against the remote fixture. The
+prototype fetches the pinned catalog closure and runs the authority's reads
+and validation against a private MemoryBackend. That changes the number of
+remote HEADs and GETs as well as PUTs. The acknowledgement timings include
+both changes, so they cannot isolate the latency effect of eliminating PUTs.
+They cover a debug binary, fixture ETags, a cold client and local HTTP.
 
 <details>
 <summary>Each paired sample in microseconds (first / second / sum)</summary>
@@ -52,8 +56,8 @@ provider latency improvement.
 
 </details>
 
-The passing run used 254 distinct processes and 3,837 HTTP attempts including
-setup, inspection and fault phases. The unmodified #579 boundary runner passed
+The 12-block run at `0ba50245` used 254 distinct processes and 3,837 HTTP
+attempts including setup, inspection and fault phases. The unmodified #579 boundary runner passed
 across 30 processes and 564 attempts. Its manual one-PUT assertion exited 1
 on the transaction, segment, index, manifest and HEAD writes. The original
 Moraine runner also passed (29 processes, 162 attempts).
@@ -109,29 +113,44 @@ A competing writer can leave orphan bytes on either path.
 - A reader holds a request for the shared seed transaction after pinning the
   inline revision. Two successors pin that HEAD and race with the same key.
   The canonical writer wins. The inline writer's CAS receives 412. The reader
-  resumes and returns the original exact rows, receipts and intents directly
-  from its pinned view. A subsequent process recovers that same revision
-  through the parent's canonical closure.
-- A successor process is killed after two predecessor PUTs apply. HEAD still
-  selects the complete inline cut. A mismatching object at an occupied
+  resumes from its pinned view. The seed and winning create acknowledgements
+  supply the expected catalog IDs and receipt results. Each key must have one
+  matching intent. A fresh process checks the displaced revision through its
+  canonical closure, then another checks the successor cut against all three
+  acknowledged creates. Injecting a missing winning intent, a duplicate of that
+  intent, or the wrong manifest ID in its receipt made the updated check fail.
+- The canonical successor process is killed after two predecessor PUTs apply.
+  HEAD still selects the complete inline cut. A mismatching object at an occupied
   canonical path stops a new writer before CAS. With the actual crash bytes
-  restored, a fresh retry checks existing bytes, reconciles a dropped
-  acknowledgement for a third applied PUT, completes publication, and replays
-  the original result. The runner also rejects an altered ticket digest and
-  an over-cap inline create.
+  restored, a fresh process retries the second create. It checks existing bytes,
+  reconciles a dropped acknowledgement for a third predecessor PUT and commits
+  the canonical successor. A separate process then replays the **first** create
+  using its key and returns its original result with zero PUTs. The runner
+  also rejects an altered ticket digest and an over-cap inline create.
 
 ## Limits
 
-The tested retention horizon is the lifetime of an in-memory fixture through
-one successor, with GC disabled. The provider returns a fixed Last-Modified
+The writer admits exactly two experimental commits after the stock seed. It
+accepts the first create on sequence 1 and one successor on sequence 2. At
+sequence 3 it supports inspection and receipt replay. The closure covers only
+the catalog domain's uncompacted small-create layout.
+
+Publishing a new experimental cut requires an acknowledged final HEAD CAS. A
+lost CAS reply can leave the caller uncertain even if HEAD advanced. The
+explicit replay command can return an existing receipt. An absent receipt
+cannot settle an in-flight CAS, and a CAS loser has no automatic rebase or
+retry. The crash trial covers retry during predecessor materialization.
+
+Stock GC cannot run against the experimental HEAD. The tested retention
+horizon is the lifetime of an in-memory fixture through one successor, with
+GC disabled. The provider returns a fixed Last-Modified
 header. Reusing identical orphan bytes preserves their old modification time.
 Stock historical token protection uses the manifest's object age and a 30-day
 floor. An already-old orphan can therefore lose protection immediately upon
 displacement. Production activation requires a retention contract and an
 age-aware GC proof for the full closure and pinned readers. This run exercises
 no time advancement, collection, checkpoint, restore, maintenance, epoch
-migration, external retained references or projection delivery. A lost final
-HEAD acknowledgement and general ambiguous-outcome recovery remain open.
+migration, external retained references or projection delivery.
 
 ## Reproduce locally
 

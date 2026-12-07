@@ -134,14 +134,9 @@ def exact(run, root, label, ticket, expected):
     return result
 
 
-def measure(run, round_id, mode, requests, fault=False):
-    root = f"inline-proof-{uuid.uuid4().hex[:12]}"
-    prefix = f"{round_id}-{mode}-"
-    stock = mode == "stock"
-    seed, first, second = requests
-    seed_ack, _ = run(prefix + "seed", root, "catalog-create", *seed)
+def stock_seed(run, label, root, seed):
+    seed_ack, _ = run(label, root, "catalog-create", *seed)
     full_head = f"tenant={TENANT}/workspace={root}/{HEAD}"
-
     seed_pointer = json.loads(run.fixture.objects[full_head][0])
     seed_ack["revision"] = [
         seed_pointer[k]
@@ -152,6 +147,15 @@ def measure(run, round_id, mode, requests, fault=False):
             "manifest_checksum_sha256",
         )
     ]
+    return seed_ack, full_head
+
+
+def measure(run, round_id, mode, requests, fault=False):
+    root = f"inline-proof-{uuid.uuid4().hex[:12]}"
+    prefix = f"{round_id}-{mode}-"
+    stock = mode == "stock"
+    seed, first, second = requests
+    seed_ack, full_head = stock_seed(run, prefix + "seed", root, seed)
 
     def commit(which, command, req, count):
         before = run.fixture.objects[full_head][1]
@@ -340,8 +344,7 @@ def released_loser(actor, expected_error):
 def races(run):
     root = f"inline-proof-{uuid.uuid4().hex[:12]}"
     seed, first, second = [request(n) for n in ("seed", "first", "second")]
-    run("race-seed", root, "catalog-create", *seed)
-    head = f"tenant={TENANT}/workspace={root}/{HEAD}"
+    seed_ack, head = stock_seed(run, "race-seed", root, seed)
     base_etag = run.fixture.objects[head][1]
     with Actor(
         run.fixture, run.executable, "stale-stock", root, "catalog-create", first
@@ -366,7 +369,8 @@ def races(run):
     assert len(displaced) == 4 and orphans.keys().isdisjoint(displaced)
     assert all(Path(p).name.startswith("inline-") for p in displaced)
     ticket = json.dumps(a["revision"])
-    before, _ = run("race-before", root, "inline-exact", ticket)
+    expected = [(seed, seed_ack), (first, a)]
+    before = exact(run, root, "race-before", a["revision"], expected)
     with Actor(
         run.fixture, run.executable, "spanning-reader", root, "inline-exact", [ticket]
     ) as reader:
@@ -391,15 +395,14 @@ def races(run):
         after, rows = reader.collect()
         no_put(rows)
         assert not any(r["path"] in displaced for r in rows)
-    for result in (before, after):
-        result.pop("elapsed_us")
+    after.pop("elapsed_us")
     assert before == after
-    assert any(r["id"] == a["value"]["id"] for r in after["rows"])
     retained, rows = run("race-retained", root, "inline-exact", ticket)
     retained.pop("elapsed_us")
     assert retained == before and displaced.keys() <= {
         r["path"] for r in rows if r["method"] == "GET"
     }
+    exact(run, root, "race-latest", b["revision"], [*expected, (second, b)])
     for req, ack in [(first, a), (second, b)]:
         replay, rows = run("race-replay-" + req[1], root, "inline-replay", *req)
         assert replay["status"] == "replayed" and replay["value"] == ack["value"]

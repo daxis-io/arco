@@ -31,6 +31,10 @@
 //! - `G0 proposed requirement <id> (owner decision pending)`: behaviour no
 //!   current contract establishes, recorded for a contract decision.
 //!
+//! An adopted proposal becomes an ordinary case: `G0-PUB-GATE` (downstream
+//! dispatch waits for owner-verified upstream output) was adopted by owner
+//! decision on 2026-11-30 and runs by default.
+//!
 //! Run them with `--ignored` to reproduce the observations recorded in
 //! `docs/reports/2026-11-30-flow-engine-adoption-baseline.md`.
 
@@ -2061,11 +2065,11 @@ async fn upstream_publication_probe(
     (dispatched_keys(&h.delivered()), h.api_run(&run_id).await)
 }
 
-/// Proposed: a forged upstream publication holds downstream dispatch. The
-/// publication contract separates computation from readable publication but
-/// does not define downstream scheduling.
+/// `G0-PUB-GATE` (adopted by owner decision): a forged upstream publication
+/// fails owner verification. That failure propagates like an upstream
+/// failure: downstream tasks are never dispatched and are skipped, and the
+/// run fails.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a forged upstream publication does not hold downstream dispatch"]
 async fn g0_e_forged_upstream_publication_holds_downstream() {
     let (dispatched, run) =
         upstream_publication_probe(Behavior::SucceedWithForgedPublication, "g0-e-gate-forged")
@@ -2078,11 +2082,35 @@ async fn g0_e_forged_upstream_publication_holds_downstream() {
         api_task(&run, SRC_B)["outputVisibilityState"],
         run["state"],
     );
+    assert_eq!(
+        api_task(&run, SRC_A)["outputVisibilityState"],
+        "FAILED",
+        "{run}"
+    );
+    assert_eq!(api_task(&run, SRC_A)["state"], "FAILED", "{run}");
+    for downstream in [JOINED, TOTALS] {
+        let task = api_task(&run, downstream);
+        assert_eq!(task["state"], "SKIPPED", "{run}");
+        assert!(
+            task["errorMessage"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("upstream_output_unverified")),
+            "{task}"
+        );
+    }
+    assert_eq!(run["state"], "FAILED", "{run}");
+    println!(
+        "observed: dispatched {dispatched:?}; joined {} ({}); run {}",
+        api_task(&run, JOINED)["state"],
+        api_task(&run, JOINED)["errorMessage"],
+        run["state"]
+    );
 }
 
-/// Proposed: a missing upstream publication holds downstream dispatch.
+/// `G0-PUB-GATE` (adopted by owner decision): a missing upstream publication
+/// stays pending, so downstream tasks wait and the run stays running. No
+/// publication deadline exists yet.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a missing upstream publication does not hold downstream dispatch"]
 async fn g0_e_missing_upstream_publication_holds_downstream() {
     let (dispatched, run) =
         upstream_publication_probe(Behavior::SucceedWithoutPublication, "g0-e-gate-missing").await;
@@ -2093,6 +2121,19 @@ async fn g0_e_missing_upstream_publication_holds_downstream() {
         api_task(&run, SRC_A)["outputVisibilityState"],
         api_task(&run, SRC_B)["outputVisibilityState"],
         run["state"],
+    );
+    assert_eq!(
+        api_task(&run, SRC_A)["outputVisibilityState"],
+        "PENDING",
+        "{run}"
+    );
+    assert_eq!(api_task(&run, JOINED)["state"], "PENDING", "{run}");
+    assert_eq!(api_task(&run, TOTALS)["state"], "PENDING", "{run}");
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    println!(
+        "observed: dispatched {dispatched:?}; joined {}; run {}",
+        api_task(&run, JOINED)["state"],
+        run["state"]
     );
 }
 

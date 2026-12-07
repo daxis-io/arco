@@ -271,7 +271,7 @@ impl DeltaCommitCoordinator {
                 &self.paths.staging_payload(&key),
                 action,
             )?;
-            let mut receipt = DeltaCommitIdempotencyRecord::new(&key, &hash, response, now);
+            let mut receipt = DeltaCommitIdempotencyRecord::new(&key, &hash, None, response, now);
             receipt.owner_log_sha256 = Some(batch.log_sha256.clone());
             if matches!(
                 self.put_idempotency_record(&receipt).await?,

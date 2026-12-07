@@ -543,7 +543,7 @@ impl Gate {
             ),
             Self::ApiLocalOrchestrationCompaction => (
                 API_ORCHESTRATION_COMPACTION,
-                Item::Fn("compact_orchestration_events_with_fencing"),
+                Item::Fn("compact_orchestration_events_requiring"),
                 "let compactor = MicroCompactor::new(storage);",
             ),
             Self::FlowLocalCompaction => (
@@ -1354,6 +1354,11 @@ fn lock_families() -> Vec<Family> {
                     FLOW_SERVICE,
                     Item::Fn("orchestration_compaction_lock"),
                     "DistributedLock::new(storage.backend().clone(), lock_path)",
+                ),
+                caller(
+                    FLOW_SERVICE,
+                    Item::Fn("establish_fold_capability_barrier"),
+                    "let guard = orchestration_compaction_lock(storage)",
                 ),
                 caller(
                     FLOW_SERVICE,

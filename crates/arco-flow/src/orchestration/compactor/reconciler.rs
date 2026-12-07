@@ -589,7 +589,7 @@ mod tests {
             epoch: 1,
             previous_manifest_path,
             schema_version: 1,
-            fold_capabilities: Default::default(),
+            fold_capabilities: BTreeSet::default(),
             fold_capability_base_schema_version: None,
             revision_ulid: "01HQXYZ123REV".to_string(),
             published_at: Utc::now(),

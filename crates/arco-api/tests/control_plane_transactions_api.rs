@@ -2341,6 +2341,147 @@ async fn cancellation_ledger_uses_authenticated_actor_and_bounded_timestamp() ->
     Ok(())
 }
 
+/// Seeds a run bound to the verified-output rule whose only task succeeded
+/// and whose required output awaits owner verification.
+async fn seed_run_awaiting_publication(
+    storage: &arco_core::ScopedStorage,
+    run_id: &str,
+) -> Result<()> {
+    use arco_flow::orchestration::events::{
+        OrchestrationEvent, OrchestrationEventData, TaskDef, TaskOutcome, TriggerInfo,
+    };
+    use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+    use arco_flow::orchestration::{flow_service::append_events_and_compact, ledger::LedgerWriter};
+
+    let timestamp = Utc::now() - chrono::Duration::minutes(1);
+    let timestamp_ms = u64::try_from(timestamp.timestamp_millis())?;
+    let attempt_id = format!("{run_id}-extract-1");
+    let facts = vec![
+        OrchestrationEventData::RunTriggered {
+            run_id: run_id.into(),
+            plan_id: format!("plan-{run_id}"),
+            trigger: TriggerInfo::Manual {
+                user_id: "trusted-producer".into(),
+            },
+            root_assets: Vec::new(),
+            run_key: None,
+            labels: std::collections::HashMap::new(),
+            code_version: None,
+        },
+        OrchestrationEventData::PlanCreated {
+            run_id: run_id.into(),
+            plan_id: format!("plan-{run_id}"),
+            tasks: vec![TaskDef {
+                key: "extract".into(),
+                depends_on: Vec::new(),
+                asset_key: Some("asset.extract".into()),
+                partition_key: None,
+                max_attempts: 1,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: true,
+            }],
+        },
+        OrchestrationEventData::TaskStarted {
+            run_id: run_id.into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id: attempt_id.clone(),
+            worker_id: "worker".into(),
+        },
+        OrchestrationEventData::TaskFinished {
+            run_id: run_id.into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id,
+            worker_id: "worker".into(),
+            outcome: TaskOutcome::Succeeded,
+            materialization_id: None,
+            error_message: None,
+            output: None,
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress_json: None,
+            asset_key: Some("asset.extract".into()),
+            partition_key: None,
+            code_version: None,
+        },
+    ];
+    let mut events = Vec::new();
+    for (offset, data) in (0_u64..).zip(facts) {
+        let mut event = OrchestrationEvent::new(storage.tenant_id(), storage.workspace_id(), data);
+        event.timestamp = timestamp;
+        event.event_id = ulid::Ulid::from_parts(timestamp_ms + offset, 0).to_string();
+        if matches!(event.data, OrchestrationEventData::RunTriggered { .. }) {
+            // The server-authored binding on the frozen run event.
+            event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        }
+        events.push(event);
+    }
+    append_events_and_compact(&LedgerWriter::new(storage.clone()), None, events).await?;
+    Ok(())
+}
+
+/// A run that has finished executing and only awaits owner verification is not
+/// cancellable through a transaction either: admission refuses it before any
+/// write, with the same reason as the run cancel route.
+#[tokio::test]
+async fn transaction_cancellations_reject_a_run_awaiting_publication_without_writes() -> Result<()>
+{
+    for root in [false, true] {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let storage = scoped_storage(backend.clone());
+        seed_run_awaiting_publication(&storage, "held-run").await?;
+        let (_, state) = MicroCompactor::new(storage.clone()).load_state().await?;
+        assert!(state.run_awaits_publication("held-run"));
+        let router = test_router_with_backend(backend.clone());
+
+        let before = backend
+            .list("")
+            .await?
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let key = format!("held-{root}");
+        let (status, body) = if root {
+            let request = root_request(&key, &key, "must-not-be-created", "held-run");
+            post_error_json(
+                router.clone(),
+                "/api/v1/transactions/commitRootTransaction",
+                &request,
+                &key,
+                &key,
+            )
+            .await?
+        } else {
+            let batch = orchestration_request(&key, &key, "held-run");
+            post_error_json(
+                router.clone(),
+                "/api/v1/transactions/commitOrchestrationBatch",
+                &batch,
+                &key,
+                &key,
+            )
+            .await?
+        };
+        assert_eq!(status, StatusCode::CONFLICT, "root={root}: {body}");
+        assert_eq!(
+            body["code"], "run_awaiting_publication",
+            "root={root}: {body}"
+        );
+        let after = backend
+            .list("")
+            .await?
+            .into_iter()
+            .map(|object| (object.path, object.version))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(after, before, "root={root}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn transaction_cancellations_reject_unknown_and_terminal_runs_without_writes() -> Result<()> {
     for root in [false, true] {
@@ -3874,5 +4015,266 @@ async fn commit_orchestration_batch_does_not_create_legacy_orchestration_manifes
         "orchestration legacy mutable manifest should not be created"
     );
 
+    Ok(())
+}
+
+/// ADR-045 P2, legacy transaction service: after the scope's format-capability
+/// marker an `ApplyCatalogDdl` claim is bound to its principal, and a replay by
+/// another principal (or without one) gets the same conflict as a reused key
+/// with another body. Before the marker claims stay unbound and replay as
+/// before.
+#[tokio::test]
+async fn apply_catalog_ddl_claims_are_bound_to_their_principal_after_the_marker() -> Result<()> {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+
+    const PATH: &str = "/api/v1/transactions/applyCatalogDdl";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(Arc::clone(&backend));
+    let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    let send = |key: &'static str, name: &'static str, principal: Option<&'static str>| {
+        let router = router.clone();
+        async move {
+            let mut request = support::protobuf_request(
+                PATH,
+                &catalog_create_catalog_request(key, "req", name),
+                key,
+                &format!("req-{}", ulid::Ulid::new()),
+            )?;
+            if let Some(principal) = principal {
+                request
+                    .headers_mut()
+                    .insert("X-User-Id", principal.parse().context("principal header")?);
+            }
+            let response = router.oneshot(request).await.map_err(|err| match err {})?;
+            anyhow::Ok(response.status())
+        }
+    };
+    let claim = |key: &'static str| {
+        let storage = storage.clone();
+        async move {
+            let bytes = storage
+                .get_raw(&ControlPlaneTxPaths::idempotency(
+                    ControlPlaneTxDomain::Catalog,
+                    key,
+                ))
+                .await?;
+            anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+        }
+    };
+
+    // Before the marker: unbound, and a replay by another principal succeeds.
+    assert_eq!(
+        send("idem-unbound-01", "unbound", Some("alice")).await?,
+        StatusCode::OK
+    );
+    assert!(claim("idem-unbound-01").await?.get("binding").is_none());
+    assert_eq!(
+        send("idem-unbound-01", "unbound", Some("bob")).await?,
+        StatusCode::OK
+    );
+
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )?;
+    publish_format_marker(&storage, &marker).await?;
+
+    assert_eq!(
+        send("idem-bound-01", "bound", Some("alice")).await?,
+        StatusCode::OK
+    );
+    let bound = claim("idem-bound-01").await?;
+    assert_eq!(bound["binding"]["principalId"], "alice");
+    assert_eq!(bound["binding"]["operationFamily"], "catalog_ddl");
+    assert_eq!(
+        send("idem-bound-01", "bound", Some("alice")).await?,
+        StatusCode::OK
+    );
+    for principal in [Some("bob"), None] {
+        let (status, error) = (
+            send("idem-bound-01", "bound", principal).await?,
+            post_error_json(
+                router.clone(),
+                PATH,
+                &catalog_create_catalog_request("idem-bound-01", "req", "bound"),
+                "idem-bound-01",
+                "req-mismatch",
+            )
+            .await?
+            .1,
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{principal:?}");
+        assert_eq!(error["code"], "CONFLICT");
+        assert_eq!(
+            error["message"],
+            "Idempotency-Key already used with different request body"
+        );
+    }
+    Ok(())
+}
+
+/// ADR-045 P2 (writer commit review, blocker 1): legacy transaction creates
+/// carry the request's caller. After the marker the catalog, schema and table
+/// a principal creates through `ApplyCatalogDdl` are owned by it, the owner
+/// rides inside each transaction's create event, and the event source is the
+/// principal. An anonymous transaction create stays unowned under the service
+/// actor, and before the marker nothing is owned.
+#[tokio::test]
+async fn apply_catalog_ddl_creates_record_their_principal_after_the_marker() -> Result<()> {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+
+    const PATH: &str = "/api/v1/transactions/applyCatalogDdl";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let router = test_router_with_backend(Arc::clone(&backend));
+    let storage = arco_core::ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+    let apply = |request: ApplyCatalogDdlRequest,
+                 key: &'static str,
+                 principal: Option<&'static str>| {
+        let router = router.clone();
+        async move {
+            let mut http = support::protobuf_request(PATH, &request, key, &format!("req-{key}"))?;
+            if let Some(principal) = principal {
+                http.headers_mut()
+                    .insert("X-User-Id", principal.parse().context("principal header")?);
+            }
+            let response = router.oneshot(http).await.map_err(|err| match err {})?;
+            anyhow::Ok(response.status())
+        }
+    };
+    // Every catalog ledger event's record name, owner and source.
+    let events = || {
+        let storage = storage.clone();
+        async move {
+            let mut out = Vec::new();
+            for path in storage.list("ledger/catalog/").await? {
+                let event: serde_json::Value =
+                    serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
+                let payload = &event["payload"];
+                let Some(record) = payload
+                    .get("catalog")
+                    .or_else(|| payload.get("namespace"))
+                    .or_else(|| payload.get("table"))
+                else {
+                    continue;
+                };
+                out.push((
+                    record["name"].as_str().unwrap_or_default().to_string(),
+                    record["owner_principal_id"].as_str().map(str::to_string),
+                    event["source"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+            anyhow::Ok(out)
+        }
+    };
+
+    // Before the marker: unowned, but the principal is the actor.
+    assert_eq!(
+        apply(
+            catalog_create_catalog_request("idem-pre-cat", "req", "pre_cat"),
+            "idem-pre-cat",
+            Some("alice"),
+        )
+        .await?,
+        StatusCode::OK
+    );
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )?;
+    publish_format_marker(&storage, &marker).await?;
+
+    for (request, key) in [
+        (
+            catalog_create_catalog_request("idem-own-cat", "req", "owned_cat"),
+            "idem-own-cat",
+        ),
+        (
+            catalog_create_schema_request("idem-own-sch", "req", "owned_cat", "owned_schema"),
+            "idem-own-sch",
+        ),
+        (
+            catalog_register_table_in_schema_request(
+                "idem-own-tbl",
+                "req",
+                "owned_cat",
+                "owned_schema",
+                "owned_table",
+            ),
+            "idem-own-tbl",
+        ),
+    ] {
+        assert_eq!(
+            apply(request, key, Some("alice")).await?,
+            StatusCode::OK,
+            "{key}"
+        );
+    }
+    assert_eq!(
+        apply(
+            catalog_create_catalog_request("idem-anon-cat", "req", "anon_cat"),
+            "idem-anon-cat",
+            None,
+        )
+        .await?,
+        StatusCode::OK
+    );
+
+    let reader = CatalogReader::new(storage.clone());
+    let owner_of = |catalog: &'static str| {
+        let reader = &reader;
+        async move {
+            anyhow::Ok(
+                reader
+                    .get_catalog(catalog)
+                    .await?
+                    .context("catalog")?
+                    .owner_principal_id,
+            )
+        }
+    };
+    assert_eq!(owner_of("owned_cat").await?.as_deref(), Some("alice"));
+    assert_eq!(owner_of("anon_cat").await?, None);
+    assert_eq!(owner_of("pre_cat").await?, None);
+    assert_eq!(
+        reader
+            .get_table_in_schema("owned_cat", "owned_schema", "owned_table")
+            .await?
+            .context("table")?
+            .owner_principal_id
+            .as_deref(),
+        Some("alice")
+    );
+
+    let events = events().await?;
+    let event = |name: &str| {
+        events
+            .iter()
+            .find(|(record, ..)| record == name)
+            .cloned()
+            .with_context(|| format!("event for {name}"))
+    };
+    for name in ["owned_cat", "owned_schema", "owned_table"] {
+        let (_, owner, source) = event(name)?;
+        assert_eq!(owner.as_deref(), Some("alice"), "{name}");
+        assert_eq!(source, "alice", "{name}");
+    }
+    let (_, owner, source) = event("anon_cat")?;
+    assert_eq!(owner, None);
+    assert_eq!(source, format!("api:{TENANT}"));
+    let (_, owner, source) = event("pre_cat")?;
+    assert_eq!(owner, None);
+    assert_eq!(source, "alice");
     Ok(())
 }

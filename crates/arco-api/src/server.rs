@@ -330,6 +330,13 @@ impl AppState {
         &self.durable_audit
     }
 
+    /// Returns the decision sink for the best-effort shadow records of
+    /// catalog writes (ADR-045 section 15.3, class D).
+    #[must_use]
+    pub fn catalog_decision_sink(&self) -> arco_catalog::write_options::DecisionSink {
+        arco_catalog::write_options::DecisionSink::new(Arc::clone(&self.durable_audit))
+    }
+
     /// Returns the validated exact-root catalog authority registry.
     #[must_use]
     pub fn catalog_authority_bindings(&self) -> Arc<CatalogAuthorityBindings> {
@@ -495,6 +502,7 @@ async fn iceberg_auth_middleware(
         workspace: ctx.workspace.clone(),
         request_id: ctx.request_id.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
+        user_id: ctx.user_id.clone(),
     };
     parts.extensions.insert(iceberg_ctx);
 
@@ -824,6 +832,7 @@ pub struct Server {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for Server {
@@ -833,6 +842,10 @@ impl std::fmt::Debug for Server {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -848,6 +861,7 @@ impl Server {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -862,6 +876,7 @@ impl Server {
             storage,
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -897,18 +912,21 @@ impl Server {
             self.audit_emitter.clone(),
         )
         .with_catalog_authority_bindings(Arc::new(bindings));
-        state.managed_delta_storage = self
-            .config
-            .storage
-            .managed_delta_root
-            .as_deref()
-            .map(|root| {
-                arco_catalog::managed_delta::ManagedDeltaStorage::open(
-                    root,
-                    arco_storage::from_bucket,
-                )
-            })
-            .transpose()?;
+        state.managed_delta_storage = match self.managed_delta_storage.clone() {
+            Some(storage) => Some(storage),
+            None => self
+                .config
+                .storage
+                .managed_delta_root
+                .as_deref()
+                .map(|root| {
+                    arco_catalog::managed_delta::ManagedDeltaStorage::open(
+                        root,
+                        arco_storage::from_bucket,
+                    )
+                })
+                .transpose()?,
+        };
         state.worker_pull_pilot = worker_pull_pilot;
         Ok(Arc::new(state))
     }
@@ -958,6 +976,7 @@ impl Server {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_audit_emitter(state.audit().clone())
+            .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot
@@ -1104,7 +1123,9 @@ impl Server {
             }
 
             // Wire audit emitter for security event logging
-            iceberg_state = iceberg_state.with_audit_emitter(state.audit().clone());
+            iceberg_state = iceberg_state
+                .with_audit_emitter(state.audit().clone())
+                .with_decision_sink(state.catalog_decision_sink());
 
             let iceberg_service = ServiceBuilder::new()
                 .layer(middleware::from_fn_with_state(
@@ -1789,6 +1810,7 @@ pub struct ServerBuilder {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for ServerBuilder {
@@ -1798,6 +1820,10 @@ impl std::fmt::Debug for ServerBuilder {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -1809,6 +1835,7 @@ impl Default for ServerBuilder {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 }
@@ -1868,6 +1895,21 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the approved managed Delta analytical store.
+    ///
+    /// By default the server opens `storage.managed_delta_root` from its
+    /// configuration. An embedder (or a test) that already holds the store
+    /// supplies it here instead, as it supplies the catalog storage through
+    /// [`Self::storage_backend`].
+    #[must_use]
+    pub fn managed_delta_storage(
+        mut self,
+        storage: arco_catalog::managed_delta::ManagedDeltaStorage,
+    ) -> Self {
+        self.managed_delta_storage = Some(storage);
+        self
+    }
+
     /// Sets the sensor evaluator used for manual sensor evaluate.
     #[must_use]
     pub fn sensor_evaluator(mut self, evaluator: Arc<dyn SensorEvaluator>) -> Self {
@@ -1897,6 +1939,7 @@ impl ServerBuilder {
             storage: self.storage,
             sensor_evaluator: self.sensor_evaluator,
             audit_emitter: self.audit_emitter,
+            managed_delta_storage: self.managed_delta_storage,
         }
     }
 }

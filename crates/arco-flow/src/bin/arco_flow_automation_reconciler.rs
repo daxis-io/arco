@@ -37,8 +37,9 @@ use arco_flow::orchestration::flow_service::{
     load_backfill_cut, refresh_lease_expiry_support,
 };
 use arco_flow::orchestration::interim_manifest_planning::{
-    PartitionResolutionError, ProjectionPartitionResolver, freeze_rejection, legacy_backfill_shape,
-    load_backfill_manifest, load_deployed_manifest, record_published_rejections,
+    DependencyRelease, PartitionResolutionError, ProjectionPartitionResolver, freeze_rejection,
+    legacy_backfill_shape, load_backfill_manifest, load_deployed_manifest,
+    record_published_rejections,
 };
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
@@ -113,17 +114,15 @@ async fn health_handler() -> StatusCode {
 async fn run_handler(
     State(state): State<AppState>,
 ) -> std::result::Result<Json<RunSummary>, ApiError> {
+    let url = state
+        .orch_compactor_url
+        .as_ref()
+        .map(arco_core::Redacted::expose_str);
+    let storage = state.ledger.storage();
+    let release = DependencyRelease::preflight(&storage, &state.compactor, url).await;
     let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
-    if let Some(updated) = refresh_lease_expiry_support(
-        &state.ledger.storage(),
-        &state.compactor,
-        state
-            .orch_compactor_url
-            .as_ref()
-            .map(arco_core::Redacted::expose_str),
-        &manifest,
-    )
-    .await
+    if let Some(updated) =
+        refresh_lease_expiry_support(&storage, &state.compactor, url, &manifest).await
     {
         (manifest, fold_state) = updated;
     }
@@ -172,36 +171,15 @@ async fn run_handler(
     summary.timer_events = timer_events.emitted;
     let mut published = timer_events.events.len();
     if !timer_events.events.is_empty() {
-        append_events_and_compact(
-            &state.ledger,
-            state
-                .orch_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-            timer_events.events,
-        )
-        .await?;
+        append_events_and_compact(&state.ledger, url, timer_events.events).await?;
     }
     published += pending.len();
     if !pending.is_empty() {
-        append_events_and_compact(
-            &state.ledger,
-            state
-                .orch_compactor_url
-                .as_ref()
-                .map(arco_core::Redacted::expose_str),
-            std::mem::take(&mut pending),
-        )
-        .await?;
+        append_events_and_compact(&state.ledger, url, std::mem::take(&mut pending)).await?;
     }
 
-    let url = state
-        .orch_compactor_url
-        .as_ref()
-        .map(arco_core::Redacted::expose_str);
     let mut backfill_events = Vec::new();
     let mut global_error = None;
-    let storage = state.ledger.storage();
     if fold_state
         .backfills
         .values()
@@ -436,7 +414,7 @@ async fn run_handler(
     let prepared = RunRequestProcessor::new()
         .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
         .with_orphan_request_grace(state.orphan_request_grace)
-        .reconcile_checked(&storage, &refreshed, &deployed, Some(&admissible))
+        .reconcile_checked(&storage, &refreshed, &deployed, Some(&admissible), release)
         .await?;
     let backfill_runs: HashSet<String> = prepared
         .iter()
@@ -1161,7 +1139,11 @@ mod tests {
         )
     }
 
-    async fn seed_two_backfill_requests(state: &AppState, storage: &ScopedStorage) {
+    async fn seed_two_backfill_requests(
+        state: &AppState,
+        storage: &ScopedStorage,
+        max_concurrent_runs: u32,
+    ) {
         deploy_test_manifest(
             storage,
             "m1",
@@ -1185,7 +1167,7 @@ mod tests {
                     },
                     total_partitions: 2,
                     chunk_size: 2,
-                    max_concurrent_runs: 1,
+                    max_concurrent_runs,
                     parent_backfill_id: None,
                 },
             )],
@@ -1207,6 +1189,108 @@ mod tests {
             .unwrap();
     }
 
+    async fn establish_test_barrier(state: &AppState) {
+        assert!(matches!(
+            DependencyRelease::preflight(&state.ledger.storage(), &state.compactor, None).await,
+            DependencyRelease::Preflight(true)
+        ));
+    }
+
+    #[tokio::test]
+    async fn activation_preflights_before_the_cut_and_carries_the_result_through_cas() {
+        use arco_core::orchestration_compaction::{
+            OrchestrationCompactRequest, OrchestrationCompactionResponse,
+        };
+        use arco_flow::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 as CAPABILITY;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        for capable in [false, true] {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            let mut state = backfill_test_state(&storage, 0);
+            let probes = Arc::new(AtomicUsize::new(0));
+            let refresh = {
+                let probes = probes.clone();
+                let state = state.clone();
+                move || {
+                    let state = state.clone();
+                    assert_eq!(probes.fetch_add(1, SeqCst), 0);
+                    async move {
+                        // Both requests arrive during the probe. An activation that already
+                        // read the parent set would defer them until its next pass.
+                        let storage = state.ledger.storage();
+                        let lock = DistributedLock::new(
+                            storage.backend().clone(),
+                            arco_flow::orchestration_compaction_lock_path(),
+                        );
+                        assert!(lock.read_lock_info().await.unwrap().is_none());
+                        seed_two_backfill_requests(&state, &storage, 2).await;
+                        if capable {
+                            establish_test_barrier(&state).await;
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    }
+                }
+            };
+            let compact = {
+                let compactor = state.compactor.clone();
+                move |Json(req): Json<OrchestrationCompactRequest>| {
+                    let compactor = compactor.clone();
+                    async move {
+                        // Two seed writes, optionally one marker, then just the admission CAS.
+                        assert_eq!(req.fencing_token, 3 + u64::from(capable));
+                        assert_eq!(req.event_paths.len(), 4);
+                        assert_eq!(
+                            req.required_fold_capabilities,
+                            if capable { vec![CAPABILITY] } else { vec![] }
+                        );
+                        let result = Box::pin(compactor.compact_events_fenced_requiring(
+                            req.event_paths,
+                            &req.required_fold_capabilities.into_iter().collect(),
+                            req.fencing_token,
+                            &req.lock_path,
+                        ))
+                        .await
+                        .unwrap();
+                        Json(OrchestrationCompactionResponse {
+                            events_processed: result.events_processed,
+                            delta_id: result.delta_id,
+                            manifest_id: result.manifest_id,
+                            manifest_revision: result.manifest_revision,
+                            pointer_version: result.pointer_version,
+                            visibility_status: result.visibility_status.into(),
+                            repair_pending: result.repair_pending,
+                        })
+                    }
+                }
+            };
+            let app = Router::new()
+                .route("/internal/refresh-verified-output", post(refresh))
+                .route("/compact", post(compact));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            state.orch_compactor_url =
+                Some(format!("http://{}", listener.local_addr().unwrap()).into());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let summary = Box::pin(run_handler(State(state.clone()))).await.unwrap().0;
+            assert_eq!(probes.load(SeqCst), 1);
+            assert_eq!(summary.run_request_events, 4);
+            let (manifest, fold) = state.compactor.load_state().await.unwrap();
+            assert_eq!(
+                orchestration_ledger_freshness(&storage, &manifest).await,
+                LedgerFreshness::Current
+            );
+            assert_eq!(fold.runs.len(), 2);
+            assert!(
+                fold.runs
+                    .values()
+                    .all(|row| row.fold_capabilities.contains(CAPABILITY) == capable)
+            );
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn released_unpublished_acquisition_is_repaired_before_backfill_planning() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -1225,6 +1309,7 @@ mod tests {
         append_events_and_compact(&state.ledger, None, vec![backfill_created("bf")])
             .await
             .unwrap();
+        establish_test_barrier(&state).await;
         let before = state
             .compactor
             .load_current_manifest_only()
@@ -1284,6 +1369,7 @@ mod tests {
         append_events_and_compact(&state.ledger, None, vec![backfill_created("bf")])
             .await
             .unwrap();
+        establish_test_barrier(&state).await;
         backend
             .fail_compaction_publish
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1393,6 +1479,7 @@ mod tests {
         append_events_and_compact(&state.ledger, None, seed)
             .await
             .unwrap();
+        establish_test_barrier(&state).await;
         backend
             .fail_compaction_publish
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1420,7 +1507,7 @@ mod tests {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
         let mut state = backfill_test_state(&storage, 0);
-        seed_two_backfill_requests(&state, &storage).await;
+        seed_two_backfill_requests(&state, &storage, 1).await;
         append_events_and_compact(
             &state.ledger,
             None,
@@ -1443,6 +1530,7 @@ mod tests {
         )
         .await
         .unwrap();
+        establish_test_barrier(&state).await;
         backend
             .skip_lock_writes_before_pause
             .store(2, std::sync::atomic::Ordering::SeqCst);
@@ -1505,7 +1593,7 @@ mod tests {
         let backend = Arc::new(AutomationTestBackend::default());
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
         let state = backfill_test_state(&storage, 0);
-        seed_two_backfill_requests(&state, &storage).await;
+        seed_two_backfill_requests(&state, &storage, 1).await;
         let (_, folded) = state.compactor.load_state().await.unwrap();
         let mut requests: Vec<_> = folded
             .run_key_index
@@ -1602,7 +1690,8 @@ mod tests {
         let state = backfill_test_state(&storage, 3);
         // Both handlers read the two already-published partition requests before either
         // conditional admission can publish.
-        seed_two_backfill_requests(&state, &storage).await;
+        seed_two_backfill_requests(&state, &storage, 1).await;
+        establish_test_barrier(&state).await;
         let cut = state.compactor.load_current_manifest_only().await.unwrap();
         let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             tokio::join!(
@@ -1985,6 +2074,7 @@ mod tests {
         )
         .await
         .unwrap();
+        establish_test_barrier(&state).await;
         let before = state.compactor.load_current_manifest_only().await.unwrap();
         let guard = DistributedLock::new(
             storage.backend().clone(),
@@ -2376,7 +2466,7 @@ mod tests {
             let backend = Arc::new(AutomationTestBackend::default());
             let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
             let state = backfill_test_state(&storage, 0);
-            seed_two_backfill_requests(&state, &storage).await;
+            seed_two_backfill_requests(&state, &storage, 1).await;
             let (_, fold) = state.compactor.load_state().await.unwrap();
             let plan = RunRequestProcessor::new()
                 .reconcile_accepted(&storage, &fold)

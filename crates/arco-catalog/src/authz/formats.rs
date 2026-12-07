@@ -67,11 +67,15 @@ impl FormatCapabilities {
     }
 }
 
-/// This binary's capabilities.
+/// This binary's capabilities: it reads and writes level 1.
 ///
-/// The reader commit decodes level 1 and writes nothing new, so a scope whose
-/// marker requires a level 1 writer refuses this binary's writes.
+/// A binary that only reads level 1 (the reader commit) refuses writes in a
+/// scope whose marker requires level 1 writers.
 pub const BINARY_FORMAT_CAPABILITIES: FormatCapabilities =
+    FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, ADR045_FORMAT_LEVEL_1);
+
+/// The capabilities of a binary that reads level 1 and writes nothing new.
+pub const READER_ONLY_FORMAT_CAPABILITIES: FormatCapabilities =
     FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, 0);
 
 /// Minimums whose writer level is one above this binary's: a scope with such
@@ -83,10 +87,6 @@ pub const fn minimums_above_this_writer() -> FormatCapabilities {
         BINARY_FORMAT_CAPABILITIES.writer + 1,
     )
 }
-
-/// The capabilities of a binary that reads level 1 and writes nothing new.
-pub const READER_ONLY_FORMAT_CAPABILITIES: FormatCapabilities =
-    FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, 0);
 
 /// The minimums a release 1 marker publishes: level 1 readers and writers.
 pub const RELEASE_1_MARKER_MINIMUMS: FormatCapabilities =
@@ -592,6 +592,21 @@ pub async fn require_new_format_writes(storage: &ScopedStorage) -> Result<NewFor
     })
 }
 
+/// The new-format permit for a write into `storage`'s scope, from the write
+/// activation check: `Some` when the scope's marker is active and this
+/// binary writes format level 1, `None` before the marker.
+///
+/// # Errors
+///
+/// Returns the write activation check's refusal (an invalid or foreign
+/// marker, or one above this binary's levels).
+pub async fn new_format_permit_if_active(
+    storage: &ScopedStorage,
+) -> Result<Option<NewFormatPermit>> {
+    let gate = load_format_gate(storage, FormatAccess::Write).await?;
+    Ok(new_format_permit(&gate, storage.scope()))
+}
+
 /// The write-path check for a ledger payload that needs format level `level`.
 ///
 /// The level comes from the payload's typed
@@ -747,26 +762,37 @@ mod tests {
                 supported: 0
             })
         );
-        // The reader commit decodes level 1 but writes nothing new: it reads a
-        // scope with a marker and refuses to write there.
+        // A reader-only binary decodes level 1 but writes nothing new: it reads
+        // a scope with a marker and refuses to write there.
         assert!(
             activation_check(
                 Some(marker.clone()),
                 &workspace(),
-                BINARY_FORMAT_CAPABILITIES,
+                READER_ONLY_FORMAT_CAPABILITIES,
                 FormatAccess::Read
             )
             .expect("reader")
             .is_active()
         );
         let refused = activation_check(
-            Some(marker),
+            Some(marker.clone()),
             &workspace(),
-            BINARY_FORMAT_CAPABILITIES,
+            READER_ONLY_FORMAT_CAPABILITIES,
             FormatAccess::Write,
         )
         .expect_err("writer below minimum");
         assert_eq!(refused.code(), "format_writer_capability_insufficient");
+        // This binary writes level 1.
+        assert!(
+            activation_check(
+                Some(marker),
+                &workspace(),
+                BINARY_FORMAT_CAPABILITIES,
+                FormatAccess::Write
+            )
+            .expect("writer")
+            .is_active()
+        );
     }
 
     #[test]
@@ -836,10 +862,12 @@ mod tests {
                 .expect("reader gate")
                 .is_active()
         );
-        assert!(matches!(
-            load_format_gate(&analytics, FormatAccess::Write).await,
-            Err(CatalogError::UnsupportedAuthorityFormat { .. })
-        ));
+        assert!(
+            load_format_gate(&analytics, FormatAccess::Write)
+                .await
+                .expect("writer gate")
+                .is_active()
+        );
         assert_eq!(
             load_format_gate(&other, FormatAccess::Write)
                 .await
@@ -929,13 +957,25 @@ mod tests {
         );
     }
 
-    /// This binary is the reader commit: it advertises writer level 0, so
-    /// no marker gives it a permit, and the refusal needs no I/O.
+    /// This binary writes level 1 (the writer commit): it gets a permit
+    /// under an active marker for its scope, and none before the marker.
     #[tokio::test]
-    async fn this_reader_binary_never_gets_a_permit() {
-        assert_eq!(BINARY_FORMAT_CAPABILITIES, READER_ONLY_FORMAT_CAPABILITIES);
+    async fn this_binary_gets_a_permit_only_under_an_active_marker() {
+        assert_eq!(
+            BINARY_FORMAT_CAPABILITIES,
+            FormatCapabilities::new(ADR045_FORMAT_LEVEL_1, ADR045_FORMAT_LEVEL_1)
+        );
         let backend = Arc::new(MemoryBackend::new());
         let analytics = storage(backend, "analytics");
+        let error = require_new_format_writes(&analytics)
+            .await
+            .expect_err("no marker, no permit");
+        assert!(
+            error
+                .to_string()
+                .contains("requires the scope's format-capability marker"),
+            "{error}"
+        );
         let mut marker =
             FormatCapabilityMarkerV1::new(&workspace(), attestation()).expect("marker");
         marker.minimum = FormatCapabilities::new(1, 0);
@@ -945,23 +985,17 @@ mod tests {
         let gate = load_format_gate(&analytics, FormatAccess::Write)
             .await
             .expect("this binary meets (1, 0)");
-        assert!(gate.is_active());
-        assert!(new_format_permit(&gate, analytics.scope()).is_none());
-        let error = require_new_format_writes(&analytics)
+        assert!(new_format_permit(&gate, analytics.scope()).is_some());
+        require_new_format_writes(&analytics)
             .await
-            .expect_err("no permit");
-        assert!(
-            error
-                .to_string()
-                .contains("does not write ADR-045 format level 1")
-        );
+            .expect("a permit under the marker");
     }
 
     /// ADR-045 P2a review round 4 (blocker 5): the ledger write check reads
     /// the payload's declared format level. Level 0 passes the activation
-    /// check alone; level 1 needs a permit, which this reader binary never
-    /// holds, with or without a marker; a level this binary does not know is
-    /// refused.
+    /// check alone; level 1 needs a permit, which this writer binary holds
+    /// only under an active marker; a level this binary does not know is
+    /// refused, with or without a marker.
     #[tokio::test]
     async fn ledger_payloads_are_admitted_by_their_declared_format_level() {
         let analytics = storage(Arc::new(MemoryBackend::new()), "analytics");
@@ -983,8 +1017,11 @@ mod tests {
         admit_write_level(&analytics, 0)
             .await
             .expect("old formats under a marker this binary meets");
+        admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1)
+            .await
+            .expect("level 1 with this writer's permit under the marker");
         assert!(matches!(
-            admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1).await,
+            admit_write_level(&analytics, ADR045_FORMAT_LEVEL_1 + 1).await,
             Err(CatalogError::UnsupportedAuthorityFormat { .. })
         ));
     }

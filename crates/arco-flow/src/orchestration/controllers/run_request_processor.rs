@@ -15,15 +15,15 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::error::{Error, Result};
 use crate::orchestration::accepted_plan::ACCEPTED_PLAN_SHA256_LABEL;
-use crate::orchestration::compactor::FoldState;
 use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow, RunKeyIndexRow};
+use crate::orchestration::compactor::{FoldState, MicroCompactor};
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, PartitionSelector, TriggerInfo,
 };
 use crate::orchestration::interim_manifest_planning::{
-    AutomationPlanRequest, BackfillPartitionPin, ManifestSnapshot, freeze_plan, freeze_rejection,
-    load_backfill_manifest, load_deployed_manifest, load_frozen_plan, plan_automation,
-    publication_events,
+    AutomationPlanRequest, BackfillPartitionPin, DependencyRelease, ManifestSnapshot, freeze_plan,
+    freeze_rejection, load_backfill_manifest, load_deployed_manifest, load_frozen_plan,
+    plan_automation, publication_events,
 };
 
 /// Smallest heartbeat timeout a planned task may carry.
@@ -64,6 +64,9 @@ impl From<Error> for PlanningError {
 pub struct RunRequestProcessor {
     partition_time_string_cutoff: Option<DateTime<Utc>>,
     orphan_request_grace: TimeDelta,
+    /// Remote compactor that owns the workspace's compaction, used to
+    /// establish the fold-capability barrier before binding a frozen plan.
+    orch_compactor_url: Option<String>,
 }
 
 impl Default for RunRequestProcessor {
@@ -82,7 +85,16 @@ impl RunRequestProcessor {
         Self {
             partition_time_string_cutoff: None,
             orphan_request_grace: Self::DEFAULT_ORPHAN_REQUEST_GRACE,
+            orch_compactor_url: None,
         }
+    }
+
+    /// Establishes the fold-capability barrier through this remote compactor
+    /// instead of compacting in process, matching how the caller compacts.
+    #[must_use]
+    pub fn with_orch_compactor_url(mut self, url: Option<String>) -> Self {
+        self.orch_compactor_url = url;
+        self
     }
 
     /// Applies the same legacy time-string cutoff as manual run acceptance.
@@ -112,7 +124,13 @@ impl RunRequestProcessor {
         storage: &ScopedStorage,
         state: &FoldState,
     ) -> Result<Vec<OrchestrationEvent>> {
-        self.reconcile_checked(storage, state, &tokio::sync::OnceCell::new(), None)
+        let release = DependencyRelease::preflight(
+            storage,
+            &MicroCompactor::new(storage.clone()),
+            self.orch_compactor_url.as_deref(),
+        )
+        .await;
+        self.reconcile_checked(storage, state, &tokio::sync::OnceCell::new(), None, release)
             .await
     }
 
@@ -130,6 +148,7 @@ impl RunRequestProcessor {
         state: &FoldState,
         deployed: &tokio::sync::OnceCell<ManifestSnapshot>,
         admissible: Option<&HashMap<&str, Option<BackfillPartitionPin>>>,
+        release: DependencyRelease<'_>,
     ) -> Result<Vec<OrchestrationEvent>> {
         let mut keys: Vec<&RunKeyIndexRow> = state.run_key_index.values().collect();
         keys.sort_by(|a, b| compare_run_keys(&a.run_key, &b.run_key));
@@ -330,7 +349,7 @@ impl RunRequestProcessor {
                             },
                             other => PlanningError::Global(other),
                         })?;
-                        freeze_plan(storage, &key.run_id, &plan_id, plan).await?
+                        freeze_plan(storage, &key.run_id, &plan_id, plan, release).await?
                     };
                     if let Some(run) = state.runs.get(&key.run_id)
                         && run.labels.get(ACCEPTED_PLAN_SHA256_LABEL) != Some(&sha256)
@@ -983,6 +1002,172 @@ mod tests {
             OrchestrationEventData::RunRequestRejected { reason, .. }
                 if reason == "FrozenPlanCorrupt"
         )));
+    }
+
+    /// D-9: a scheduled run's frozen plan carries the same server-authored
+    /// verified-output binding as a manual run, and its downstream waits for
+    /// owner-verified upstream output.
+    #[tokio::test]
+    async fn accepted_schedule_binds_verified_output_release_and_downstream_waits() {
+        use crate::orchestration::compactor::TaskState;
+        use crate::orchestration::events::{
+            OutputVisibilityState, OutputVisibilityUpdate, TaskOutcome,
+        };
+        use crate::orchestration::fold_capabilities::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+        };
+
+        let storage = ScopedStorage::new(
+            Arc::new(MemoryBackend::new()),
+            "tenant-abc",
+            "workspace-prod",
+        )
+        .unwrap();
+        storage
+            .put_raw(
+                ApiPaths::manifest_latest_index_path(),
+                Bytes::from_static(
+                    br#"{"latestManifestId":"m1","deployedAt":"2025-01-01T00:00:00Z"}"#,
+                ),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let manifest = br#"{"manifestId":"m1","tenantId":"tenant-abc","workspaceId":"workspace-prod","codeVersionId":"v1","manifestVersion":"1.0","fingerprint":"fp","git":{},"schedules":[],"deployedAt":"2025-01-01T00:00:00Z","deployedBy":"test","metadata":null,"assets":[{"key":{"namespace":"a","name":"source"},"id":"source"},{"key":{"namespace":"a","name":"joined"},"id":"joined","dependencies":[{"upstreamKey":{"namespace":"a","name":"source"}}]}]}"#;
+        storage
+            .put_raw(
+                &ApiPaths::manifest_path("m1"),
+                Bytes::from_static(manifest),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        let mut state = FoldState::new();
+        let (run_key, run_id) = ("sched:daily:1", "run_schedule");
+        state.run_key_index.insert(
+            run_key.into(),
+            RunKeyIndexRow {
+                tenant_id: "tenant-abc".into(),
+                workspace_id: "workspace-prod".into(),
+                run_key: run_key.into(),
+                run_id: run_id.into(),
+                request_fingerprint: "fp".into(),
+                code_version: None,
+                created_at: Utc::now(),
+                row_version: "event".into(),
+            },
+        );
+        state.schedule_ticks.insert(
+            "tick".into(),
+            ScheduleTickRow {
+                tenant_id: "tenant-abc".into(),
+                workspace_id: "workspace-prod".into(),
+                tick_id: "tick".into(),
+                schedule_id: "daily".into(),
+                scheduled_for: Utc::now(),
+                definition_version: "v1".into(),
+                asset_selection: vec!["a.source".into(), "a.joined".into()],
+                partition_selection: None,
+                status: TickStatus::Triggered,
+                run_key: Some(run_key.into()),
+                run_id: None,
+                request_fingerprint: Some("fp".into()),
+                row_version: "event".into(),
+            },
+        );
+
+        let accepted = RunRequestProcessor::new()
+            .reconcile_accepted(&storage, &state)
+            .await
+            .unwrap();
+        // The automation writer established the shared barrier before
+        // freezing the bound plan, exactly as a manual trigger does.
+        let barrier = MicroCompactor::new(storage.clone())
+            .visible_manifest()
+            .await
+            .unwrap()
+            .expect("barrier manifest");
+        assert!(manifest_supports(
+            &barrier,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(
+            accepted[0]
+                .fold_capabilities
+                .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+        );
+        let (frozen, _) = load_frozen_plan(&storage, run_id, "plan_run_schedule")
+            .await
+            .unwrap()
+            .expect("frozen plan");
+        assert!(frozen.binds_verified_output_release());
+
+        let event = |data| OrchestrationEvent::new("tenant-abc", "workspace-prod", data);
+        let mut fold = FoldState::new();
+        for accepted_event in &accepted {
+            fold.fold_event(accepted_event);
+        }
+        let task =
+            |fold: &FoldState, key: &str| fold.tasks[&(run_id.to_string(), key.to_string())].state;
+        assert_eq!(task(&fold, "a.joined"), TaskState::Blocked);
+        fold.fold_event(&event(OrchestrationEventData::DispatchRequested {
+            run_id: run_id.into(),
+            task_key: "a.source".into(),
+            attempt: 1,
+            attempt_id: "source-1".into(),
+            worker_queue: "default-queue".into(),
+            dispatch_id: "dispatch:source:1".into(),
+        }));
+        fold.fold_event(&event(OrchestrationEventData::TaskStarted {
+            run_id: run_id.into(),
+            task_key: "a.source".into(),
+            attempt: 1,
+            attempt_id: "source-1".into(),
+            worker_id: "worker".into(),
+        }));
+        fold.fold_event(&event(OrchestrationEventData::TaskCompletionRecorded {
+            run_id: run_id.into(),
+            task_key: "a.source".into(),
+            attempt: 1,
+            attempt_id: "source-1".into(),
+            worker_id: "worker".into(),
+            outcome: TaskOutcome::Succeeded,
+            materialization_id: None,
+            error_message: None,
+            output: None,
+            error: None,
+            metrics: None,
+            cancelled_during_phase: None,
+            partial_progress_json: None,
+            asset_key: Some("a.source".into()),
+            partition_key: None,
+            code_version: None,
+            output_visibility: Some(OutputVisibilityUpdate {
+                visibility_state: OutputVisibilityState::Pending,
+                published_at: None,
+                publish_error: None,
+                publication: None,
+            }),
+        }));
+        assert_eq!(task(&fold, "a.source"), TaskState::Succeeded);
+        assert_eq!(
+            task(&fold, "a.joined"),
+            TaskState::Blocked,
+            "the scheduled run's downstream waits for verified upstream output"
+        );
+        fold.fold_event(&event(
+            OrchestrationEventData::TaskOutputVisibilityChanged {
+                run_id: run_id.into(),
+                task_key: "a.source".into(),
+                attempt: 1,
+                attempt_id: "source-1".into(),
+                visibility_state: OutputVisibilityState::Visible,
+                published_at: None,
+                publish_error: None,
+                publication: None,
+            },
+        ));
+        assert_eq!(task(&fold, "a.joined"), TaskState::Ready);
     }
 
     // G0-AUTO-DEPS, G0-AUTO-PLAN, and G0-BACKFILL-PARTITIONS.

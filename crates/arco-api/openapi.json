@@ -3821,7 +3821,7 @@
           "Orchestration"
         ],
         "summary": "Cancel the backfill and stop new admissions.",
-        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nIf a child cancellation request fails, retry this endpoint to finish outstanding requests.",
+        "description": "The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.\nChildren awaiting publication may finish publishing and their chunks settle normally.\nA cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.\nA multi-partition chunk whose children were partly cancelled and partly never started stays\n`RUNNING`. If a child cancellation request fails, retry this endpoint to finish outstanding\nrequests.",
         "operationId": "cancel_backfill",
         "parameters": [
           {
@@ -4842,7 +4842,7 @@
             }
           },
           "409": {
-            "description": "Run already completed",
+            "description": "Run already completed, or code run_awaiting_publication: every task has finished and the run awaits owner verification of its output",
             "content": {
               "application/json": {
                 "schema": {
@@ -6956,16 +6956,27 @@
       "CommitResponse": {
         "type": "object",
         "required": [
-          "version",
-          "delta_log_path"
+          "version"
         ],
         "properties": {
           "delta_log_path": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The committed Delta log path. Absent in a status-only replay."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"committed\"` in a status-only replay (ADR-045 section 7.3): the key's\ncommit is durable, and its table or placement is gone, so no current\nread authorization can admit the protected fields."
           },
           "version": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The committed Delta version."
           }
         }
       },

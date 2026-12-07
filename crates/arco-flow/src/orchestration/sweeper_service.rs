@@ -1556,9 +1556,12 @@ mod tests {
                 axum::serve(listener, Router::new()).await.unwrap();
             });
             assert!(
-                crate::compaction_client::refresh_remote_capability(&format!("http://{address}"))
-                    .await
-                    .is_err()
+                crate::compaction_client::refresh_remote_capability(
+                    &format!("http://{address}"),
+                    "refresh-fold-capability"
+                )
+                .await
+                .is_err()
             );
             assert!(matches!(
                 orchestration_ledger_freshness(&state.storage, &manifest).await,

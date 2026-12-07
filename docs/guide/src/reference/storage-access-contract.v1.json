@@ -962,6 +962,13 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
+          "item": "fn establish_fold_capability_barrier",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/flow_service.rs",
           "item": "fn append_events_and_compact_from_snapshot",
           "shows": [
             "caller"

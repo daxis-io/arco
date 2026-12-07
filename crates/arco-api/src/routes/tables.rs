@@ -173,7 +173,7 @@ pub(crate) async fn register_table(
 
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -442,7 +442,7 @@ pub(crate) async fn update_table(
         "Updating table"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -526,7 +526,7 @@ pub(crate) async fn drop_table(
         "Dropping table"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

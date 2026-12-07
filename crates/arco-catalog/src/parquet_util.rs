@@ -2605,8 +2605,15 @@ mod tests {
 
     #[test]
     fn audit_record_files_are_byte_identical_for_identical_rows() {
+        use sha2::{Digest, Sha256};
+
         let rows = [audit_row_v1()];
         let first = write_audit_records(&rows).expect("first write");
+        // Redelivery must reproduce the 54.3.1 file, including its created_by footer.
+        assert_eq!(
+            hex::encode(Sha256::digest(&first)),
+            "e010a232eed59489f995c6388c27e36011d1eb74e741cd0f8984450feb70bba1"
+        );
         let second = write_audit_records(&rows).expect("second write");
         assert_eq!(
             first, second,

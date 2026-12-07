@@ -129,8 +129,11 @@ real bucket use the same code path:
   `gcs_base_url` to the emulator and `disable_oauth` to `true`, plus
   `ARCO_GCS_USE_ENV_CONFIG=true`. Without that opt-in, the adapter reads no
   `GOOGLE_*` variable and keeps the upstream defaults, so production
-  credential precedence is unchanged. With it, the adapter reads `GOOGLE_*`
-  variables as the upstream builder does, with these restrictions:
+  credential precedence is unchanged. With it, Arco accepts the credential,
+  bucket and HTTP settings supported by its 0.11.2 adapter. Arco ignores
+  `GOOGLE_BASE_URL`, `GOOGLE_BEARER_TOKEN`, `GOOGLE_SKIP_SIGNATURE`,
+  `GOOGLE_DISABLE_SYSTEM_CERTIFICATES`, `GOOGLE_RANDOMIZE_ADDRESSES` and
+  `GOOGLE_READ_TIMEOUT`.
   - The key must be a JSON object. A key file is read once, and its bytes go
     to every client.
   - Unauthenticated access (`disable_oauth`), `GOOGLE_ALLOW_INVALID_CERTIFICATES`,

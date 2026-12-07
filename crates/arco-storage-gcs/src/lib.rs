@@ -29,8 +29,8 @@ impl GcsStorageBackend {
     ///
     /// By default the adapter uses the upstream builder defaults and reads no
     /// `GOOGLE_*` variable. Setting [`ENV_CONFIG_OPT_IN`] to `true` opts in
-    /// to the `GOOGLE_*` configuration the upstream builder understands, for
-    /// example `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`,
+    /// to the adapter's credential, bucket and HTTP settings, including
+    /// `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`,
     /// `GOOGLE_SERVICE_ACCOUNT_KEY`, and `GOOGLE_PROXY_URL`. The opt-in is
     /// read first; without it no other variable is read. With the opt-in, the
     /// unprefixed `SERVICE_ACCOUNT` alias is still ignored, the bucket
@@ -110,7 +110,7 @@ pub const ENV_CONFIG_OPT_IN: &str = "ARCO_GCS_USE_ENV_CONFIG";
 /// `private.googleapis.com` and `restricted.googleapis.com`.
 const PRODUCTION_DOMAIN: &str = "googleapis.com";
 
-/// One `GOOGLE_*` variable the upstream builder understands.
+/// One supported GCS environment setting.
 #[derive(Debug)]
 struct GoogleSetting {
     name: String,
@@ -160,14 +160,39 @@ fn env_config_enabled(opt_in: Option<&OsStr>) -> Result<bool> {
     }
 }
 
-/// Collects the `GOOGLE_*` settings the upstream builder understands.
-///
-/// This mirrors `GoogleCloudStorageBuilder::from_env` but reads from the
-/// supplied variables, so tests never mutate the process environment. It
-/// refuses `GOOGLE_*` names and values that are not valid UTF-8 instead of
-/// skipping them, and it skips the unprefixed `SERVICE_ACCOUNT` alias, which
-/// is too generic a name to treat as a credential path. Unknown `GOOGLE_*`
-/// names, such as `GOOGLE_CLOUD_PROJECT`, are ignored as they are upstream.
+/// Maps the opt-in environment contract independently of the upstream parser.
+/// In particular, only the inspected service-account key may override the endpoint.
+fn google_config_key(name: &str) -> Option<GoogleConfigKey> {
+    let suffix = name.strip_prefix("GOOGLE_")?.to_ascii_lowercase();
+    Some(match suffix.as_str() {
+        "service_account" | "service_account_path" => GoogleConfigKey::ServiceAccount,
+        "service_account_key" => GoogleConfigKey::ServiceAccountKey,
+        "bucket" | "bucket_name" => GoogleConfigKey::Bucket,
+        "application_credentials" => GoogleConfigKey::ApplicationCredentials,
+        key => GoogleConfigKey::Client(match key {
+            "allow_http" => ClientConfigKey::AllowHttp,
+            "allow_invalid_certificates" => ClientConfigKey::AllowInvalidCertificates,
+            "connect_timeout" => ClientConfigKey::ConnectTimeout,
+            "default_content_type" => ClientConfigKey::DefaultContentType,
+            "http1_only" => ClientConfigKey::Http1Only,
+            "http2_only" => ClientConfigKey::Http2Only,
+            "http2_keep_alive_interval" => ClientConfigKey::Http2KeepAliveInterval,
+            "http2_keep_alive_timeout" => ClientConfigKey::Http2KeepAliveTimeout,
+            "http2_keep_alive_while_idle" => ClientConfigKey::Http2KeepAliveWhileIdle,
+            "http2_max_frame_size" => ClientConfigKey::Http2MaxFrameSize,
+            "pool_idle_timeout" => ClientConfigKey::PoolIdleTimeout,
+            "pool_max_idle_per_host" => ClientConfigKey::PoolMaxIdlePerHost,
+            "proxy_url" => ClientConfigKey::ProxyUrl,
+            "proxy_ca_certificate" => ClientConfigKey::ProxyCaCertificate,
+            "proxy_excludes" => ClientConfigKey::ProxyExcludes,
+            "timeout" => ClientConfigKey::Timeout,
+            "user_agent" => ClientConfigKey::UserAgent,
+            _ => return None,
+        }),
+    })
+}
+
+/// Validate the UTF-8 of every prefixed name and value, including ignored settings.
 fn google_settings<I>(vars: I) -> Result<Vec<GoogleSetting>>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -188,7 +213,7 @@ where
                 "GCS environment variable {name} is not valid UTF-8"
             ))
         })?;
-        if let Ok(key) = name.to_ascii_lowercase().parse::<GoogleConfigKey>() {
+        if let Some(key) = google_config_key(&name) {
             settings.push(GoogleSetting { name, key, value });
         }
     }
@@ -795,6 +820,59 @@ mod tests {
             None,
             "the unprefixed SERVICE_ACCOUNT alias must be ignored"
         );
+    }
+
+    #[test]
+    fn accepted_environment_keys_keep_their_object_store_meaning() {
+        for suffix in [
+            "service_account",
+            "service_account_path",
+            "service_account_key",
+            "bucket",
+            "bucket_name",
+            "application_credentials",
+            "allow_http",
+            "allow_invalid_certificates",
+            "connect_timeout",
+            "default_content_type",
+            "http1_only",
+            "http2_only",
+            "http2_keep_alive_interval",
+            "http2_keep_alive_timeout",
+            "http2_keep_alive_while_idle",
+            "http2_max_frame_size",
+            "pool_idle_timeout",
+            "pool_max_idle_per_host",
+            "proxy_url",
+            "proxy_ca_certificate",
+            "proxy_excludes",
+            "timeout",
+            "user_agent",
+        ] {
+            let expected = format!("google_{suffix}")
+                .parse::<GoogleConfigKey>()
+                .unwrap();
+            for name in [
+                format!("GOOGLE_{suffix}"),
+                format!("GOOGLE_{}", suffix.to_ascii_uppercase()),
+            ] {
+                assert_eq!(super::google_config_key(&name), Some(expected), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_config_additions_cannot_override_the_validated_endpoint_or_credentials() {
+        let settings = super::google_settings(env(&[
+            ("GOOGLE_BASE_URL", "https://storage.googleapis.com"),
+            ("GOOGLE_BEARER_TOKEN", "unused-test-value"),
+            ("GOOGLE_SKIP_SIGNATURE", "true"),
+            ("GOOGLE_DISABLE_SYSTEM_CERTIFICATES", "true"),
+            ("GOOGLE_RANDOMIZE_ADDRESSES", "true"),
+            ("GOOGLE_READ_TIMEOUT", "3s"),
+        ]))
+        .unwrap();
+        assert!(settings.is_empty());
     }
 
     #[test]

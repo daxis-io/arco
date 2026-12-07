@@ -312,6 +312,7 @@ async fn create_table(
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let metadata = TableMetadata {
+        extra: serde_json::Map::new(),
         format_version: 2,
         table_uuid: crate::types::TableUuid::new(table_uuid),
         location: table_location.clone(),
@@ -1588,6 +1589,7 @@ mod tests {
             .expect("put pointer");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(
                 uuid::Uuid::parse_str(&table.id).expect("uuid"),
@@ -2390,6 +2392,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),
@@ -2465,6 +2468,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/imported".to_string(),
@@ -2609,6 +2613,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/immutable_test".to_string(),
@@ -2889,6 +2894,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),

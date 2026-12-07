@@ -783,6 +783,7 @@ fn finalize_metadata(
         .is_none_or(|entry| entry.metadata_file != previous)
     {
         metadata.metadata_log.push(MetadataLogEntry {
+            extra: serde_json::Map::new(),
             metadata_file: previous,
             timestamp_ms: base_metadata.last_updated_ms,
         });

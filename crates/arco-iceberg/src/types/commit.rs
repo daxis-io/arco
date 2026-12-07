@@ -107,6 +107,8 @@ pub enum TableUpdate {
     },
 
     /// Add a new partition spec.
+    // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(rename = "add-spec", alias = "add-partition-spec")]
     AddPartitionSpec {
         /// The partition spec to add.
         spec: PartitionSpec,
@@ -165,6 +167,9 @@ pub enum TableUpdate {
             skip_serializing_if = "Option::is_none"
         )]
         min_snapshots_to_keep: Option<i32>,
+        /// Unmodeled ref fields. Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
     },
 
     /// Remove a snapshot reference.
@@ -203,6 +208,34 @@ pub enum TableUpdate {
 }
 
 impl TableUpdate {
+    // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    // Pre-stopgap transaction hashes did not include these fields.
+    pub(crate) fn clear_metadata_extensions(&mut self) {
+        match self {
+            Self::AddSchema { schema, .. } => {
+                schema.extra.clear();
+                for field in &mut schema.fields {
+                    field.extra.clear();
+                }
+            }
+            Self::AddPartitionSpec { spec } => {
+                spec.extra.clear();
+                for field in &mut spec.fields {
+                    field.extra.clear();
+                }
+            }
+            Self::AddSortOrder { sort_order } => {
+                sort_order.extra.clear();
+                for field in &mut sort_order.fields {
+                    field.extra.clear();
+                }
+            }
+            Self::AddSnapshot { snapshot } => snapshot.extra.clear(),
+            Self::SetSnapshotRef { extra, .. } => extra.clear(),
+            _ => {}
+        }
+    }
+
     /// Returns true if this update is rejected by Arco governance guardrails.
     ///
     /// Per design doc Section 1.3:
@@ -431,6 +464,23 @@ mod tests {
         assert!(matches!(update, TableUpdate::AddSnapshot { .. }));
     }
 
+    // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[test]
+    fn stopgap_add_spec_wire_name_and_legacy_alias() {
+        for action in ["add-spec", "add-partition-spec"] {
+            let mut expected = serde_json::json!({
+                "action": action,
+                "spec": {"spec-id": 3, "fields": [
+                    {"field-id": 1000, "source-id": 1, "name": "id", "transform": "identity"}
+                ]}
+            });
+            let update: TableUpdate = serde_json::from_value(expected.clone()).expect("parse spec");
+            assert!(matches!(update, TableUpdate::AddPartitionSpec { .. }));
+            expected["action"] = "add-spec".into();
+            assert_eq!(serde_json::to_value(update).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn test_table_update_set_snapshot_ref() {
         let json = r#"{
@@ -522,6 +572,7 @@ mod tests {
 
         let update = TableUpdate::AddSnapshot {
             snapshot: Snapshot {
+                extra: serde_json::Map::new(),
                 snapshot_id: 1,
                 parent_snapshot_id: None,
                 sequence_number: 1,

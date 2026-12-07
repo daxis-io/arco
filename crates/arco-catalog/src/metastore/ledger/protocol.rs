@@ -399,6 +399,7 @@ pub async fn activate_ledger_protocol(
 #[cfg(any(test, feature = "format-marker-admin"))]
 pub async fn retire_ledger_protocol(
     storage: &ScopedStorage,
+    expected_activation_id: &str,
     retired_by: &str,
     reason: &str,
 ) -> Result<LedgerProtocolActivationV1> {
@@ -412,6 +413,11 @@ pub async fn retire_ledger_protocol(
             message: LEDGER_PROTOCOL_NOT_ACTIVE.into(),
         });
     };
+    if stored.record.activation_id != expected_activation_id {
+        return Err(CatalogError::PreconditionFailed {
+            message: "ledger protocol activation changed before retirement".into(),
+        });
+    }
     if !stored.record.is_active() {
         return Ok(stored.record);
     }
@@ -506,14 +512,19 @@ mod tests {
         let first = activate_ledger_protocol(&storage, drain("release-1/a", 10))
             .await
             .unwrap();
-        let retired = retire_ledger_protocol(&storage, "operator", "rollback to release 0")
-            .await
-            .unwrap();
+        let retired = retire_ledger_protocol(
+            &storage,
+            &first.activation_id,
+            "operator",
+            "rollback to release 0",
+        )
+        .await
+        .unwrap();
         assert!(!retired.is_active());
         assert_eq!(retired.activation_id, first.activation_id);
         // Retiring again is a no-op.
         assert_eq!(
-            retire_ledger_protocol(&storage, "operator", "again")
+            retire_ledger_protocol(&storage, &first.activation_id, "operator", "again")
                 .await
                 .unwrap(),
             retired
@@ -559,6 +570,16 @@ mod tests {
             Some(first.activation_id.as_str())
         );
         assert_ne!(second.activation_id, first.activation_id);
+        assert!(
+            retire_ledger_protocol(
+                &storage,
+                &first.activation_id,
+                "operator",
+                "delayed rollback"
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(require_ledger_protocol(&storage).await.unwrap(), second);
     }
 

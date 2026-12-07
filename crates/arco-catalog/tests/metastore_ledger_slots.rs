@@ -699,6 +699,10 @@ async fn a_lost_or_ambiguous_append_is_resolved_with_exact_bytes() {
         (Fault::LandThenFailPut, metastore_slot_intent_path(1)),
         (Fault::LandThenFailPut, reservation_key(1)),
         (Fault::LandThenFailPut, event_key("evt-1")),
+        (Fault::LandThenFailPut, PENDING.to_string()),
+        (Fault::LandThenFailPut, LATEST.to_string()),
+        (Fault::FailPut, PENDING.to_string()),
+        (Fault::FailPut, LATEST.to_string()),
         (Fault::FailPut, metastore_slot_intent_path(1)),
         (Fault::FailPut, reservation_key(1)),
         (Fault::FailPut, event_key("evt-1")),
@@ -1307,4 +1311,102 @@ async fn recovery_validates_the_embedded_scope_before_adoption() {
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn recovery_honors_the_write_gate_before_creating_a_reservation() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let event = principal("evt-1", 1, "alice");
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &event,
+        serde_json::to_string(&event).expect("event"),
+    )
+    .expect("intent");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(1),
+            serde_json::to_vec(&intent).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed intent");
+    let mut marker = FormatCapabilityMarkerV1::new(
+        fixture.storage.scope(),
+        MarkerAttestation {
+            attested_by: "ops".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    marker.minimum = arco_catalog::authz::formats::minimums_above_this_writer();
+    fixture
+        .storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            serde_json::to_vec(&marker).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed marker");
+    fixture
+        .ledger
+        .repair_slots()
+        .await
+        .expect_err("unsupported repair");
+    fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect_err("unsupported writer");
+    assert!(read(&fixture.storage, &reservation_key(1)).await.is_none());
+}
+
+#[tokio::test]
+async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let event = principal("evt-1", 1, "alice");
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &event,
+        serde_json::to_string(&event).expect("event"),
+    )
+    .expect("intent");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(1),
+            serde_json::to_vec(&intent).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed intent");
+    fixture
+        .storage
+        .put_raw(
+            &reservation_key(1),
+            "evt-1".into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed reservation");
+    fixture
+        .storage
+        .put_raw(
+            &event_key("evt-1"),
+            event_bytes(&principal("evt-1", 1, "bob")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed occupant");
+    fixture
+        .ledger
+        .recover_slots()
+        .await
+        .expect_err("different bytes");
+    assert!(read(&fixture.storage, LATEST).await.is_none());
 }

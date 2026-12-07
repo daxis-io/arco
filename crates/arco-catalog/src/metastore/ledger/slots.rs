@@ -154,6 +154,17 @@ pub fn ledger_reservation_unresolved() -> CatalogError {
     }
 }
 
+// A lost watermark response is reconciled by reading the marker and applying
+// the same candidate under the current version, never by moving it backwards.
+async fn retry_watermark<F: Future<Output = Result<()>>>(
+    mut update: impl FnMut() -> F,
+) -> Result<()> {
+    match update().await {
+        Err(CatalogError::Storage { .. }) => update().await,
+        result => result,
+    }
+}
+
 impl MetastoreLedger {
     /// Appends `event` through the slot-ownership protocol.
     ///
@@ -319,11 +330,10 @@ impl MetastoreLedger {
         let intent = MetastoreSlotIntentV1::new(self.storage.scope(), event, event_json)?;
         self.write_intent(&intent).await?;
         self.reserve_owned_slot(event).await?;
-        self.update_pending_watermark(event).await?;
+        retry_watermark(|| self.update_pending_watermark(event)).await?;
         self.publish_owned_event(event, &path, &candidate).await?;
-        Ok(self
-            .update_latest_watermark(event, Protocol::OWNED_WRITER)
-            .await?)
+        retry_watermark(|| self.update_latest_watermark(event, Protocol::OWNED_WRITER)).await?;
+        Ok(())
     }
 
     /// Writes the slot's intent. An intent already there for the same event
@@ -471,12 +481,13 @@ impl MetastoreLedger {
         };
         let decoded = MetastoreSlotIntentV1::decode(&bytes, self.storage.scope(), sequence)
             .and_then(|intent| {
-                self.validate_event_scope(&intent.event()?)?;
-                Ok(intent)
+                let event = intent.event()?;
+                self.validate_event_scope(&event)?;
+                Ok((intent, event.mutation))
             });
         match decoded {
-            Ok(intent) => {
-                if matches!(intent.event()?.mutation, MetastoreMutation::AppendAborted) {
+            Ok((intent, mutation)) => {
+                if matches!(mutation, MetastoreMutation::AppendAborted) {
                     crate::authz::formats::require_new_format_writes(&self.storage).await?;
                 }
                 Ok(Ok(Some(intent)))
@@ -562,45 +573,44 @@ impl MetastoreLedger {
         actions: &mut Vec<MetastoreLedgerRepairAction>,
     ) -> Result<SlotStep> {
         let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
-        let mut intent = None;
-        let owner = if let Some(owner) = self.read_reservation(sequence).await? {
-            owner
-        } else {
-            let found = if adopt_now {
-                match self.read_intent(sequence).await? {
-                    Ok(found) => found,
-                    Err(blocked) => return Ok(SlotStep::Blocked(blocked)),
-                }
-            } else {
-                None
-            };
-            if let Some(found) = found {
-                // An intent with no reservation: reserve for its event ID.
-                let owner = match self.restore_reservation(sequence, &found.event_id).await? {
-                    Reservation::Restored => {
-                        self.record_action(
-                            walk.trigger,
-                            MetastoreLedgerRepairKind::ReservationRestored,
-                            sequence,
-                            &found.event_id,
-                            actions,
-                        );
-                        found.event_id.clone()
-                    }
-                    Reservation::Held(owner) => owner,
-                };
-                intent = Some(found);
-                owner
-            } else if let Some(pending_here) = pending_here {
-                return self
-                    .settle_owned_stale_pending(sequence, pending_here, walk, actions)
-                    .await;
-            } else {
-                return Ok(SlotStep::Gap);
+        let reservation = self.read_reservation(sequence).await?;
+        let intent = if reservation.is_some() || adopt_now {
+            match self.read_intent(sequence).await? {
+                Ok(found) => found,
+                Err(blocked) => return Ok(SlotStep::Blocked(blocked)),
             }
+        } else {
+            None
+        };
+        let owner = if let Some(owner) = reservation {
+            owner
+        } else if let Some(found) = &intent {
+            match self.restore_reservation(sequence, &found.event_id).await? {
+                Reservation::Restored => {
+                    self.record_action(
+                        walk.trigger,
+                        MetastoreLedgerRepairKind::ReservationRestored,
+                        sequence,
+                        &found.event_id,
+                        actions,
+                    );
+                    found.event_id.clone()
+                }
+                Reservation::Held(owner) => owner,
+            }
+        } else if let Some(pending_here) = pending_here {
+            return self
+                .settle_owned_stale_pending(sequence, pending_here, walk, actions)
+                .await;
+        } else {
+            return Ok(SlotStep::Gap);
         };
 
-        match self.read_slot_event(&owner, sequence).await? {
+        let intent = intent.filter(|intent| intent.event_id == owner);
+        let state = self
+            .owned_slot_state(&owner, sequence, intent.as_ref())
+            .await?;
+        match state {
             SlotEvent::Committed => {
                 if walk.own_sequence != Some(sequence) {
                     self.record_action(
@@ -620,14 +630,7 @@ impl MetastoreLedger {
                 idle_seconds: None,
             })),
             SlotEvent::Absent => {
-                let intent = match intent {
-                    Some(intent) => Some(intent),
-                    None => match self.read_intent(sequence).await? {
-                        Ok(found) => found,
-                        Err(blocked) => return Ok(SlotStep::Blocked(blocked)),
-                    },
-                };
-                let Some(intent) = intent.filter(|intent| intent.event_id == owner) else {
+                let Some(intent) = intent else {
                     return Ok(SlotStep::Blocked(BlockedSlot {
                         sequence,
                         reason: MetastoreLedgerBlockReason::ReservationUnresolved,
@@ -650,6 +653,38 @@ impl MetastoreLedger {
         }
     }
 
+    async fn owned_slot_state(
+        &self,
+        owner: &str,
+        sequence: u64,
+        intent: Option<&MetastoreSlotIntentV1>,
+    ) -> Result<SlotEvent> {
+        let bytes = match self.storage.get_raw(&event_path(owner)).await {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Ok(SlotEvent::Absent),
+            Err(error) => return Err(error.into()),
+        };
+        if intent.is_some_and(|found| found.event_json.as_bytes() != bytes.as_ref()) {
+            return Ok(SlotEvent::Mismatch);
+        }
+        let Ok(event) = serde_json::from_slice::<MetastoreEvent>(&bytes) else {
+            return Ok(SlotEvent::Mismatch);
+        };
+        if event.event_id != owner
+            || event.sequence != sequence
+            || self.validate_event_scope(&event).is_err()
+        {
+            return Ok(SlotEvent::Mismatch);
+        }
+        Ok(
+            if matches!(event.mutation, MetastoreMutation::AppendAborted) {
+                SlotEvent::Aborted
+            } else {
+                SlotEvent::Committed
+            },
+        )
+    }
+
     /// A pending watermark names this slot but no reservation holds it. A
     /// landed event keeps its slot: its reservation is restored and the
     /// event rolled forward. Otherwise the marker is stale and the slot is
@@ -662,7 +697,7 @@ impl MetastoreLedger {
         actions: &mut Vec<MetastoreLedgerRepairAction>,
     ) -> Result<SlotStep> {
         let event_id = &pending.watermark.event_id;
-        match self.read_slot_event(event_id, sequence).await? {
+        match self.owned_slot_state(event_id, sequence, None).await? {
             SlotEvent::Absent => {
                 tracing::info!(
                     tenant = self.storage.tenant_id(),
@@ -741,23 +776,21 @@ impl MetastoreLedger {
             }
             ExactPut::Occupied(occupant) => occupant,
         };
-        match head::classify_slot_object(&occupant, owner, sequence) {
-            SlotEvent::Committed => {
-                self.record_action(
-                    walk.trigger,
-                    MetastoreLedgerRepairKind::RolledForward,
-                    sequence,
-                    owner,
-                    actions,
-                );
-                Ok(SlotStep::Settled(owner.to_string()))
-            }
-            SlotEvent::Aborted => Ok(SlotStep::Settled(owner.to_string())),
-            SlotEvent::Absent | SlotEvent::Mismatch => Ok(SlotStep::Blocked(BlockedSlot {
+        if occupant == bytes {
+            self.record_action(
+                walk.trigger,
+                MetastoreLedgerRepairKind::RolledForward,
+                sequence,
+                owner,
+                actions,
+            );
+            Ok(SlotStep::Settled(owner.to_string()))
+        } else {
+            Ok(SlotStep::Blocked(BlockedSlot {
                 sequence,
                 reason: MetastoreLedgerBlockReason::SlotMismatch,
                 idle_seconds: None,
-            })),
+            }))
         }
     }
 }

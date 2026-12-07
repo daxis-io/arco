@@ -126,6 +126,7 @@ def reconcile(evidence, mode):
                 "Resource": bucket + "/" + root + DELETE_KEY,
             },
         ]
+    if not manifest["dirty"]:
         for path, sha in manifest["sources"].items():
             blob = subprocess.check_output(
                 ["git", "show", f"{manifest['head']}:{path}"], cwd=ROOT

@@ -216,6 +216,10 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
         "ARCO_ENVIRONMENT": "dev",
         "ARCO_API_PUBLIC": "false",
         "ARCO_DEBUG": "false",
+        "ARCO_UNITY_CATALOG_ENABLED": "true",
+        "ARCO_ICEBERG_ENABLED": "true",
+        "ARCO_ICEBERG_ALLOW_WRITE": "true",
+        "ARCO_ICEBERG_ALLOW_NAMESPACE_CRUD": "true",
         "ARCO_HTTP_PORT": "18080",
         "ARCO_GRPC_PORT": "19090",
         "ARCO_BIND_IP": "127.0.0.1",
@@ -254,9 +258,9 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
     writer = binroot / "binary-writer"
     s3.create_bucket(Bucket=seed)
 
-    def fixture(cmd, bucket):
+    def fixture(cmd, bucket, *args):
         output = subprocess.check_output(
-            [writer / "release_zero_fixture", cmd],
+            [writer / "release_zero_fixture", cmd, *args],
             env={**env, "ARCO_STORAGE_BUCKET": "s3://" + bucket},
             timeout=75,
         )
@@ -285,8 +289,59 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
             status, created = http("POST", path, secret, data, receipt)
             require(status == 201, (path, status, created))
         catalog_id = created["id"]
+        protocols = {}
+        if not control:
+            table_id = http("GET", TABLE, secret)[1]["id"]
+            fixture("delta-access", seed, table_id)
+            commit = f"/api/v1/delta/tables/{table_id}/commits"
+            status, stage = http(
+                "POST",
+                commit + "/stage",
+                secret,
+                {"payload": '{"commitInfo":{"timestamp":42}}\n'},
+            )
+            require(status == 200, (status, stage))
+            delta = {
+                "read_version": -1,
+                "staged_path": stage["staged_path"],
+                "staged_version": stage["staged_version"],
+            }
+            for name, path, payload, mismatch in [
+                (
+                    "uc",
+                    "/api/2.1/unity-catalog/catalogs",
+                    {"name": "uc_bound"},
+                    {"name": "uc_other"},
+                ),
+                (
+                    "iceberg",
+                    "/iceberg/v1/arco/namespaces",
+                    {"namespace": ["ice_bound"], "properties": {}},
+                    {"namespace": ["ice_other"], "properties": {}},
+                ),
+                ("delta", commit, delta, {**delta, "read_version": 1}),
+            ]:
+                ms = time.time_ns() // 1_000_000
+                receipt_key = {
+                    "delta": f"{ms >> 16:08x}-{ms & 0xFFFF:04x}-7def-8abc-1234567890c3",
+                    "uc": "01941234-5678-7def-8abc-1234567890c1",
+                    "iceberg": "01941234-5678-7def-8abc-1234567890c2",
+                }[name]
+                status, response = http("POST", path, secret, payload, receipt_key)
+                require(200 <= status < 300, (name, status, response))
+                protocols[name] = (
+                    path,
+                    payload,
+                    mismatch,
+                    receipt_key,
+                    status,
+                    response,
+                )
     if control:
         fixture("control-pending", seed)
+        event = None
+    else:
+        event = fixture("stage-projection", seed)
     initial = fixture(inspect, seed)
     require(initial["table_owner"] == initial["namespace_owner"] == OWNER, initial)
     original = inventory(s3, seed)
@@ -328,8 +383,22 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
         and bindings[0]["scope"] == marker["scope"],
         "missing writer-produced bound receipt",
     )
+    if protocols:
+        entries = [
+            json.loads(s3.get_object(Bucket=seed, Key=k)["Body"].read())
+            for k in original
+            if "/delta/replay-index/" in k
+        ]
+        require(
+            len(entries) == 1
+            and entries[0]["committedVersion"] == 0
+            and entries[0]["binding"]["principalId"] == OWNER
+            and entries[0]["binding"]["scope"] == marker["scope"],
+            "missing bound Delta replay-index entry",
+        )
     report = {
         "marker": marker,
+        "tier1_projection_event": event,
         "original": original,
         "initial": initial,
         "bindings": bindings,
@@ -344,7 +413,7 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
     for role in roles:
         binary = binroot / ("binary-" + role)
         record = report["observations"][role] = {}
-        for case in ("read", "mutate", "replay", "project"):
+        for case in ("read", "mutate", "replay", "project", *protocols):
             bucket = f"r0-{run}-{role}-{case}"
             s3.create_bucket(Bucket=bucket)
             for path in original:
@@ -370,7 +439,7 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
                     18081,
                     ("serve", "--port", "18081"),
                 ):
-                    result = fixture("project", bucket)
+                    result = fixture("project", bucket, event)
             else:
                 with service(binary / "arco-api", scoped, 18080):
                     if case == "read":
@@ -380,6 +449,47 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
                             "body": body,
                             "matches_id": body.get("id") == initial["id"],
                         }
+                    elif case in protocols:
+                        (
+                            path,
+                            payload,
+                            mismatch,
+                            receipt_key,
+                            original_status,
+                            response,
+                        ) = protocols[case]
+                        status, same = http("POST", path, secret, payload, receipt_key)
+                        result = {
+                            "same_status": status,
+                            "same_body": same,
+                            "writer_status": original_status,
+                            "writer_body": response,
+                            "different_subject": "untested",
+                        }
+                        if role == "writer" or (
+                            role == "reader"
+                            and status == 503
+                            and "format" in json.dumps(same).lower()
+                        ):
+                            peer_status, peer = http(
+                                "POST",
+                                path,
+                                secret,
+                                payload,
+                                receipt_key,
+                                "fixture-peer",
+                            )
+                            mismatch_status, changed = http(
+                                "POST", path, secret, mismatch, receipt_key
+                            )
+                            result.update(
+                                different_subject=peer_status,
+                                different_error=clean_error(peer),
+                                mismatch_status=mismatch_status,
+                                mismatch_error=clean_error(changed),
+                                errors_match=peer_status == mismatch_status
+                                and clean_error(peer) == clean_error(changed),
+                            )
                     elif case == "mutate":
                         status, body = http(
                             "PUT", TABLE, secret, {"description": "changed"}
@@ -431,6 +541,29 @@ def exercise(binroot, out, profile, roles=("writer", "reader", "tagged")):
             record[case] = result
             save()
         record["verdicts"] = verdicts(record, initial, control)
+        for name in protocols:
+            observation = record[name]
+            if observation["different_subject"] == "untested":
+                outcome = "untested"
+            elif observation["same_status"] == observation["different_subject"] == 503:
+                outcome = "format refusal before replay"
+            else:
+                same, original_body = (
+                    observation["same_body"],
+                    observation["writer_body"],
+                )
+                error = observation["different_error"]
+                error = error.get("error", error)
+                ok = (
+                    observation["same_status"] == observation["writer_status"]
+                    and same == original_body
+                    and observation["different_subject"] == 409
+                    and error.get("message")
+                    == "Idempotency-Key already used with different request body"
+                    and observation["errors_match"]
+                )
+                outcome = "pass" if ok else "fail"
+            record["verdicts"][name + "_replay"] = outcome
         save()
         if role == "writer":
             require(

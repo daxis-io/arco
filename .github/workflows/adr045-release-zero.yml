@@ -118,6 +118,22 @@ jobs:
           docker compose up --detach --wait --wait-timeout 180 minio-init
           python -m pip install 'boto3==1.43.110'
           python scripts/release-zero/observe.py binaries evidence
+      - name: Summarize qualification outcomes
+        if: always()
+        run: |
+          {
+            echo '## ADR-045 rollback qualification'
+            echo 'Production release-zero qualification is incomplete. D12 remains with the owner.'
+            echo
+            echo '| Fixture | Process | Check | Result |'
+            echo '| --- | --- | --- | --- |'
+            for receipt in evidence/*-observations.json; do
+              if [[ -f "$receipt" ]]; then
+                jq -r --arg profile "$(basename "$receipt" -observations.json)" \
+                  '.observations | to_entries[] | .key as $role | .value.verdicts // {} | to_entries[] | "| \($profile) | \($role) | \(.key) | \(.value) |"' "$receipt"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

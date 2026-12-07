@@ -151,11 +151,14 @@ impl SlotBackend {
 
     /// Fails the test if any reservation was ever deleted.
     fn assert_no_reservation_deletes(&self) {
-        let deletes = self.deletes.lock().expect("deletes");
-        assert!(
-            deletes.iter().all(|path| !path.contains(SEQUENCES)),
-            "a reservation was deleted: {deletes:?}"
-        );
+        let deleted = self
+            .deletes
+            .lock()
+            .expect("deletes")
+            .iter()
+            .find(|path| path.contains(SEQUENCES))
+            .cloned();
+        assert!(deleted.is_none(), "a reservation was deleted: {deleted:?}");
     }
 
     fn take_fault(&self, path: &str) -> Option<Fault> {

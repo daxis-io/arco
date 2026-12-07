@@ -1005,11 +1005,13 @@ async fn sweeper_verifies_a_pending_winning_publication_without_a_completion_rep
     for _ in 0..2 {
         let before = h.backend.failing_reads.load(Ordering::SeqCst);
         let (status, summary) = h.sweep().await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["errors"], json!([]), "{summary}");
         assert_eq!(
-            summary["errors"][0]["kind"], "publication_verification_unavailable",
+            summary["publication_verification_unavailable"], 1,
             "{summary}"
         );
+        assert_eq!(summary["publication_verdicts_recorded"], 0, "{summary}");
         assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), before - 1);
         assert!(
             h.dispatch_pass().await.is_empty(),
@@ -1101,12 +1103,35 @@ async fn sweep_limits_owner_reads_and_records_definitive_rejections() {
     }
     h.backend.failing_reads.store(5, Ordering::SeqCst);
     let (status, summary) = h.sweep().await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+    assert_eq!(status, StatusCode::OK, "{summary}");
     assert_eq!(h.backend.failing_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        summary["publication_verification_unavailable"], 4,
+        "{summary}"
+    );
     assert_eq!(summary["publication_verdicts_recorded"], 0);
 
-    h.backend.failing_reads.store(0, Ordering::SeqCst);
-    for count in [4, 1, 0] {
+    // The remaining read fault defers one claim. Its three peers still get a verdict.
+    let (status, summary) = h.sweep().await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(
+        summary["publication_verification_unavailable"], 1,
+        "{summary}"
+    );
+    assert_eq!(summary["publication_verdicts_recorded"], 3, "{summary}");
+
+    // Failure to publish the verdict batch is a failed sweep.
+    h.backend.failing_manifest_writes.store(1, Ordering::SeqCst);
+    let (status, summary) = h.sweep().await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{summary}");
+    assert!(
+        summary["error"]
+            .as_str()
+            .unwrap()
+            .contains("injected manifest write failure"),
+        "{summary}"
+    );
+    for count in [2, 0] {
         let (status, summary) = h.sweep().await;
         assert_eq!(status, StatusCode::OK, "{summary}");
         assert_eq!(summary["publication_verdicts_recorded"], count, "{summary}");

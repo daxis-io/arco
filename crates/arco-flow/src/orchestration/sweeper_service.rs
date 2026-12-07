@@ -156,6 +156,7 @@ struct RunError {
 #[derive(Debug, Serialize)]
 struct RunSummary {
     publication_verdicts_recorded: usize,
+    publication_verification_unavailable: usize,
     repairs_created: usize,
     redispatch_attempted: usize,
     redispatch_enqueued: usize,
@@ -497,10 +498,9 @@ async fn run_handler(
         .await?;
     }
 
-    let publication_verdicts_recorded =
-        retry_pending_publications(&state, &manifest, &fold_state, &mut errors).await?;
-    let summary = RunSummary {
-        publication_verdicts_recorded,
+    let mut summary = RunSummary {
+        publication_verdicts_recorded: 0,
+        publication_verification_unavailable: 0,
         repairs_created,
         redispatch_attempted,
         redispatch_enqueued,
@@ -509,6 +509,7 @@ async fn run_handler(
         skipped_due_to_lag,
         errors,
     };
+    retry_pending_publications(&state, &manifest, &fold_state, &mut summary).await?;
 
     if summary.errors.is_empty() {
         Ok(Json(summary))
@@ -538,8 +539,8 @@ async fn retry_pending_publications(
     state: &SweeperServiceState,
     manifest: &OrchestrationManifest,
     fold: &FoldState,
-    errors: &mut Vec<RunError>,
-) -> Result<usize, Error> {
+    summary: &mut RunSummary,
+) -> Result<(), Error> {
     const MAX_VERIFICATIONS: usize = 4;
     let verifier = ScopedStoragePublicationVerifier::new(state.storage.clone());
     // The projection's freshly seeded map avoids always taking the same unavailable prefix.
@@ -567,18 +568,23 @@ async fn retry_pending_publications(
     for (key, task, result) in futures::future::join_all(pending).await {
         match result {
             Ok(data) => verdicts.push((key, task, data)),
-            Err(message) => errors.push(RunError {
-                kind: "publication_verification_unavailable".to_owned(),
-                id: callback_task_id(&task.run_id, &task.task_key),
-                message,
-            }),
+            Err(reason) => {
+                summary.publication_verification_unavailable += 1;
+                tracing::debug!(
+                    run_id = %task.run_id,
+                    task_key = %task.task_key,
+                    attempt = task.attempt,
+                    %reason,
+                    "publication verification deferred"
+                );
+            }
         }
     }
     if verdicts.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     // Owner I/O runs outside the lock. Recheck the winner under the append fence.
-    append_checked_events_and_compact(
+    summary.publication_verdicts_recorded = append_checked_events_and_compact(
         &state.ledger,
         state.orch_compactor_url.as_ref().map(Redacted::expose_str),
         async |_| {
@@ -616,7 +622,8 @@ async fn retry_pending_publications(
                 .collect())
         },
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 fn redispatch_cloud_task_id(original_dispatch_id: &str, repair_epoch: &str) -> String {

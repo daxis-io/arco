@@ -1017,7 +1017,7 @@ impl MetastoreLedger {
         sequence: u64,
         pending: Option<&LatestWatermarkMarker>,
         now: DateTime<Utc>,
-        owned: bool,
+        protocol_active: bool,
     ) -> Result<MetastoreLedgerSlot> {
         let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
         let Some(owner) = self.read_reservation(sequence).await? else {
@@ -1037,7 +1037,7 @@ impl MetastoreLedger {
             SlotEvent::Committed => MetastoreLedgerSlotState::Committed,
             SlotEvent::Aborted => MetastoreLedgerSlotState::Aborted,
             SlotEvent::Mismatch => MetastoreLedgerSlotState::Mismatch,
-            SlotEvent::Absent if owned => match self.read_intent(sequence).await? {
+            SlotEvent::Absent if protocol_active => match self.read_intent(sequence).await? {
                 Ok(Some(intent)) if intent.event_id == owner => MetastoreLedgerSlotState::Adoptable,
                 Ok(_) => MetastoreLedgerSlotState::Unresolved,
                 Err(_) => MetastoreLedgerSlotState::Mismatch,

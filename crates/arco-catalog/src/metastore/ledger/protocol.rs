@@ -388,9 +388,10 @@ pub async fn activate_ledger_protocol(
     }
 }
 
-/// Retires the scope's active record, as the first step of a whole-scope
-/// rollback: every release-1 governance writer has stopped, and no old one
-/// has started yet. Retiring a retired record again returns it unchanged.
+/// Retires the named deployment activation during a whole-scope rollback.
+///
+/// Stop release-1 writers before retirement and start old writers afterwards.
+/// A retry for the same retired activation returns its record.
 ///
 /// # Errors
 ///

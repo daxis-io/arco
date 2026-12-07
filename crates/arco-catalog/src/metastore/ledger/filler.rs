@@ -355,11 +355,11 @@ mod tests {
         let renamed = principal("p2", "alice", 2);
         let state = replay_events([&first, &renamed]).expect("replay");
 
-        let mut stale = first.clone();
-        stale.event_id = "filler".into();
-        stale.sequence = 3;
+        let mut obsolete = first;
+        obsolete.event_id = "filler".into();
+        obsolete.sequence = 3;
         let mut replayed = state.clone();
-        replayed.apply_event(&stale);
+        replayed.apply_event(&obsolete);
         assert!(
             !replay_neutral(&state, &replayed),
             "p1 no longer owns the name, so re-asserting it is not neutral"

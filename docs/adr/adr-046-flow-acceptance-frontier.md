@@ -170,9 +170,11 @@ inputs throughout the chain. An older publication without these inputs requires
 a new genesis for version 1. This format has no legacy checkpoint importer.
 A salvage publication disqualifies its descendants from exact export.
 
-Replay requests the fold capabilities recorded on each selected revision,
-including an empty publication that first enables verified-output dependency
-release. Existing verified-output manifests and historical receipt witnesses
+Each replayed publication uses its own selected manifest's exact capability
+set, including empty capability barriers. Destination rollout flags govern live
+promotion only. Restore rejects any recorded capability the build cannot
+implement and checks the reconstructed capability set in every replayed
+revision's projection digest. Existing verified-output manifests and historical receipt witnesses
 remain readable without replay metadata. Reading them does not establish an
 exact recovery baseline.
 

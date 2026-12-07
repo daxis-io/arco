@@ -2,7 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -301,6 +301,88 @@ fn replace_head_manifest(cut: &mut serde_json::Value, manifest: &serde_json::Val
                 .encode(serde_json::to_vec(manifest).expect("manifest serializes"))
                 .into(),
         );
+}
+
+#[tokio::test]
+async fn restore_replays_selected_capability_barriers_across_readiness_changes() -> Result<()> {
+    use arco_flow::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, LEASE_EXPIRY_V1,
+    };
+
+    let (source, source_storage) = empty_destination()?;
+    let source = source.with_lease_expiry_fold_support(false);
+    let event = source_event();
+    let path = LedgerWriter::event_path(&event);
+    LedgerWriter::new(source_storage).append(event).await?;
+    source.compact_events(vec![path]).await?;
+    let prefix = source.export_selected_cut().await?;
+
+    let verified_output = BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_owned()]);
+    source.require_fold_capabilities(&verified_output).await?;
+    let verified_barrier = source.export_selected_cut().await?;
+    let lease = BTreeSet::from([LEASE_EXPIRY_V1.to_owned()]);
+    let source = source.with_lease_expiry_fold_support(true);
+    source.require_fold_capabilities(&lease).await?;
+    let lease_barrier = source.export_selected_cut().await?;
+    let both = &verified_output | &lease;
+    let boundaries = [
+        (&prefix, BTreeSet::new(), 1),
+        (&verified_barrier, verified_output, 0),
+        (&lease_barrier, both, 0),
+    ];
+
+    for ready in [true, false] {
+        let (destination, storage) = empty_destination()?;
+        let destination = destination.with_lease_expiry_fold_support(ready);
+        for (cut, expected, event_count) in &boundaries {
+            let previous = storage.head_raw(POINTER_PATH).await?;
+            restore_fenced(
+                &destination,
+                &storage,
+                cut,
+                previous.as_ref().map(|meta| meta.version.as_str()),
+            )
+            .await?;
+            let selected = destination
+                .visible_manifest()
+                .await?
+                .expect("selected manifest");
+            assert_eq!(&selected.fold_capabilities, expected);
+            assert_eq!(
+                selected
+                    .publication_witness
+                    .expect("witnessed boundary")
+                    .events
+                    .len(),
+                *event_count
+            );
+        }
+    }
+
+    let mut unknown: serde_json::Value = serde_json::from_slice(&lease_barrier).expect("cut JSON");
+    let (mut head, path) = head_manifest(&unknown);
+    head["fold_capabilities"]
+        .as_array_mut()
+        .expect("recorded capabilities")
+        .push("future.fold.v9".into());
+    replace_head_manifest(&mut unknown, &head, &path);
+    let (destination, storage) = empty_destination()?;
+    let error = restore_fenced(
+        &destination.with_lease_expiry_fold_support(true),
+        &storage,
+        &serde_json::to_vec(&unknown).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("unimplemented recorded capability must reject the cut");
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported fold capability 'future.fold.v9'"),
+        "{error}"
+    );
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
 }
 
 #[tokio::test]

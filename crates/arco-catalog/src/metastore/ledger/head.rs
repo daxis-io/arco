@@ -460,7 +460,8 @@ fn head_status(slots: &[MetastoreLedgerSlot]) -> MetastoreLedgerHeadStatus {
 
 impl MetastoreLedger {
     /// Reports every reserved slot above the latest watermark and how
-    /// settlement treats it under this ledger's abandonment bounds. Reads only.
+    /// settlement treats it. In an active scope it also inspects the next intent
+    /// and validates landed bytes against a matching intent. Reads only.
     ///
     /// # Errors
     ///
@@ -527,8 +528,9 @@ impl MetastoreLedger {
     ///
     /// With the default bounds this takes only the steps the next read or
     /// write would take. A ledger built with
-    /// [`MetastoreLedger::with_abandon_after`] also fences appends that are
-    /// still inside the default bounds; any such append then fails.
+    /// [`MetastoreLedger::with_abandon_after`] can fence a legacy append sooner.
+    /// In an active scope this method can adopt intended bytes, but an
+    /// unresolved reservation needs the audited offline [`Self::repair_slots`].
     ///
     /// # Errors
     ///

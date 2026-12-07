@@ -451,6 +451,26 @@ async fn without_the_activation_record_the_new_protocol_refuses() {
             .expect_err("repair refuses"),
         LEDGER_PROTOCOL_NOT_ACTIVE,
     );
+    let outcomes = fixture
+        .storage
+        .list("decision-audit/v1/outcomes/")
+        .await
+        .expect("outcomes");
+    let [path] = outcomes.as_slice() else {
+        panic!("expected one terminal audit outcome")
+    };
+    let bytes = fixture
+        .storage
+        .get_raw(path.as_str())
+        .await
+        .expect("outcome");
+    let outcome: serde_json::Value = serde_json::from_slice(&bytes).expect("audit JSON");
+    assert_eq!(
+        outcome
+            .pointer("/kind/outcome/result")
+            .and_then(serde_json::Value::as_str),
+        Some("failed")
+    );
     assert_message(
         &fixture
             .ledger

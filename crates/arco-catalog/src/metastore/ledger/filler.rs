@@ -148,6 +148,11 @@ impl MetastoreLedger {
                 Some(DecisionAuditOutcome::Committed)
             }
             Ok(_) => Some(DecisionAuditOutcome::Conflict),
+            Err(CatalogError::RequestFailed { message, .. })
+                if message == super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE =>
+            {
+                Some(DecisionAuditOutcome::Failed)
+            }
             // A storage error may hide a partial repair. Leave the attempt unknown.
             Err(_) => None,
         };

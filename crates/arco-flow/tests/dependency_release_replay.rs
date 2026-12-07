@@ -1104,7 +1104,7 @@ async fn publish_mixed_history_barrier(
     ready: &MicroCompactor,
     facts: &MixedFacts,
     ready_at_barrier: bool,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, Vec<SelectedCut>) {
     let mut setup = single_task_run("p", false, 1);
     setup.push(facts.p_completed.clone());
     setup.extend(single_task_run("b", false, 21));
@@ -1134,6 +1134,7 @@ async fn publish_mixed_history_barrier(
         legacy.manifest_id
     );
 
+    let mut cuts = vec![Box::pin(capture_cut(off)).await];
     let publisher = if ready_at_barrier { ready } else { off };
     publisher
         .require_fold_capabilities(&BTreeSet::from([
@@ -1160,7 +1161,8 @@ async fn publish_mixed_history_barrier(
         ready_at_barrier
     );
 
-    barrier.fold_capabilities
+    cuts.push(Box::pin(capture_cut(off)).await);
+    (barrier.fold_capabilities, cuts)
 }
 
 async fn finish_mixed_history(
@@ -1229,7 +1231,7 @@ async fn compact_mixed_history(ready_at_barrier: bool) {
         .with_partition_materialization_order_ready(false);
     let ready = off.clone().with_partition_materialization_order_ready(true);
     let facts = mixed_facts();
-    let barrier = Box::pin(publish_mixed_history_barrier(
+    let (barrier, mut cuts) = Box::pin(publish_mixed_history_barrier(
         &ledger,
         &off,
         &ready,
@@ -1249,6 +1251,7 @@ async fn compact_mixed_history(ready_at_barrier: bool) {
     );
     assert_eq!(row.last_attempt_run_id.as_deref(), Some("b"));
     assert_eq!(row.row_version, facts.b_failed.event_id);
+    cuts.push(Box::pin(capture_cut(&off)).await);
     let after_failure = row;
     if !ready_at_barrier {
         assert!(
@@ -1270,6 +1273,7 @@ async fn compact_mixed_history(ready_at_barrier: bool) {
         ));
         assert_ne!(enabled.manifest_id, cut.manifest_id);
         assert_eq!(up_partition(&state), after_failure);
+        cuts.push(Box::pin(capture_cut(&off)).await);
     }
 
     Box::pin(finish_mixed_history(
@@ -1279,6 +1283,8 @@ async fn compact_mixed_history(ready_at_barrier: bool) {
         ready_at_barrier,
     ))
     .await;
+    cuts.push(Box::pin(capture_cut(&off)).await);
+    Box::pin(check_exact_cuts(&cuts, ready_at_barrier)).await;
     Box::pin(replay_partition_history(
         &storage,
         &off,
@@ -1302,13 +1308,74 @@ async fn compact_mixed_history(ready_at_barrier: bool) {
 }
 
 #[tokio::test]
-async fn empty_partition_order_barrier_before_unbound_failure_survives_replay() {
+async fn selected_cut_restores_partition_order_enabled_before_unbound_failure() {
     Box::pin(compact_mixed_history(true)).await;
 }
 
 #[tokio::test]
-async fn verified_output_cut_without_partition_order_keeps_the_failed_attempt_as_bound() {
+async fn selected_cut_restores_v1_only_failure_before_partition_order_activation() {
     Box::pin(compact_mixed_history(false)).await;
+}
+
+struct SelectedCut {
+    bytes: Vec<u8>,
+    manifest: Value,
+    state: FoldState,
+}
+
+async fn capture_cut(source: &MicroCompactor) -> SelectedCut {
+    let (manifest, state) = source.load_state().await.unwrap();
+    SelectedCut {
+        bytes: source.export_selected_cut().await.unwrap(),
+        manifest: serde_json::to_value(manifest).unwrap(),
+        state,
+    }
+}
+
+async fn check_exact_cuts(cuts: &[SelectedCut], ready_at_barrier: bool) {
+    let head = std::slice::from_ref(cuts.last().unwrap());
+    for destination_ready in [!ready_at_barrier, ready_at_barrier] {
+        // Install the full history on an empty destination, then repeat on a
+        // fresh destination by advancing one selected prefix at a time.
+        for selected in [head, cuts] {
+            let backend = Arc::new(MemoryBackend::new());
+            let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
+            let destination = MicroCompactor::new(storage.clone())
+                .with_partition_materialization_order_ready(destination_ready);
+            let lock_path = arco_flow::orchestration_compaction_lock_path();
+            let lock = arco_core::DistributedLock::new(backend, lock_path);
+            for cut in selected {
+                let before = storage
+                    .head_raw(arco_flow::orchestration_manifest_pointer_path())
+                    .await
+                    .unwrap();
+                let guard = lock
+                    .acquire(std::time::Duration::from_secs(30), 0)
+                    .await
+                    .unwrap();
+                let result = Box::pin(destination.restore_selected_cut(
+                    &cut.bytes,
+                    before.as_ref().map(|meta| meta.version.as_str()),
+                    guard.fencing_token().sequence(),
+                    lock_path,
+                ))
+                .await;
+                guard.release().await.unwrap();
+                result.unwrap_or_else(|error| {
+                    panic!(
+                        "destination_ready={destination_ready}, selected manifest {}: {error}",
+                        cut.manifest["manifest_id"]
+                    )
+                });
+                let (manifest, state) = MicroCompactor::new(storage.clone())
+                    .load_state()
+                    .await
+                    .unwrap();
+                assert_eq!(serde_json::to_value(manifest).unwrap(), cut.manifest);
+                assert_eq!(state, cut.state);
+            }
+        }
+    }
 }
 
 #[tokio::test]

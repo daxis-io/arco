@@ -109,6 +109,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   selected batch as visible. Persisted mode retries a lost pointer CAS after a
   skip before falling back to a persisted-only acknowledgement. Backfill attempts that remain stale after the
   repair check increment `arco_flow_backfill_cas_total{outcome="stale_unrepaired"}`.
+  If backfill recovery is refused and releasing the compaction lock also fails,
+  the reconciler returns the refusal and logs the release error.
 
 - Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
 

@@ -388,8 +388,8 @@ async fn run_handler(
         }
         backfill_events.extend(recovered);
     }
-    // These events recover already-published requests or reject an immutable pin/selector.
-    // They cannot start a run. The fold deduplicates their stable keys.
+    // Recovered RunRequested events for planned chunks deliberately skip the under-lock recheck.
+    // Folding records the request and links its run ID. The processor checks admits_child before admission.
     published += backfill_events.len();
     summary.backfill_events += backfill_events.len();
     if !backfill_events.is_empty() {
@@ -940,6 +940,8 @@ mod tests {
         inner: MemoryBackend,
         fail: std::sync::atomic::AtomicBool,
         fail_compaction_publish: std::sync::atomic::AtomicBool,
+        fail_lock_release: std::sync::atomic::AtomicBool,
+        ledger_puts: std::sync::atomic::AtomicUsize,
         admission_readers: Option<(tokio::sync::Barrier, std::sync::atomic::AtomicUsize)>,
         cas_pause: tokio::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         skip_lock_writes_before_pause: std::sync::atomic::AtomicUsize,
@@ -969,10 +971,22 @@ mod tests {
             bytes: Bytes,
             condition: WritePrecondition,
         ) -> arco_core::Result<arco_core::storage::WriteResult> {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            if path.contains("/ledger/orchestration/") {
+                self.ledger_puts.fetch_add(1, SeqCst);
+            }
+            if self.fail_lock_release.load(SeqCst)
+                && path.ends_with(arco_flow::orchestration_compaction_lock_path())
+                && serde_json::from_slice::<arco_core::lock::LockInfo>(&bytes)
+                    .unwrap()
+                    .is_expired()
+                && self.fail_lock_release.swap(false, SeqCst)
+            {
+                return Err(arco_core::Error::storage("injected lock release failure"));
+            }
             if path.ends_with(arco_flow::orchestration_manifest_pointer_path())
-                && self
-                    .fail_compaction_publish
-                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                && self.fail_compaction_publish.swap(false, SeqCst)
             {
                 return Err(arco_core::Error::storage(
                     "injected compactor publish failure",
@@ -982,11 +996,7 @@ mod tests {
                 && matches!(&condition, WritePrecondition::MatchesVersion(_))
                 && self
                     .skip_lock_writes_before_pause
-                    .fetch_update(
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                        |remaining| remaining.checked_sub(1),
-                    )
+                    .fetch_update(SeqCst, SeqCst, |remaining| remaining.checked_sub(1))
                     .is_ok();
             let pause = if path.ends_with(arco_flow::orchestration_compaction_lock_path())
                 && matches!(&condition, WritePrecondition::MatchesVersion(_))
@@ -2354,6 +2364,112 @@ mod tests {
                     .count(),
                 1
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_child_recovers_its_plan_unless_cancelled_after_the_run_manifest() {
+        use arco_flow::orchestration::state::OrchestrationStateService;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for cancel in [false, true] {
+            let backend = Arc::new(AutomationTestBackend::default());
+            let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap();
+            let state = backfill_test_state(&storage, 0);
+            seed_two_backfill_requests(&state, &storage).await;
+            let (_, fold) = state.compactor.load_state().await.unwrap();
+            let plan = RunRequestProcessor::new()
+                .reconcile_accepted(&storage, &fold)
+                .await
+                .unwrap();
+            let trigger = plan.first().unwrap().clone();
+            let run_id = trigger.data.run_id().unwrap().to_owned();
+            let change = |from_state, to_state, state_version| {
+                OrchestrationEvent::new(
+                    "tenant",
+                    "workspace",
+                    OrchestrationEventData::BackfillStateChanged {
+                        backfill_id: "bf".into(),
+                        from_state,
+                        to_state,
+                        state_version,
+                        changed_by: None,
+                    },
+                )
+            };
+            // Persist the child trigger alone, as after an interrupted frozen-plan publication.
+            append_events_and_compact(
+                &state.ledger,
+                None,
+                vec![
+                    trigger,
+                    change(BackfillState::Running, BackfillState::Paused, 2),
+                ],
+            )
+            .await
+            .unwrap();
+            let (_, partial) = state.compactor.load_state().await.unwrap();
+            assert!(partial.runs.contains_key(&run_id));
+            assert!(partial.tasks.is_empty());
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let released = Arc::new(tokio::sync::Notify::new());
+            *backend.cas_pause.lock().await = Some((entered.clone(), released.clone()));
+            let activation = tokio::spawn(Box::pin(run_handler(State(state.clone()))));
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            // The activation has loaded run_manifest and is about to acquire the recovery lock.
+            if cancel {
+                append_events_and_compact(
+                    &state.ledger,
+                    None,
+                    vec![change(BackfillState::Paused, BackfillState::Cancelled, 3)],
+                )
+                .await
+                .unwrap();
+                let (_, cancelled) = state.compactor.load_state().await.unwrap();
+                assert_eq!(
+                    OrchestrationStateService::new(storage.clone())
+                        .cancel_backfill_children(&cancelled, Some("bf"), "operator")
+                        .await
+                        .unwrap(),
+                    1
+                );
+                backend.fail_lock_release.store(true, SeqCst);
+            } else {
+                append_events_and_compact(&state.ledger, None, vec![heartbeat()])
+                    .await
+                    .unwrap();
+            }
+
+            let before = backend.ledger_puts.load(SeqCst);
+            released.notify_one();
+            let result = activation.await.unwrap();
+            let (_, after) = state.compactor.load_state().await.unwrap();
+            if cancel {
+                assert_eq!(
+                    result.unwrap_err().message,
+                    "dispatch error: backfill bf stopped before admission; retry reconciliation"
+                );
+                assert!(!backend.fail_lock_release.load(SeqCst));
+                assert_eq!(backend.ledger_puts.load(SeqCst), before);
+                assert!(after.tasks.is_empty());
+            } else {
+                assert_eq!(result.unwrap().0.run_request_events, plan.len());
+                assert!(backend.ledger_puts.load(SeqCst) > before);
+                assert!(after.tasks.keys().any(|(id, _)| id == &run_id));
+            }
+            let settled = backend.ledger_puts.load(SeqCst);
+            assert_eq!(
+                Box::pin(run_handler(State(state)))
+                    .await
+                    .unwrap()
+                    .0
+                    .total_events,
+                0
+            );
+            assert_eq!(backend.ledger_puts.load(SeqCst), settled);
         }
     }
 

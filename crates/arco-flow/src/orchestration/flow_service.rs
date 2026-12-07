@@ -172,7 +172,9 @@ pub async fn append_events_and_compact_from_snapshot(
     if let Some(manifest) = planned_from
         && let Err(error) = check_backfill_admissions(&storage, manifest, &events).await
     {
-        guard.release().await?;
+        if let Err(release_error) = guard.release().await {
+            tracing::warn!(%release_error, "failed to release compaction lock after backfill admission check failed");
+        }
         return Err(error);
     }
     let compactor = MicroCompactor::new(storage);

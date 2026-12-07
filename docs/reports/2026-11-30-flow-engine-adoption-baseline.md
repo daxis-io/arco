@@ -118,11 +118,11 @@ cloud credentials are needed.
 
 | Surface | What the harness uses |
 | --- | --- |
-| Public API | `ServerBuilder::test_router` in dev posture: manifest deploy, run trigger, backfill create, run detail, and worker task callbacks |
+| Public API | `ServerBuilder::test_router` in dev posture: manifest deploy, run trigger, backfill create, pause and cancel, run detail, and worker task callbacks |
 | Dispatch | The packaged dispatcher router (`dispatcher_service::router`, `POST /run`). It is constructed fresh for every activation, as a new process would be |
 | Repair and retry | The packaged sweeper router (`sweeper_service::router`, `POST /run`), also fresh per activation |
 | Worker | A deterministic worker behind the operator queue seam (`HttpTaskEnqueuer`). It receives the real dispatch envelopes and answers with the typed worker contract (`TaskStartedRequest`, `TaskCompletedRequest`, `PublicationDescriptor`). It records the manifest identity and entry point from each payload in a test-visible execution log and in its Parquet output |
-| Automation | The automation reconciler's request handler is private to its binary, so the harness composes the same controllers in the same order against one loaded state: `ScheduleController`, `BackfillController` (with the packaged explicit-only resolver), then `RunRequestProcessor`. Sensors are omitted because every packaged evaluator is a no-op. No timers fire in these cases |
+| Automation | The harness composes `ScheduleController`, `BackfillController` with the shared manifest resolver, and `RunRequestProcessor` against one loaded state. The packaged reconciler also sweeps cancelled backfills for outstanding child cancellations and rechecks admissions under the append lock. The reconciler binary tests cover those two paths |
 | State reads | The pointer-published projection (`MicroCompactor::load_state`, task graph from the per-edge dependency rows), the API run detail, and the verified output objects |
 
 **Automation parity.** The schedule and backfill cases compare against a
@@ -359,7 +359,7 @@ process.
 - Range and filter backfills are UNTESTED: the packaged resolver resolves no
   partitions.
 - Sensors are UNTESTED: every packaged evaluator is a no-op.
-- Cancellation and reruns are outside the G0 case list and UNTESTED.
+- The backfill-control case exercises the cancel route with an executing child and a child awaiting publication. Direct run cancellation and reruns remain outside the G0 case list.
 - Observed while building the schedule cases: a newly deployed hourly
   schedule, with the manifest defaults (24-hour catch-up window, one tick per
   activation), emits its *oldest* due tick first. Successive automation
@@ -559,7 +559,7 @@ otherwise.
 | Multi-asset backfill | n/a | Refused; nothing recorded | (f) PASS (invariant); `G0-LIMIT-BACKFILL-ASSETS` |
 | Range and filter backfill | n/a | Packaged resolver returns none | UNTESTED |
 | Sensors | Push evaluate only | No-op evaluator | UNTESTED |
-| Cancellation | Supported | n/a | UNTESTED |
+| Direct run cancellation | Supported | n/a | UNTESTED |
 | Reruns | Supported (push only) | n/a | UNTESTED |
 
 ## 9. Entry points
@@ -596,5 +596,5 @@ otherwise.
   backfill invariant must hold either way: refuse with nothing recorded, or
   plan every selected asset.
 - G0 does not cover process crashes, lost acknowledgments, duplicate or late
-  callbacks, the worker-pull retry profile, cancellation, reruns, or
+  callbacks, the worker-pull retry profile, direct run cancellation, reruns, or
   zero-idle activation. Those remain for later gates.

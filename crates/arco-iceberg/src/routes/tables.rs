@@ -242,9 +242,7 @@ async fn create_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -312,6 +310,7 @@ async fn create_table(
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let metadata = TableMetadata {
+        extra: serde_json::Map::new(),
         format_version: 2,
         table_uuid: crate::types::TableUuid::new(table_uuid),
         location: table_location.clone(),
@@ -925,9 +924,7 @@ async fn drop_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -1190,9 +1187,7 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -1588,6 +1583,7 @@ mod tests {
             .expect("put pointer");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(
                 uuid::Uuid::parse_str(&table.id).expect("uuid"),
@@ -2390,6 +2386,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),
@@ -2465,6 +2462,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/imported".to_string(),
@@ -2609,6 +2607,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/immutable_test".to_string(),
@@ -2889,6 +2888,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),

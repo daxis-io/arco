@@ -548,7 +548,7 @@ impl Gate {
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_events_and_compact"),
+                Item::Fn("append_events_and_compact_from_snapshot"),
                 "let compactor = MicroCompactor::new(storage.clone());",
             ),
             Self::UnityCatalog => (
@@ -1357,7 +1357,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("append_events_and_compact"),
+                    Item::Fn("append_events_and_compact_from_snapshot"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 does(

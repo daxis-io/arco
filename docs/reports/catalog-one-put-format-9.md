@@ -7,6 +7,12 @@ must already exist at its immutable address. The normal reader, same-key
 replay, and durable outbox scan all depend on that second address. Reducing
 the request to one name and a UUIDv7 key does not change either requirement.
 
+The source links and recorded counts below refer to the original proof on
+`994001fe`. The fixture uses an absent format-capability marker and supplies
+no catalog caller. On `c697d154`, this exercises unowned catalog records
+and version-1 receipts. Marked scopes with an admitted caller can instead
+write owned records and caller-bound version-3 receipts (#534).
+
 ## Wire and admission
 
 The native `POST /api/v1/catalogs` handler selects control/v1 only for the

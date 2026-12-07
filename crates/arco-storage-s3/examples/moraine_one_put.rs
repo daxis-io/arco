@@ -72,7 +72,7 @@ async fn loopback_operation(
             Ok(json!({"status": "read", "value": ids}))
         }
         _ => Ok(serde_json::to_value(
-            moraine::operation(storage, workspace, command, args).await?,
+            Box::pin(moraine::operation(storage, workspace, command, args)).await?,
         )?),
     }
 }
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
         return Err("usage: moraine_one_put COMMAND WORKSPACE [KEY NAME DESCRIPTION]".into());
     };
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
-    let outcome = loopback_operation(storage, workspace, command, rest).await?;
+    let outcome = Box::pin(loopback_operation(storage, workspace, command, rest)).await?;
     #[allow(
         clippy::print_stdout,
         reason = "the runner reads the actor's JSON outcome"

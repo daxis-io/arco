@@ -1541,6 +1541,56 @@ fn kinds(decision: &AuthorizationDecision) -> Vec<RecordKind> {
         .collect()
 }
 
+/// ADR-045 P2 (writer commit review): the writer commit records owners on
+/// catalog records, and that changes no release 1 decision. A catalog-record
+/// owner reaches only the typed chain: the legacy compile is built from the
+/// metastore's object records, whose owners are today's legacy ownership and
+/// are not what P2 writes. The full basis counts ownership (`Basis::Full`), so
+/// the new evaluator would let the owner read its table; the Transition
+/// grant-service basis (A1, `Basis::GrantServiceOnly`) excludes it, and the
+/// legacy arm does not see it. So on the release 1 decision path the owner of
+/// a table it holds no grant on is denied, before and after the binding step,
+/// and the full basis is recorded only as `would_allow`.
+#[test]
+fn ownership_alone_grants_no_access_on_the_release_1_decision_path() {
+    let owned = chain([None, None, None, Some("alice")]);
+    let unowned = chain([None, None, None, None]);
+    let world = World::new()
+        .typed_grant("alice", &catalog_ref(), "USE_CATALOG")
+        .typed_grant("alice", &schema_ref(), "USE_SCHEMA");
+    // The legacy compile never sees the catalog-record owner.
+    let view = || {
+        PermissionView::new(Arc::new(world.legacy(&[&unowned])), Arc::new(world.index()))
+            .expect("one cut")
+    };
+    let request = load_table_request(&owned).with_legacy_check(&today);
+    for binding_step_passed in [false, true] {
+        let decision = CatalogAuthorizer::new(
+            view(),
+            DecisionMode::Transition {
+                binding_step_passed,
+            },
+            false,
+        )
+        .authorize(&caller("alice"), &request);
+        assert!(
+            !decision.is_allowed(),
+            "binding step passed: {binding_step_passed}"
+        );
+        assert!(matches!(decision.verdict(), Verdict::LegacyDeny));
+        assert!(
+            kinds(&decision).contains(&RecordKind::WouldAllow),
+            "the full basis, which counts ownership, is recorded as would_allow"
+        );
+    }
+    // On the release 2 path (Enforce) the same owner is allowed through
+    // ownership: the denial above comes from the release 1 bases alone.
+    let enforced = CatalogAuthorizer::new(view(), DecisionMode::Enforce, false)
+        .with_identity_configuration(binding())
+        .authorize(&caller("alice"), &request);
+    assert!(enforced.is_allowed());
+}
+
 #[test]
 fn a1_counts_only_typed_grant_service_rows_after_the_binding_step() {
     let table = table();

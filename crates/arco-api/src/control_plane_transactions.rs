@@ -2271,7 +2271,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let mut options = WriteOptions::default()
             .with_actor(actor)
             .with_request_id(meta.request_id.as_str())
-            .with_idempotency_key(meta.idempotency_key.as_str());
+            .with_idempotency_key(meta.idempotency_key.as_str())
+            .with_decision_sink(self.state.catalog_decision_sink());
+        // The server-derived caller (ADR-045 phase P2): after the scope's
+        // format-capability marker the transaction's create event records the
+        // principal as owner, and its event source is the principal. An
+        // anonymous create records `would_deny`.
+        if let Some(caller) = self.ctx.catalog_caller() {
+            options = options.with_caller(caller);
+        }
         if let Some(identity) = transaction_identity {
             options = options.with_transaction_identity(identity.clone());
         }
@@ -2320,6 +2328,29 @@ impl<'a> ControlPlaneTransactionService<'a> {
         .await
         .map_err(ApiError::from)?;
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
+        // Caller binding (ADR-045 section 7.1). A request with a principal is
+        // checked against a bound claim; after the scope's format-capability
+        // marker a new claim is bound to it. Frozen handle claims stay
+        // unbound: the handle's own identity records bind them.
+        let replay_bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
+            &self.storage,
+            self.ctx.catalog_caller().as_ref(),
+            tx_kind_family(kind),
+            request_hash,
+        ))
+        .await
+        .map_err(ApiError::from)?;
+        // Only a binding admitted with a new-format permit for its scope
+        // reaches a claim (ADR-045 section 14.3).
+        let record_binding = if policy.is_frozen() {
+            None
+        } else {
+            replay_bindings
+                .record
+                .as_ref()
+                .map(|record| record.binding().clone())
+        };
+
         // Check a new public cancellation before reserving any identities. An
         // exact replay may itself be what made the run terminal.
         let mut existing_claim = policy.expected_tx_id().is_some();
@@ -2353,7 +2384,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 created_at: Utc::now(),
                 visible_at: None,
                 tx_record: None,
-                binding: None,
+                binding: record_binding.clone(),
             };
 
             let claim_write = if existing_claim {
@@ -2397,7 +2428,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "Idempotency-Key already used with different request body",
                         ));
                     }
-                    admit_bound_claim(&existing.value, None)?;
+                    admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?
@@ -2426,7 +2457,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                                 created_at: Utc::now(),
                                 visible_at: None,
                                 tx_record: None,
-                                binding: None,
+                                binding: record_binding.clone(),
                             };
                             match self
                                 .write_json(
@@ -3342,6 +3373,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
     }
 }
 
+/// The operation family a transaction claim binding records.
+const fn tx_kind_family(kind: ControlPlaneTxKind) -> &'static str {
+    match kind {
+        ControlPlaneTxKind::CatalogDdl => "catalog_ddl",
+        ControlPlaneTxKind::OrchestrationBatch => "orchestration_batch",
+        ControlPlaneTxKind::RootCommit => "root_commit",
+    }
+}
+
 /// Replay admission for a bound transaction claim (ADR-045 section 7.1).
 ///
 /// A claim without a binding was written before the scope's format-capability
@@ -3889,18 +3929,25 @@ impl CatalogMutation {
                 catalog,
                 description,
             } => {
-                writer
-                    .create_catalog_transaction(catalog, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_catalog_transaction(
+                    catalog,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::CreateSchema {
                 catalog,
                 schema,
                 description,
             } => {
-                writer
-                    .create_schema_transaction(catalog, schema, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_schema_transaction(
+                    catalog,
+                    schema,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::RegisterTable {
                 catalog,
@@ -3911,22 +3958,21 @@ impl CatalogMutation {
                 format,
                 columns,
             } => {
-                writer
-                    .register_table_in_schema_transaction(
-                        catalog,
-                        schema,
-                        RegisterTableInSchemaRequest {
-                            name: table.clone(),
-                            description: description.clone(),
-                            location: location.clone(),
-                            format: format.clone(),
-                            table_type: None,
-                            properties: None,
-                            columns: columns.clone(),
-                        },
-                        options,
-                    )
-                    .await
+                Box::pin(writer.register_table_in_schema_transaction(
+                    catalog,
+                    schema,
+                    RegisterTableInSchemaRequest {
+                        name: table.clone(),
+                        description: description.clone(),
+                        location: location.clone(),
+                        format: format.clone(),
+                        table_type: None,
+                        properties: None,
+                        columns: columns.clone(),
+                    },
+                    options,
+                ))
+                .await
             }
             Self::UpdateTable {
                 catalog,

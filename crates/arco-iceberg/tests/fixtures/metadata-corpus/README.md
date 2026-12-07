@@ -6,7 +6,10 @@ its metadata writers onto iceberg-rust (ADR-047). Each file is named after the
 scenario in `tests/metadata_corpus.rs` that wrote it, and the test checks every
 file with iceberg-rust against the expectation of the same name.
 
-These are the "written before adoption" shapes. Tables created by earlier Arco
+These are the "written before adoption" shapes, and also what Arco wrote
+before the interim stopgap (#566). Since that fix, the live scenarios keep
+the fields these files lack, and `commit-upgrade-to-v3` is refused, so its
+frozen file has no live counterpart. Tables created by earlier Arco
 releases hold files like these, so they must keep parsing after the writers
 change. Do not regenerate them once the writers have moved: the live scenarios
 then write different shapes, and the historical ones would be lost.

@@ -20,7 +20,8 @@
 //!   commit and multi-table transaction routes, driven in-process through
 //!   `iceberg_router` (v1, v2 and v3; partitioned and unpartitioned; with
 //!   snapshots, branches and tags; after schema, partition and sort-order
-//!   evolution).
+//!   evolution). A scenario Arco now refuses, such as the upgrade to v3 the
+//!   interim stopgap (#566) blocks, is recorded as an expected refusal.
 //! - **Frozen**: copies of the live files as Arco wrote them at `b6a71f36`,
 //!   before the interim field-preservation fix, in
 //!   `tests/fixtures/metadata-corpus/`. They stay as the "written before
@@ -176,10 +177,11 @@ const fn v1_without_snapshots(name: &'static str) -> Expectation {
 /// schema to exist, and iceberg-rust rejects the file.
 const NO_CURRENT_SCHEMA: &str = "No schema exists with the current schema id 0";
 
-/// Arco's v3 writers keep only modeled fields. iceberg-rust requires
-/// `next-row-id`, and with one added the file parses, so nothing else Arco
-/// writes blocks it (`frozen_v3_output_loses_row_lineage_and_field_defaults`
-/// pins the other v3 fields Arco drops).
+/// Before the stopgap, Arco's v3 writers kept only modeled fields.
+/// iceberg-rust requires `next-row-id`, and with one added the file parses, so
+/// nothing else Arco wrote blocks it
+/// (`frozen_v3_output_loses_row_lineage_and_field_defaults` pins the other v3
+/// fields Arco dropped).
 const V3_ONLY_NEXT_ROW_ID: &str = "v3 metadata has no next-row-id; it parses once one is added";
 
 /// Findings, entry by entry.
@@ -219,15 +221,14 @@ const EXPECTATIONS: &[Expectation] = &[
         iceberg_rejects: Some("snapshot 5 summary: missing field `operation`"),
         ..expect("commit-empty-summary")
     },
-    // Arco accepts `upgrade-format-version` to 3 and keeps only its modeled
-    // fields, so it writes v3 without the required `next-row-id`.
-    Expectation {
-        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
-        ..expect("commit-upgrade-to-v3")
-    },
-    // Register v2: Arco drops every field it does not model (see
-    // `frozen_register_output_lacks_unmodeled_fields_and_still_parses`), but
-    // what it keeps reads back identically.
+    // `commit-upgrade-to-v3` has no live file: the stopgap refuses it
+    // (`STOPGAP_REFUSED`). Its frozen copy is in `PRE_STOPGAP_EXPECTATIONS`.
+    //
+    // Register v2: since the stopgap, register and commit keep the fields
+    // Arco does not model (`live_writes_keep_unmodeled_fields`); the frozen
+    // copies lack them
+    // (`frozen_register_output_lacks_unmodeled_fields_and_still_parses`).
+    // Either way, what Arco models reads back identically.
     expect("engine-v2-input"),
     expect("register-v2"),
     expect("commit-after-register-v2"),
@@ -271,13 +272,16 @@ const EXPECTATIONS: &[Expectation] = &[
         iceberg_output_omits: EMPTY_PROPERTIES_OMITS,
         ..expect("commit-v1-upgrade-to-v2")
     },
-    // Register v3: the engine file reads, Arco's rewrite drops `next-row-id`.
+    // Register v3. Since the stopgap, Arco's rewrite keeps `next-row-id`,
+    // row lineage and field defaults, so iceberg-rust reads it like the engine
+    // file. The frozen copy, which lacks them, is in
+    // `PRE_STOPGAP_EXPECTATIONS`.
     Expectation {
         iceberg_output_omits: &["metadata-log", "properties"],
         ..expect("engine-v3-input")
     },
     Expectation {
-        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
+        iceberg_output_omits: &["metadata-log", "properties"],
         ..expect("register-v3")
     },
     // Register does not check that the current schema exists, so it persists
@@ -294,6 +298,23 @@ const EXPECTATIONS: &[Expectation] = &[
     empty_spec_and_order("transaction-two-tables-a", EMPTY_PROPERTIES_OMITS),
     empty_spec_and_order("transaction-two-tables-b", EMPTY_PROPERTIES_OMITS),
     empty_spec_and_order("transaction-one-table", EMPTY_PROPERTIES_OMITS),
+];
+
+/// Frozen files whose findings differ from what Arco writes now. Before the
+/// interim stopgap (#566), Arco's commit and register paths kept only modeled
+/// fields and accepted an upgrade to v3. These files are still in storage.
+const PRE_STOPGAP_EXPECTATIONS: &[Expectation] = &[
+    // Arco accepted `upgrade-format-version` to 3 and kept only its modeled
+    // fields, so it wrote v3 without the required `next-row-id`.
+    Expectation {
+        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
+        ..expect("commit-upgrade-to-v3")
+    },
+    // Arco's register rewrite dropped `next-row-id`.
+    Expectation {
+        iceberg_rejects: Some(V3_ONLY_NEXT_ROW_ID),
+        ..expect("register-v3")
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -916,7 +937,7 @@ fn assert_corpus(entries: &[Entry]) {
             outcome.lost, outcome.changed, outcome.added, outcome.disagreements
         );
 
-        let Some(expected) = EXPECTATIONS.iter().find(|e| e.name == entry.name) else {
+        let Some(expected) = expectation_for(entry) else {
             mismatches.push(format!(
                 "{}: no expectation for this corpus entry",
                 entry.name
@@ -931,6 +952,18 @@ fn assert_corpus(entries: &[Entry]) {
         "metadata corpus findings differ from EXPECTATIONS:\n  {}",
         mismatches.join("\n  ")
     );
+}
+
+/// The expectation for `entry`. A frozen file is checked against
+/// [`PRE_STOPGAP_EXPECTATIONS`] first, where what Arco wrote before the
+/// stopgap differs from what it writes now.
+fn expectation_for(entry: &Entry) -> Option<&'static Expectation> {
+    let pre_stopgap = PRE_STOPGAP_EXPECTATIONS
+        .iter()
+        .filter(|_| entry.origin == Origin::Frozen);
+    pre_stopgap
+        .chain(EXPECTATIONS)
+        .find(|expected| expected.name == entry.name)
 }
 
 fn compare(entry: &Entry, expected: &Expectation, outcome: &Outcome) -> Vec<String> {
@@ -1337,6 +1370,8 @@ struct Harness {
     backend: Arc<dyn StorageBackend>,
     app: Router,
     entries: Vec<Entry>,
+    /// Scenarios Arco now refuses, with the refusal message.
+    refused: Vec<(String, String)>,
 }
 
 impl Harness {
@@ -1363,6 +1398,7 @@ impl Harness {
             backend,
             app: iceberg_router(state),
             entries: Vec::new(),
+            refused: Vec::new(),
         }
     }
 
@@ -1429,6 +1465,30 @@ impl Harness {
             .await;
         let location = location_of(&response);
         self.record(name, &location).await;
+    }
+
+    /// Sends a commit that Arco must refuse with a 400 whose message names
+    /// `reason`, and records the refusal under `name` in place of a file.
+    async fn refuse(&mut self, name: &str, table: &str, updates: Value, reason: &str) {
+        let body = json!({"requirements": [], "updates": updates});
+        let (status, response) = self
+            .send(
+                "POST",
+                &format!("/v1/arco/namespaces/sales/tables/{table}"),
+                Some(&body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {response}");
+        assert_eq!(
+            response["error"]["type"], "BadRequestException",
+            "{name}: {response}"
+        );
+        let message = response["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: no error message: {response}"))
+            .to_string();
+        assert!(message.contains(reason), "{name}: {message}");
+        self.refused.push((name.to_string(), message));
     }
 
     async fn stage(&self, path: &str, metadata: &Value) {
@@ -1565,15 +1625,30 @@ fn set_ref(name: &str, kind: &str, snapshot_id: i64) -> Value {
     json!({"action": "set-snapshot-ref", "ref-name": name, "type": kind, "snapshot-id": snapshot_id})
 }
 
+/// What the live scenarios produced.
+struct LiveCorpus {
+    /// The files Arco wrote, plus the register inputs.
+    entries: Vec<Entry>,
+    /// Scenarios Arco refused, with the refusal message.
+    refused: Vec<(String, String)>,
+}
+
+/// Scenarios the interim stopgap (#566) refuses with a 400 naming ADR-047.
+/// Each still has a frozen file: what Arco wrote before the stopgap.
+const STOPGAP_REFUSED: &[&str] = &["commit-upgrade-to-v3"];
+
 /// Drives every write path that produces table metadata and returns the
-/// files it wrote, plus the register inputs.
-async fn live_corpus() -> Vec<Entry> {
+/// files it wrote, plus the register inputs and the refused scenarios.
+async fn live_corpus() -> LiveCorpus {
     let mut h = Harness::new().await;
     create_and_commit_scenarios(&mut h).await;
     register_scenarios(&mut h).await;
     transaction_scenarios(&mut h).await;
     h.dump();
-    h.entries
+    LiveCorpus {
+        entries: h.entries,
+        refused: h.refused,
+    }
 }
 
 /// Create, then single-table commits, including the shapes iceberg-rust
@@ -1718,17 +1793,19 @@ async fn create_and_commit_scenarios(h: &mut Harness) {
     )
     .await;
 
-    // Arco accepts any format-version upgrade, and keeps only its modeled
-    // fields, so an upgrade to v3 writes no next-row-id.
+    // Before the stopgap, Arco accepted any format-version upgrade and kept
+    // only its modeled fields, so an upgrade to v3 wrote no next-row-id (the
+    // frozen copy). The stopgap (#566) refuses upgrades to v3 and above.
     h.create(
         "create-for-upgrade",
         json!({"name": "upgraded", "schema": simple_schema()}),
     )
     .await;
-    h.commit(
+    h.refuse(
         "commit-upgrade-to-v3",
         "upgraded",
         json!([{"action": "upgrade-format-version", "format-version": 3}]),
+        "ADR-047",
     )
     .await;
 }
@@ -1901,24 +1978,31 @@ fn existing_fixture_shapes_match_iceberg_rust() {
 
 #[tokio::test]
 async fn arco_written_metadata_matches_iceberg_rust() {
-    assert_corpus(&live_corpus().await);
+    let live = live_corpus().await;
+    let refused: Vec<&str> = live.refused.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(refused, STOPGAP_REFUSED);
+    assert_corpus(&live.entries);
 }
 
 /// Pre-adoption files keep parsing after the writers change. The frozen set
-/// must cover every Arco-written live scenario.
+/// must cover every Arco-written live scenario, including the ones Arco now
+/// refuses (`STOPGAP_REFUSED`).
 #[tokio::test]
 async fn frozen_pre_adoption_metadata_matches_iceberg_rust() {
     let frozen = frozen_corpus();
-    let live: BTreeSet<String> = live_corpus()
-        .await
+    let live = live_corpus().await;
+    let scenarios: BTreeSet<String> = live
+        .entries
         .into_iter()
         .filter(|entry| entry.origin == Origin::Live)
         .map(|entry| entry.name)
+        .chain(live.refused.into_iter().map(|(name, _)| name))
         .collect();
     let names: BTreeSet<String> = frozen.iter().map(|entry| entry.name.clone()).collect();
     assert_eq!(
-        names, live,
-        "tests/fixtures/metadata-corpus must hold one frozen file per live scenario"
+        names, scenarios,
+        "tests/fixtures/metadata-corpus must hold one frozen file per live scenario, \
+         including the ones the stopgap now refuses"
     );
     assert_corpus(&frozen);
 }
@@ -2031,12 +2115,13 @@ fn frozen_json(name: &str) -> Value {
     serde_json::from_slice(&bytes).expect("frozen metadata is JSON")
 }
 
-/// Besides `next-row-id`, Arco's v3 register drops the snapshot's row
-/// lineage (`first-row-id`, `added-rows`) and the field defaults
-/// (`initial-default`, `write-default`), none of which its model covers. Its
-/// upgrade to v3 writes no `next-row-id` either. iceberg-rust treats these
-/// snapshot and field values as optional, so `next-row-id` alone blocks the
-/// parse (`V3_ONLY_NEXT_ROW_ID`), but the values are lost.
+/// Before the stopgap, besides `next-row-id`, Arco's v3 register dropped the
+/// snapshot's row lineage (`first-row-id`, `added-rows`) and the field
+/// defaults (`initial-default`, `write-default`), none of which its model
+/// covers. Its upgrade to v3 wrote no `next-row-id` either. iceberg-rust
+/// treats these snapshot and field values as optional, so `next-row-id` alone
+/// blocks the parse (`V3_ONLY_NEXT_ROW_ID`), but the values are lost from
+/// these files. `live_writes_keep_unmodeled_fields` shows Arco keeps them now.
 #[test]
 fn frozen_v3_output_loses_row_lineage_and_field_defaults() {
     let input = engine_v3_input();
@@ -2061,6 +2146,68 @@ fn frozen_v3_output_loses_row_lineage_and_field_defaults() {
         "the v3 type itself is kept"
     );
     assert_eq!(frozen_json("commit-upgrade-to-v3").get("next-row-id"), None);
+}
+
+fn live_json(live: &LiveCorpus, name: &str) -> Value {
+    let entry = live
+        .entries
+        .iter()
+        .find(|entry| entry.origin == Origin::Live && entry.name == name)
+        .unwrap_or_else(|| panic!("no live entry {name}"));
+    serde_json::from_slice(&entry.bytes).expect("live metadata is JSON")
+}
+
+/// Since the interim stopgap (#566), Arco's create, register and commit paths
+/// keep the fields its model does not cover, which the frozen files lack:
+/// field docs, `identifier-field-ids`, statistics, partition statistics, ref
+/// retention, and for v3 `next-row-id`, row lineage and field defaults.
+#[tokio::test]
+async fn live_writes_keep_unmodeled_fields() {
+    let live = live_corpus().await;
+    let doc = |metadata: &Value| metadata["schemas"][0]["fields"][0]["doc"].clone();
+    let identifiers = |metadata: &Value| metadata["schemas"][0]["identifier-field-ids"].clone();
+    let refs = |metadata: &Value, name: &str, key: &str| metadata["refs"][name][key].clone();
+
+    let created = live_json(&live, "create-partitioned-sorted");
+    assert_eq!(doc(&created), "order id");
+    assert_eq!(identifiers(&created), json!([1]));
+
+    let branched = live_json(&live, "commit-branch-and-tag");
+    assert_eq!(refs(&branched, "audit", "min-snapshots-to-keep"), 3);
+    assert_eq!(refs(&branched, "audit", "max-snapshot-age-ms"), 86_400_000);
+    assert_eq!(refs(&branched, "v1", "max-ref-age-ms"), 604_800_000);
+
+    for name in ["register-v2", "commit-after-register-v2"] {
+        let written = live_json(&live, name);
+        assert_eq!(doc(&written), "order id", "{name}");
+        assert_eq!(identifiers(&written), json!([1]), "{name}");
+        assert_eq!(
+            refs(&written, "audit", "min-snapshots-to-keep"),
+            2,
+            "{name}"
+        );
+        assert_eq!(
+            refs(&written, "release", "max-ref-age-ms"),
+            604_800_000,
+            "{name}"
+        );
+        let parsed: IcebergMetadata =
+            serde_json::from_value(written).expect("iceberg-rust parses it");
+        assert_eq!(parsed.statistics_iter().len(), 1, "{name}");
+        assert_eq!(parsed.partition_statistics_iter().len(), 1, "{name}");
+    }
+
+    let v3 = live_json(&live, "register-v3");
+    let parsed: IcebergMetadata =
+        serde_json::from_value(v3.clone()).expect("iceberg-rust parses the v3 file");
+    assert_eq!(parsed.next_row_id(), 10);
+    let snapshot = parsed.snapshot_by_id(1).expect("snapshot 1");
+    assert_eq!(snapshot.first_row_id(), Some(0));
+    assert_eq!(snapshot.added_rows_count(), Some(10));
+    let region = &v3["schemas"][0]["fields"][2];
+    assert_eq!(region["name"], "region");
+    assert_eq!(region["initial-default"], "unknown");
+    assert_eq!(region["write-default"], "unknown");
 }
 
 /// The checker itself reports a dropped, a changed and an added field.

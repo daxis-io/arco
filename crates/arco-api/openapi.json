@@ -2577,6 +2577,16 @@
               }
             }
           },
+          "410": {
+            "description": "Task attempt no longer exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal error",
             "content": {
@@ -3316,6 +3326,16 @@
           },
           "409": {
             "description": "Conflict (terminal state or attempt mismatch)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CallbackErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Task attempt no longer exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -6598,6 +6618,17 @@
             "type": "string",
             "description": "Human-readable message."
           },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LeaseLostReason",
+                "description": "Why the attempt named by the callback no longer holds the task's\nlease, on a lease-lost 409 or 410: one of [`LeaseLostReason`]'s codes.\n\nA worker that receives a reason must stop the attempt, abandon its\nuncommitted output and not retry the callback. Absent on every other\nrejection, and on responses from servers that predate the field."
+              }
+            ]
+          },
           "receivedAttempt": {
             "type": [
               "integer",
@@ -7412,6 +7443,15 @@
             "description": "Whether the worker should cancel."
           }
         }
+      },
+      "LeaseLostReason": {
+        "type": "string",
+        "description": "Machine-readable reason a callback's attempt lost the task's lease.\n\nSent as `reason` on a lease-lost callback rejection. Callbacks report lease\nloss with 409 Conflict, except heartbeats, which keep their documented 410\nGone for an attempt that is no longer active, and any callback for an\nattempt newer than every attempt the task has recorded, which is 410.",
+        "enum": [
+          "lease_expired",
+          "attempt_superseded",
+          "not_running"
+        ]
       },
       "LineageResponse": {
         "type": "object",

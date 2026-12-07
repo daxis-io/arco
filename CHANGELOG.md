@@ -97,6 +97,16 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 
 ### Changed
 
+- Lifecycle callbacks now distinguish a superseded or expired worker lease from
+  an invalid task token. Workers can inspect the optional `reason` on 409/410.
+  A completion dropped by expiry returns 409, including when expiry wins during
+  the request. An exact replay of an accepted completion returns 200 even after
+  a retry starts. A heartbeat on a finished attempt in retry wait returns 410.
+  Existing workers should stop on lease loss. The Python push worker also stops
+  publishing after cancellation or its local deadline and retries uncertain
+  completion delivery with the original report. Rust callback error struct literals
+  need `reason: None` for other errors. The protobuf mirror adds optional field 9.
+
 - Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
 
 - **BREAKING for orchestration transaction clients:** Standalone orchestration batches and root orchestration participants accept only `RunCancelRequested`. Use `POST /api/v1/workspaces/{workspace_id}/runs` or the automation APIs instead of submitting `RunTriggered` or `RunRequested`. Submit task lifecycle facts through the task-token callback routes. The event key must be `cancel_req:{run_id}`. The API sets `requested_by` from the authenticated principal and derives ledger time from the canonical ULID. At first admission the ULID may be up to 300 seconds old and up to 10 seconds ahead by default. These limits are configurable with `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (1–300) and `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29). Matching retries and newly validated staged handles do not recheck the clock window. New cancellation transactions return 404 for unknown runs and 409 for terminal runs, without writing a transaction. **Drain in-flight direct and root orchestration transactions before upgrading.** The request hash now includes the ULID-derived timestamp and authenticated actor, so pre-upgrade claims cannot reliably be retried or repaired. `RunTriggered` and `RunRequested` now return 400, and reusing an idempotency key under a different principal returns 409. Restage pending orchestration handles created under older admission rules in a new handle. Previously published histories fold as before.

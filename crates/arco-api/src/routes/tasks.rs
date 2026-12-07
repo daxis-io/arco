@@ -45,8 +45,8 @@ use arco_core::{
 };
 use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
-    AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackResult,
-    PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskInputError,
+    AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackReceipt,
+    CallbackResult, PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskInputError,
     TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, authorize_task_input_read,
     authorize_task_output_upload, handle_heartbeat, handle_task_completed, handle_task_started,
     prepare_task_output, read_task_input, resolve_task_input, store_task_output,
@@ -54,6 +54,10 @@ use arco_flow::orchestration::callbacks::{
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
 };
+use arco_flow::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
+};
+use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_worker_contract::parse_callback_task_id;
 pub use arco_worker_contract::{
     CallbackErrorResponse, ErrorCategory, HeartbeatRequest, HeartbeatResponse,
@@ -275,6 +279,106 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         }
     }
 
+    async fn callback_receipt(
+        &self,
+        task_id: &str,
+        event: &OrchestrationEvent,
+        reload: bool,
+    ) -> Result<CallbackReceipt, String> {
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(CallbackReceipt::Untracked);
+        };
+        let current;
+        let selected = if reload {
+            current = Self::load(storage.clone(), self.run_id_scope.clone())
+                .await
+                .map_err(|error| format!("failed to reload callback projection: {error:?}"))?;
+            &current
+        } else {
+            self
+        };
+        let row = selected.get_task_row(task_id)?;
+        let row = row.as_ref();
+        let (attempt, attempt_id) = match &event.data {
+            OrchestrationEventData::TaskStarted {
+                attempt,
+                attempt_id,
+                ..
+            }
+            | OrchestrationEventData::TaskHeartbeat {
+                attempt,
+                attempt_id,
+                ..
+            }
+            | OrchestrationEventData::TaskCompletionRecorded {
+                attempt,
+                attempt_id,
+                ..
+            } => (*attempt, attempt_id.as_str()),
+            _ => return Err("unexpected callback event type".into()),
+        };
+        let current_attempt = row
+            .filter(|row| row.attempt == attempt && row.attempt_id.as_deref() == Some(attempt_id));
+        let unapplied = || CallbackReceipt::Unapplied {
+            state: row.map(|row| Box::new(callback_task_state_from_row(&selected.state, row))),
+            expired: current_attempt.is_some_and(|row| {
+                selected
+                    .state
+                    .is_expired_attempt(&row.run_id, &row.task_key, attempt, attempt_id)
+            }),
+        };
+        let Some(receipt) = selected.state.idempotency_keys.get(&event.idempotency_key) else {
+            return Ok(unapplied());
+        };
+        if receipt.tenant_id != event.tenant_id
+            || receipt.workspace_id != event.workspace_id
+            || receipt.idempotency_key != event.idempotency_key
+        {
+            return Err("invalid callback receipt scope or key".into());
+        }
+        let completion = matches!(
+            event.data,
+            OrchestrationEventData::TaskCompletionRecorded { .. }
+        );
+        if !completion
+            && !current_attempt.is_some_and(|row| {
+                matches!(
+                    row.state,
+                    FoldTaskState::Running | FoldTaskState::Dispatched
+                )
+            })
+        {
+            return Ok(unapplied());
+        }
+        if receipt.event_type == event.event_type && receipt.event_id == event.event_id {
+            return Ok(CallbackReceipt::Applied);
+        }
+        let legacy = completion && receipt.event_type == "TaskFinished";
+        if receipt.event_type != event.event_type && !legacy {
+            return Ok(unapplied());
+        }
+        let path = LedgerWriter::event_path_for_id(&receipt.event_id, receipt.recorded_at);
+        let bytes = match storage.get_raw(&path).await {
+            Ok(bytes) => bytes,
+            Err(arco_core::Error::NotFound(_)) => return Ok(unapplied()),
+            Err(error) => return Err(format!("failed to read receipted callback: {error}")),
+        };
+        let stored: OrchestrationEvent =
+            serde_json::from_slice(&bytes).map_err(|e| format!("invalid receipted event: {e}"))?;
+        if stored.event_id != receipt.event_id
+            || stored.tenant_id != event.tenant_id
+            || stored.workspace_id != event.workspace_id
+            || stored.event_type != receipt.event_type
+            || stored.data.event_type() != stored.event_type
+            || stored.idempotency_key != receipt.idempotency_key
+            || stored.data.idempotency_key() != receipt.idempotency_key
+        {
+            return Err("receipted event does not match the selected projection".into());
+        }
+
+        Ok(matching_report(&stored, event, current_attempt, !reload)?.unwrap_or_else(unapplied))
+    }
+
     async fn get_task_publication(
         &self,
         task_id: &str,
@@ -317,6 +421,86 @@ impl TaskStateLookup for ParquetTaskStateLookup {
                 BoundPublication::Bound(Box::new(bound))
             }))
     }
+}
+
+fn matching_report(
+    stored: &OrchestrationEvent,
+    event: &OrchestrationEvent,
+    current_attempt: Option<&TaskRow>,
+    reconcile_publication: bool,
+) -> Result<Option<CallbackReceipt>, String> {
+    let actual = completion_report(&stored.data, false)?;
+    let expected = completion_report(&event.data, false)?;
+    let exact = stored.event_type == event.event_type && actual == expected;
+    let claim = match &event.data {
+        OrchestrationEventData::TaskCompletionRecorded {
+            outcome: TaskOutcome::Succeeded,
+            output: Some(output),
+            ..
+        } => output.publication.as_ref(),
+        _ => None,
+    };
+    if let (Some(row), Some(claim)) = (current_attempt, claim) {
+        if row.state == FoldTaskState::Failed
+            && row.output_visibility_state == Some(OutputVisibilityState::Failed)
+        {
+            return Ok(None);
+        }
+        if row.state == FoldTaskState::Succeeded && reconcile_publication {
+            let late = !exact
+                && actual
+                    .get("output")
+                    .and_then(|output| output.get("publication"))
+                    .is_none()
+                && completion_report(&stored.data, true)? == completion_report(&event.data, true)?;
+            if exact || late {
+                if row.output_visibility_state == Some(OutputVisibilityState::Visible)
+                    && row
+                        .publication
+                        .as_ref()
+                        .is_some_and(|bound| bound.same_immutable_claim(claim))
+                {
+                    return Ok(Some(CallbackReceipt::Applied));
+                }
+                return Ok(Some(CallbackReceipt::PublicationOnly));
+            }
+        }
+    }
+    Ok(exact.then_some(CallbackReceipt::Applied))
+}
+
+/// Compare persisted worker fields independently of state-derived enrichment.
+fn completion_report(
+    data: &OrchestrationEventData,
+    without_claim: bool,
+) -> Result<serde_json::Value, String> {
+    let mut report = serde_json::to_value(data).map_err(|e| e.to_string())?;
+    let fields = report
+        .as_object_mut()
+        .ok_or("invalid callback event data")?;
+    for key in [
+        "asset_key",
+        "partition_key",
+        "code_version",
+        "output_visibility",
+    ] {
+        fields.remove(key);
+    }
+    if without_claim {
+        // A legacy TaskFinished can also be the source of a late publication.
+        fields.remove("type");
+        if let Some(output) = fields
+            .get_mut("output")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            output.remove("publication");
+            output.remove("outputVisibilityState");
+            if output.is_empty() {
+                fields.remove("output");
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn callback_task_state_from_row(state: &FoldState, row: &TaskRow) -> CallbackTaskState {
@@ -362,6 +546,7 @@ fn callback_error_response(error: CallbackError) -> CallbackErrorResponse {
         expected_attempt_id: error.expected_attempt_id,
         received_attempt_id: error.received_attempt_id,
         limit_bytes: error.limit_bytes,
+        reason: error.reason,
     }
 }
 
@@ -678,6 +863,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
         (status = 401, description = "Invalid or missing token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
         (status = 409, description = "Conflict (terminal state or attempt mismatch)", body = CallbackErrorResponse),
+        (status = 410, description = "Task attempt no longer exists", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
     tag = "Worker Callbacks",
@@ -809,6 +995,7 @@ pub(crate) async fn task_heartbeat(
         (status = 401, description = "Invalid or missing token", body = CallbackErrorResponse),
         (status = 404, description = "Task not found", body = CallbackErrorResponse),
         (status = 409, description = "Conflict (terminal state or attempt mismatch)", body = CallbackErrorResponse),
+        (status = 410, description = "Task attempt no longer exists", body = CallbackErrorResponse),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
     tag = "Worker Callbacks",
@@ -1006,6 +1193,7 @@ fn log_upload_error(code: &str, message: String, limit_bytes: Option<u64>) -> Ca
         expected_attempt_id: None,
         received_attempt_id: None,
         limit_bytes,
+        reason: None,
     }
 }
 
@@ -1566,9 +1754,7 @@ pub struct PublicationInspectionResponse {
 fn publication_inspection_from_row(
     row: TaskRow,
 ) -> Result<PublicationInspectionResponse, ApiError> {
-    if row.output_visibility_state
-        != Some(arco_flow::orchestration::events::OutputVisibilityState::Visible)
-    {
+    if row.output_visibility_state != Some(OutputVisibilityState::Visible) {
         return Err(ApiError::conflict("publication is not owner verified"));
     }
     let publication = row
@@ -1843,8 +2029,7 @@ mod tests {
         let unverified = publication_inspection_from_row(row.clone()).unwrap_err();
         assert_eq!(unverified.into_response().status(), StatusCode::CONFLICT);
 
-        row.output_visibility_state =
-            Some(arco_flow::orchestration::events::OutputVisibilityState::Visible);
+        row.output_visibility_state = Some(OutputVisibilityState::Visible);
         row.publication = Some(PublicationDescriptor {
             version: 1,
             manifest_id: format!("sha256:{}", "a".repeat(64)),

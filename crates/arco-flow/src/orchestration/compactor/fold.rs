@@ -2748,7 +2748,9 @@ impl FoldState {
         applied
     }
 
-    fn is_expired_attempt(
+    /// Returns whether the selected task identity was closed by a durable lease expiry.
+    #[must_use]
+    pub fn is_expired_attempt(
         &self,
         run_id: &str,
         task_key: &str,
@@ -2758,8 +2760,7 @@ impl FoldState {
         self.tasks
             .get(&(run_id.to_string(), task_key.to_string()))
             .is_some_and(|task| {
-                task.state == TaskState::RetryWait
-                    && task.attempt == attempt
+                task.attempt == attempt
                     && task.attempt_id.as_deref() == Some(attempt_id)
                     && self.expired_attempt_versions.contains(&task.row_version)
             })

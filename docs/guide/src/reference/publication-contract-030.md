@@ -109,14 +109,12 @@ task-scoped bearer token:
   | `SUCCEEDED`, the same publication bound at this attempt's key | allowed (an identical re-upload returns the same immutable claim; owner evidence is not echoed) | accepted |
   | `SUCCEEDED`, a different publication bound | 409 `publication_already_bound` | 409 |
   | failed, cancelled or skipped | 409 `task_already_terminal` | 409 `task_already_terminal` |
-  | `RETRY_WAIT` | 409 `attempt_already_completed` | recorded |
-  | planned, blocked or ready | 409 `attempt_not_active` | recorded |
+  | `RETRY_WAIT` | 409 `attempt_already_completed` | 409 on a new report |
+  | planned, blocked or ready | 409 `attempt_not_active` | 409 on a new report |
 
-- The last two rows are a deliberate subset. In `RETRY_WAIT` the attempt has
-  already reported its result: the started callback refuses it, and whether
-  a second completion takes effect depends on the retry profile. A task that
-  is not dispatched or running has no executing attempt. An upload for either
-  could only race a retry, so it is refused.
+- An authenticated exact replay of an accepted computation can recover its
+  acknowledgement after the task advances. It cannot bind new output to an
+  old attempt. Lease expiry rejects a fresh completion with 409.
 - A cancellation request does not stop uploads while the attempt is still
   running, because its successful completion is still accepted.
 - The rule is checked three times:

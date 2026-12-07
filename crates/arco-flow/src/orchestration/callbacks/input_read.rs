@@ -39,7 +39,7 @@ use arco_worker_contract::{
 
 use super::handlers::{
     TaskState, TaskStateLookup, TaskTokenValidator, finish_callback, lookup_error,
-    validate_task_token_for_state,
+    validate_task_token_for_attempt,
 };
 use super::task_output_path;
 use super::types::{CallbackError, CallbackResult};
@@ -258,12 +258,12 @@ where
         Err(error) => return lookup_error(HANDLER, task_id, error),
     };
 
-    if let Some(result) = validate_task_token_for_state(
+    if let Some(result) = validate_task_token_for_attempt(
         HANDLER,
         validator,
         task_id,
         &state,
-        state.attempt,
+        (state.attempt, &state.attempt_id),
         task_token,
     )
     .await
@@ -436,6 +436,7 @@ fn error(code: &str, message: String) -> CallbackError {
         received_attempt: None,
         expected_attempt_id: None,
         received_attempt_id: None,
+        reason: None,
         limit_bytes: None,
     }
 }

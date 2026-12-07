@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use arco_catalog::{
-    Catalog, ControlCatalogAuthority, ControlMvpProjectionOutboxRecord, ControlMvpStateStore,
-    StateScope, WriteOptions,
+    ControlCatalogAuthority, ControlMvpProjectionOutboxRecord, ControlMvpStateStore, StateScope,
 };
 use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
@@ -12,34 +11,13 @@ use serde_json::{Value, json};
 
 #[path = "moraine/inline.rs"]
 mod inline;
+#[path = "moraine/keyed.rs"]
+mod keyed;
+use keyed::{catalog_value, keyed_create};
 mod moraine;
 use moraine::{Result, TENANT};
 
 const BUCKET: &str = "moraine-loopback";
-
-fn catalog_value(catalog: &Catalog) -> Value {
-    json!({
-        "id": catalog.id, "name": catalog.name, "description": catalog.description,
-        "created_at": catalog.created_at, "updated_at": catalog.updated_at,
-        "properties": catalog.properties, "storage_root": catalog.storage_root,
-        "owner_principal_id": catalog.owner_principal_id
-    })
-}
-
-async fn keyed_create(
-    authority: &ControlCatalogAuthority,
-    key: &str,
-    name: &str,
-    description: &str,
-) -> Result<Value> {
-    let opts = WriteOptions::with_idempotency(key)
-        .with_actor(format!("api:{TENANT}"))
-        .with_request_id(ulid::Ulid::new().to_string());
-    let result = authority
-        .create_catalog(name, Some(description), opts)
-        .await?;
-    Ok(catalog_value(&result))
-}
 
 async fn loopback_operation(
     storage: ScopedStorage,

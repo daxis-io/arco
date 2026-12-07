@@ -1,4 +1,4 @@
-//! Two-create experiment. Only the loopback example can select this HEAD encoding.
+//! Two-create experiment. Opt-in qualification actors select this HEAD encoding.
 
 // serde_json object reads return Null for absent fields; writes below target known objects.
 #![allow(clippy::indexing_slicing, reason = "string keys index JSON objects")]
@@ -182,7 +182,7 @@ async fn open_cut(store: &ScopedStorage, workspace: &str, mut head: Head) -> Res
     })
 }
 
-async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, ObjectMeta)> {
+async fn pin_value(store: &ScopedStorage) -> Result<(Value, ObjectMeta)> {
     let before = store
         .head_raw(HEAD)
         .await?
@@ -201,7 +201,11 @@ async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, O
     {
         return Err("HEAD changed while pinning".into());
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
+    Ok((serde_json::from_slice(&bytes)?, before))
+}
+
+async fn pin(store: &ScopedStorage, seed_format: Option<u32>) -> Result<(Head, ObjectMeta)> {
+    let (value, before) = pin_value(store).await?;
     let head = if let Some(format) = seed_format
         && value["format_version"] == 9
         && sequence(&value)? == 1
@@ -316,6 +320,61 @@ async fn read_ticket(
         .await?;
     }
     exact(cut.memory, StateScope::new(TENANT, workspace, "catalog")).await
+}
+
+// Shared source is also compiled by the loopback-only example.
+#[cfg(feature = "moraine-staging")]
+#[allow(dead_code, reason = "only the staging actor opens both warm cuts")]
+pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> Result<Value> {
+    if !matches!(arm, "stock" | "inline" | "canonical") {
+        return Err("invalid verification arm".into());
+    }
+    let stock = arm == "stock";
+    let (value, meta) = pin_value(store).await?;
+    let head = if stock {
+        Head {
+            format_version: VERSION,
+            pointer: value,
+            inline: BTreeMap::new(),
+        }
+    } else {
+        serde_json::from_value(value)?
+    };
+    let format = head.format_version;
+    let debt = head.inline.len();
+    if sequence(&head.pointer)? != 3
+        || format != if stock { VERSION } else { retention::VERSION }
+        || debt != if arm == "inline" { 4 } else { 0 }
+    {
+        return Err("unexpected final layout".into());
+    }
+    for path in head.inline.keys() {
+        if store.head_raw(path).await?.is_some() {
+            return Err("selected slot already canonical".into());
+        }
+    }
+    let latest = head.pointer.clone();
+    let cut = open_cut(store, workspace, head).await?;
+    let parent = parent_pointer(&latest, &cut.manifest)?;
+    if !stock && !retention::protected(&meta, retention::now()?)? {
+        return Err("displaced token expired".into());
+    }
+    let prior = open_cut(
+        store,
+        workspace,
+        Head {
+            format_version: format,
+            pointer: parent.clone(),
+            inline: BTreeMap::new(),
+        },
+    )
+    .await?;
+    let seed = parent_pointer(&parent, &prior.manifest)?;
+    let scope = StateScope::new(TENANT, workspace, "catalog");
+    Ok(json!({"status":"verified","debt":debt,
+        "revisions":[revision(&seed),revision(&parent),revision(&latest)],
+        "first":exact(prior.memory, scope.clone()).await?,
+        "second":exact(cut.memory, scope).await?}))
 }
 
 pub async fn operation(

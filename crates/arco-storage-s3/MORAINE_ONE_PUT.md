@@ -176,3 +176,40 @@ session identities, raw per-process JSONL, and each phase's input and result.
 Only a complete run produces quantiles. A failed run retains its traces; use
 a newly admitted prefix and evidence directory for the next attempt. S3 objects
 and versions remain in staging for inspection.
+
+### Warm first and successor on the bounded inline layout
+
+`catalog_inline_warm_s3.py` uses the staging admission and HTTP observer above.
+Each block gives all three arms the same three fresh keyed creates in separate
+equal-length workspaces. One current-thread actor constructs one S3 backend,
+then seeds the stock catalog. The seed exercises the ordinary read client and
+the conditional write client. Each timer surrounds one subsequent create,
+including inline rendering, response handling and synchronous HTTP observation.
+The pair sample sums its two timers. Process startup, seed and readback are
+outside both timers. Report nearest-rank p50 and p95 over samples per arm.
+The hosted run executes all six orders six times.
+
+The experimental arm validates and renders a small authenticated format-9 cut
+in memory, then publishes format 9002. Both successors spill the four
+displaced objects. The canonical successor also writes its four new objects.
+Retention validates the parent at publication and uses the successful HEAD's
+provider modification time. The writer needs no separate retention read or
+write. A fresh read-only actor checks both cuts against the returned catalogs,
+keyed receipts and outbox intents, and checks any final slot's four canonical
+addresses for absence. This exercises two commits at a fixed render time, with
+projection delivery disabled.
+
+Use a fresh private evidence directory for each invocation. For hosted runs,
+supply the operator target and exact session policy for a new empty sibling
+prefix inside the previously qualified staging scope. Raw traces, identities,
+object addresses, session receipts and the retained executable stay private.
+
+```sh
+python3 -B scripts/tests/catalog_inline_warm_s3.py --rehearse --blocks 6 --evidence "$local_evidence"
+python3 -B scripts/tests/catalog_inline_warm_s3.py --target "$private_target" --blocks 36 --evidence "$hosted_evidence"
+python3 -B scripts/tests/catalog_inline_warm_s3.py --verify --evidence "$hosted_evidence"
+```
+
+The older fresh-client study measured a single create against its original
+one-object experiment. A cold versus warm comparison on the same format-9002
+writer would require a separate matched experiment.

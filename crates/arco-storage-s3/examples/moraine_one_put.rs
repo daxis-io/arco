@@ -2,13 +2,80 @@
 
 use std::sync::Arc;
 
+use arco_catalog::{
+    Catalog, ControlCatalogAuthority, ControlMvpProjectionOutboxRecord, ControlMvpStateStore,
+    StateScope, WriteOptions,
+};
 use arco_core::ScopedStorage;
 use arco_storage_s3::S3StorageBackend;
+use serde_json::{Value, json};
 
 mod moraine;
 use moraine::{Result, TENANT};
 
 const BUCKET: &str = "moraine-loopback";
+
+fn catalog_value(catalog: &Catalog) -> Value {
+    json!({
+        "id": catalog.id, "name": catalog.name, "description": catalog.description,
+        "created_at": catalog.created_at, "updated_at": catalog.updated_at,
+        "properties": catalog.properties, "storage_root": catalog.storage_root,
+        "owner_principal_id": catalog.owner_principal_id
+    })
+}
+
+async fn loopback_operation(
+    storage: ScopedStorage,
+    workspace: &str,
+    command: &str,
+    args: &[String],
+) -> Result<Value> {
+    let scope = StateScope::new(TENANT, workspace, "catalog");
+    match (command, args) {
+        ("catalog-create" | "stock-warm-create", [key, name, description]) => {
+            let authority = ControlCatalogAuthority::new(storage, scope)?
+                .with_projection_notifier(Arc::new(moraine::NoDelivery));
+            if command == "stock-warm-create" {
+                authority
+                    .get_catalog("seed")
+                    .await?
+                    .ok_or("missing warm-up catalog")?;
+            }
+            let opts = WriteOptions::with_idempotency(key)
+                .with_actor(format!("api:{TENANT}"))
+                .with_request_id(ulid::Ulid::new().to_string());
+            let result = authority
+                .create_catalog(name, Some(description), opts)
+                .await?;
+            Ok(json!({"status": "returned", "value": catalog_value(&result)}))
+        }
+        ("stock-get", [name]) => {
+            let catalog = ControlCatalogAuthority::new(storage, scope)?
+                .get_catalog(name)
+                .await?;
+            Ok(json!({"status": "read", "value": catalog.as_ref().map(catalog_value)}))
+        }
+        ("stock-claim", []) => {
+            let claimed = ControlMvpStateStore::new(storage, scope)?
+                .claim_writer_authority()
+                .await?;
+            Ok(json!({"status": "claimed", "value": claimed.writer_epoch()}))
+        }
+        ("stock-intents", []) => {
+            let records = ControlMvpStateStore::new(storage, scope)?
+                .current_projection_outbox()
+                .await?;
+            let ids: Vec<_> = records
+                .iter()
+                .map(ControlMvpProjectionOutboxRecord::record_id)
+                .collect();
+            Ok(json!({"status": "read", "value": ids}))
+        }
+        _ => Ok(serde_json::to_value(
+            Box::pin(moraine::operation(storage, workspace, command, args)).await?,
+        )?),
+    }
+}
 
 fn require_loopback() -> Result<()> {
     const ENV: [(&str, &str); 5] = [
@@ -52,7 +119,7 @@ async fn main() -> Result<()> {
         return Err("usage: moraine_one_put COMMAND WORKSPACE [KEY NAME DESCRIPTION]".into());
     };
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
-    let outcome = Box::pin(moraine::operation(storage, workspace, command, rest)).await?;
+    let outcome = Box::pin(loopback_operation(storage, workspace, command, rest)).await?;
     #[allow(
         clippy::print_stdout,
         reason = "the runner reads the actor's JSON outcome"

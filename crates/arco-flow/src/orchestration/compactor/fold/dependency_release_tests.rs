@@ -1956,26 +1956,51 @@ fn a_later_unbound_materialization_replaces_a_verified_one_in_any_fold_order() {
     }
     assert_eq!(partitions.len(), 24);
     assert!(partitions.windows(2).all(|pair| pair[0] == pair[1]));
+
+    // Negative control: without the workspace flag, as the fold before this
+    // fix treated every unbound fact, `b`'s failure folded first hides `p`'s
+    // version, so neither A's verified materialization nor `c`'s later one is
+    // recorded.
+    let mut flagless = fold_all(&history.legacy);
+    for event in history.setup.iter().chain([
+        &history.b_failed,
+        &history.a_completed,
+        &history.a_verified,
+        &history.c_completed,
+    ]) {
+        flagless.fold_event(event);
+    }
+    assert_eq!(materialized_by(&flagless, "up").as_deref(), Some("p"));
+}
+
+/// Replaces `state`'s partition rows with their Parquet round trip, as the
+/// next compaction reads them back from its projection.
+fn reload_partitions(state: &mut FoldState) {
+    use crate::orchestration::compactor::parquet_util::{
+        read_partition_status, write_partition_status,
+    };
+
+    let rows: Vec<_> = state.partition_status.values().cloned().collect();
+    state.partition_status = read_partition_status(&write_partition_status(&rows).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|row| ((row.asset_key.clone(), row.partition_key.clone()), row))
+        .collect();
 }
 
 /// `p`'s version, recorded by `b`'s failure, survives the Parquet projection:
 /// A's facts folded after the reload are still ordered against it.
 #[test]
 fn a_recorded_materialization_version_survives_a_reload() {
-    use crate::orchestration::compactor::parquet_util::{
-        read_partition_status, write_partition_status,
-    };
-
     let history = mixed_history();
     let p_completed = history.legacy.last().unwrap();
     let mut state = fold_across_barrier(
         &history.legacy,
         history.setup.iter().chain([&history.b_failed]),
     );
-    let rows: Vec<_> = state.partition_status.values().cloned().collect();
-    let reloaded = read_partition_status(&write_partition_status(&rows).unwrap()).unwrap();
-    assert_eq!(reloaded.len(), 1);
-    let partition = &reloaded[0];
+    reload_partitions(&mut state);
+    assert_eq!(state.partition_status.len(), 1);
+    let partition = partition_of(&state, "up");
     assert_eq!(partition.last_materialization_run_id.as_deref(), Some("p"));
     assert_eq!(
         partition.last_materialization_version.as_deref(),
@@ -1983,10 +2008,6 @@ fn a_recorded_materialization_version_survives_a_reload() {
     );
     assert_eq!(partition.row_version, history.b_failed.event_id);
 
-    state.partition_status = reloaded
-        .into_iter()
-        .map(|row| ((row.asset_key.clone(), row.partition_key.clone()), row))
-        .collect();
     for event in [&history.a_completed, &history.a_verified] {
         state.fold_event(event);
     }
@@ -1998,6 +2019,26 @@ fn a_recorded_materialization_version_survives_a_reload() {
     );
     assert_eq!(partition.last_attempt_run_id.as_deref(), Some("b"));
     assert_eq!(partition.row_version, history.b_failed.event_id);
+
+    // Negative control: without the workspace flag, as the fold before this
+    // fix treated every unbound fact, `b`'s failure records no version, the
+    // reloaded row has none, and A's verification is then dropped.
+    let mut flagless = fold_all(
+        history
+            .legacy
+            .iter()
+            .chain(&history.setup)
+            .chain([&history.b_failed]),
+    );
+    reload_partitions(&mut flagless);
+    assert_eq!(
+        partition_of(&flagless, "up").last_materialization_version,
+        None
+    );
+    for event in [&history.a_completed, &history.a_verified] {
+        flagless.fold_event(event);
+    }
+    assert_eq!(materialized_by(&flagless, "up").as_deref(), Some("p"));
 }
 
 /// A workspace that never enabled the rule folds unbound history exactly as

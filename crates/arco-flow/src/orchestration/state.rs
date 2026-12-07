@@ -575,7 +575,9 @@ impl OrchestrationStateService {
     /// # Errors
     ///
     /// Returns not-found for missing runs, terminal-run rejection for terminal
-    /// runs, or storage/compaction errors from the underlying ledger path.
+    /// runs, [`StateServiceError::AwaitingPublication`] for a run that has
+    /// finished executing and only awaits owner verification of its output, or
+    /// storage/compaction errors from the underlying ledger path.
     pub async fn cancel_run(
         &self,
         request: CancelRunRequest,
@@ -616,6 +618,13 @@ impl OrchestrationStateService {
                     run_id,
                     state: map_run_state(run.state),
                 });
+            }
+
+            // Cancelling stops execution. A run whose tasks have all finished
+            // and that only awaits owner verification of its output has
+            // nothing left to stop; the fold would ignore the request too.
+            if state.run_awaits_publication(&run_id) {
+                return Err(StateServiceError::AwaitingPublication { run_id });
             }
 
             let ledger = LedgerWriter::new(self.storage.clone());
@@ -666,7 +675,10 @@ impl OrchestrationStateService {
     /// A repeat request or automation activation picks up any unfinished cancellations.
     ///
     /// # Errors
-    /// Returns the first run cancellation error other than a race with execution completion.
+    /// Returns the first run cancellation error other than a child that is
+    /// already terminal or only awaits publication. `cancel_run` decides both
+    /// under the compaction lock, so a child that finishes after the snapshot
+    /// is skipped too.
     pub async fn cancel_backfill_children(
         &self,
         state: &FoldState,
@@ -729,7 +741,12 @@ impl OrchestrationStateService {
                     requested +=
                         usize::from(outcome.disposition == CancelRunDisposition::Requested);
                 }
-                Err(StateServiceError::TerminalRun { .. }) => {}
+                // A child that finished between the snapshot and the lock,
+                // or that only awaits publication, has nothing left to stop.
+                Err(
+                    StateServiceError::TerminalRun { .. }
+                    | StateServiceError::AwaitingPublication { .. },
+                ) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -865,6 +882,17 @@ pub enum StateServiceError {
         run_id: String,
         /// Public terminal state.
         state: RunStateView,
+    },
+    /// Every task of the run is terminal, and the run is held open only by
+    /// owner verification of a required output (a run bound to
+    /// `dependency_release.verified_output.v1`). It has stopped executing, so
+    /// there is nothing to cancel; the verification settles it. A caller that
+    /// cancels many runs, such as a backfill cancel, can skip such a run as it
+    /// skips a terminal one.
+    #[error("run {run_id} is awaiting publication verification and cannot be cancelled")]
+    AwaitingPublication {
+        /// Run identifier.
+        run_id: String,
     },
     /// Run list cursor was not a valid numeric offset.
     #[error("invalid run list cursor: {cursor}")]
@@ -2119,6 +2147,541 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_service_refuses_to_cancel_a_run_awaiting_publication() {
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let storage = test_storage();
+        let run_id = "run-awaiting-publication";
+        let attempt_id = attempt_id(run_id, "extract", 1);
+        let mut triggered = run_triggered_event(&storage, run_id, 1);
+        triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        seed_events(
+            &storage,
+            vec![
+                triggered,
+                plan_created_event(
+                    &storage,
+                    run_id,
+                    vec![required_output_task_def("extract", vec![])],
+                    2,
+                ),
+                task_started_event(&storage, run_id, "extract", 1, &attempt_id, 3),
+                // Computation succeeded; the output is not yet verified.
+                task_finished_event(&storage, run_id, "extract", 1, &attempt_id, 4),
+            ],
+        )
+        .await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let before_count = ledger_event_count(&storage).await;
+
+        let error = service
+            .cancel_run(CancelRunRequest {
+                run_id: run_id.to_string(),
+                reason: Some("operator_requested".to_string()),
+                requested_by: "operator@example.com".to_string(),
+            })
+            .await
+            .expect_err("a run awaiting publication is not cancellable");
+
+        assert!(
+            matches!(&error, StateServiceError::AwaitingPublication { run_id: id } if id == run_id),
+            "{error:?}"
+        );
+        assert_eq!(ledger_event_count(&storage).await, before_count);
+        let run = service
+            .get_run(run_id)
+            .await
+            .expect("get run")
+            .expect("run exists");
+        assert_eq!(run.state, RunStateView::Running);
+    }
+
+    /// A replay sorted by event ID can fold a bound run's plan and finished
+    /// task before its `RunTriggered`. The run is created awaiting
+    /// publication, not finished, so cancellation is refused with the typed
+    /// outcome and a rejected verification fails it everywhere.
+    #[tokio::test]
+    async fn late_triggered_run_awaiting_publication_is_refused_then_fails_on_rejection() {
+        use crate::orchestration::compactor::RunState as FoldRunState;
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use crate::orchestration::events::OutputVisibilityState;
+
+        let storage = test_storage();
+        let run_id = "run-late-trigger";
+        let attempt_id = attempt_id(run_id, "extract", 1);
+        // Event IDs follow the offsets, so the trigger sorts after the task.
+        let mut triggered = run_triggered_event(&storage, run_id, 10);
+        triggered
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        seed_events(
+            &storage,
+            vec![
+                plan_created_event(
+                    &storage,
+                    run_id,
+                    vec![required_output_task_def("extract", vec![])],
+                    2,
+                ),
+                task_started_event(&storage, run_id, "extract", 1, &attempt_id, 3),
+                task_finished_event(&storage, run_id, "extract", 1, &attempt_id, 4),
+                triggered,
+            ],
+        )
+        .await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+        assert!(folded.run_awaits_publication(run_id));
+
+        let before_count = ledger_event_count(&storage).await;
+        let error = service
+            .cancel_run(CancelRunRequest {
+                run_id: run_id.to_string(),
+                reason: None,
+                requested_by: "operator@example.com".to_string(),
+            })
+            .await
+            .expect_err("a run awaiting publication is not cancellable");
+        assert!(
+            matches!(&error, StateServiceError::AwaitingPublication { run_id: id } if id == run_id),
+            "{error:?}"
+        );
+        assert_eq!(ledger_event_count(&storage).await, before_count);
+
+        seed_events(
+            &storage,
+            vec![event(
+                &storage,
+                OrchestrationEventData::TaskOutputVisibilityChanged {
+                    run_id: run_id.to_string(),
+                    task_key: "extract".to_string(),
+                    attempt: 1,
+                    attempt_id: attempt_id.clone(),
+                    visibility_state: OutputVisibilityState::Failed,
+                    published_at: None,
+                    publish_error: Some("publication checksum mismatch".to_string()),
+                    publication: None,
+                },
+                11,
+            )],
+        )
+        .await;
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert_eq!(folded.runs[run_id].state, FoldRunState::Failed);
+        let statuses: Vec<_> = folded
+            .catalog_run_index
+            .values()
+            .filter(|row| row.run_id == run_id)
+            .map(|row| row.run_status)
+            .collect();
+        assert!(!statuses.is_empty());
+        assert!(
+            statuses
+                .iter()
+                .all(|status| *status == FoldRunState::Failed)
+        );
+        let run = service
+            .get_run(run_id)
+            .await
+            .expect("get run")
+            .expect("run");
+        assert_eq!(run.state, RunStateView::Failed);
+    }
+
+    /// A replay sorted by event ID can fold a bound plan and its upstream's
+    /// successful completion before the run's `RunTriggered`. The plan carries
+    /// the binding, so the dependent stays held and no materialization is
+    /// recorded until owner verification, which then releases or skips it.
+    #[tokio::test]
+    async fn late_triggered_bound_plan_holds_its_dependent_until_verification() {
+        use crate::orchestration::compactor::{RunState as FoldRunState, TaskState};
+        use crate::orchestration::dependency_release::{
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, UPSTREAM_OUTPUT_UNVERIFIED,
+        };
+
+        for verdict in [
+            OutputVisibilityState::Visible,
+            OutputVisibilityState::Failed,
+        ] {
+            let storage = test_storage();
+            let run_id = "run-late-plan";
+            let partition = "2026-12-06";
+            let attempt_id = attempt_id(run_id, "up", 1);
+            let partitioned = |key: &str, depends_on: Vec<&str>| TaskDef {
+                partition_key: Some(partition.to_string()),
+                ..required_output_task_def(key, depends_on)
+            };
+            let mut plan = plan_created_event(
+                &storage,
+                run_id,
+                vec![partitioned("up", vec![]), partitioned("down", vec!["up"])],
+                2,
+            );
+            plan.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let mut finished = task_finished_event(&storage, run_id, "up", 1, &attempt_id, 4);
+            if let OrchestrationEventData::TaskFinished { partition_key, .. } = &mut finished.data {
+                *partition_key = Some(partition.to_string());
+            }
+            // Event IDs follow the offsets, so the trigger sorts last.
+            let mut triggered = run_triggered_event(&storage, run_id, 10);
+            triggered
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            seed_events(
+                &storage,
+                vec![
+                    plan,
+                    task_started_event(&storage, run_id, "up", 1, &attempt_id, 3),
+                    finished,
+                    triggered,
+                ],
+            )
+            .await;
+            let service = OrchestrationStateService::new(storage.clone());
+            let (_, folded) = service.load_state().await.expect("load state");
+            let key = |task: &str| (run_id.to_string(), task.to_string());
+            let materialization = |folded: &FoldState| {
+                folded
+                    .partition_status
+                    .get(&("asset.up".to_string(), partition.to_string()))
+                    .and_then(|row| row.last_materialization_run_id.clone())
+            };
+            assert_eq!(folded.tasks[&key("up")].state, TaskState::Succeeded);
+            assert_eq!(folded.tasks[&key("down")].state, TaskState::Blocked);
+            assert!(folded.ready_tasks().is_empty());
+            assert_eq!(
+                folded.partition_status[&("asset.up".to_string(), partition.to_string())]
+                    .last_attempt_outcome,
+                Some(TaskOutcome::Succeeded)
+            );
+            assert_eq!(materialization(&folded), None);
+            assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+
+            seed_events(
+                &storage,
+                vec![event(
+                    &storage,
+                    OrchestrationEventData::TaskOutputVisibilityChanged {
+                        run_id: run_id.to_string(),
+                        task_key: "up".to_string(),
+                        attempt: 1,
+                        attempt_id: attempt_id.clone(),
+                        visibility_state: verdict,
+                        published_at: None,
+                        publish_error: (verdict == OutputVisibilityState::Failed)
+                            .then(|| "publication checksum mismatch".to_string()),
+                        publication: None,
+                    },
+                    11,
+                )],
+            )
+            .await;
+            let (_, folded) = service.load_state().await.expect("load state");
+            let down = &folded.tasks[&key("down")];
+            if verdict == OutputVisibilityState::Visible {
+                assert_eq!(down.state, TaskState::Ready);
+                assert_eq!(materialization(&folded).as_deref(), Some(run_id));
+                assert_eq!(folded.runs[run_id].state, FoldRunState::Running);
+            } else {
+                assert_eq!(down.state, TaskState::Skipped);
+                assert!(
+                    down.error_message
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with(UPSTREAM_OUTPUT_UNVERIFIED)),
+                    "{down:?}"
+                );
+                assert_eq!(materialization(&folded), None);
+                assert_eq!(folded.runs[run_id].state, FoldRunState::Failed);
+                assert!(
+                    folded
+                        .catalog_run_index
+                        .values()
+                        .filter(|row| row.run_id == run_id)
+                        .all(|row| row.run_status == FoldRunState::Failed)
+                );
+            }
+        }
+    }
+
+    /// The same bound history compacted with its `RunTriggered` first and with
+    /// it last (after the output's verification), each batch reloaded from the
+    /// persisted projection, records identical partition rows, so freshness
+    /// detects a code change the same way, and finishes the run at the same
+    /// time.
+    #[tokio::test]
+    async fn fold_order_does_not_change_materialization_after_reload() {
+        use crate::orchestration::compactor::RunState as FoldRunState;
+        use crate::orchestration::controllers::partition_status::{
+            FreshnessPolicy, StalenessReason, compute_staleness,
+        };
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let template = test_storage();
+        let run_id = "run-fold-order";
+        let partition = "2026-12-06";
+        let attempt_id = attempt_id(run_id, "leaf", 1);
+        let bind = |event: &mut OrchestrationEvent| {
+            event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        };
+        let mut trigger = run_triggered_event(&template, run_id, 12);
+        bind(&mut trigger);
+        if let OrchestrationEventData::RunTriggered { code_version, .. } = &mut trigger.data {
+            *code_version = Some("code-v1".to_string());
+        }
+        let mut plan = plan_created_event(
+            &template,
+            run_id,
+            vec![TaskDef {
+                partition_key: Some(partition.to_string()),
+                ..required_output_task_def("leaf", vec![])
+            }],
+            2,
+        );
+        bind(&mut plan);
+        let started = task_started_event(&template, run_id, "leaf", 1, &attempt_id, 3);
+        let mut finished = task_finished_event(&template, run_id, "leaf", 1, &attempt_id, 4);
+        if let OrchestrationEventData::TaskFinished {
+            partition_key,
+            code_version,
+            ..
+        } = &mut finished.data
+        {
+            // The server stamps a completion with its run's code version.
+            *partition_key = Some(partition.to_string());
+            *code_version = Some("code-v1".to_string());
+        }
+        let mut verified = event(
+            &template,
+            OrchestrationEventData::TaskOutputVisibilityChanged {
+                run_id: run_id.to_string(),
+                task_key: "leaf".to_string(),
+                attempt: 1,
+                attempt_id: attempt_id.clone(),
+                visibility_state: OutputVisibilityState::Visible,
+                published_at: None,
+                publish_error: None,
+                publication: None,
+            },
+            11,
+        );
+        let verified_at = verified.timestamp;
+        if let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+            &mut verified.data
+        {
+            *published_at = Some(verified_at);
+        }
+        let task_batch = vec![plan, started, finished];
+
+        let mut folded = Vec::new();
+        for batches in [
+            vec![
+                vec![trigger.clone()],
+                task_batch.clone(),
+                vec![verified.clone()],
+            ],
+            vec![
+                task_batch.clone(),
+                vec![verified.clone()],
+                vec![trigger.clone()],
+            ],
+        ] {
+            let storage = test_storage();
+            for batch in batches {
+                seed_events(&storage, batch).await;
+            }
+            let (_, state) = OrchestrationStateService::new(storage)
+                .load_state()
+                .await
+                .expect("load state");
+            folded.push(state);
+        }
+        let [first, last] = folded.as_slice() else {
+            panic!("two fold orders");
+        };
+
+        let key = ("asset.leaf".to_string(), partition.to_string());
+        assert_eq!(
+            first.partition_status[&key]
+                .last_materialization_code_version
+                .as_deref(),
+            Some("code-v1")
+        );
+        assert_eq!(last.partition_status, first.partition_status);
+        for state in [first, last] {
+            assert_eq!(state.runs[run_id].state, FoldRunState::Succeeded);
+        }
+        assert_eq!(
+            last.runs[run_id].completed_at,
+            first.runs[run_id].completed_at
+        );
+
+        let policy = FreshnessPolicy {
+            maximum_lag_minutes: u32::MAX,
+        };
+        for state in [first, last] {
+            let row = &state.partition_status[&key];
+            assert_eq!(
+                compute_staleness(row, &policy, Some("code-v2"), verified_at).reason,
+                Some(StalenessReason::CodeChanged)
+            );
+            assert!(!compute_staleness(row, &policy, Some("code-v1"), verified_at).is_stale);
+        }
+    }
+
+    /// A backfill cancel requests cancellation of children that still have
+    /// work to stop and skips children that only await publication. That holds
+    /// both for a child the sweep's snapshot already shows as finished and for
+    /// one whose last task finishes between the snapshot and the compaction
+    /// lock, which `cancel_run` refuses with `AwaitingPublication`.
+    #[tokio::test]
+    async fn backfill_cancel_skips_children_awaiting_publication() {
+        use crate::orchestration::compactor::fold::{BackfillChunkRow, BackfillRow};
+        use crate::orchestration::dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+        use crate::orchestration::events::{BackfillState, ChunkState, PartitionSelector};
+
+        let storage = test_storage();
+        let bound_run = |run_id: &str, offset: i64| {
+            let mut triggered = run_triggered_event(&storage, run_id, offset);
+            triggered
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let mut plan = plan_created_event(
+                &storage,
+                run_id,
+                vec![required_output_task_def("extract", vec![])],
+                offset + 1,
+            );
+            plan.fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+            let attempt = attempt_id(run_id, "extract", 1);
+            vec![
+                triggered,
+                plan,
+                task_started_event(&storage, run_id, "extract", 1, &attempt, offset + 2),
+            ]
+        };
+        // `child-retry` awaits a retry; `child-published` finished computing
+        // and awaits publication; `child-racing` is still executing.
+        let mut events = bound_run("child-retry", 10);
+        events.push(task_finished_event_with_outcome(
+            &storage,
+            "child-retry",
+            "extract",
+            1,
+            &attempt_id("child-retry", "extract", 1),
+            TaskOutcome::Failed,
+            13,
+        ));
+        events.extend(bound_run("child-published", 20));
+        events.push(task_finished_event(
+            &storage,
+            "child-published",
+            "extract",
+            1,
+            &attempt_id("child-published", "extract", 1),
+            23,
+        ));
+        events.extend(bound_run("child-racing", 30));
+        seed_events(&storage, events).await;
+        let service = OrchestrationStateService::new(storage.clone());
+        let (_, mut snapshot) = service.load_state().await.expect("load state");
+        assert_eq!(
+            snapshot.tasks[&("child-retry".to_string(), "extract".to_string())].state,
+            FoldTaskState::RetryWait
+        );
+        assert!(snapshot.run_awaits_publication("child-published"));
+        assert_eq!(
+            snapshot.tasks[&("child-racing".to_string(), "extract".to_string())].state,
+            FoldTaskState::Running
+        );
+
+        // The sweep's snapshot: a cancelled backfill with one chunk per child.
+        snapshot.backfills.insert(
+            "bf".to_string(),
+            BackfillRow {
+                tenant_id: "tenant".to_string(),
+                workspace_id: "workspace".to_string(),
+                backfill_id: "bf".to_string(),
+                asset_selection: vec!["asset.extract".to_string()],
+                code_version: None,
+                partition_selector: PartitionSelector::Explicit {
+                    partition_keys: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                },
+                chunk_size: 1,
+                max_concurrent_runs: 3,
+                state: BackfillState::Cancelled,
+                state_version: 2,
+                total_partitions: 3,
+                planned_chunks: 3,
+                completed_chunks: 0,
+                failed_chunks: 0,
+                parent_backfill_id: None,
+                created_at: ts(10_000),
+                row_version: "bf".to_string(),
+            },
+        );
+        for (index, child) in ["child-retry", "child-published", "child-racing"]
+            .into_iter()
+            .enumerate()
+        {
+            let index = u32::try_from(index).expect("index");
+            snapshot.backfill_chunks.insert(
+                format!("bf:{index}"),
+                BackfillChunkRow {
+                    tenant_id: "tenant".to_string(),
+                    workspace_id: "workspace".to_string(),
+                    chunk_id: format!("bf:{index}"),
+                    backfill_id: "bf".to_string(),
+                    chunk_index: index,
+                    partition_keys: vec![format!("p{index}")],
+                    run_key: format!("backfill:bf:chunk:{index}"),
+                    run_id: Some(child.to_string()),
+                    state: ChunkState::Running,
+                    row_version: format!("chunk-{index}"),
+                },
+            );
+        }
+
+        // Between the snapshot and the lock, the racing child's last task
+        // finishes; its output now awaits publication.
+        seed_events(
+            &storage,
+            vec![task_finished_event(
+                &storage,
+                "child-racing",
+                "extract",
+                1,
+                &attempt_id("child-racing", "extract", 1),
+                33,
+            )],
+        )
+        .await;
+        let before = ledger_event_count(&storage).await;
+
+        let requested = service
+            .cancel_backfill_children(&snapshot, Some("bf"), "operator@example.com")
+            .await
+            .expect("children awaiting publication are skipped, not errors");
+
+        assert_eq!(requested, 1);
+        assert_eq!(ledger_event_count(&storage).await, before + 1);
+        let (_, folded) = service.load_state().await.expect("load state");
+        assert!(folded.runs["child-retry"].cancel_requested);
+        assert_eq!(folded.runs["child-retry"].state, FoldRunState::Cancelled);
+        for child in ["child-published", "child-racing"] {
+            assert!(!folded.runs[child].cancel_requested, "{child}");
+            assert_eq!(folded.runs[child].state, FoldRunState::Running, "{child}");
+            assert!(folded.run_awaits_publication(child), "{child}");
+        }
+    }
+
+    #[tokio::test]
     async fn state_service_cancel_run_is_idempotent_when_cancel_already_requested() {
         let storage = test_storage();
         seed_events(
@@ -2389,6 +2952,7 @@ mod tests {
         cancel_requested: bool,
     ) -> RunRow {
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: format!("plan-{run_id}"),
             state,
@@ -2423,6 +2987,10 @@ mod tests {
     fn task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,
@@ -2460,6 +3028,10 @@ mod tests {
         visibility_state: OutputVisibilityState,
     ) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             requires_visible_output: true,
             output_visibility_state: Some(visibility_state),
             ..task_row(run_id, task_key, FoldTaskState::Succeeded, 1)

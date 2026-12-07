@@ -2945,6 +2945,11 @@ fn api_error_from_state_service_error(error: FlowStateServiceError) -> ApiError 
             run_id,
             run_state_from_flow(state)
         )),
+        FlowStateServiceError::AwaitingPublication { run_id } => {
+            ApiError::run_awaiting_publication(format!(
+                "run {run_id} has finished executing and awaits owner verification of its output; it cannot be cancelled"
+            ))
+        }
         FlowStateServiceError::InvalidRunListCursor { .. } => {
             ApiError::bad_request("invalid cursor")
         }
@@ -2974,6 +2979,29 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         ) => ApiError::bad_request(error.to_string()),
         FlowError::Core(error) => ApiError::from(error),
         _ => ApiError::internal(format!("orchestration state service failed: {error}")),
+    }
+}
+
+/// How a plan frozen by this API selects the verified-output dependency
+/// release. The worker-pull pilot accepts a plan by publishing its events and
+/// the capability together; other runs establish the shared fold-capability
+/// barrier through the compactor this API uses, as every writer does.
+fn dependency_release<'a>(
+    config: &'a crate::config::Config,
+    compactor: &'a MicroCompactor,
+    pilot: bool,
+) -> arco_flow::orchestration::interim_manifest_planning::DependencyRelease<'a> {
+    use arco_flow::orchestration::interim_manifest_planning::DependencyRelease;
+    if pilot {
+        DependencyRelease::Atomic
+    } else {
+        DependencyRelease::Barrier {
+            compactor,
+            orch_compactor_url: config
+                .orchestration_compactor_url
+                .as_ref()
+                .map(arco_core::Redacted::expose_str),
+        }
     }
 }
 
@@ -4578,11 +4606,13 @@ pub(crate) async fn trigger_run(
             "execution plan must have two accepted events",
         ));
     }
+    let compactor = MicroCompactor::new(storage.clone());
     let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
         &storage,
         &run_id,
         &plan_id,
         &mut accepted,
+        dependency_release(&state.config, &compactor, pilot),
     )
     .await
     .map_err(|e| ApiError::internal(format!("failed to freeze execution plan: {e}")))?;
@@ -4936,11 +4966,13 @@ pub(crate) async fn rerun_run(
             }),
         ),
     };
+    let compactor = MicroCompactor::new(storage.clone());
     let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
         &storage,
         &run_id,
         &plan_id,
         &mut accepted,
+        dependency_release(&state.config, &compactor, false),
     )
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -5385,7 +5417,7 @@ pub(crate) async fn list_runs(
     responses(
         (status = 200, description = "Run cancelled", body = CancelRunResponse),
         (status = 404, description = "Run not found", body = ApiErrorBody),
-        (status = 409, description = "Run already completed", body = ApiErrorBody),
+        (status = 409, description = "Run already completed, or code run_awaiting_publication: every task has finished and the run awaits owner verification of its output", body = ApiErrorBody),
         (status = 503, description = "Cancellation needs a retry", body = ApiErrorBody),
     ),
     tag = "Orchestration",
@@ -6624,7 +6656,9 @@ pub(crate) async fn pause_backfill(
 /// The backfill becomes `CANCELLED` immediately and requests cancellation of children still executing.
 /// Children awaiting publication may finish publishing and their chunks settle normally.
 /// A cancelled child's chunk shows `FAILED`. Requested chunks with no started child stay `PLANNED`.
-/// If a child cancellation request fails, retry this endpoint to finish outstanding requests.
+/// A multi-partition chunk whose children were partly cancelled and partly never started stays
+/// `RUNNING`. If a child cancellation request fails, retry this endpoint to finish outstanding
+/// requests.
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/cancel",
@@ -8209,6 +8243,7 @@ mod tests {
 
     fn visibility_run_row(state: FoldRunState) -> RunRow {
         RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_123".to_string(),
             plan_id: "plan_123".to_string(),
             state,
@@ -8234,6 +8269,10 @@ mod tests {
         publish_error: Option<&str>,
     ) -> TaskRow {
         TaskRow {
+            fold_capabilities: BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run_123".to_string(),
             task_key: "analytics.daily".to_string(),
             state: FoldTaskState::Succeeded,
@@ -8483,6 +8522,15 @@ mod tests {
             },
         );
         assert_eq!(terminal.status(), StatusCode::CONFLICT);
+        assert_eq!(terminal.code(), "CONFLICT");
+
+        let awaiting = api_error_from_state_service_error(
+            arco_flow::orchestration::state::StateServiceError::AwaitingPublication {
+                run_id: "held".to_string(),
+            },
+        );
+        assert_eq!(awaiting.status(), StatusCode::CONFLICT);
+        assert_eq!(awaiting.code(), "run_awaiting_publication");
 
         let invalid_cursor = api_error_from_state_service_error(
             arco_flow::orchestration::state::StateServiceError::InvalidRunListCursor {
@@ -10815,7 +10863,7 @@ mod tests {
                 (task.key.clone(), payload)
             })
             .collect();
-        let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+        let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: Some(context.accepted_manifest.clone()),
             native_delta: None,
@@ -10837,13 +10885,9 @@ mod tests {
         let events = if matches!(shape, OldShapePlan::Legacy) {
             accepted.events
         } else {
-            let sha256 = arco_flow::orchestration::interim_manifest_planning::persist_plan(
-                storage,
-                &run_id,
-                &plan_id,
-                &mut accepted,
-            )
-            .await?;
+            // Frozen as plans were before the verified-output binding, which
+            // postdates upstream scoping: no dependency-release capability.
+            let sha256 = accepted.persist(storage, &run_id, &plan_id).await?;
             accepted.publication_events(&sha256)
         };
         append_events_and_compact(&state.config, storage.clone(), events, None)
@@ -10969,7 +11013,7 @@ mod tests {
             accepted_plan_sha256: None,
             created_at: Utc::now(),
         };
-        let mut pre_upgrade = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+        let pre_upgrade = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: parent_plan.manifest.clone(),
             native_delta: None,
@@ -10992,14 +11036,11 @@ mod tests {
                 }),
             ),
         };
+        // A pre-upgrade plan also predates the verified-output binding.
         reservation.accepted_plan_sha256 = Some(
-            arco_flow::orchestration::interim_manifest_planning::persist_plan(
-                &storage,
-                &reservation.run_id,
-                &reservation.plan_id,
-                &mut pre_upgrade,
-            )
-            .await?,
+            pre_upgrade
+                .persist(&storage, &reservation.run_id, &reservation.plan_id)
+                .await?,
         );
         assert!(matches!(
             reserve_run_key(&storage, &reservation, FingerprintPolicy::lenient()).await?,
@@ -11270,7 +11311,7 @@ mod tests {
             accepted_plan_sha256: None,
             created_at: Utc::now(),
         };
-        let mut accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
+        let accepted = arco_flow::orchestration::accepted_plan::AcceptedRunPlan {
             version: 1,
             manifest: Some(context.accepted_manifest.clone()),
             native_delta: None,
@@ -11296,14 +11337,11 @@ mod tests {
                 }),
             ),
         };
+        // A pre-upgrade plan also predates the verified-output binding.
         reservation.accepted_plan_sha256 = Some(
-            arco_flow::orchestration::interim_manifest_planning::persist_plan(
-                &storage,
-                &reservation.run_id,
-                &reservation.plan_id,
-                &mut accepted,
-            )
-            .await?,
+            accepted
+                .persist(&storage, &reservation.run_id, &reservation.plan_id)
+                .await?,
         );
         let reserved =
             reserve_run_key(&storage, &reservation, FingerprintPolicy::lenient()).await?;

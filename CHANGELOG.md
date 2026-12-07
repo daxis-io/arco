@@ -19,7 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests cancellation of children still executing. Children that have finished
   computing may finish publication, and their chunks then settle normally.
   Cancelled children leave their chunks `FAILED`. Requested chunks with no started
-  child stay `PLANNED`. If a child cancellation request fails, HTTP 503 means
+  child stay `PLANNED`. A multi-partition chunk whose children were partly
+  started and cancelled and partly never started stays `RUNNING`, because its
+  never-started partitions get no run after the cancel. A child that only awaits
+  publication is skipped, including one whose last task finishes while the cancel
+  is in progress. If a child cancellation request fails, HTTP 503 means
   the parent is already cancelled and repeating cancel retries outstanding requests.
 
 - Local Flow dogfood stack. `uv run scripts/flow_dogfood_stack.py --run-dag`
@@ -195,6 +199,97 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Python SDK worker behavior:** when the dispatch envelope says a task requires a verified output, an asset that returns `None`, a non-pyarrow value (pandas and polars frames included) or a table with no columns now fails its attempt. The failure is a non-retryable `USER_CODE` error whose message names the asset and the fix. Before this change, such a run was reported `RUNNING` forever and `arco-flow run --wait` never returned. An upload rejected for size (413) is also non-retryable, and its error gives the limit and the Parquet file's size. Other upload failures are retryable `INFRASTRUCTURE` errors. Migration: return a pyarrow Table or RecordBatch from these assets and install `arco-flow[parquet]` where the worker runs. When the envelope marks the output as not required, the worker never uploads or sends a descriptor, even for a returned table, and logs that the table is not published. An envelope that omits the field (an older control plane) publishes a returned table when it can and otherwise completes without one. Busy uploads (503 or 429 with `Retry-After`) are retried up to five times. A 409 saying this attempt can no longer publish (`publication_already_bound`, `task_already_terminal`, `attempt_already_completed`, `attempt_not_active`, or an attempt mismatch) is reported as non-retryable. Other 409s, such as `output_conflict`, stay retryable. `arco-flow run --wait` now prints a non-successful final state as an error.
 - **Completion callback:** only publications whose `objectPath` resolves into the reserved task output keys are newly constrained. Resolution follows the object-store adapter's `object_store::path::Path::from` (locked object_store 0.11.2): empty segments are dropped, `.` and `..` are encoded, and control, non-ASCII and reserved characters are percent-encoded. The reserved keys are `outputs/{run}/{task}/attempt-*/part-*.parquet`, with the fixed literals matched in any ASCII case. Such a path must be written canonically (otherwise 400) and must be exactly the completing attempt's own key (otherwise 409); both checks run before verification. This means an upload orphaned by one attempt can never be bound by another, even through an alias spelling. Every other publication path, including non-ASCII or `~` paths and replays of already-accepted completions, is handled exactly as before, and the verifier is unchanged. Migration: workers must not publish their own outputs under keys that resolve into `outputs/{run}/{task}/attempt-*/part-*.parquet`. General path binding for every publication is deferred (A-2c).
 - **Rust API:** `arco_worker_contract::WorkerDispatchEnvelope` gains `requires_visible_output: Option<bool>`, `arco_worker_contract::CallbackErrorResponse` and `arco_flow::orchestration::callbacks::CallbackError` gain `limit_bytes: Option<u64>` (proto `WorkerCallbackError` field 8), and `arco_api::config::Config` gains the serde-defaulted `task_output_max_bytes`, `task_output_max_concurrent_uploads`, `orchestration_event_id_max_skew_secs`, and `orchestration_event_id_max_future_skew_secs`. Update struct literals, for example with `requires_visible_output: None` and `limit_bytes: None`.
+- For new runs, a downstream task waits for owner-verified upstream output.
+  This covers manual runs, reruns and automation-created (scheduled, sensor and
+  backfill) runs, whose plans are frozen through the same path. An upstream that
+  requires a visible output releases its dependents only once that output is
+  `Visible`, including when the publication is verified later through a
+  completion replay. Computation-only upstreams still release on computation
+  success. A definitive verification failure now fails the upstream task, skips
+  its dependents with an `upstream_output_unverified` error message and fails
+  the run, instead of letting them run. The run projection and catalog run index
+  then report `FAILED` like the API, and rerun-from-failure plans the unverified
+  upstream again. While verification is pending, dependents wait and the run
+  stays `RUNNING`, in the run projection too. A run whose tasks have all
+  finished and that only awaits verification is not cancellable: the run
+  cancel route returns `409` with code `run_awaiting_publication`
+  (`StateServiceError::AwaitingPublication` for embedders), and the fold
+  ignores a cancel request for it, so the verification settles it as
+  `SUCCEEDED` or `FAILED`. A run with a task still waiting or executing stays
+  cancellable, and a finished run's state never changes on a later
+  verification. There is no publication deadline yet, so a run whose last
+  required output is never published stays `RUNNING`; the planned publication
+  deadline is the follow-up that bounds it. Only `Visible` outputs record
+  `last_materialization_*` in partition
+  status. The rule is bound per run by the server-authored fold capability
+  `dependency_release.verified_output.v1` on the frozen run and plan events,
+  never by a run label. Both events carry the identical binding: a plan bound
+  on only one of them is refused when frozen and fails closed when recovered.
+  The task projection gains four nullable columns, and `partition_status`
+  gains `last_materialization_version`, so attempts and materializations are
+  ordered independently for facts of bound runs and on rows that already
+  record a materialization version: a later failed attempt does not supersede
+  a materialization, a later materialization at completion still does, and a
+  rejection records the attempt it judges as failed. Rows touched only by
+  unbound runs never record the version and keep the single ordering. `fold_capabilities` carries
+  the plan's binding, so a replay that folds task events before their run
+  event still holds dependents and materializations until verification.
+  `materialization_code_version` and `materialization_event_id` keep the code
+  version and the completion that a deferred materialization records once its
+  output is verified, so it is versioned by that completion in any fold order
+  and partition freshness still detects a code change. `held_output_visibility`
+  holds a verdict or late claim that a ledger rebuild folds before its
+  attempt's completion, and applies it when the completion folds. The server
+  now mints each verdict and late claim with an event ID strictly after the
+  completion or claim it follows and the latest facts it observed for the task
+  and run, with fresh random bits and a bounded re-mint if the ledger reports
+  the ID as taken, so a rebuild by event ID folds them in acceptance order.
+  Held facts are bounded to the attempt in flight and the next one. A bound
+  `SUCCEEDED` run completes at the latest of its tasks' completion times and
+  verified outputs' publication times; a `FAILED` or `CANCELLED` one at its
+  latest task completion, with cancelled tasks recording the cancel time. These
+  hold in any fold order. Projections written without the columns read as
+  unbound. Runs accepted before this release keep their previous behavior, as
+  do runs whose writer could not establish the barrier below.
+  Migration: before any workspace gets a capability marker, upgrade every
+  compactor first, then the dispatcher, sweeper and other controllers, and last
+  the API and the automation reconciler, which bind runs (ADR-046, "Deployment
+  order"). Once a marker exists, never roll a reader back to a release before
+  #548: it loads the projection without validating the schema. Before the
+  first bound run in a
+  workspace, the writer that freezes its plan publishes the shared
+  fold-capability barrier (ADR-046) through the fenced compaction path: the
+  orchestration manifest moves to schema version 4 and lists
+  `dependency_release.verified_output.v1` in `fold_capabilities`, beside
+  `lease_expiry.v1` when that is enabled, before any bound event exists. Older
+  compactors refuse that manifest on `/compact` and `/rebuild` instead of
+  folding bound runs under the old rules, so a compactor rollback halts that
+  workspace's compaction until the compactor is upgraded again. If the barrier
+  cannot be published, the run keeps the old rule. Remote compaction requests
+  for the barrier and for bound runs carry `required_fold_capabilities`, which
+  older compactors reject. Workers that report success before publishing now
+  delay their dependents until they publish. In a workspace with any fold
+  capability enabled, orchestration projection deltas keep acceptance order, so
+  a late publication claim stays bound across a reload even when its event ID
+  sorts below the completion it follows. While a workspace lacks the
+  `lease_expiry.v1` marker, a compaction request naming it is refused (400) by
+  a compactor without `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`. Once the marker
+  exists, such a compactor accepts the request and keeps the marker. A
+  published capability is never removed.
+- Owner verification of a publication claim now separates a definitive
+  rejection from an unavailable owner. A storage read error or a verification
+  timeout no longer records `Failed`. The output stays `Pending`, and the
+  completion callback returns a retryable 500, so the worker replays the
+  completion and the same claim is verified again. A late publication, a
+  completion replay for an attempt that succeeded without a claim, now binds
+  the claim as `Pending` before verifying it. A transient failure therefore
+  leaves it bound: a replay naming a different claim returns 409, and the task
+  output upload route returns the bound claim for identical bytes. When two
+  callbacks race to bind different claims for one attempt, only the claim the
+  fold bound is verified and acknowledged; the other gets 409 before
+  verification. The
+  `PublicationVerifier` trait now returns
+  `PublicationVerificationError::{Rejected, Unavailable}` instead of a `String`.
 
 - The flow compactor no longer starts periodic repair automation by default. Deployments that need the previous diagnostic loop must set `ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=dry_run`; set `enforce` explicitly for the existing repair attempts. If the mode is unset while its interval or scope is set, startup warns that the loop is disabled. Without the loop, `arco_flow_orch_repair_backlog_count`, `arco_flow_orch_repair_backlog_age_seconds`, `arco_flow_orch_repair_automation_runs_total`, `arco_flow_orch_repair_automation_findings_total`, `arco_flow_orch_repair_completion_latency_seconds`, and `arco_flow_orch_repair_repeat_findings_total` receive no loop updates. The flow branches of `ArcoControlPlaneRepairAutomationFailures`, `ArcoControlPlaneRepairBacklogAgeHigh`, and `ArcoControlPlaneRepairBacklogCountHigh` consequently lose their input series. Orphans accumulate by default, and enforcement does not provide effective orphan GC because each fresh report is quarantined. Use the authenticated `/internal/reconcile` report to inspect findings.
 - The control-plane root transaction lock and the orchestration batch repair locks now live under each workspace's key prefix instead of the bucket root, so workspaces no longer share one root lock. A deployment that grants lock access by key prefix needs that grant under the workspace prefix. The storage access contract records both families at the workspace root.

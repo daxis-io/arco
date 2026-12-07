@@ -60,7 +60,9 @@ Otherwise, a permitted future event can stall controllers that depend on the
 compaction watermark.
 
 New cancellation transactions return 404 for unknown runs and 409 for terminal
-runs without writing a transaction. Matching retries and replays of validated
+runs without writing a transaction. They also return 409, with code
+`run_awaiting_publication`, for a run whose tasks have all finished and that
+only awaits owner verification of a required output. Matching retries and replays of validated
 staged cancellations do not reopen the clock window.
 
 **Drain in-flight direct and root orchestration transactions before upgrading.**

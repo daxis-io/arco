@@ -543,7 +543,7 @@ impl Gate {
             ),
             Self::ApiLocalOrchestrationCompaction => (
                 API_ORCHESTRATION_COMPACTION,
-                Item::Fn("compact_orchestration_events_with_fencing"),
+                Item::Fn("compact_orchestration_events_requiring"),
                 "let compactor = MicroCompactor::new(storage);",
             ),
             Self::FlowLocalCompaction => (

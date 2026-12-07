@@ -34,17 +34,58 @@ An asset definition may declare `publishes_output=False` in the Python SDK
 deployer chooses this declaration. It defaults to true when absent. For manual
 runs, automation-created runs, and reruns, the accepted plan freezes the
 declaration: a successful computation-only task completes without a verified
-publication. Dependencies are released on computation success for every upstream
-task, including tasks that publish output; they do not wait for publication
-verification. Computation-only partitions update `last_materialization_*` and
-appear materialized even though no verified data version is created. A native
-publication destination conflicts with a computation-only declaration and is
-rejected.
+publication and releases its dependents on computation success. Computation-only
+partitions update `last_materialization_*` and appear materialized even though no
+verified data version is created. A native publication destination conflicts
+with a computation-only declaration and is rejected.
+
+For runs bound to the verified-output dependency-release rule, an upstream that
+requires a readable output releases its dependents only once verification marks
+that output `Visible`. Writers bind the rule for new manual runs, reruns and
+automation-created runs once the shared fold-capability barrier is established.
+A completion replay that verifies the output later releases them at that point.
+A definitive `Failed` verification fails the upstream task, skips the dependents
+with an `upstream_output_unverified` reason and fails the run, and it is final
+for the attempt. A pending verification holds them, and no publication deadline
+exists yet. Only a `Visible` output records `last_materialization_*` for its
+partition. Runs accepted before this rule existed release dependencies on
+computation success. The
+[orchestration product contract](./orchestration-product-contract.md#dependency-release)
+defines the rule.
+
+Verification distinguishes a definitive verdict from an unavailable owner. An
+invalid descriptor, a missing object, or a version, size, checksum, header,
+schema or format mismatch records `Failed`. A storage read error or the 30-second
+deadline records no verdict: the output stays `Pending`, and the completion
+callback returns a retryable server error so the worker replays the same
+completion and the same immutable claim is verified again.
+
+Arco binds a claim to its attempt before any owner I/O. A late publication is
+a completion replay for an attempt that succeeded without a claim. It first
+records a `Pending` visibility fact carrying the descriptor, then verifies it.
+After a transient failure the claim stays bound and pending:
+- a replay naming the same claim verifies it again;
+- a replay naming a different claim is a 409 conflict;
+- the task output upload route answers an identical re-upload with the bound
+  claim and refuses different bytes with a 409.
+
+Two callbacks for the same attempt can race to bind different claims. Each
+handler confirms against current state, after its own binding is durable, that
+its claim is the one bound before it verifies or acknowledges anything. The
+losing claim gets a 409 with no verdict, so its worker never sees success for
+an output that is not bound. Concurrent callbacks with the same claim both
+succeed.
 
 A callback replay for the same successful attempt may finish publication
 verification without rerunning computation. Once an attempt has a descriptor,
 the replay must present the same immutable descriptor identity. A changed path,
 version, checksum, size, format, or schema reference conflicts.
+
+For a run bound to the verified-output dependency-release rule, a definitive
+`Failed` verdict is final, even if the stored object is repaired afterwards. The
+verdict fails the task, so a replay of that attempt's completion returns 409
+`task_already_terminal`. To recover, use rerun-from-failure, which runs the task
+again and verifies the new attempt's output.
 
 ## Uploading an output through Arco
 
@@ -228,11 +269,14 @@ task-scoped bearer token:
   that closes the stalled upstream connection or resets its stream.
 
 How often a worker sees `input_not_visible` depends on when the run starts a
-downstream task. Runs that start a task as soon as its upstream succeeded can
-start it in the short window between the upstream's recorded success and the
-recorded verification of its output; the 409 protects them, and the Python
-worker waits and retries it a bounded number of times. Runs that start a
-downstream task only once its upstream outputs are verified rarely see it.
+downstream task. Runs that keep the legacy dependency-release rule start a task
+as soon as its upstream succeeded. Those are runs accepted before the rule
+existed, and runs whose writer could not establish the fold-capability barrier.
+They can start it in the short window between the upstream's recorded success
+and the recorded verification of its output. The 409 protects them, and the
+Python worker waits and retries it a bounded number of times. Runs bound to the
+verified-output rule start a downstream task only once its upstream outputs are
+verified, so they rarely see it.
 
 `GET /api/v1/tasks/{taskId}/publication` uses the same task-scoped bearer token
 and returns a descriptor only when the current attempt is `Visible` and carries

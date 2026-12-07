@@ -45,11 +45,11 @@ use arco_core::{
 };
 use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
-    AuthorizedTaskOutput, CallbackContext, CallbackError, CallbackResult, PreparedTaskOutput,
-    ScopedStoragePublicationVerifier, TaskInputError, TaskState as CallbackTaskState,
-    TaskStateLookup, TaskTokenValidator, authorize_task_input_read, authorize_task_output_upload,
-    handle_heartbeat, handle_task_completed, handle_task_started, prepare_task_output,
-    read_task_input, resolve_task_input, store_task_output,
+    AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackResult,
+    PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskInputError,
+    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, authorize_task_input_read,
+    authorize_task_output_upload, handle_heartbeat, handle_task_completed, handle_task_started,
+    prepare_task_output, read_task_input, resolve_task_input, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -165,12 +165,15 @@ impl TaskTokenValidator for JwtTaskTokenValidator {
 struct ParquetTaskStateLookup {
     state: Arc<FoldState>,
     run_id_scope: Option<String>,
+    /// Workspace storage to reload the visible projection from; `None` only in
+    /// unit tests over a fixed snapshot.
+    storage: Option<ScopedStorage>,
     manifest: Option<arco_flow::orchestration::compactor::OrchestrationManifest>,
 }
 
 impl ParquetTaskStateLookup {
     async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
-        let compactor = MicroCompactor::new(storage);
+        let compactor = MicroCompactor::new(storage.clone());
         let (manifest, state) = compactor
             .load_state()
             .await
@@ -178,6 +181,7 @@ impl ParquetTaskStateLookup {
         Ok(Self {
             state: Arc::new(state),
             run_id_scope,
+            storage: Some(storage),
             manifest: Some(manifest),
         })
     }
@@ -276,6 +280,42 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         task_id: &str,
     ) -> Result<Option<PublicationDescriptor>, String> {
         Ok(self.get_task_row(task_id)?.and_then(|row| row.publication))
+    }
+
+    /// The later of the task row's and its run row's versions in the
+    /// request's projection: the latest facts this server has observed for the
+    /// task when it records a visibility fact.
+    async fn causal_floor(&self, task_id: &str) -> Result<Option<String>, String> {
+        let Some(row) = self.get_task_row(task_id)? else {
+            return Ok(None);
+        };
+        let run_version = self
+            .state
+            .runs
+            .get(&row.run_id)
+            .map(|run| run.row_version.clone());
+        let task_version = row.row_version;
+        Ok(Some(match run_version {
+            Some(run) => run.max(task_version),
+            None => task_version,
+        }))
+    }
+
+    /// Reloads the visible projection: the request's snapshot predates the
+    /// binding fact this handler has just made durable.
+    async fn current_task_publication(&self, task_id: &str) -> Result<BoundPublication, String> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(BoundPublication::Untracked);
+        };
+        let current = Self::load(storage, self.run_id_scope.clone())
+            .await
+            .map_err(|error| format!("failed to reload orchestration state: {error:?}"))?;
+        Ok(current
+            .get_task_row(task_id)?
+            .and_then(|row| row.publication)
+            .map_or(BoundPublication::Unbound, |bound| {
+                BoundPublication::Bound(Box::new(bound))
+            }))
     }
 }
 
@@ -1633,6 +1673,10 @@ mod tests {
 
     fn task_row(run_id: &str, task_key: &str) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state: FoldTaskState::Running,
@@ -1674,6 +1718,7 @@ mod tests {
         ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: None,
+            storage: None,
             manifest: None,
         }
     }
@@ -2004,6 +2049,7 @@ mod tests {
         let unscoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state.clone()),
             run_id_scope: None,
+            storage: None,
             manifest: None,
         };
         let ambiguous = unscoped_lookup
@@ -2015,6 +2061,7 @@ mod tests {
         let scoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: Some("run-b".to_string()),
+            storage: None,
             manifest: None,
         };
         let task = scoped_lookup
@@ -2368,6 +2415,7 @@ mod tests {
     fn test_run_row(run_id: &str, state: FoldRunState) -> RunRow {
         let terminal = state.is_terminal();
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: format!("plan-{run_id}"),
             state,
@@ -2390,6 +2438,10 @@ mod tests {
     fn test_task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

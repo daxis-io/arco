@@ -20,6 +20,14 @@ pub struct OrchestrationCompactRequest {
     /// Optional request identifier for tracing and idempotency diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+
+    /// Fold capabilities the events depend on, sorted.
+    ///
+    /// Omitted when empty. Compactors released before this field reject any
+    /// request that carries it as an unknown field, so work that depends on a
+    /// fold capability is never folded by a compactor that predates it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_fold_capabilities: Vec<String>,
 }
 
 /// Request for orchestration rebuild from an explicit rebuild manifest.
@@ -67,4 +75,57 @@ pub struct OrchestrationCompactionResponse {
     /// Whether post-commit repair is still pending.
     #[serde(default)]
     pub repair_pending: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::OrchestrationCompactRequest;
+
+    /// The compaction request exactly as compactors released before
+    /// `required_fold_capabilities` existed deserialize it.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct DeployedCompactRequest {
+        event_paths: Vec<String>,
+        fencing_token: u64,
+        lock_path: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    }
+
+    fn request(required_fold_capabilities: Vec<String>) -> String {
+        serde_json::to_string(&OrchestrationCompactRequest {
+            event_paths: vec!["ledger/orchestration/2026-11-30/01JEVENT.json".into()],
+            fencing_token: 7,
+            lock_path: "locks/orchestration.compaction.lock.json".into(),
+            request_id: None,
+            required_fold_capabilities,
+        })
+        .expect("serialize request")
+    }
+
+    #[test]
+    fn compactors_released_before_fold_capabilities_refuse_capability_dependent_requests() {
+        let plain = request(Vec::new());
+        assert!(!plain.contains("required_fold_capabilities"), "{plain}");
+        serde_json::from_str::<DeployedCompactRequest>(&plain)
+            .expect("requests without capability-dependent work stay compatible");
+
+        let bound = request(vec!["dependency_release.verified_output.v1".into()]);
+        let error = serde_json::from_str::<DeployedCompactRequest>(&bound)
+            .expect_err("a deployed compactor must refuse instead of folding");
+        assert!(
+            error.to_string().contains("required_fold_capabilities"),
+            "{error}"
+        );
+        let parsed: OrchestrationCompactRequest =
+            serde_json::from_str(&bound).expect("current compactors parse the field");
+        assert_eq!(
+            parsed.required_fold_capabilities,
+            ["dependency_release.verified_output.v1"]
+        );
+    }
 }

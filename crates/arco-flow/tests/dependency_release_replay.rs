@@ -1124,8 +1124,9 @@ async fn compact_mixed_history(facts: &MixedFacts, b_first: bool) -> PartitionSt
 #[tokio::test]
 async fn mixed_partition_history_does_not_depend_on_compaction_order() {
     let facts = mixed_facts();
-    let b_first = compact_mixed_history(&facts, true).await;
-    let a_first = compact_mixed_history(&facts, false).await;
+    // Boxed: each history drives several compactions, a large future.
+    let b_first = Box::pin(compact_mixed_history(&facts, true)).await;
+    let a_first = Box::pin(compact_mixed_history(&facts, false)).await;
     for row in [&b_first, &a_first] {
         assert_eq!(row.last_materialization_run_id.as_deref(), Some("a"));
         assert_eq!(

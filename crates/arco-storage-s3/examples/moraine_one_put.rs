@@ -134,6 +134,10 @@ async fn main() -> Result<()> {
         return Err("usage: moraine_one_put COMMAND WORKSPACE [KEY NAME DESCRIPTION]".into());
     };
     let storage = ScopedStorage::new(Arc::new(S3StorageBackend::new(BUCKET)?), TENANT, workspace)?;
+    // One render hour keeps stock age anchors outside the bounded retention experiment.
+    let _render_clock = workspace
+        .starts_with("inline-proof-retention-")
+        .then(arco_core::test_inputs::FixedInputs::scoped);
     let started = std::time::Instant::now();
     let mut outcome = if command.starts_with("inline-") {
         Box::pin(inline::operation(storage, workspace, command, rest)).await?

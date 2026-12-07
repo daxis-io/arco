@@ -1364,7 +1364,7 @@ async fn check_exact_cuts(cuts: &[SelectedCut], ready_at_barrier: bool) {
                 result.unwrap_or_else(|error| {
                     panic!(
                         "destination_ready={destination_ready}, selected manifest {}: {error}",
-                        cut.manifest["manifest_id"]
+                        cut.manifest.get("manifest_id").expect("cut manifest ID")
                     )
                 });
                 let (manifest, state) = MicroCompactor::new(storage.clone())

@@ -1678,8 +1678,13 @@ mod exact_recovery {
     async fn publish(
         compactor: &MicroCompactor,
         storage: &ScopedStorage,
-        batch: Vec<OrchestrationEvent>,
+        mut batch: Vec<OrchestrationEvent>,
     ) -> crate::error::Result<()> {
+        for event in &mut batch {
+            let millis = Ulid::from_string(&event.event_id).unwrap().timestamp_ms();
+            event.timestamp =
+                DateTime::from_timestamp_millis(i64::try_from(millis).unwrap()).unwrap();
+        }
         let paths = batch.iter().map(LedgerWriter::event_path).collect();
         LedgerWriter::new(storage.clone()).append_all(batch).await?;
         compactor.compact_events(paths).await?;
@@ -1788,8 +1793,15 @@ mod exact_recovery {
         );
 
         // Verification arrives after B's failure, with an ID below both completions.
-        let verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 35);
-        publish(&live, &storage, vec![verified.clone()]).await?;
+        let mut verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 35);
+        let OrchestrationEventData::TaskOutputVisibilityChanged { published_at, .. } =
+            &mut verified.data
+        else {
+            unreachable!("expected an output visibility fact");
+        };
+        // Owner publication time differs from envelope time and has sub-millisecond precision.
+        *published_at = DateTime::from_timestamp(1_700_000_123, 546_467_319);
+        publish(&live, &storage, vec![verified]).await?;
         let result = exact
             .restore_selected_cut(
                 &live.export_selected_cut().await?,
@@ -1815,7 +1827,10 @@ mod exact_recovery {
             row.last_materialization_version.as_ref(),
             Some(&completed.event_id)
         );
-        assert_eq!(row.last_materialization_at, Some(verified.timestamp));
+        assert_eq!(
+            row.last_materialization_at,
+            DateTime::from_timestamp_millis(1_700_000_123_546)
+        );
 
         assert_shipped_history_readable(&storage, &pending_head, &restored).await
     }

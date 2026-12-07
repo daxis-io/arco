@@ -299,26 +299,26 @@ impl TaskStateLookup for ParquetTaskStateLookup {
         };
         let row = selected.get_task_row(task_id)?;
         let row = row.as_ref();
-        let (attempt, attempt_id) = match &event.data {
-            OrchestrationEventData::TaskStarted {
-                attempt,
-                attempt_id,
-                ..
-            }
-            | OrchestrationEventData::TaskHeartbeat {
-                attempt,
-                attempt_id,
-                ..
-            }
-            | OrchestrationEventData::TaskCompletionRecorded {
-                attempt,
-                attempt_id,
-                ..
-            } => (*attempt, attempt_id.as_str()),
-            _ => return Err("unexpected callback event type".into()),
-        };
+        let (attempt, attempt_id) = callback_attempt(&event.data)?;
         let current_attempt = row
             .filter(|row| row.attempt == attempt && row.attempt_id.as_deref() == Some(attempt_id));
+        let claim = match &event.data {
+            OrchestrationEventData::TaskCompletionRecorded {
+                outcome: TaskOutcome::Succeeded,
+                output: Some(output),
+                ..
+            } => output.publication.as_ref(),
+            _ => None,
+        };
+        if let (Some(row), Some(claim)) = (current_attempt, claim)
+            && row.state == FoldTaskState::Succeeded
+            && row
+                .publication
+                .as_ref()
+                .is_some_and(|bound| !bound.same_immutable_claim(claim))
+        {
+            return Ok(CallbackReceipt::ConflictingPublication);
+        }
         let unapplied = || CallbackReceipt::Unapplied {
             state: row.map(|row| Box::new(callback_task_state_from_row(&selected.state, row))),
             expired: current_attempt.is_some_and(|row| {
@@ -376,7 +376,10 @@ impl TaskStateLookup for ParquetTaskStateLookup {
             return Err("receipted event does not match the selected projection".into());
         }
 
-        Ok(matching_report(&stored, event, current_attempt, !reload)?.unwrap_or_else(unapplied))
+        Ok(
+            matching_report(&stored, event, current_attempt, claim, !reload)?
+                .unwrap_or_else(unapplied),
+        )
     }
 
     async fn get_task_publication(
@@ -423,23 +426,37 @@ impl TaskStateLookup for ParquetTaskStateLookup {
     }
 }
 
+fn callback_attempt(data: &OrchestrationEventData) -> Result<(u32, &str), String> {
+    match data {
+        OrchestrationEventData::TaskStarted {
+            attempt,
+            attempt_id,
+            ..
+        }
+        | OrchestrationEventData::TaskHeartbeat {
+            attempt,
+            attempt_id,
+            ..
+        }
+        | OrchestrationEventData::TaskCompletionRecorded {
+            attempt,
+            attempt_id,
+            ..
+        } => Ok((*attempt, attempt_id.as_str())),
+        _ => Err("unexpected callback event type".into()),
+    }
+}
+
 fn matching_report(
     stored: &OrchestrationEvent,
     event: &OrchestrationEvent,
     current_attempt: Option<&TaskRow>,
+    claim: Option<&PublicationDescriptor>,
     reconcile_publication: bool,
 ) -> Result<Option<CallbackReceipt>, String> {
     let actual = completion_report(&stored.data, false)?;
     let expected = completion_report(&event.data, false)?;
     let exact = stored.event_type == event.event_type && actual == expected;
-    let claim = match &event.data {
-        OrchestrationEventData::TaskCompletionRecorded {
-            outcome: TaskOutcome::Succeeded,
-            output: Some(output),
-            ..
-        } => output.publication.as_ref(),
-        _ => None,
-    };
     if let (Some(row), Some(claim)) = (current_attempt, claim) {
         if row.state == FoldTaskState::Failed
             && row.output_visibility_state == Some(OutputVisibilityState::Failed)

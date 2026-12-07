@@ -301,6 +301,8 @@ pub enum CallbackReceipt {
     Applied,
     /// Computation succeeded and this claim still needs publication reconciliation.
     PublicationOnly,
+    /// The successful attempt already bound a different immutable publication claim.
+    ConflictingPublication,
     /// No matching receipt. The selected task state explains a lost lease.
     Unapplied {
         /// Current task in the same selected projection as the receipt lookup.
@@ -523,6 +525,7 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
                 CallbackResult::InternalError("callback acceptance is unconfirmed".into())
             })
         }
+        Ok(CallbackReceipt::ConflictingPublication) => return Some(bound_claim_conflict()),
         Ok(CallbackReceipt::PublicationOnly) => {
             CallbackResult::InternalError("callback acceptance is unconfirmed".into())
         }
@@ -575,7 +578,7 @@ fn verification_fact(
     }
 }
 
-fn bound_claim_conflict() -> CallbackResult<TaskCompletedResponse> {
+fn bound_claim_conflict<T>() -> CallbackResult<T> {
     finish_callback(
         "task_completed",
         CallbackResult::Conflict(CallbackError::invalid_argument(
@@ -1241,6 +1244,7 @@ where
         };
         match receipt {
             CallbackReceipt::Applied => return completed_response(worker_outcome),
+            CallbackReceipt::ConflictingPublication => return bound_claim_conflict(),
             CallbackReceipt::Untracked | CallbackReceipt::PublicationOnly
                 if state.state == "SUCCEEDED"
                     && identity == (state.attempt, state.attempt_id.as_str())

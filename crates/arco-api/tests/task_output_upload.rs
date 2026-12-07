@@ -614,14 +614,29 @@ async fn uploaded_output_completes_the_run_through_the_unchanged_verifier() -> R
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed["created"], false);
     assert_eq!(replayed["publication"], uploaded["publication"]);
+    let before = harness.storage.list("ledger/orchestration/").await?.len();
     report["output"]["publication"] = replayed["publication"].clone();
     let (status, replay) = harness
         .callback_with("completed", &token, report.clone())
         .await?;
     assert_eq!(status, StatusCode::OK, "{replay}");
+    let mut conflicting_claim = report.clone();
+    conflicting_claim["output"]["publication"]["objectPath"] = json!("other/output.parquet");
+    let (status, conflict) = harness
+        .callback_with("completed", &token, conflicting_claim)
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["error"], "invalid_argument", "{conflict}");
+    assert!(conflict.get("reason").is_none(), "{conflict}");
+
     report["output"]["rowCount"] = json!(1);
     let (status, changed) = harness.callback_with("completed", &token, report).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{changed}");
+    assert_eq!(changed["error"], "task_already_terminal", "{changed}");
+    assert_eq!(
+        harness.storage.list("ledger/orchestration/").await?.len(),
+        before
+    );
     let (status, different) = harness
         .upload(
             &token,

@@ -736,14 +736,14 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        Box::pin(self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
             PublicationMode::Live(capabilities),
-        )
+        ))
         .await
     }
 

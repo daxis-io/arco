@@ -163,7 +163,7 @@ mod tests {
         before.sort();
         assert_eq!(before, after);
         backend.clear_failures();
-        let report = repair(backend.clone(), storage.clone(), "operator").await?;
+        let report = repair(backend, storage.clone(), "operator").await?;
         assert!(matches!(
             report.outcome,
             MetastoreLedgerSlotRepairOutcome::Resolved
@@ -174,10 +174,32 @@ mod tests {
                 .await?
                 .is_some()
         );
-        let records = DurableAuditSink::new(backend)
-            .read_records(storage.scope())
+        let attempts = storage.list("decision-audit/v1/attempts/").await?;
+        let [path] = attempts.as_slice() else {
+            bail!("expected one acknowledged attempt")
+        };
+        let record: serde_json::Value =
+            serde_json::from_slice(&storage.get_raw(path.as_str()).await?)?;
+        let id = record
+            .pointer("/0/id")
+            .and_then(serde_json::Value::as_str)
+            .context("attempt ID")?;
+        let outcome = storage
+            .get_raw(&format!("decision-audit/v1/outcomes/{id}.json"))
             .await?;
-        assert_eq!(records.len(), 2);
+        let outcome: serde_json::Value = serde_json::from_slice(&outcome)?;
+        assert_eq!(
+            outcome
+                .pointer("/kind/outcome/attempt_id")
+                .and_then(serde_json::Value::as_str),
+            Some(id)
+        );
+        assert_eq!(
+            outcome
+                .pointer("/kind/outcome/result")
+                .and_then(serde_json::Value::as_str),
+            Some("committed")
+        );
         Ok(())
     }
 }

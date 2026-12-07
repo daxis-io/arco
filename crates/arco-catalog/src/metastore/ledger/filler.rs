@@ -30,6 +30,10 @@
 //!   written only with a [`NewFormatPermit`](crate::authz::formats::NewFormatPermit)
 //!   for the scope.
 
+use arco_core::audit::{
+    DecisionAuditClass, DecisionAuditFields, DecisionAuditKind, DecisionAuditOutcome,
+    DecisionAuditRecord, DecisionAuditScope, DurableAuditSink,
+};
 use bytes::Bytes;
 use serde::Serialize;
 
@@ -57,7 +61,7 @@ pub enum MetastoreLedgerSlotRepairOutcome {
     Resolved,
     /// An unresolved slot that no compatible filler can repair. The scope
     /// stays fail-closed; the only way forward is the offline recovery-only
-    /// transition (`bootstrap-metastore --recover-orphaned-slot`).
+    /// transition owned by P3b bootstrap. P3a reports the orphan and stops.
     Orphaned {
         /// The slot.
         sequence: u64,
@@ -102,18 +106,69 @@ impl MetastoreLedger {
     /// each unresolved slot with a filler, until slot `head + 1` is free or
     /// a slot cannot be repaired.
     ///
-    /// Run it only from the offline `metastore-ledger-repair` command, after
-    /// its class A audit attempt is acknowledged: a filler fails any writer
-    /// still paused at the slot.
+    /// The offline `metastore-ledger-repair` command supplies the operator identity.
+    /// A durable class A attempt in this scope must succeed before any repair
+    /// write. A filler prevents a paused writer from publishing different bytes.
     ///
     /// # Errors
     ///
     /// Returns [`super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE`] in a scope
     /// without an active protocol-activation record, the format gate's
     /// refusal, and a storage or integrity error.
-    pub async fn repair_slots(&self) -> Result<MetastoreLedgerSlotRepair> {
-        require_ledger_protocol(&self.storage).await?;
+    pub async fn repair_slots(&self, operator: &str) -> Result<MetastoreLedgerSlotRepair> {
+        if operator.trim().is_empty() {
+            return Err(CatalogError::Validation {
+                message: "an operator identity is required".into(),
+            });
+        }
         let before = self.inspect_head().await?;
+        let attempt = DecisionAuditRecord::new(
+            DecisionAuditKind::Attempt,
+            DecisionAuditFields {
+                scope: DecisionAuditScope::new(self.storage.scope()),
+                request_id: ulid::Ulid::new().to_string(),
+                principal: operator.into(),
+                securable: "metastore".into(),
+                privilege: "MANAGE".into(),
+                reason: "offline_ledger_repair".into(),
+                allow_via: None,
+                watermark: before
+                    .watermark
+                    .as_ref()
+                    .map_or_else(|| "empty".into(), |w| w.event_id.clone()),
+                identity_cut: None,
+                operation: "metastore-ledger-repair".into(),
+            },
+        );
+        let sink = DurableAuditSink::new(self.storage.backend().clone());
+        sink.submit(DecisionAuditClass::A, &attempt).await?;
+        let report = self.repair_after_attempt(before).await;
+        let outcome = match &report {
+            Ok(report) if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved => {
+                Some(DecisionAuditOutcome::Committed)
+            }
+            Ok(_) => Some(DecisionAuditOutcome::Conflict),
+            // A storage error may hide a partial repair. Leave the attempt unknown.
+            Err(_) => None,
+        };
+        if let Some(outcome) = outcome
+            && let Err(error) = sink.record_outcome(&attempt, outcome).await
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "repair audit outcome for {}: {error}",
+                attempt.id()
+            );
+        }
+        report
+    }
+
+    async fn repair_after_attempt(
+        &self,
+        before: MetastoreLedgerHead,
+    ) -> Result<MetastoreLedgerSlotRepair> {
+        require_ledger_protocol(&self.storage).await?;
         let mut actions = Vec::new();
         let mut outcome = None;
         for _ in 0..=MAX_AUTOMATIC_SETTLE_SLOTS {

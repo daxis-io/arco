@@ -653,6 +653,55 @@ impl MetastoreLedger {
         }
     }
 
+    /// Inspect with the same intent and event validation as owned settlement, without writing.
+    pub(super) async fn inspect_owned_slot(
+        &self,
+        sequence: u64,
+        pending: Option<&LatestWatermarkMarker>,
+    ) -> Result<Option<super::MetastoreLedgerSlot>> {
+        use super::MetastoreLedgerSlotState as State;
+
+        let reserved = self.read_reservation(sequence).await?;
+        let intent = self.read_intent(sequence).await?;
+        let pending_id = pending
+            .filter(|marker| marker.watermark.sequence == sequence)
+            .map(|marker| marker.watermark.event_id.as_str());
+        let owner = reserved
+            .as_deref()
+            .or_else(|| {
+                intent
+                    .as_ref()
+                    .ok()?
+                    .as_ref()
+                    .map(|found| found.event_id.as_str())
+            })
+            .or(pending_id);
+        let state = match intent.as_ref() {
+            Err(_) => State::Mismatch,
+            Ok(found) => {
+                let Some(owner) = owner else { return Ok(None) };
+                let matching = found.as_ref().filter(|item| item.event_id == owner);
+                match self.owned_slot_state(owner, sequence, matching).await? {
+                    SlotEvent::Mismatch => State::Mismatch,
+                    SlotEvent::Committed => State::Committed,
+                    SlotEvent::Aborted => State::Aborted,
+                    SlotEvent::Absent => match (reserved.is_some(), matching.is_some()) {
+                        (true, true) => State::Adoptable,
+                        (true, false) => State::Unresolved,
+                        (false, true) => State::IntentOnly,
+                        (false, false) => return Ok(None),
+                    },
+                }
+            }
+        };
+        Ok(Some(super::MetastoreLedgerSlot {
+            sequence,
+            event_id: owner.unwrap_or_default().to_owned(),
+            state,
+            idle_seconds: None,
+        }))
+    }
+
     async fn owned_slot_state(
         &self,
         owner: &str,

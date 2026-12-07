@@ -1,8 +1,9 @@
 //! Ledger slot-ownership protocol activation (ADR-045 section 5.2).
 //!
 //! The slot-ownership protocol starts in a scope only after every governance
-//! writer that predates it has drained. The operator attests the drain, and
-//! the offline cutover tooling then writes the scope's
+//! writer and settling reader using legacy mode has drained, including their
+//! in-flight storage writes. P3d owns the offline cutover tooling that will
+//! take the operator's attestation and write the scope's
 //! **protocol-activation record**. Old binaries never read the record, and it
 //! changes no existing format.
 //!
@@ -328,8 +329,10 @@ pub async fn require_ledger_protocol(
         .ok_or_else(ledger_protocol_not_active)
 }
 
-/// Writes the scope's activation record after an attested drain
-/// (`authz-cutover --activate-protocol`).
+/// Writes the scope's activation record after an attested drain.
+///
+/// This admin-only API is for the P3d cutover command. P3a ships no
+/// activation command. An unresolved slot may survive the drain (ADR §5.5).
 ///
 /// - With no record, it writes generation 1 with `DoesNotExist`.
 /// - Over a retired record, it writes the next generation by version match,
@@ -390,7 +393,9 @@ pub async fn activate_ledger_protocol(
 
 /// Retires the named deployment activation during a whole-scope rollback.
 ///
-/// Stop release-1 writers before retirement and start old writers afterwards.
+/// The P3d offline cutover owner must drain writers, settling readers and repair,
+/// reconcile outstanding intents and verify pre-marker rollback eligibility
+/// before retirement. P3a ships no retirement command.
 /// A retry for the same retired activation returns its record.
 ///
 /// # Errors

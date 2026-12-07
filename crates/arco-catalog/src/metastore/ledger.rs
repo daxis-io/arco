@@ -473,9 +473,9 @@ impl MetastoreLedger {
     /// While the pending watermark is not ahead of the latest watermark this
     /// reads only the two watermark markers and checks the latest event
     /// exists. Otherwise it settles the head first: a landed event is rolled
-    /// forward at once, and an event still absent once its slot has been idle
-    /// for [`PENDING_APPEND_ABANDON_AFTER`] is fenced with a no-op. Until then
-    /// the call fails closed.
+    /// forward at once. Once the idle bound elapses, legacy settlement fences an
+    /// absent event. Active protocol settlement can only adopt matching intent
+    /// bytes. A reservation without an intent or event needs offline repair.
     ///
     /// # Errors
     ///

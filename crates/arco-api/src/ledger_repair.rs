@@ -2,17 +2,9 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use arco_catalog::metastore::ledger::{
-    MetastoreLedger, MetastoreLedgerSlotRepair, MetastoreLedgerSlotRepairOutcome,
-};
-use arco_core::audit::{
-    DecisionAuditClass, DecisionAuditFields, DecisionAuditKind, DecisionAuditOutcome,
-    DecisionAuditRecord, DecisionAuditScope, DurableAuditSink,
-};
-use arco_core::storage::StorageBackend;
+use arco_catalog::metastore::ledger::{MetastoreLedger, MetastoreLedgerSlotRepairOutcome};
 use arco_core::{ControlPlaneScope, ScopedStorage};
 
 const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR [--metastore ID]";
@@ -21,7 +13,10 @@ const USAGE: &str = "arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR 
 pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let args: Vec<_> = args.collect();
     if args.as_slice() == ["--help"] {
-        writeln!(io::stdout().lock(), "{USAGE}")?;
+        writeln!(
+            io::stdout().lock(),
+            "{USAGE}\n\nOffline repair requires an active protocol record. P3a cannot activate or retire a scope (P3d cutover), or recover a pre-marker orphan (P3b bootstrap)."
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
     let (tenant, workspace, operator, metastore) = match args.as_slice() {
@@ -39,11 +34,19 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
     let backend = arco_storage::from_bucket(&bucket)?;
     let storage = if let Some(id) = metastore {
         let scope = ControlPlaneScope::new(tenant, workspace, id)?;
-        ScopedStorage::new_metastore_scoped(Arc::clone(&backend), &scope)?
+        ScopedStorage::new_metastore_scoped(backend, &scope)?
     } else {
-        ScopedStorage::new(Arc::clone(&backend), tenant, workspace)?
+        ScopedStorage::new(backend, tenant, workspace)?
     };
-    let report = repair(backend, storage, operator).await?;
+    let report = MetastoreLedger::new(storage)?
+        .repair_slots(operator)
+        .await
+        .map_err(|error| match error {
+            arco_catalog::CatalogError::AuditUnavailable => {
+                anyhow::Error::new(error).context("audit_unavailable")
+            }
+            other => other.into(),
+        })?;
     serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
     writeln!(io::stdout().lock())?;
     Ok(
@@ -53,57 +56,6 @@ pub async fn run(args: impl Iterator<Item = String>) -> Result<ExitCode> {
             ExitCode::FAILURE
         },
     )
-}
-
-async fn repair(
-    backend: Arc<dyn StorageBackend>,
-    storage: ScopedStorage,
-    operator: &str,
-) -> Result<MetastoreLedgerSlotRepair> {
-    let scope = DecisionAuditScope::new(storage.scope());
-    let ledger = MetastoreLedger::new(storage)?;
-    let head = ledger.inspect_head().await?;
-    let attempt = DecisionAuditRecord::new(
-        DecisionAuditKind::Attempt,
-        DecisionAuditFields {
-            scope,
-            request_id: ulid::Ulid::new().to_string(),
-            principal: operator.into(),
-            securable: "metastore".into(),
-            privilege: "MANAGE".into(),
-            reason: "offline_ledger_repair".into(),
-            allow_via: None,
-            watermark: head
-                .watermark
-                .map_or_else(|| "empty".into(), |w| w.event_id),
-            identity_cut: None,
-            operation: "metastore-ledger-repair".into(),
-        },
-    );
-    let sink = DurableAuditSink::new(backend);
-    sink.submit(DecisionAuditClass::A, &attempt)
-        .await
-        .context("audit_unavailable")?;
-    let report = ledger.repair_slots().await;
-    let outcome = match &report {
-        Ok(report) if report.outcome == MetastoreLedgerSlotRepairOutcome::Resolved => {
-            Some(DecisionAuditOutcome::Committed)
-        }
-        Ok(_) => Some(DecisionAuditOutcome::Conflict),
-        Err(arco_catalog::CatalogError::RequestFailed { .. }) => Some(DecisionAuditOutcome::Failed),
-        // A storage error may hide a partial repair. Leave the attempt unknown.
-        Err(_) => None,
-    };
-    if let Some(outcome) = outcome
-        && let Err(error) = sink.record_outcome(&attempt, outcome).await
-    {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "repair audit outcome for {}: {error}",
-            attempt.id()
-        );
-    }
-    Ok(report?)
 }
 
 #[cfg(test)]
@@ -117,6 +69,7 @@ mod tests {
     };
     use arco_core::storage::WritePrecondition;
     use arco_test_utils::storage::TracingMemoryBackend;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn repair_requires_a_durable_attempt_before_resolving_the_slot() -> Result<()> {
@@ -150,20 +103,22 @@ mod tests {
         publish_format_marker(&storage, &marker).await?;
         let mut before = backend.paths();
         backend.inject_failure("tenant=acme/workspace=ws/decision-audit/v1/attempts/");
-        let error = repair(backend.clone(), storage.clone(), "operator")
+        let ledger = MetastoreLedger::new(storage.clone())?;
+        let error = ledger
+            .repair_slots("operator")
             .await
             .err()
             .context("audit failure must stop repair")?;
         assert!(matches!(
-            error.downcast_ref::<arco_core::Error>(),
-            Some(arco_core::Error::AuditUnavailable)
+            error,
+            arco_catalog::CatalogError::AuditUnavailable
         ));
         let mut after = backend.paths();
         after.sort();
         before.sort();
         assert_eq!(before, after);
         backend.clear_failures();
-        let report = repair(backend, storage.clone(), "operator").await?;
+        let report = ledger.repair_slots("operator").await?;
         assert!(matches!(
             report.outcome,
             MetastoreLedgerSlotRepairOutcome::Resolved

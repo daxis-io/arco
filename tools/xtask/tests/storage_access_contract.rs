@@ -1125,7 +1125,10 @@ fn ledger_families() -> Vec<Family> {
             prefix: METASTORE_SLOT_INTENT_PREFIX.into(),
             key_template: "ledger/metastore-intents/{sequence:020}.json",
             samples: vec![metastore_slot_intent_path(1)],
-            access: vec![gated(Api, &[Read, Create], METASTORE_WRITERS)],
+            access: vec![
+                always(Api, &[Read]),
+                gated(Api, &[Create], METASTORE_WRITERS),
+            ],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -5766,6 +5769,21 @@ fn the_marker_writer_is_not_compiled_into_runtime_binaries() {
         dockerfile.contains("cargo auditable build --release --locked ${package_args}"),
         "Dockerfile: the release build must select its packages explicitly"
     );
+}
+
+/// Only the offline subcommand may request filler repair from deployed code.
+#[test]
+fn filler_repair_is_confined_to_the_offline_command() {
+    let mut callers = Vec::new();
+    for (path, source) in deployed_sources() {
+        if production_lines(&source).iter().any(|(_, line)| {
+            line.contains("repair_slots")
+                && !line.trim_start().starts_with("pub async fn repair_slots")
+        }) {
+            callers.push(path);
+        }
+    }
+    assert_eq!(callers, ["crates/arco-api/src/ledger_repair.rs"]);
 }
 
 /// A family whose writer no deployed component reaches must stay that way: its

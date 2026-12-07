@@ -64,6 +64,12 @@ async fn main() -> Result<ExitCode> {
     match args.next().as_deref() {
         Some("healthcheck") => return Ok(healthcheck(args).await),
         Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
+        Some("authz-cutover") => anyhow::bail!(
+            "authz-cutover is unavailable in P3a; activation and retirement belong to P3d cutover"
+        ),
+        Some("bootstrap-metastore") => anyhow::bail!(
+            "bootstrap-metastore is unavailable in P3a; orphan recovery belongs to P3b bootstrap"
+        ),
         _ => {}
     }
 

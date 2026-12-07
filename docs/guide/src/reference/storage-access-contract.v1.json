@@ -566,7 +566,13 @@
         {
           "component": "api",
           "operations": [
-            "read",
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "api",
+          "operations": [
             "create"
           ],
           "when": [

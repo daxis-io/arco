@@ -7,7 +7,7 @@ native managed-root routes append to it, and every Unity Catalog and native
 Delta authorization, every storage-governance projection publication and every
 credential vending decision reads its head.
 
-An append is four single-attempt conditional writes:
+A legacy append has four conditional writes:
 
 1. reserve the sequence: create `ledger/metastore-sequences/{sequence:020}.event_id`;
 2. raise the pending watermark: compare-and-swap `ledger/metastore-latest/pending.json`;
@@ -19,7 +19,20 @@ between any two steps. The ledger settles such an append instead of leaving
 the head unsettled. Settlement never deletes a reservation and never rewinds
 the pending watermark once the pending watermark may cover a slot.
 
-## Offline repair after ADR-045 protocol activation
+## What ships in ADR-045 P3a
+
+P3a ships the ledger protocol APIs and the offline repair command below. A
+fresh deployment stays on legacy settlement. Repair on an inactive scope
+returns `ledger_protocol_not_active`. There is no released administrative
+command to activate, retire, or recover a pre-marker orphan in P3a. Keep
+that orphaned scope closed and preserve the ledger and audit evidence.
+
+The subsequent **P3d cutover** command owns activation and pre-marker
+retirement (ADR-045 §14.3). **P3b bootstrap** owns the audited, forward-only
+orphan recovery transition (§5.5). Do not create, retire or replace the
+activation record by hand.
+
+## Offline repair in an already active scope
 
 An activated scope records exact event bytes under `ledger/metastore-intents/`
 before reserving a sequence. Each governance write inspects the next slot,
@@ -44,16 +57,37 @@ outcomes. It acknowledges the class A attempt before any repair write.
 The JSON report contains the head before and after repair, actions, and an
 outcome. Exit zero means the head was resolved. For `blocked`, inspect the
 reported sequence and reason. For `orphaned`, keep the scope closed until
-the explicit recovery-only transition in ADR-045 §5.5 is available.
+the P3b recovery-only transition in ADR-045 §5.5 is available.
 Republish the projection after advancing the watermark as described below.
 
 Before the format marker, a filler reasserts an existing production record
 and its name indexes without changing either. After the marker, the filler
-uses the dedicated no-op with a scope-bound format permit. A whole-scope
-rollback before the marker requires stopping the activated writers and
-retiring their activation before starting old writers. Re-upgrade requires a
-new deployment ID and a drain attested after retirement. The format marker
-is the forward-only boundary pending real release-0 qualification.
+uses the dedicated no-op with a scope-bound format permit.
+
+### Required handoff for P3d cutover
+
+Before activation, stop admission and drain every process that can write the
+scope, including outstanding storage requests, offline repair, and API
+readers that settle on `latest_watermark` (native Delta authorization,
+Unity Catalog permissions, and storage-governance projection checks).
+Include P3a processes already serving in legacy mode. Keep admission closed
+through activation. The record cannot fence an old binary or an issued PUT.
+
+Activation requires quiescence. An unresolved head can survive it, including
+the orphan described by §5.5. The normal format-marker step later requires a
+resolved head (§14.3). An activated deployment must keep runtime identities
+off the activation key.
+
+For a pre-marker rollback, close the scope again, drain owned writers,
+settling readers and repair, and reconcile outstanding intents, reservations
+and pending writes before retirement. Intent keys are per sequence and
+survive deployment generations. A new activation cannot discard an old
+intent at the next slot. After retirement, restore scoped reservation-delete
+access **only to the old writer role** if its release uses delete-on-error,
+before restarting it. Re-upgrade requires another full drain, removal of that
+legacy delete grant, and a fresh activation for the new deployment. Real
+release-0 rollback qualification remains pending. After the format marker
+the supported direction is forward.
 
 ## Legacy settlement
 
@@ -206,11 +240,11 @@ in `ledger/metastore/`, restores reservations in
 `ledger/metastore-latest/` by compare-and-swap. These are the operations
 appends already use. Wherever Unity Catalog or managed Delta is enabled, the
 API needs create on `ledger/metastore/` and `ledger/metastore-sequences/`,
-read/create on `ledger/metastore-intents/`, and create and overwrite by version
+create on `ledger/metastore-intents/`, and create and overwrite by version
 match on the watermark and pending keys in `ledger/metastore-latest/`
 (`docs/guide/src/reference/storage-access-contract.md`). Without overwrite on
 `ledger/metastore-latest/`, neither appends nor settlement can advance the
-watermarks. Exclude `ledger/metastore-latest/protocol-activation.json` from runtime write grants, including broader `ledger/` grants. Only offline cutover tooling may create or replace it.
+watermarks. Exclude `ledger/metastore-latest/protocol-activation.json` from runtime write grants, including broader `ledger/` grants. The offline P3d cutover role owns creation and replacement.
 
 Publishing the storage-governance projection, including the republish after
 settlement, creates objects under `snapshots/metastore/` and
@@ -219,7 +253,8 @@ settlement, creates objects under `snapshots/metastore/` and
 those grants wherever Unity Catalog or managed Delta is enabled, because the
 native managed-root routes publish the projection too.
 
-Native Delta authorization reads the ledger head on every deployment. A
+Native Delta authorization reads the ledger head on every deployment. Grant
+the API read on `ledger/metastore-intents/` even with both features off. A
 deployment that turns off both Unity Catalog and managed Delta while a
 workspace's head is still unsettled keeps denying native Delta writes for that
 workspace until the API can settle the head, so keep the ledger grants until

@@ -446,7 +446,7 @@ async fn without_the_activation_record_the_new_protocol_refuses() {
     assert_message(
         &fixture
             .ledger
-            .repair_slots()
+            .repair_slots("operator")
             .await
             .expect_err("repair refuses"),
         LEDGER_PROTOCOL_NOT_ACTIVE,
@@ -881,6 +881,55 @@ async fn fixture_with_unresolved_slot() -> Fixture {
 // Offline filler repair (acceptance 1)
 // ============================================================================
 
+/// A delayed reader can have selected legacy settlement while the scope was inactive.
+#[tokio::test]
+async fn legacy_reader_rechecks_activation_before_writing_an_abort() {
+    let fixture = fixture();
+    let event = principal("late", 1, "alice");
+    fixture
+        .storage
+        .put_raw(
+            PENDING,
+            serde_json::to_vec(&watermark("late", 1))
+                .expect("marker")
+                .into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("pending");
+    let mut paused = fixture.backend.pause_put(&reservation_key(1));
+    let ledger = fixture.ledger.clone().with_abandon_after(Duration::ZERO);
+    let reader = tokio::spawn(async move { ledger.latest_watermark().await });
+    paused.arrived().await;
+    activate(&fixture.storage).await;
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &event,
+        serde_json::to_string_pretty(&event).expect("event"),
+    )
+    .expect("intent");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(1),
+            serde_json::to_vec(&intent).expect("intent").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("intent");
+    paused.release();
+    reader
+        .await
+        .expect("reader")
+        .expect_err("legacy fence refuses after activation");
+    assert!(read(&fixture.storage, &event_key("late")).await.is_none());
+    fixture.ledger.recover_slots().await.expect("adopt");
+    assert_eq!(
+        read(&fixture.storage, &event_key("late")).await,
+        Some(event_bytes(&event))
+    );
+}
+
 /// Before the marker, filler repair writes a backward-readable filler that
 /// re-asserts an existing record verbatim and replays as no change; a paused
 /// writer that resumes afterwards cannot publish.
@@ -904,7 +953,11 @@ async fn a_paused_writer_cannot_publish_after_pre_marker_filler_repair() {
     activate(&fixture.storage).await;
     let before = fixture.ledger.replay().await.expect("replay");
 
-    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    let repair = fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("repair");
     assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
     assert!(
         repair
@@ -959,7 +1012,11 @@ async fn a_paused_writer_cannot_publish_after_pre_marker_filler_repair() {
 async fn post_marker_filler_repair_writes_the_dedicated_no_op() {
     let fixture = fixture_with_unresolved_slot().await;
     publish_marker(&fixture.storage).await;
-    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    let repair = fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("repair");
     assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
     let filler: MetastoreEvent = serde_json::from_slice(
         &read(&fixture.storage, &event_key("evt-legacy"))
@@ -997,7 +1054,7 @@ async fn repair_racing_a_reserved_writer_has_one_winner() {
             let mut repair_paused = fixture.backend.pause_put(&event_key("evt-late"));
             let repair = {
                 let ledger = fixture.ledger.clone();
-                tokio::spawn(async move { ledger.repair_slots().await })
+                tokio::spawn(async move { ledger.repair_slots("operator").await })
             };
             repair_paused.arrived().await;
             paused.release();
@@ -1014,7 +1071,11 @@ async fn repair_racing_a_reserved_writer_has_one_winner() {
             let state = assert_one_event_per_slot(&fixture).await;
             assert!(state.principals.contains_key("mallory"));
         } else {
-            let repair = fixture.ledger.repair_slots().await.expect("repair");
+            let repair = fixture
+                .ledger
+                .repair_slots("operator")
+                .await
+                .expect("repair");
             assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
             paused.release();
             writer.await.expect("join").expect_err("the repair wins");
@@ -1041,7 +1102,11 @@ async fn an_orphaned_first_slot_stays_fail_closed() {
         .expect("reserve");
     activate(&fixture.storage).await;
 
-    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    let repair = fixture
+        .ledger
+        .repair_slots("operator")
+        .await
+        .expect("repair");
     assert_eq!(
         repair.outcome,
         MetastoreLedgerSlotRepairOutcome::Orphaned {
@@ -1165,6 +1230,15 @@ async fn a_stale_pending_marker_frees_its_slot() {
         .await
         .expect("stale pending");
     activate(&fixture.storage).await;
+    assert!(
+        fixture
+            .ledger
+            .inspect_head()
+            .await
+            .expect("inspect stale pending")
+            .slots
+            .is_empty()
+    );
     assert_eq!(
         fixture
             .ledger
@@ -1357,7 +1431,7 @@ async fn recovery_honors_the_write_gate_before_creating_a_reservation() {
         .expect("seed marker");
     fixture
         .ledger
-        .repair_slots()
+        .repair_slots("operator")
         .await
         .expect_err("unsupported repair");
     fixture
@@ -1406,6 +1480,11 @@ async fn a_landed_event_with_different_bytes_cannot_settle_an_intent() {
         )
         .await
         .expect("seed occupant");
+    let inspected = fixture.ledger.inspect_head().await.expect("inspect");
+    assert_eq!(
+        inspected.slots.first().expect("slot").state,
+        MetastoreLedgerSlotState::Mismatch
+    );
     fixture
         .ledger
         .recover_slots()

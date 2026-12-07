@@ -264,7 +264,8 @@ empty prefix covers the whole root.
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | create | `unity-catalog` or `managed-delta` |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | read, list | always |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | create | `unity-catalog` or `managed-delta` |
-| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | read, create | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | read | always |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | create | `unity-catalog` or `managed-delta` |
 | `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | read | always |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | read | always |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite; no write to `ledger/metastore-latest/protocol-activation.json` | `unity-catalog` or `managed-delta` |

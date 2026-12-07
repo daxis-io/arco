@@ -493,31 +493,18 @@ impl MetastoreLedger {
         {
             sequences.insert(pending.watermark.sequence);
         }
-        let head_next = start.saturating_add(1);
-        let mut slots = Vec::with_capacity(sequences.len() + 1);
-        if owned && !sequences.contains(&head_next) {
-            // Recovery inspects slot `head + 1` even without a reservation.
-            match self.read_intent(head_next).await? {
-                Ok(None) => {}
-                Ok(Some(intent)) => slots.push(MetastoreLedgerSlot {
-                    sequence: head_next,
-                    event_id: intent.event_id,
-                    state: MetastoreLedgerSlotState::IntentOnly,
-                    idle_seconds: None,
-                }),
-                Err(_) => slots.push(MetastoreLedgerSlot {
-                    sequence: head_next,
-                    event_id: String::new(),
-                    state: MetastoreLedgerSlotState::Mismatch,
-                    idle_seconds: None,
-                }),
-            }
+        if owned {
+            sequences.insert(start.saturating_add(1));
         }
+        let mut slots = Vec::with_capacity(sequences.len());
         for sequence in sequences {
-            slots.push(
-                self.inspect_slot(sequence, pending.as_ref(), now, owned)
-                    .await?,
-            );
+            if owned {
+                if let Some(slot) = self.inspect_owned_slot(sequence, pending.as_ref()).await? {
+                    slots.push(slot);
+                }
+            } else {
+                slots.push(self.inspect_slot(sequence, pending.as_ref(), now).await?);
+            }
         }
         Ok(MetastoreLedgerHead {
             status: head_status(&slots),
@@ -1017,7 +1004,6 @@ impl MetastoreLedger {
         sequence: u64,
         pending: Option<&LatestWatermarkMarker>,
         now: DateTime<Utc>,
-        protocol_active: bool,
     ) -> Result<MetastoreLedgerSlot> {
         let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
         let Some(owner) = self.read_reservation(sequence).await? else {
@@ -1037,11 +1023,6 @@ impl MetastoreLedger {
             SlotEvent::Committed => MetastoreLedgerSlotState::Committed,
             SlotEvent::Aborted => MetastoreLedgerSlotState::Aborted,
             SlotEvent::Mismatch => MetastoreLedgerSlotState::Mismatch,
-            SlotEvent::Absent if protocol_active => match self.read_intent(sequence).await? {
-                Ok(Some(intent)) if intent.event_id == owner => MetastoreLedgerSlotState::Adoptable,
-                Ok(_) => MetastoreLedgerSlotState::Unresolved,
-                Err(_) => MetastoreLedgerSlotState::Mismatch,
-            },
             SlotEvent::Absent => {
                 let covered = pending_here.filter(|pending| pending.watermark.event_id == owner);
                 let bound = if covered.is_some() {
@@ -1141,6 +1122,15 @@ impl MetastoreLedger {
     /// Writes an `AppendAborted` no-op create-if-absent at the event key of
     /// the append that reserved the slot, or returns the key's occupant.
     async fn fence_slot(&self, event_id: &str, sequence: u64) -> Result<Fence> {
+        // A reader or failed writer may have selected legacy settlement before the drain.
+        if super::protocol::active_ledger_protocol(&self.storage)
+            .await?
+            .is_some()
+        {
+            return Err(CatalogError::CasFailed {
+                message: "ledger protocol changed during legacy settlement".into(),
+            });
+        }
         let abort =
             serde_json::to_vec_pretty(&self.abort_event(event_id, sequence)).map_err(|err| {
                 CatalogError::Serialization {

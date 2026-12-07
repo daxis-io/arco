@@ -1,9 +1,10 @@
-# Runbook: Delta Coordinator + Orchestration Rebuild Disaster Recovery
+# Runbook: Delta Coordinator + Orchestration Exact-Recovery Disaster Recovery
 
 ## Scope
 This runbook covers:
 - Delta commit coordinator recovery for crash windows between reserve/log/idempotency/finalize.
-- Orchestration projection rebuild from explicit ledger manifests (no bucket-wide listing dependency).
+- Orchestration exact recovery from a retained pointer-selected publication cut.
+- Explicit legacy ledger-path salvage, which makes no equivalence claim.
 - Post-recovery validation checks.
 
 ## Required Environment
@@ -85,9 +86,80 @@ Expected:
 - `inflight` is `null`.
 - `latest_version` is at least the replayed `version`.
 
-## 2) Orchestration Projection Rebuild (Manifest-Driven)
+## 2) Orchestration Exact Recovery
 
-### 2.1 Build an explicit ledger rebuild manifest
+Run recovery on an offline compactor sized for the retained history in memory.
+Preserve the bucket-wide compaction lock sequence during control-plane recovery
+so future acquisitions advance beyond the epoch in the restored pointer.
+A version 1 cut starts at recorded genesis and requires the matching tenant key
+for each batch replayed. Supply the current key through `ARCO_TENANT_SECRET_B64`.
+For rotations, supply earlier keys to the recovery compactor as a JSON array
+of base64 strings in `ARCO_FLOW_REPLAY_KEYS_B64`. The cut carries fingerprints.
+
+### 2.1 Export and retain a cut
+
+The export response is an opaque retained-cut file. Store it outside the
+projection failure domain, record its digest header in the recovery inventory,
+and retain the root transaction records and immutable super-manifests alongside it.
+
+```bash
+curl --fail-with-body -sS -D /tmp/orch-cut.headers -o /tmp/orch-cut.json \
+  -X POST "${ARCO_ORCH_COMPACTOR_URL}/export" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}"
+RETAINED_CUT_SHA256=$(awk -F': ' 'tolower($1) == "x-arco-retained-cut-sha256" { gsub("\\r", "", $2); print $2 }' /tmp/orch-cut.headers)
+test -n "${RETAINED_CUT_SHA256}"
+```
+
+Upload the exact bytes to the independent recovery location, then retain the
+reported SHA-256 with the cut inventory. Import requires that inventory value.
+
+### 2.2 Restore a verified cut
+
+Obtain a sealed selected-history cut and its SHA-256 digest from the recovery
+inventory. The cut contains the selected pointer ancestry, witnessed batches,
+effective fold inputs, and the baseline required to replay that history. Upload
+the verified cut beneath `state/orchestration/recovery-cuts/` and acquire
+`locks/orchestration.compaction.lock.json` through the normal distributed-lock
+operation. Record its current fencing sequence and read the destination pointer
+version before recovery.
+
+Back up root transaction records and immutable super-manifests through the
+control-plane DR procedure with the retained cut. Push projection manifests
+have no reverse index for historical read tokens, and their original manifest
+and artifact bytes remain part of the retained inventory.
+
+Trigger the fenced restore with the digest from that inventory. The request
+must include `retained_cut_path`, `retained_cut_sha256`, `fencing_token`, and
+`lock_path`. Include `expected_destination_pointer_version` for a non-empty
+destination.
+
+```bash
+RETAINED_CUT_KEY="state/orchestration/recovery-cuts/<sealed-cut>.json"
+RETAINED_CUT_SHA256="sha256:<digest-from-recovery-inventory>"
+FENCING_TOKEN="<held-lock-sequence>"
+LOCK_PATH="locks/orchestration.compaction.lock.json"
+EXPECTED_POINTER_VERSION="<destination-pointer-version>"
+```
+
+```bash
+curl --fail-with-body -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/restore" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}" \
+  -H "Content-Type: application/json" \
+  --data "$(jq -n --arg path "${RETAINED_CUT_KEY}" --arg digest "${RETAINED_CUT_SHA256}" --arg expected "${EXPECTED_POINTER_VERSION}" --arg lock "${LOCK_PATH}" --argjson fence "${FENCING_TOKEN}" '{retained_cut_path: $path, retained_cut_sha256: $digest, fencing_token: $fence, lock_path: $lock} + if $expected == "" then {} else {expected_destination_pointer_version: $expected} end')" | jq
+```
+
+The service verifies the trusted digest, authority, scope, profile, ancestry,
+witnesses, events, policies and staged projection before fenced conditional
+installation. A changed destination pointer, missing authority, or corrupt cut
+fails before installation. Repeating an installed cut succeeds without replay.
+
+### 2.3 Fenced legacy salvage
+
+`POST /legacy/salvage-rebuild` accepts an explicit ledger-path manifest with
+the same fencing fields. It is an operator-directed legacy salvage mode and
+makes no equivalence claim. It must not be used where a selected cut exists.
+
+#### Build an explicit ledger salvage manifest
 ```bash
 cat > /tmp/orch-rebuild-manifest.json <<JSON
 {
@@ -98,19 +170,19 @@ cat > /tmp/orch-rebuild-manifest.json <<JSON
 }
 JSON
 
-REBUILD_KEY="state/orchestration/rebuilds/$(date +%Y%m%d-%H%M%S).json"
+SALVAGE_KEY="state/orchestration/rebuilds/$(date +%Y%m%d-%H%M%S).json"
 ```
-Upload `/tmp/orch-rebuild-manifest.json` to `${WORKSPACE_ROOT}/${REBUILD_KEY}`.
+Upload `/tmp/orch-rebuild-manifest.json` to `${WORKSPACE_ROOT}/${SALVAGE_KEY}`.
 
 Expected:
 - Rebuild manifest uploaded under `state/orchestration/rebuilds/`.
 
-### 2.2 Trigger `/rebuild`
+#### Submit the fenced salvage request
 ```bash
-curl -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/rebuild" \
+curl -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/legacy/salvage-rebuild" \
   -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}" \
   -H "Content-Type: application/json" \
-  --data "{\"rebuild_manifest_path\":\"${REBUILD_KEY}\"}" | jq
+  --data "$(jq -n --arg path "${SALVAGE_KEY}" --arg lock "${LOCK_PATH}" --argjson fence "${FENCING_TOKEN}" '{salvage_manifest_path: $path, fencing_token: $fence, lock_path: $lock}')" | jq
 ```
 Expected:
 - HTTP `200`
@@ -119,7 +191,7 @@ Expected:
   - `manifest_revision` (new revision when state changed)
   - `visibility_status` (`"visible"` or `"persisted_not_visible"`)
 
-### 2.3 Verify manifest watermark advanced
+#### Verify legacy salvage output
 Read `${WORKSPACE_ROOT}/state/orchestration/manifest.pointer.json` into `POINTER`, then:
 ```bash
 MANIFEST_PATH=$(printf '%s' "$POINTER" | jq -r '.manifest_path')
@@ -141,7 +213,7 @@ cargo test -p arco-flow --features test-utils --tests
 Expected:
 - All commands exit `0`.
 - `idempotency_replay` proves crash-window replay/finalize safety.
-- `orchestration_rebuild_dr` proves rebuild equivalence + stale-watermark recovery without ledger listing.
+- `orchestration_rebuild_dr` checks full-projection parity for selected-history restore and exercises the legacy salvage path.
 
 If any step fails:
 - Do not advance rollout.

@@ -1,0 +1,896 @@
+//! Failure boundaries for selected-history restore.
+
+#![allow(clippy::expect_used, clippy::indexing_slicing, clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use arco_core::{
+    DistributedLock, ScopedStorage, WritePrecondition,
+    storage::{MemoryBackend, ObjectMeta, StorageBackend, WriteResult},
+};
+use arco_flow::error::Result;
+use arco_flow::orchestration::accepted_plan::AcceptedRunPlan;
+use arco_flow::orchestration::compactor::{MicroCompactor, OrchestrationManifest};
+use arco_flow::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
+};
+use arco_flow::orchestration::ledger::LedgerWriter;
+use arco_flow::orchestration::state::validate_selected_orchestration_publication;
+use arco_flow::orchestration::worker_pull::{WorkerPull, WorkerPullConfig};
+use arco_flow::orchestration_compaction_lock_path;
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use chrono::Utc;
+
+const TENANT: &str = "restore-failure-tenant";
+const WORKSPACE: &str = "restore-failure-workspace";
+const POINTER_PATH: &str = "state/orchestration/manifest.pointer.json";
+
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    LosePointerReply,
+    RejectPointerCas,
+    FailSecondEvent,
+}
+
+#[derive(Debug)]
+struct FaultBackend {
+    inner: MemoryBackend,
+    fault: Fault,
+    matching_puts: AtomicUsize,
+}
+
+impl FaultBackend {
+    fn new(fault: Fault) -> Self {
+        Self {
+            inner: MemoryBackend::new(),
+            fault,
+            matching_puts: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for FaultBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        condition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        match self.fault {
+            Fault::FailSecondEvent
+                if path.contains("ledger/orchestration")
+                    && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 1 =>
+            {
+                Err(arco_core::Error::storage(
+                    "injected second event PUT failure",
+                ))
+            }
+            Fault::RejectPointerCas
+                if path.ends_with(POINTER_PATH)
+                    && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                Ok(WriteResult::PreconditionFailed {
+                    current_version: String::new(),
+                })
+            }
+            Fault::LosePointerReply
+                if path.ends_with(POINTER_PATH)
+                    && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
+            {
+                assert!(matches!(
+                    self.inner.put(path, data, condition).await?,
+                    WriteResult::Success { .. }
+                ));
+                Err(arco_core::Error::storage(
+                    "injected lost reply after pointer CAS",
+                ))
+            }
+            _ => self.inner.put(path, data, condition).await,
+        }
+    }
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        self.inner.head(path).await
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+fn source_event() -> OrchestrationEvent {
+    OrchestrationEvent::new_with_timestamp(
+        TENANT,
+        WORKSPACE,
+        OrchestrationEventData::RunTriggered {
+            run_id: "restore-failure-run".into(),
+            plan_id: "restore-failure-plan".into(),
+            trigger: TriggerInfo::Manual {
+                user_id: "restore-test".into(),
+            },
+            root_assets: Vec::new(),
+            run_key: None,
+            labels: std::collections::HashMap::new(),
+            code_version: None,
+        },
+        Utc::now(),
+    )
+}
+
+async fn populated_source() -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    let compactor = MicroCompactor::new(storage.clone());
+    let event = source_event();
+    let path = LedgerWriter::event_path(&event);
+    storage
+        .put_raw(
+            &path,
+            Bytes::from(serde_json::to_vec(&event).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    compactor.compact_events(vec![path]).await?;
+    let cut = compactor.export_selected_cut().await?;
+    Ok((compactor, storage, cut))
+}
+
+fn empty_destination() -> Result<(MicroCompactor, ScopedStorage)> {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    Ok((MicroCompactor::new(storage.clone()), storage))
+}
+
+fn lost_reply_destination() -> Result<(MicroCompactor, ScopedStorage)> {
+    let storage = ScopedStorage::new(
+        Arc::new(FaultBackend::new(Fault::LosePointerReply)),
+        TENANT,
+        WORKSPACE,
+    )?;
+    Ok((MicroCompactor::new(storage.clone()), storage))
+}
+
+fn cas_loser_destination() -> Result<(MicroCompactor, ScopedStorage)> {
+    let storage = ScopedStorage::new(
+        Arc::new(FaultBackend::new(Fault::RejectPointerCas)),
+        TENANT,
+        WORKSPACE,
+    )?;
+    Ok((MicroCompactor::new(storage.clone()), storage))
+}
+
+async fn worker_pull_compactor() -> (MicroCompactor, ScopedStorage) {
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
+        .expect("worker-pull scope is valid");
+    let pull = WorkerPull::new(
+        storage.clone(),
+        WorkerPullConfig {
+            permits: 1,
+            callback_base_url: "http://127.0.0.1:8090".into(),
+            claim_key: [42; 32].into(),
+            control_token: "restore-test-control-token-0123456789".into(),
+            sessions: BTreeMap::from([(
+                "worker".into(),
+                "restore-test-session-token-0123456789".into(),
+            )]),
+        },
+    )
+    .expect("worker-pull configuration is valid");
+    let mut run_event = source_event();
+    run_event.event_id = "01J00000000000000000000001".into();
+    let mut plan_event = OrchestrationEvent::new_with_timestamp(
+        TENANT,
+        WORKSPACE,
+        OrchestrationEventData::PlanCreated {
+            run_id: "restore-failure-run".into(),
+            plan_id: "restore-failure-plan".into(),
+            tasks: vec![TaskDef {
+                key: "task".into(),
+                depends_on: Vec::new(),
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 1,
+                heartbeat_timeout_sec: 30,
+                requires_visible_output: false,
+            }],
+        },
+        Utc::now(),
+    );
+    plan_event.event_id = "01J00000000000000000000002".into();
+    let plan = AcceptedRunPlan {
+        version: 1,
+        manifest: None,
+        native_delta: None,
+        events: vec![run_event, plan_event],
+        task_payloads: BTreeMap::from([("task".into(), serde_json::json!({}))]),
+    };
+    pull.accept_plan(&plan)
+        .await
+        .expect("worker-pull plan is accepted");
+    (MicroCompactor::new(storage.clone()), storage)
+}
+
+async fn restore_fenced(
+    destination: &MicroCompactor,
+    storage: &ScopedStorage,
+    cut: &[u8],
+    expected_pointer_version: Option<&str>,
+) -> Result<()> {
+    let lock = DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    );
+    let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+    let result = destination
+        .restore_selected_cut(
+            cut,
+            expected_pointer_version,
+            guard.fencing_token().sequence(),
+            orchestration_compaction_lock_path(),
+        )
+        .await;
+    guard.release().await?;
+    result.map(|_| ())
+}
+
+async fn publish_empty_boundary(compactor: &MicroCompactor, storage: &ScopedStorage) -> Result<()> {
+    let lock = DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    );
+    let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+    let result = compactor
+        .compact_events_fenced(
+            Vec::new(),
+            guard.fencing_token().sequence(),
+            orchestration_compaction_lock_path(),
+        )
+        .await;
+    guard.release().await?;
+    result.map(|_| ())
+}
+
+fn head_manifest(cut: &serde_json::Value) -> (serde_json::Value, String) {
+    let pointer = STANDARD
+        .decode(cut["pointer"].as_str().expect("cut has pointer"))
+        .expect("pointer is base64");
+    let pointer: serde_json::Value = serde_json::from_slice(&pointer).expect("pointer is JSON");
+    let path = pointer["manifest_path"]
+        .as_str()
+        .expect("pointer has manifest path")
+        .to_string();
+    let objects = cut["objects"].as_object().expect("cut has objects");
+    let encoded = objects
+        .get(&path)
+        .and_then(serde_json::Value::as_str)
+        .expect("cut contains head manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&STANDARD.decode(encoded).expect("manifest is base64"))
+            .expect("manifest is JSON");
+    (manifest, path)
+}
+
+fn replace_head_manifest(cut: &mut serde_json::Value, manifest: &serde_json::Value, path: &str) {
+    cut["objects"]
+        .as_object_mut()
+        .expect("cut has objects")
+        .insert(
+            path.into(),
+            STANDARD
+                .encode(serde_json::to_vec(manifest).expect("manifest serializes"))
+                .into(),
+        );
+}
+
+#[tokio::test]
+async fn restore_rejects_changed_destination_head_before_install() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let (destination, storage) = empty_destination()?;
+
+    let error = restore_fenced(&destination, &storage, &cut, Some("obsolete-version"))
+        .await
+        .expect_err("an unexpected destination pointer version must reject the install");
+    assert!(error.to_string().contains("destination"));
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_corrupt_event_before_install() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let mut cut: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let objects = cut["objects"].as_object_mut().expect("cut has objects");
+    let event_path = objects
+        .keys()
+        .find(|path| path.contains("ledger/orchestration"))
+        .cloned()
+        .expect("cut contains witnessed event");
+    objects.insert(
+        event_path.clone(),
+        STANDARD.encode(b"not an orchestration event").into(),
+    );
+    let (destination, storage) = empty_destination()?;
+
+    let error = restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&cut).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("corrupt event must reject the selected cut");
+    assert!(error.to_string().contains(&event_path));
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_wrong_scope_before_install() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let mut cut: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    cut["tenant_id"] = "other-tenant".into();
+    let (destination, storage) = empty_destination()?;
+
+    let error = restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&cut).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("cut for another tenant must be rejected");
+    assert!(error.to_string().contains("scope"));
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_missing_selection_before_install() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let mut cut: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    cut["pointer"] = serde_json::Value::Null;
+    let (destination, storage) = empty_destination()?;
+
+    restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&cut).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("a cut without selected authority must be rejected");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_rejects_primary_selection_loss() -> Result<()> {
+    let (source, storage, _cut) = populated_source().await?;
+    storage.delete(POINTER_PATH).await?;
+
+    source
+        .export_selected_cut()
+        .await
+        .expect_err("export without the primary selection must fail closed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_cut_restores_after_primary_selection_loss_but_not_without_authority() -> Result<()>
+{
+    let (source, source_storage, sealed_cut) = populated_source().await?;
+    source_storage.delete(POINTER_PATH).await?;
+    source
+        .export_selected_cut()
+        .await
+        .expect_err("primary selection loss without the sealed cut must fail closed");
+
+    let (destination, destination_storage) = empty_destination()?;
+    restore_fenced(&destination, &destination_storage, &sealed_cut, None).await?;
+    let (_manifest, state) = destination.load_state().await?;
+    assert!(state.runs.contains_key("restore-failure-run"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_recovery_refuses_worker_pull_authority() -> Result<()> {
+    let (worker_pull, _storage) = worker_pull_compactor().await;
+    let error = worker_pull
+        .export_selected_cut()
+        .await
+        .expect_err("push restore must refuse worker-pull authority");
+    assert!(error.to_string().contains("worker pull owns"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_pull_authority_even_for_an_empty_destination() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let (_worker_pull, pull_storage) = worker_pull_compactor().await;
+    let mut substituted: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let pointer = pull_storage.get_raw(POINTER_PATH).await?;
+    let pointer_json: serde_json::Value =
+        serde_json::from_slice(&pointer).expect("pointer is JSON");
+    let manifest_path = pointer_json["manifest_path"]
+        .as_str()
+        .expect("pointer has manifest path");
+    let manifest = pull_storage.get_raw(manifest_path).await?;
+    substituted["pointer"] = STANDARD.encode(pointer).into();
+    substituted["objects"]
+        .as_object_mut()
+        .expect("cut has objects")
+        .insert(manifest_path.into(), STANDARD.encode(manifest).into());
+    let (destination, storage) = empty_destination()?;
+    let error = restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&substituted).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("push restore must refuse a substituted pull authority");
+    assert!(error.to_string().contains("worker pull owns"));
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_same_fence_retry_succeeds_after_lost_pointer_reply() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let (destination, storage) = lost_reply_destination()?;
+    let lock = DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    );
+    let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+    let fence = guard.fencing_token().sequence();
+
+    destination
+        .restore_selected_cut(&cut, None, fence, orchestration_compaction_lock_path())
+        .await
+        .expect_err("injected pointer reply loss must reach the caller");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_some());
+
+    let retry = destination
+        .restore_selected_cut(&cut, None, fence, orchestration_compaction_lock_path())
+        .await;
+    guard.release().await?;
+    retry?;
+    let (_manifest, state) = destination.load_state().await?;
+    assert!(state.runs.contains_key("restore-failure-run"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_cas_loser_leaves_destination_unpublished() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let (destination, storage) = cas_loser_destination()?;
+
+    restore_fenced(&destination, &storage, &cut, None)
+        .await
+        .expect_err("a restore CAS loser must not report success");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_after_all_event_puts_and_snapshot_before_cas_stays_unselected() -> Result<()> {
+    let storage = ScopedStorage::new(
+        Arc::new(FaultBackend::new(Fault::RejectPointerCas)),
+        TENANT,
+        WORKSPACE,
+    )?;
+    let compactor = MicroCompactor::new(storage.clone());
+    let event = source_event();
+    let path = LedgerWriter::event_path(&event);
+    storage
+        .put_raw(
+            &path,
+            Bytes::from(serde_json::to_vec(&event).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+
+    compactor
+        .compact_events(vec![path])
+        .await
+        .expect_err("injected CAS loss must fail after the immutable snapshot write");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(
+        storage
+            .head_raw("state/orchestration/manifests/00000000000000000001.json")
+            .await?
+            .is_some(),
+        "the immutable snapshot exists but remains unselected"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_repair_skips_occupied_id_and_restores_only_linked_ancestors() -> Result<()> {
+    let (source, storage, _) = populated_source().await?;
+    let abandoned = "state/orchestration/manifests/00000000000000000002.json";
+    storage
+        .put_raw(
+            abandoned,
+            Bytes::from_static(b"abandoned proposal"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    publish_empty_boundary(&source, &storage).await?;
+    let sealed = source.export_selected_cut().await?;
+    let (dest, target) = empty_destination()?;
+    restore_fenced(&dest, &target, &sealed, None).await?;
+    let (m, state) = dest.load_state().await?;
+    assert_eq!(m.manifest_id, "00000000000000000003");
+    assert_eq!(
+        m.previous_manifest_path.as_deref(),
+        Some("state/orchestration/manifests/00000000000000000001.json")
+    );
+    assert!(state.runs.contains_key("restore-failure-run"));
+    assert!(target.head_raw(abandoned).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn selected_source_survives_lost_publication_reply() -> Result<()> {
+    let (source, storage) = lost_reply_destination()?;
+    let ledger = LedgerWriter::new(storage.clone());
+    let event = source_event();
+    let path = LedgerWriter::event_path(&event);
+    ledger.append(event).await?;
+    source
+        .compact_events(vec![path])
+        .await
+        .expect_err("publication reply lost");
+    let sealed = source.export_selected_cut().await?;
+    let (dest, target) = empty_destination()?;
+    restore_fenced(&dest, &target, &sealed, None).await?;
+    assert!(
+        dest.load_state()
+            .await?
+            .1
+            .runs
+            .contains_key("restore-failure-run")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> Result<()> {
+    let storage = ScopedStorage::new(
+        Arc::new(FaultBackend::new(Fault::FailSecondEvent)),
+        TENANT,
+        WORKSPACE,
+    )?;
+    let first = source_event();
+    let mut second = source_event();
+    second.event_id = "01J00000000000000000000005".into();
+    let OrchestrationEventData::RunTriggered {
+        run_id, plan_id, ..
+    } = &mut second.data
+    else {
+        unreachable!("source event is a run trigger");
+    };
+    *run_id = "failed-second-put-run".into();
+    *plan_id = "failed-second-put-plan".into();
+    second.idempotency_key = second.data.idempotency_key();
+    let first_path = LedgerWriter::event_path(&first);
+    let second_path = LedgerWriter::event_path(&second);
+    storage
+        .put_raw(
+            &first_path,
+            Bytes::from(serde_json::to_vec(&first).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    storage
+        .put_raw(
+            &second_path,
+            Bytes::from(serde_json::to_vec(&second).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect_err("second event PUT must fail");
+    assert!(storage.head_raw(&first_path).await?.is_some());
+    assert!(storage.head_raw(&second_path).await?.is_none());
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_after_both_event_puts_before_compaction_keeps_them_out_of_empty_repair() -> Result<()>
+{
+    let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    let compactor = MicroCompactor::new(storage.clone());
+    let first = source_event();
+    let mut second = source_event();
+    second.event_id = "01J00000000000000000000006".into();
+    let OrchestrationEventData::RunTriggered {
+        run_id, plan_id, ..
+    } = &mut second.data
+    else {
+        unreachable!("source event is a run trigger");
+    };
+    *run_id = "uncompacted-second-run".into();
+    *plan_id = "uncompacted-second-plan".into();
+    second.idempotency_key = second.data.idempotency_key();
+    for event in [&first, &second] {
+        storage
+            .put_raw(
+                &LedgerWriter::event_path(event),
+                Bytes::from(serde_json::to_vec(event).expect("event serializes")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+    }
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    publish_empty_boundary(&compactor, &storage).await?;
+    let sealed_cut = compactor.export_selected_cut().await?;
+    let (destination, destination_storage) = empty_destination()?;
+    restore_fenced(&destination, &destination_storage, &sealed_cut, None).await?;
+    let (_manifest, state) = destination.load_state().await?;
+    assert!(!state.runs.contains_key("restore-failure-run"));
+    assert!(!state.runs.contains_key("uncompacted-second-run"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_ignores_partial_append_before_later_empty_repair() -> Result<()> {
+    let (source, source_storage, _cut) = populated_source().await?;
+    let mut unselected = source_event();
+    unselected.event_id = "01J00000000000000000000003".into();
+    let OrchestrationEventData::RunTriggered {
+        run_id, plan_id, ..
+    } = &mut unselected.data
+    else {
+        unreachable!("source event is a run trigger");
+    };
+    *run_id = "unselected-partial-run".into();
+    *plan_id = "unselected-partial-plan".into();
+    unselected.idempotency_key = unselected.data.idempotency_key();
+    let path = LedgerWriter::event_path(&unselected);
+    source_storage
+        .put_raw(
+            &path,
+            Bytes::from(serde_json::to_vec(&unselected).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    publish_empty_boundary(&source, &source_storage).await?;
+    let cut = source.export_selected_cut().await?;
+
+    let (destination, storage) = empty_destination()?;
+    restore_fenced(&destination, &storage, &cut, None).await?;
+    let (_manifest, state) = destination.load_state().await?;
+    assert!(state.runs.contains_key("restore-failure-run"));
+    assert!(!state.runs.contains_key("unselected-partial-run"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_missing_witness_and_unknown_policy_before_install() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let mut missing_witness: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let (mut manifest, path) = head_manifest(&missing_witness);
+    manifest
+        .as_object_mut()
+        .expect("manifest is object")
+        .remove("publication_witness");
+    replace_head_manifest(&mut missing_witness, &manifest, &path);
+    let (destination, storage) = empty_destination()?;
+    restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&missing_witness).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("missing witness must reject the cut");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+
+    let mut unknown_policy: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let (mut manifest, path) = head_manifest(&unknown_policy);
+    manifest["replay"]["fold_version"] = 99.into();
+    replace_head_manifest(&mut unknown_policy, &manifest, &path);
+    restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&unknown_policy).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("unknown replay policy must reject the cut");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_missing_event_broken_parent_and_occupied_snapshot() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let mut missing_event: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let event_path = missing_event["objects"]
+        .as_object()
+        .expect("cut has objects")
+        .keys()
+        .find(|path| path.contains("ledger/orchestration"))
+        .cloned()
+        .expect("cut contains event");
+    missing_event["objects"]
+        .as_object_mut()
+        .expect("cut has objects")
+        .remove(&event_path);
+    let (destination, storage) = empty_destination()?;
+    restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&missing_event).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("missing selected event must reject the cut");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+
+    let mut broken_parent: serde_json::Value = serde_json::from_slice(&cut).expect("cut is JSON");
+    let (mut manifest, path) = head_manifest(&broken_parent);
+    manifest["previous_manifest_path"] =
+        "state/orchestration/manifests/99999999999999999999.json".into();
+    replace_head_manifest(&mut broken_parent, &manifest, &path);
+    restore_fenced(
+        &destination,
+        &storage,
+        &serde_json::to_vec(&broken_parent).expect("cut serializes"),
+        None,
+    )
+    .await
+    .expect_err("broken selected parent must reject the cut");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+
+    let (_manifest, path) = head_manifest(&serde_json::from_slice(&cut).expect("cut is JSON"));
+    let (occupied_destination, occupied_storage) = empty_destination()?;
+    occupied_storage
+        .put_raw(
+            &path,
+            Bytes::from_static(b"different immutable snapshot"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    restore_fenced(&occupied_destination, &occupied_storage, &cut, None)
+        .await
+        .expect_err("occupied snapshot path with different bytes must reject install");
+    assert!(occupied_storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Result<()> {
+    let (source, source_storage, first_cut) = populated_source().await?;
+    let mut second = source_event();
+    second.event_id = "01J00000000000000000000004".into();
+    let OrchestrationEventData::RunTriggered {
+        run_id, plan_id, ..
+    } = &mut second.data
+    else {
+        unreachable!("source event is a run trigger");
+    };
+    *run_id = "incremental-run".into();
+    *plan_id = "incremental-plan".into();
+    second.idempotency_key = second.data.idempotency_key();
+    let path = LedgerWriter::event_path(&second);
+    source_storage
+        .put_raw(
+            &path,
+            Bytes::from(serde_json::to_vec(&second).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    source.compact_events(vec![path]).await?;
+    let second_cut = source.export_selected_cut().await?;
+
+    let (destination, storage) = empty_destination()?;
+    restore_fenced(&destination, &storage, &first_cut, None).await?;
+    let expected = storage
+        .head_raw(POINTER_PATH)
+        .await?
+        .expect("first cut installed")
+        .version;
+    let result = {
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+        let result = destination
+            .restore_selected_cut(
+                &second_cut,
+                Some(&expected),
+                guard.fencing_token().sequence(),
+                orchestration_compaction_lock_path(),
+            )
+            .await;
+        guard.release().await?;
+        result?
+    };
+    assert_eq!(result.events_processed, 1, "only the suffix is replayed");
+    let (_manifest, state) = destination.load_state().await?;
+    assert!(state.runs.contains_key("restore-failure-run"));
+    assert!(state.runs.contains_key("incremental-run"));
+    let (prefix_json, _) = head_manifest(&serde_json::from_slice(&first_cut).expect("cut is JSON"));
+    let prefix: OrchestrationManifest =
+        serde_json::from_value(prefix_json).expect("cut head is a manifest");
+    validate_selected_orchestration_publication(
+        &storage,
+        &prefix.manifest_id,
+        &prefix.revision_ulid,
+        prefix.epoch,
+        prefix.l0_deltas.last().map(|delta| delta.delta_id.as_str()),
+        prefix
+            .publication_witness
+            .as_ref()
+            .expect("prefix carries witness"),
+    )
+    .await?;
+
+    let (sibling, sibling_storage) = empty_destination()?;
+    let sibling_event = source_event();
+    let sibling_path = LedgerWriter::event_path(&sibling_event);
+    sibling_storage
+        .put_raw(
+            &sibling_path,
+            Bytes::from(serde_json::to_vec(&sibling_event).expect("event serializes")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await?;
+    sibling.compact_events(vec![sibling_path]).await?;
+    let sibling_version = sibling_storage
+        .head_raw(POINTER_PATH)
+        .await?
+        .expect("sibling head exists")
+        .version;
+    restore_fenced(
+        &sibling,
+        &sibling_storage,
+        &second_cut,
+        Some(&sibling_version),
+    )
+    .await
+    .expect_err("sibling destination cursor must not be replayed over");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_rejects_stale_fence_before_writing_destination() -> Result<()> {
+    let (_source, _source_storage, cut) = populated_source().await?;
+    let (destination, storage) = empty_destination()?;
+    let lock = DistributedLock::new(
+        storage.backend().clone(),
+        orchestration_compaction_lock_path(),
+    );
+    let guard = lock.acquire(Duration::from_secs(30), 1).await?;
+    let stale = guard.fencing_token().sequence().saturating_sub(1);
+    let result = destination
+        .restore_selected_cut(&cut, None, stale, orchestration_compaction_lock_path())
+        .await;
+    guard.release().await?;
+    result.expect_err("stale fence must reject restore");
+    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    Ok(())
+}

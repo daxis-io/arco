@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Flow push workspaces can export a retained selected cut and restore the original
+  event batches, projection rows and manifest receipts through that cut.
+  New manifests record the inputs required for exact replay from genesis.
+  Migrate bare event-path rebuild requests to the explicitly named legacy
+  salvage endpoint. See the [disaster recovery runbook](docs/runbooks/disaster-recovery-coordinator-orchestration.md).
+
 - `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
   deployed manifest identity and the direct upstreams omitted by a fresh manual
   asset selection. Previewing a selection creates no run.

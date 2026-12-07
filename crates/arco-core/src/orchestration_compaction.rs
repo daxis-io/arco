@@ -22,12 +22,40 @@ pub struct OrchestrationCompactRequest {
     pub request_id: Option<String>,
 }
 
-/// Request for orchestration rebuild from an explicit rebuild manifest.
+/// Request for the explicitly non-equivalent ledger salvage operation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct OrchestrationRebuildRequest {
-    /// Path to the stored rebuild manifest JSON.
-    pub rebuild_manifest_path: String,
+pub struct OrchestrationSalvageRebuildRequest {
+    /// Path to the stored ledger-path manifest JSON.
+    pub salvage_manifest_path: String,
+
+    /// Fencing token from the orchestration compaction lock.
+    pub fencing_token: u64,
+
+    /// Canonical lock path held by the caller.
+    pub lock_path: String,
+
+    /// Optional request identifier for tracing and idempotency diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Request to install one externally retained exact-recovery cut.
+///
+/// The digest comes from a trusted recovery inventory, rather than from the
+/// object selected for import.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestrationRestoreCutRequest {
+    /// Path to the immutable retained-cut object.
+    pub retained_cut_path: String,
+
+    /// SHA-256 digest of the retained-cut bytes, prefixed with `sha256:`.
+    pub retained_cut_sha256: String,
+
+    /// Version of the destination pointer expected before installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_destination_pointer_version: Option<String>,
 
     /// Fencing token from the orchestration compaction lock.
     pub fencing_token: u64,

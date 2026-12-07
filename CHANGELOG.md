@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- ADR-045 P3a adds metastore ledger slot ownership after a per-deployment drain. Governance writers record and adopt exact event bytes, recover the next slot before appending, and retain every reservation. The offline `arco-api metastore-ledger-repair` command audits its attempt before repairing unresolved slots. Before the format marker, repair reasserts an existing record or reports an orphan. Operators must grant access to slot intents and exclude the activation record from runtime writes. See [metastore ledger head recovery](docs/runbooks/metastore-ledger-head.md).
+
 - `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
   deployed manifest identity and the direct upstreams omitted by a fresh manual
   asset selection. Previewing a selection creates no run.

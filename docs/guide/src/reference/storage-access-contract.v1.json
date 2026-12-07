@@ -194,7 +194,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "ledger/metastore-latest/protocol-activation.json"
+          ]
         },
         {
           "component": "compactor",
@@ -466,7 +469,7 @@
       "root": "workspace",
       "prefix": "ledger/metastore-sequences/",
       "key_template": "ledger/metastore-sequences/{sequence:020}.event_id",
-      "description": "appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+      "description": "appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
       "conditions": {
         "create": [
           "if-absent"
@@ -485,8 +488,7 @@
         {
           "component": "api",
           "operations": [
-            "create",
-            "delete"
+            "create"
           ],
           "when": [
             "unity-catalog",
@@ -527,13 +529,6 @@
         },
         {
           "file": "crates/arco-catalog/src/metastore/ledger.rs",
-          "item": "fn append_event",
-          "shows": [
-            "delete"
-          ]
-        },
-        {
-          "file": "crates/arco-catalog/src/metastore/ledger.rs",
           "item": "fn latest_watermark_from_sequence_markers",
           "shows": [
             "list"
@@ -549,6 +544,109 @@
         {
           "file": "crates/arco-uc/src/permissions.rs",
           "item": "fn compiled_permissions",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-ledger-intents",
+      "root": "workspace",
+      "prefix": "ledger/metastore-intents/",
+      "key_template": "ledger/metastore-intents/{sequence:020}.json",
+      "description": "activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": [
+            "unity-catalog",
+            "managed-delta"
+          ]
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/slot_intent.rs",
+          "item": "const METASTORE_SLOT_INTENT_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
+          "item": "fn read_intent",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
+          "item": "fn put_exact",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/slots.rs",
+          "item": "fn write_intent",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "metastore-ledger-activation",
+      "root": "workspace",
+      "prefix": "ledger/metastore-latest/protocol-activation.json",
+      "key_template": "ledger/metastore-latest/protocol-activation.json",
+      "description": "the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": "only offline cutover tooling activates or retires a drained deployment",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/protocol.rs",
+          "item": "const LEDGER_PROTOCOL_ACTIVATION_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger/protocol.rs",
+          "item": "fn read_activation",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/metastore/ledger.rs",
+          "item": "fn append_event",
           "shows": [
             "caller"
           ]
@@ -586,6 +684,9 @@
           "when": [
             "unity-catalog",
             "managed-delta"
+          ],
+          "except": [
+            "ledger/metastore-latest/protocol-activation.json"
           ]
         }
       ],
@@ -4767,6 +4868,22 @@
       ],
       "only_writer": "the offline bootstrap and cutover tooling",
       "reason": "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation"
+    },
+    {
+      "family": "metastore-ledger-activation",
+      "root": "workspace",
+      "key": "ledger/metastore-latest/protocol-activation.json",
+      "denied_operations": [
+        "create",
+        "overwrite",
+        "delete"
+      ],
+      "excluded_from": [
+        "api:catalog-ledger-events",
+        "api:metastore-ledger-watermarks"
+      ],
+      "only_writer": "the offline cutover tooling",
+      "reason": "only a drain attested for this deployment may switch the scope to slot ownership"
     }
   ]
 }

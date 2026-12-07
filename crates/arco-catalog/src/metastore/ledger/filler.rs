@@ -1,0 +1,382 @@
+//! Offline filler repair under the slot-ownership protocol (ADR-045
+//! section 5.2).
+//!
+//! A slot whose reservation has neither a matching intent nor an event stops
+//! every in-band path with
+//! [`LEDGER_RESERVATION_UNRESOLVED`](super::slots::LEDGER_RESERVATION_UNRESOLVED).
+//! Only the offline repair command resolves it, and only in a scope whose
+//! protocol is active: it raises the pending watermark over the slot, then
+//! writes a **filler event** create-if-absent at the reserved event's key,
+//! under the reserved event ID. A paused writer that resumes afterwards
+//! fails its exact-bytes check and can never publish; if its event lands
+//! first, the repair finds it and rolls it forward instead.
+//!
+//! **Filler encoding.**
+//!
+//! - **Before the format-capability marker** a filler must be
+//!   backward-readable and replay-neutral for old readers. It copies the JSON
+//!   of an earlier event in the same ledger, verbatim apart from its event ID
+//!   and sequence, whose record replayed state still holds exactly as that
+//!   event wrote it. An old binary already decodes that event, and replaying
+//!   the copy changes no governance record or name index; like every event,
+//!   it only moves the ledger bookkeeping (the replay watermark and the event
+//!   scope index). Events that record storage credentials are used only when
+//!   no other record qualifies. Newer events are preferred.
+//! - **When no such event exists**, for example at the first slot of an
+//!   empty ledger, no compatible filler can be built: the slot is
+//!   **orphaned** and the scope stays fail-closed until the offline
+//!   recovery-only transition of ADR-045 section 5.5.
+//! - **After the marker** the filler is the dedicated `append_aborted` no-op,
+//!   written only with a [`NewFormatPermit`](crate::authz::formats::NewFormatPermit)
+//!   for the scope.
+
+use bytes::Bytes;
+use serde::Serialize;
+
+use crate::authz::formats::{FormatAccess, load_format_gate, new_format_permit};
+use crate::error::{CatalogError, Result};
+use crate::metastore::events::{MetastoreEvent, MetastoreMutation};
+use crate::metastore::replay::{MetastoreState, replay_events};
+
+use super::head::{
+    MetastoreLedgerBlockReason, MetastoreLedgerHead, MetastoreLedgerRepairAction,
+    MetastoreLedgerRepairKind, Trigger,
+};
+use super::protocol::require_ledger_protocol;
+use super::slots::ExactPut;
+use super::{
+    MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_PENDING_WATERMARK, MetastoreLedger,
+    MetastoreLedgerWatermark, event_path,
+};
+
+/// How an offline slot repair ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MetastoreLedgerSlotRepairOutcome {
+    /// Slot `head + 1` is free: every slot up to the head is decided.
+    Resolved,
+    /// An unresolved slot that no compatible filler can repair. The scope
+    /// stays fail-closed; the only way forward is the offline recovery-only
+    /// transition (`bootstrap-metastore --recover-orphaned-slot`).
+    Orphaned {
+        /// The slot.
+        sequence: u64,
+        /// The event ID its reservation names.
+        event_id: String,
+    },
+    /// Recovery stopped at a slot for a reason a filler does not address.
+    Blocked {
+        /// The slot.
+        sequence: u64,
+        /// Why recovery stopped.
+        reason: MetastoreLedgerBlockReason,
+    },
+}
+
+/// Result of an offline slot repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MetastoreLedgerSlotRepair {
+    /// Head before the repair.
+    pub before: MetastoreLedgerHead,
+    /// Steps the repair took.
+    pub actions: Vec<MetastoreLedgerRepairAction>,
+    /// How it ended.
+    pub outcome: MetastoreLedgerSlotRepairOutcome,
+    /// Head after the repair.
+    pub after: MetastoreLedgerHead,
+}
+
+/// What filling one unresolved slot did.
+enum Fill {
+    /// The filler occupies the slot.
+    Filled,
+    /// The slot changed under the repair; recovery decides it again.
+    Changed,
+    /// No compatible filler exists for the slot.
+    Orphaned(String),
+}
+
+impl MetastoreLedger {
+    /// Repairs the ledger head offline under the slot-ownership protocol:
+    /// recovers slot `head + 1` as every governance write does, and occupies
+    /// each unresolved slot with a filler, until slot `head + 1` is free or
+    /// a slot cannot be repaired.
+    ///
+    /// Run it only from the offline `metastore-ledger-repair` command, after
+    /// its class A audit attempt is acknowledged: a filler fails any writer
+    /// still paused at the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE`] in a scope
+    /// without an active protocol-activation record, the format gate's
+    /// refusal, and a storage or integrity error.
+    pub async fn repair_slots(&self) -> Result<MetastoreLedgerSlotRepair> {
+        require_ledger_protocol(&self.storage).await?;
+        let before = self.inspect_head().await?;
+        let mut actions = Vec::new();
+        let mut outcome = None;
+        for _ in 0..=MAX_AUTOMATIC_SETTLE_SLOTS {
+            let recovery = self
+                .recover_owned_head(Trigger::Operator, &mut actions)
+                .await?;
+            let Some(blocked) = recovery.blocked else {
+                outcome = Some(MetastoreLedgerSlotRepairOutcome::Resolved);
+                break;
+            };
+            if blocked.reason != MetastoreLedgerBlockReason::ReservationUnresolved {
+                self.log_blocked("repair", &blocked);
+                outcome = Some(MetastoreLedgerSlotRepairOutcome::Blocked {
+                    sequence: blocked.sequence,
+                    reason: blocked.reason,
+                });
+                break;
+            }
+            match self.fill_slot(blocked.sequence, &mut actions).await? {
+                Fill::Filled | Fill::Changed => {}
+                Fill::Orphaned(event_id) => {
+                    tracing::error!(
+                        tenant = self.storage.tenant_id(),
+                        workspace = self.storage.workspace_id(),
+                        authority = %self.storage.scope().prefix(),
+                        sequence = blocked.sequence,
+                        "metastore ledger slot is orphaned: no compatible filler exists"
+                    );
+                    outcome = Some(MetastoreLedgerSlotRepairOutcome::Orphaned {
+                        sequence: blocked.sequence,
+                        event_id,
+                    });
+                    break;
+                }
+            }
+        }
+        let outcome = outcome.ok_or_else(|| CatalogError::CasFailed {
+            message: "metastore ledger slot repair did not converge".into(),
+        })?;
+        let after = self.inspect_head().await?;
+        Ok(MetastoreLedgerSlotRepair {
+            before,
+            actions,
+            outcome,
+            after,
+        })
+    }
+
+    /// Occupies unresolved slot `sequence` with a filler under its reserved
+    /// event ID, after the pending watermark covers it.
+    async fn fill_slot(
+        &self,
+        sequence: u64,
+        actions: &mut Vec<MetastoreLedgerRepairAction>,
+    ) -> Result<Fill> {
+        let Some(owner) = self.read_reservation(sequence).await? else {
+            return Ok(Fill::Changed);
+        };
+        let gate = load_format_gate(&self.storage, FormatAccess::Write).await?;
+        let filler = if let Some(permit) = new_format_permit(&gate, self.storage.scope()) {
+            // After the marker: the dedicated no-op, a new-format write.
+            permit.require_covers(self.storage.scope())?;
+            Bytes::from(
+                serde_json::to_vec_pretty(&self.abort_event(&owner, sequence)).map_err(|err| {
+                    CatalogError::Serialization {
+                        message: format!("failed to serialize metastore filler: {err}"),
+                    }
+                })?,
+            )
+        } else {
+            match self.compatible_filler(&owner, sequence).await? {
+                Some(filler) => filler,
+                None => return Ok(Fill::Orphaned(owner)),
+            }
+        };
+        self.update_watermark_marker_allowing_stale_pending_replacement(
+            METASTORE_LEDGER_PENDING_WATERMARK,
+            MetastoreLedgerWatermark {
+                event_id: owner.clone(),
+                sequence,
+            },
+        )
+        .await?;
+        match self.put_exact(&event_path(&owner), &filler).await? {
+            ExactPut::Created => {
+                self.record_action(
+                    Trigger::Operator,
+                    MetastoreLedgerRepairKind::Filled,
+                    sequence,
+                    &owner,
+                    actions,
+                );
+                Ok(Fill::Filled)
+            }
+            // The reserved writer's event landed first; recovery rolls it
+            // forward.
+            ExactPut::Occupied(_) => Ok(Fill::Changed),
+        }
+    }
+
+    /// The pre-marker filler for slot `sequence` reserved by `owner`, or
+    /// `None` when no earlier event re-asserts a record that replayed state
+    /// still holds exactly.
+    async fn compatible_filler(&self, owner: &str, sequence: u64) -> Result<Option<Bytes>> {
+        let mut predecessors = Vec::new();
+        // An omitted LIST entry could hide a later revoke or rename.
+        for slot in 1..sequence {
+            if let Some(id) = self.read_reservation(slot).await? {
+                let raw = self.storage.get_raw(&event_path(&id)).await?;
+                let event: MetastoreEvent =
+                    serde_json::from_slice(&raw).map_err(|err| CatalogError::Serialization {
+                        message: format!("invalid predecessor at slot {slot}: {err}"),
+                    })?;
+                if event.sequence != slot || event.event_id != id {
+                    return Err(CatalogError::InvariantViolation {
+                        message: format!("mismatched predecessor at slot {slot}"),
+                    });
+                }
+                predecessors.push((event, raw));
+            }
+        }
+        let state = replay_events(predecessors.iter().map(|(event, _)| event))?;
+        let mut sources = predecessors.iter().rev().collect::<Vec<_>>();
+        // A stable sort keeps newest first, and puts storage credential
+        // records last.
+        sources.sort_by_key(|(event, _)| {
+            matches!(
+                event.mutation,
+                MetastoreMutation::StorageCredentialUpserted(_)
+            )
+        });
+        for (source, bytes) in sources {
+            if !reasserts_a_record(&source.mutation) {
+                continue;
+            }
+            if let Some(filler) = self.reassertion(&state, source, bytes, owner, sequence)? {
+                return Ok(Some(filler));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `source`'s JSON re-addressed to slot `sequence` and event ID `owner`,
+    /// if it decodes back to `source`'s scope and mutation and replays as no
+    /// change to `state`.
+    fn reassertion(
+        &self,
+        state: &MetastoreState,
+        source: &MetastoreEvent,
+        bytes: &Bytes,
+        owner: &str,
+        sequence: u64,
+    ) -> Result<Option<Bytes>> {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Ok(None);
+        };
+        let Some(object) = value.as_object_mut() else {
+            return Ok(None);
+        };
+        object.insert("event_id".into(), owner.into());
+        object.insert("sequence".into(), sequence.into());
+        let filler_bytes =
+            serde_json::to_vec_pretty(&value).map_err(|err| CatalogError::Serialization {
+                message: format!("failed to serialize metastore filler: {err}"),
+            })?;
+        let Ok(filler) = serde_json::from_slice::<MetastoreEvent>(&filler_bytes) else {
+            return Ok(None);
+        };
+        if filler.event_id != owner
+            || filler.sequence != sequence
+            || filler.scope != source.scope
+            || filler.mutation != source.mutation
+            || self.validate_event_scope(&filler).is_err()
+        {
+            return Ok(None);
+        }
+        let mut replayed = state.clone();
+        replayed.apply_event(&filler);
+        Ok(replay_neutral(state, &replayed).then(|| Bytes::from(filler_bytes)))
+    }
+}
+
+/// Whether `mutation` re-asserts a governance record, so a copy of it can
+/// fill a slot before the marker.
+fn reasserts_a_record(mutation: &MetastoreMutation) -> bool {
+    !matches!(mutation, MetastoreMutation::AppendAborted) && !is_test_noop(mutation)
+}
+
+#[cfg(feature = "test-utils")]
+const fn is_test_noop(mutation: &MetastoreMutation) -> bool {
+    matches!(mutation, MetastoreMutation::GrantAdmissionAborted { .. })
+}
+
+#[cfg(not(feature = "test-utils"))]
+const fn is_test_noop(_mutation: &MetastoreMutation) -> bool {
+    false
+}
+
+/// Whether replaying a filler left every governance record and name index
+/// as it was. Only the ledger bookkeeping that every event moves (the replay
+/// watermark and the event scope index) may differ.
+fn replay_neutral(before: &MetastoreState, after: &MetastoreState) -> bool {
+    let mut records = after.clone();
+    records
+        .ledger_watermark
+        .clone_from(&before.ledger_watermark);
+    records.event_scopes.clone_from(&before.event_scopes);
+    &records == before
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::metastore::events::{LifecycleState, PrincipalKind, PrincipalRecord};
+
+    fn principal(id: &str, name: &str, at: i64) -> MetastoreEvent {
+        MetastoreEvent::new(
+            format!("evt-{id}-{at}"),
+            u64::try_from(at).expect("sequence"),
+            MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: id.into(),
+                name: name.into(),
+                principal_kind: PrincipalKind::User,
+                owner: "admin".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: at,
+                properties: BTreeMap::new(),
+            }),
+        )
+    }
+
+    /// Re-asserting a record is neutral only while replayed state still
+    /// holds it exactly, including the name index.
+    #[test]
+    fn replay_neutrality_compares_every_record_and_index() {
+        let first = principal("p1", "alice", 1);
+        let renamed = principal("p2", "alice", 2);
+        let state = replay_events([&first, &renamed]).expect("replay");
+
+        let mut stale = first.clone();
+        stale.event_id = "filler".into();
+        stale.sequence = 3;
+        let mut replayed = state.clone();
+        replayed.apply_event(&stale);
+        assert!(
+            !replay_neutral(&state, &replayed),
+            "p1 no longer owns the name, so re-asserting it is not neutral"
+        );
+
+        let mut current = renamed;
+        current.event_id = "filler".into();
+        current.sequence = 3;
+        let mut replayed = state.clone();
+        replayed.apply_event(&current);
+        assert!(replay_neutral(&state, &replayed));
+        assert_ne!(replayed.ledger_watermark, state.ledger_watermark);
+    }
+
+    #[test]
+    fn no_op_variants_never_fill_a_pre_marker_slot() {
+        assert!(!reasserts_a_record(&MetastoreMutation::AppendAborted));
+        assert!(reasserts_a_record(&principal("p", "n", 1).mutation));
+    }
+}

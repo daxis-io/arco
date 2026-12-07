@@ -13,6 +13,12 @@
 //!
 //! The latest watermark then moves forward over the settled prefix by
 //! compare-and-swap. A gap with no reservation below the target is skipped.
+//!
+//! In a scope whose slot-ownership protocol is active (ADR-045 section 5.2),
+//! settlement never fences: an absent event whose slot holds the matching
+//! intent is adopted with the intent's exact bytes, and a reservation with
+//! neither an intent nor an event stops settlement until the offline repair
+//! command resolves it ([`super::slots`]).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -28,6 +34,7 @@ use crate::error::{CatalogError, Result};
 use crate::metastore::events::{MetastoreEvent, MetastoreEventScope, MetastoreMutation};
 use crate::metrics;
 
+use super::protocol::{LedgerProtocolActivationV1, load_ledger_protocol};
 use super::{
     LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_LATEST_WATERMARK,
     METASTORE_LEDGER_PENDING_WATERMARK, METASTORE_LEDGER_SEQUENCE_PREFIX, MetastoreLedger,
@@ -58,6 +65,36 @@ impl Trigger {
     }
 }
 
+/// Which ledger protocol a settlement follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protocol {
+    /// Today's protocol, in a scope without an active protocol-activation
+    /// record: an abandoned append is fenced with an `AppendAborted` no-op.
+    Legacy,
+    /// The slot-ownership protocol: an absent event is adopted from its
+    /// intent, and a reservation without one stops settlement.
+    Owned {
+        /// Whether to adopt at once (governance writers and the repair
+        /// command) or only past the abandonment bounds (readers).
+        adopt_now: bool,
+    },
+}
+
+impl Protocol {
+    /// An owned writer, which adopts at once.
+    pub(super) const OWNED_WRITER: Self = Self::Owned { adopt_now: true };
+
+    /// The protocol a reader of the head follows in a scope with or without
+    /// an active activation record.
+    pub(super) const fn reader(active: bool) -> Self {
+        if active {
+            Self::Owned { adopt_now: false }
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 /// How one settlement walks the head.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Walk {
@@ -68,6 +105,8 @@ pub(super) struct Walk {
     /// Whether [`MAX_AUTOMATIC_SETTLE_SLOTS`] applies while the latest
     /// watermark marker exists.
     pub(super) capped: bool,
+    /// The protocol the scope follows.
+    pub(super) protocol: Protocol,
 }
 
 /// Why settlement stopped below its target.
@@ -86,6 +125,10 @@ pub enum MetastoreLedgerBlockReason {
     /// More slots lie above the latest watermark than automatic settlement
     /// walks in one call.
     SettleSpanExceeded,
+    /// Slot-ownership protocol: the slot's reservation has neither a
+    /// matching intent nor an event. Only the offline repair command
+    /// resolves it.
+    ReservationUnresolved,
 }
 
 impl MetastoreLedgerBlockReason {
@@ -97,6 +140,7 @@ impl MetastoreLedgerBlockReason {
             Self::AgeUnknown => "age_unknown",
             Self::SlotMismatch => "slot_mismatch",
             Self::SettleSpanExceeded => "settle_span_exceeded",
+            Self::ReservationUnresolved => "reservation_unresolved",
         }
     }
 }
@@ -109,8 +153,16 @@ pub enum MetastoreLedgerRepairKind {
     RolledForward,
     /// An abandoned slot was fenced with an `AppendAborted` no-op.
     Aborted,
-    /// The pending watermark's missing sequence reservation was restored.
+    /// The pending watermark's missing sequence reservation was restored,
+    /// or, under the slot-ownership protocol, an intent's slot was reserved
+    /// for its event ID.
     ReservationRestored,
+    /// Slot-ownership protocol: an absent event was appended from its slot's
+    /// intent, byte for byte.
+    Adopted,
+    /// Slot-ownership protocol: the offline repair command occupied an
+    /// unresolved slot's event key with a filler.
+    Filled,
 }
 
 impl MetastoreLedgerRepairKind {
@@ -121,6 +173,8 @@ impl MetastoreLedgerRepairKind {
             Self::RolledForward => "rolled_forward",
             Self::Aborted => "aborted",
             Self::ReservationRestored => "reservation_restored",
+            Self::Adopted => "adopted",
+            Self::Filled => "filled",
         }
     }
 }
@@ -173,6 +227,15 @@ pub enum MetastoreLedgerSlotState {
     Mismatch,
     /// The pending watermark names the slot but its reservation is missing.
     ReservationMissing,
+    /// Slot-ownership protocol: the event is absent and the slot holds the
+    /// matching intent, which the next governance write adopts.
+    Adoptable,
+    /// Slot-ownership protocol: slot `head + 1` holds an intent but no
+    /// reservation, which the next governance write adopts.
+    IntentOnly,
+    /// Slot-ownership protocol: the reservation has neither a matching
+    /// intent nor an event. Only the offline repair command resolves it.
+    Unresolved,
 }
 
 /// One reserved slot above the latest watermark.
@@ -206,6 +269,9 @@ pub struct MetastoreLedgerPending {
 pub struct MetastoreLedgerHead {
     /// Overall state.
     pub status: MetastoreLedgerHeadStatus,
+    /// The scope's protocol-activation record, active or retired. The
+    /// slot-ownership protocol is in force only while it is active.
+    pub activation: Option<LedgerProtocolActivationV1>,
     /// Latest watermark marker.
     pub watermark: Option<MetastoreLedgerWatermark>,
     /// Pending watermark marker.
@@ -250,7 +316,7 @@ impl Settlement {
 }
 
 /// The slot that stopped a settlement.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BlockedSlot {
     pub(super) sequence: u64,
     pub(super) reason: MetastoreLedgerBlockReason,
@@ -273,14 +339,11 @@ pub(super) struct SlotRejection {
     pub(super) reason: &'static str,
     /// Error the append returns.
     pub(super) error: CatalogError,
-    /// Whether the occupant is this event ID's own object for this sequence,
-    /// so the occupant decides the slot.
-    pub(super) decides_slot: bool,
 }
 
 /// What occupies a reserved slot's event key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotEvent {
+pub(super) enum SlotEvent {
     Absent,
     Committed,
     Aborted,
@@ -292,12 +355,12 @@ enum Fence {
     Occupied(Bytes),
 }
 
-enum Reservation {
+pub(super) enum Reservation {
     Held(String),
     Restored,
 }
 
-enum SlotStep {
+pub(super) enum SlotStep {
     Gap,
     Settled(String),
     Blocked(BlockedSlot),
@@ -312,7 +375,7 @@ enum AbsentAge {
 
 /// Classifies the object at a slot's event key by its parsed event ID,
 /// sequence and mutation.
-fn classify_slot_object(bytes: &[u8], event_id: &str, sequence: u64) -> SlotEvent {
+pub(super) fn classify_slot_object(bytes: &[u8], event_id: &str, sequence: u64) -> SlotEvent {
     match serde_json::from_slice::<MetastoreEvent>(bytes) {
         Ok(event) if event.event_id == event_id && event.sequence == sequence => {
             if matches!(event.mutation, MetastoreMutation::AppendAborted) {
@@ -343,10 +406,9 @@ pub(super) fn occupied_slot_rejection(event: &MetastoreEvent, existing: &[u8]) -
                 error: CatalogError::PreconditionFailed {
                     message: APPEND_ABORTED.to_string(),
                 },
-                decides_slot: true,
             }
         }
-        state => SlotRejection {
+        SlotEvent::Absent | SlotEvent::Committed | SlotEvent::Mismatch => SlotRejection {
             reason: "event_conflict",
             error: CatalogError::PreconditionFailed {
                 message: format!(
@@ -354,7 +416,6 @@ pub(super) fn occupied_slot_rejection(event: &MetastoreEvent, existing: &[u8]) -
                     event.event_id
                 ),
             },
-            decides_slot: state == SlotEvent::Committed,
         },
     }
 }
@@ -380,16 +441,18 @@ fn head_status(slots: &[MetastoreLedgerSlot]) -> MetastoreLedgerHeadStatus {
     slots
         .iter()
         .map(|slot| match slot.state {
-            MetastoreLedgerSlotState::Committed | MetastoreLedgerSlotState::Aborted => {
-                MetastoreLedgerHeadStatus::CatchingUp
+            MetastoreLedgerSlotState::Committed
+            | MetastoreLedgerSlotState::Aborted
+            | MetastoreLedgerSlotState::IntentOnly => MetastoreLedgerHeadStatus::CatchingUp,
+            MetastoreLedgerSlotState::InFlight | MetastoreLedgerSlotState::Adoptable => {
+                MetastoreLedgerHeadStatus::InFlight
             }
-            MetastoreLedgerSlotState::InFlight => MetastoreLedgerHeadStatus::InFlight,
             MetastoreLedgerSlotState::Abandoned | MetastoreLedgerSlotState::ReservationMissing => {
                 MetastoreLedgerHeadStatus::Abandoned
             }
-            MetastoreLedgerSlotState::AgeUnknown | MetastoreLedgerSlotState::Mismatch => {
-                MetastoreLedgerHeadStatus::Blocked
-            }
+            MetastoreLedgerSlotState::AgeUnknown
+            | MetastoreLedgerSlotState::Mismatch
+            | MetastoreLedgerSlotState::Unresolved => MetastoreLedgerHeadStatus::Blocked,
         })
         .max()
         .unwrap_or(MetastoreLedgerHeadStatus::Clean)
@@ -403,6 +466,10 @@ impl MetastoreLedger {
     ///
     /// Returns an error if a marker or event read fails.
     pub async fn inspect_head(&self) -> Result<MetastoreLedgerHead> {
+        let activation = load_ledger_protocol(&self.storage).await?;
+        let owned = activation
+            .as_ref()
+            .is_some_and(LedgerProtocolActivationV1::is_active);
         let pending = self
             .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
             .await?;
@@ -426,12 +493,35 @@ impl MetastoreLedger {
         {
             sequences.insert(pending.watermark.sequence);
         }
-        let mut slots = Vec::with_capacity(sequences.len());
+        let head_next = start.saturating_add(1);
+        let mut slots = Vec::with_capacity(sequences.len() + 1);
+        if owned && !sequences.contains(&head_next) {
+            // Recovery inspects slot `head + 1` even without a reservation.
+            match self.read_intent(head_next).await? {
+                Ok(None) => {}
+                Ok(Some(intent)) => slots.push(MetastoreLedgerSlot {
+                    sequence: head_next,
+                    event_id: intent.event_id,
+                    state: MetastoreLedgerSlotState::IntentOnly,
+                    idle_seconds: None,
+                }),
+                Err(_) => slots.push(MetastoreLedgerSlot {
+                    sequence: head_next,
+                    event_id: String::new(),
+                    state: MetastoreLedgerSlotState::Mismatch,
+                    idle_seconds: None,
+                }),
+            }
+        }
         for sequence in sequences {
-            slots.push(self.inspect_slot(sequence, pending.as_ref(), now).await?);
+            slots.push(
+                self.inspect_slot(sequence, pending.as_ref(), now, owned)
+                    .await?,
+            );
         }
         Ok(MetastoreLedgerHead {
             status: head_status(&slots),
+            activation,
             watermark: latest.map(|marker| marker.watermark),
             pending: pending.map(|pending| MetastoreLedgerPending {
                 idle_seconds: idle_since(now, pending.last_modified).map(|idle| idle.num_seconds()),
@@ -464,11 +554,20 @@ impl MetastoreLedger {
             .as_ref()
             .map_or(0, |watermark| watermark.sequence);
         let target = before.slots.last().map_or(start, |slot| slot.sequence);
+        let owned = before
+            .activation
+            .as_ref()
+            .is_some_and(LedgerProtocolActivationV1::is_active);
         let actions = if target > start {
             let walk = Walk {
                 trigger: Trigger::Operator,
                 own_sequence: None,
                 capped: false,
+                protocol: if owned {
+                    Protocol::OWNED_WRITER
+                } else {
+                    Protocol::Legacy
+                },
             };
             let settlement = self.settle(target, walk).await?;
             if let Some(blocked) = settlement.blocked.as_ref() {
@@ -506,6 +605,13 @@ impl MetastoreLedger {
         let start = latest
             .as_ref()
             .map_or(0, |marker| marker.watermark.sequence);
+        if matches!(walk.protocol, Protocol::Owned { .. }) {
+            crate::authz::formats::load_format_gate(
+                &self.storage,
+                crate::authz::formats::FormatAccess::Write,
+            )
+            .await?;
+        }
         let capped = walk.capped && latest.is_some();
         let mut settled = latest.map(|marker| marker.watermark);
         let mut actions = Vec::new();
@@ -569,6 +675,10 @@ impl MetastoreLedger {
         walk: Walk,
         actions: &mut Vec<MetastoreLedgerRepairAction>,
     ) -> Result<SlotStep> {
+        if let Protocol::Owned { adopt_now } = walk.protocol {
+            return Box::pin(self.settle_owned_slot(sequence, pending, walk, adopt_now, actions))
+                .await;
+        }
         let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
         let reservation = self.read_reservation(sequence).await?;
         let (owner, restored) = if let Some(owner) = reservation {
@@ -628,28 +738,11 @@ impl MetastoreLedger {
         walk: Walk,
         actions: &mut Vec<MetastoreLedgerRepairAction>,
     ) -> Result<SlotStep> {
-        let bound = if covered.is_some() {
-            self.abandon.pending
-        } else {
-            self.abandon.reserved
-        };
-        let idle = if bound.is_zero() {
-            None
-        } else {
-            self.slot_idle(sequence, restored, covered, Utc::now())
-                .await?
-        };
-        let reason = match absent_age(bound, idle) {
-            AbsentAge::Abandoned => None,
-            AbsentAge::InFlight => Some(MetastoreLedgerBlockReason::InFlight),
-            AbsentAge::Unknown => Some(MetastoreLedgerBlockReason::AgeUnknown),
-        };
-        if let Some(reason) = reason {
-            return Ok(SlotStep::Blocked(BlockedSlot {
-                sequence,
-                reason,
-                idle_seconds: idle.map(|idle| idle.num_seconds()),
-            }));
+        if let Some(blocked) = self
+            .absent_slot_block(sequence, restored, covered, Utc::now())
+            .await?
+        {
+            return Ok(SlotStep::Blocked(blocked));
         }
         // Cover the slot with the pending watermark before writing into it,
         // so a crash from here on leaves a head that readers settle.
@@ -693,6 +786,37 @@ impl MetastoreLedger {
         }
     }
 
+    /// The block on a slot whose event is absent, while it is inside its
+    /// abandonment bound or its age is unknown; `None` once it is abandoned.
+    pub(super) async fn absent_slot_block(
+        &self,
+        sequence: u64,
+        restored: bool,
+        covered: Option<&LatestWatermarkMarker>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<BlockedSlot>> {
+        let bound = if covered.is_some() {
+            self.abandon.pending
+        } else {
+            self.abandon.reserved
+        };
+        let idle = if bound.is_zero() {
+            None
+        } else {
+            self.slot_idle(sequence, restored, covered, now).await?
+        };
+        let reason = match absent_age(bound, idle) {
+            AbsentAge::Abandoned => return Ok(None),
+            AbsentAge::InFlight => MetastoreLedgerBlockReason::InFlight,
+            AbsentAge::Unknown => MetastoreLedgerBlockReason::AgeUnknown,
+        };
+        Ok(Some(BlockedSlot {
+            sequence,
+            reason,
+            idle_seconds: idle.map(|idle| idle.num_seconds()),
+        }))
+    }
+
     /// Fences this writer's own slot after a storage error hid the outcome of
     /// its writes. Only a byte-identical occupant is the writer's own commit.
     pub(super) async fn abort_own_append(
@@ -718,6 +842,7 @@ impl MetastoreLedger {
                     trigger: Trigger::Writer,
                     own_sequence: None,
                     capped: false,
+                    protocol: Protocol::Legacy,
                 };
                 if let Err(error) = self.settle(event.sequence, walk).await {
                     tracing::warn!(
@@ -743,6 +868,7 @@ impl MetastoreLedger {
             trigger: Trigger::Writer,
             own_sequence: None,
             capped: true,
+            protocol: Protocol::Legacy,
         };
         match self.settle(sequence, walk).await {
             Ok(settlement) => {
@@ -850,7 +976,7 @@ impl MetastoreLedger {
         }
     }
 
-    fn record_action(
+    pub(super) fn record_action(
         &self,
         trigger: Trigger,
         action: MetastoreLedgerRepairKind,
@@ -891,6 +1017,7 @@ impl MetastoreLedger {
         sequence: u64,
         pending: Option<&LatestWatermarkMarker>,
         now: DateTime<Utc>,
+        owned: bool,
     ) -> Result<MetastoreLedgerSlot> {
         let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
         let Some(owner) = self.read_reservation(sequence).await? else {
@@ -910,6 +1037,11 @@ impl MetastoreLedger {
             SlotEvent::Committed => MetastoreLedgerSlotState::Committed,
             SlotEvent::Aborted => MetastoreLedgerSlotState::Aborted,
             SlotEvent::Mismatch => MetastoreLedgerSlotState::Mismatch,
+            SlotEvent::Absent if owned => match self.read_intent(sequence).await? {
+                Ok(Some(intent)) if intent.event_id == owner => MetastoreLedgerSlotState::Adoptable,
+                Ok(_) => MetastoreLedgerSlotState::Unresolved,
+                Err(_) => MetastoreLedgerSlotState::Mismatch,
+            },
             SlotEvent::Absent => {
                 let covered = pending_here.filter(|pending| pending.watermark.event_id == owner);
                 let bound = if covered.is_some() {
@@ -937,7 +1069,7 @@ impl MetastoreLedger {
     /// Time since the slot's reservation or covering pending watermark last
     /// changed. A reservation this settlement restored carries no age of its
     /// own.
-    async fn slot_idle(
+    pub(super) async fn slot_idle(
         &self,
         sequence: u64,
         restored: bool,
@@ -957,7 +1089,7 @@ impl MetastoreLedger {
         Ok(idle_since(now, reserved_at.max(pending_at)))
     }
 
-    async fn read_reservation(&self, sequence: u64) -> Result<Option<String>> {
+    pub(super) async fn read_reservation(&self, sequence: u64) -> Result<Option<String>> {
         let bytes = match self.storage.get_raw(&sequence_path(sequence)).await {
             Ok(bytes) => bytes,
             Err(Error::NotFound(_)) => return Ok(None),
@@ -972,7 +1104,11 @@ impl MetastoreLedger {
             })
     }
 
-    async fn restore_reservation(&self, sequence: u64, event_id: &str) -> Result<Reservation> {
+    pub(super) async fn restore_reservation(
+        &self,
+        sequence: u64,
+        event_id: &str,
+    ) -> Result<Reservation> {
         match self
             .storage
             .put_raw(
@@ -994,7 +1130,7 @@ impl MetastoreLedger {
         }
     }
 
-    async fn read_slot_event(&self, owner: &str, sequence: u64) -> Result<SlotEvent> {
+    pub(super) async fn read_slot_event(&self, owner: &str, sequence: u64) -> Result<SlotEvent> {
         match self.storage.get_raw(&event_path(owner)).await {
             Ok(bytes) => Ok(classify_slot_object(&bytes, owner, sequence)),
             Err(Error::NotFound(_)) => Ok(SlotEvent::Absent),
@@ -1031,7 +1167,7 @@ impl MetastoreLedger {
 
     /// The no-op that occupies an abandoned slot, scoped to the storage root
     /// so it passes the ledger's durable scope check for either root kind.
-    fn abort_event(&self, event_id: &str, sequence: u64) -> MetastoreEvent {
+    pub(super) fn abort_event(&self, event_id: &str, sequence: u64) -> MetastoreEvent {
         let (workspace_id, metastore_id) = match self.storage.scope().root() {
             AuthorityRoot::Workspace { workspace_id } => {
                 (workspace_id.clone(), workspace_id.clone())

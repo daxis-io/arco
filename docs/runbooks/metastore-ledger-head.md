@@ -19,6 +19,47 @@ between any two steps. The ledger settles such an append instead of leaving
 the head unsettled. Settlement never deletes a reservation and never rewinds
 the pending watermark once the pending watermark may cover a slot.
 
+## Offline repair after ADR-045 protocol activation
+
+An activated scope records exact event bytes under `ledger/metastore-intents/`
+before reserving a sequence. Each governance write inspects the next slot,
+even when no pending watermark exists. It adopts a valid intent immediately.
+A reservation without a matching intent or event stops governance writes with
+`ledger_reservation_unresolved`. Run the offline command with operator storage
+credentials and the deployment's `ARCO_STORAGE_BUCKET`:
+
+```sh
+arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR
+arco-api metastore-ledger-repair TENANT WORKSPACE OPERATOR --metastore METASTORE_ID
+```
+
+The first form targets the workspace root. The second targets the named
+metastore root and uses the workspace for execution context. The operator
+identity is recorded in the audit trail. The command needs read access to the
+activation record, format marker, watermarks, reservations, intents and events,
+list on reservations, create on reservations and events, conditional write
+on watermarks, and read/create on the scope's decision-audit attempts and
+outcomes. It acknowledges the class A attempt before any repair write.
+
+The JSON report contains the head before and after repair, actions, and an
+outcome. Exit zero means the head was resolved. For `blocked`, inspect the
+reported sequence and reason. For `orphaned`, keep the scope closed until
+the explicit recovery-only transition in ADR-045 §5.5 is available.
+Republish the projection after advancing the watermark as described below.
+
+Before the format marker, a filler reasserts an existing production record
+and its name indexes without changing either. After the marker, the filler
+uses the dedicated no-op with a scope-bound format permit. A whole-scope
+rollback before the marker requires stopping the activated writers and
+retiring their activation before starting old writers. Re-upgrade requires a
+new deployment ID and a drain attested after retirement. The format marker
+is the forward-only boundary pending real release-0 qualification.
+
+## Legacy settlement
+
+The time-based fencing rules below apply in scopes that have never activated
+slot ownership or have retired their activation.
+
 ## Symptoms
 
 While a slot above the latest watermark is unsettled:
@@ -165,11 +206,11 @@ in `ledger/metastore/`, restores reservations in
 `ledger/metastore-latest/` by compare-and-swap. These are the operations
 appends already use. Wherever Unity Catalog or managed Delta is enabled, the
 API needs create on `ledger/metastore/` and `ledger/metastore-sequences/`,
-delete on `ledger/metastore-sequences/`, and create and overwrite by version
-match on `ledger/metastore-latest/`
+read/create on `ledger/metastore-intents/`, and create and overwrite by version
+match on the watermark and pending keys in `ledger/metastore-latest/`
 (`docs/guide/src/reference/storage-access-contract.md`). Without overwrite on
 `ledger/metastore-latest/`, neither appends nor settlement can advance the
-watermarks.
+watermarks. Exclude `ledger/metastore-latest/protocol-activation.json` from runtime write grants, including broader `ledger/` grants. Only offline cutover tooling may create or replace it.
 
 Publishing the storage-governance projection, including the republish after
 settlement, creates objects under `snapshots/metastore/` and

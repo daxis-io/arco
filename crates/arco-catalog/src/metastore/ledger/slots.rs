@@ -1,0 +1,763 @@
+//! The slot-ownership protocol (ADR-045 section 5.2), in force in a scope
+//! whose protocol-activation record is active.
+//!
+//! Slot `N` has exactly one owner token: its reservation, which names the
+//! slot's event ID in today's byte format. An owned append writes, in order:
+//!
+//! 1. the slot's **intent**, create-if-absent: the exact event bytes and their
+//!    digest. It is evidence of what the slot's event must be, not an owner
+//!    token;
+//! 2. the reservation, create-if-absent;
+//! 3. the pending watermark;
+//! 4. the event, create-if-absent at its event key;
+//! 5. the latest watermark.
+//!
+//! No writer deletes a reservation, and no in-band path writes anything but
+//! a slot's own intended bytes into it:
+//!
+//! - a writer that loses its intent or its reservation to another event gets
+//!   a collision and re-plans from a fresh view;
+//! - a writer that loses its event key leaves the slot to recovery;
+//! - a write whose response was lost is retried with its exact bytes.
+//!
+//! **Recovery** inspects slot `head + 1` at the start of every governance
+//! write ([`MetastoreLedger::governance_mutation_view`]) and in the offline
+//! repair command, whether or not a pending watermark covers it, so it also
+//! recovers a crash before the pending watermark was raised:
+//!
+//! | Slot `head + 1` holds | Action |
+//! |---|---|
+//! | an intent, no reservation | reserve for the intent's event ID, then append the intent's exact bytes |
+//! | a reservation and its intent, no event | append the intent's exact bytes |
+//! | a reservation and its event | advance the latest watermark |
+//! | a reservation with neither | in-band: stop with [`LEDGER_RESERVATION_UNRESOLVED`]; offline: a filler ([`MetastoreLedger::repair_slots`]) |
+//! | a pending watermark, no reservation | a stale marker: the slot is free, and the next append replaces the marker |
+//!
+//! An in-flight owner that reaches its slot after an adoption finds its own
+//! reservation and its own bytes at its event key, and proceeds: both
+//! parties write identical bytes. Readers of the ledger head take the same
+//! steps for the slots the pending watermark covers, but adopt only once a
+//! slot has been idle past its abandonment bound, and never write a filler.
+
+use arco_core::Error;
+use arco_core::storage::{WritePrecondition, WriteResult};
+use bytes::Bytes;
+use chrono::Utc;
+
+use crate::error::{CatalogError, Result};
+use crate::metastore::events::{MetastoreEvent, MetastoreMutation};
+use crate::metastore::replay::MetastoreState;
+use crate::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
+use crate::metrics;
+
+use super::head::{
+    self, BlockedSlot, MetastoreLedgerBlockReason, MetastoreLedgerRepairAction,
+    MetastoreLedgerRepairKind, Protocol, Reservation, SlotEvent, SlotStep, Trigger, Walk,
+};
+use super::protocol::{active_ledger_protocol, ledger_protocol_not_active};
+use super::{
+    LatestWatermarkMarker, MAX_AUTOMATIC_SETTLE_SLOTS, METASTORE_LEDGER_PENDING_WATERMARK,
+    MetastoreLedger, MetastoreLedgerWatermark, event_path, sequence_path, watermark_pending,
+};
+
+/// In-band refusal of a slot whose reservation has neither an intent nor an
+/// event: only the offline repair command can resolve it.
+pub const LEDGER_RESERVATION_UNRESOLVED: &str = "ledger_reservation_unresolved";
+
+/// How many more times a write whose response was lost is retried with its
+/// exact bytes.
+const EXACT_RETRIES: usize = 3;
+
+/// How many times [`MetastoreLedger::append_owned_plan`] re-plans its suffix
+/// after a collision before it gives up.
+const MAX_REPLANS: usize = 8;
+
+/// Why an owned append did not publish its event.
+#[derive(Debug)]
+pub(super) enum OwnedFailure {
+    /// Another event's intent or reservation owns the slot. The append wrote
+    /// nothing that can publish; re-plan from a fresh view.
+    Collision {
+        /// The slot.
+        sequence: u64,
+    },
+    /// The slot was decided by another object at this event's key, such as a
+    /// filler. The event can never publish; re-plan from a fresh view.
+    Lost {
+        /// The slot.
+        sequence: u64,
+    },
+    /// Any other failure. A reserved slot is left to recovery.
+    Error(CatalogError),
+}
+
+impl From<CatalogError> for OwnedFailure {
+    fn from(error: CatalogError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl OwnedFailure {
+    pub(super) fn into_error(self) -> CatalogError {
+        match self {
+            Self::Collision { sequence } => {
+                metrics::record_metastore_ledger_rejection("append", "sequence_reserved");
+                CatalogError::PreconditionFailed {
+                    message: format!("metastore replay sequence {sequence} is already reserved"),
+                }
+            }
+            Self::Lost { sequence } => {
+                metrics::record_metastore_ledger_rejection("append", "slot_lost");
+                CatalogError::PreconditionFailed {
+                    message: format!(
+                        "metastore replay sequence {sequence} was resolved without this append"
+                    ),
+                }
+            }
+            Self::Error(error) => error,
+        }
+    }
+}
+
+/// What a create-if-absent write that retries lost responses found.
+pub(super) enum ExactPut {
+    /// This call created the object.
+    Created,
+    /// The key holds these bytes: this caller's own earlier write, or
+    /// another party's.
+    Occupied(Bytes),
+}
+
+/// Where a slot recovery ended.
+pub(super) struct Recovery {
+    /// The latest watermark after recovery.
+    pub(super) watermark: Option<MetastoreLedgerWatermark>,
+    /// The slot that stopped recovery.
+    pub(super) blocked: Option<BlockedSlot>,
+}
+
+/// The in-band error for a recovery that stopped at `blocked`.
+pub(super) fn blocked_error(blocked: &BlockedSlot) -> CatalogError {
+    if blocked.reason == MetastoreLedgerBlockReason::ReservationUnresolved {
+        ledger_reservation_unresolved()
+    } else {
+        watermark_pending()
+    }
+}
+
+/// The in-band refusal of an unresolved slot.
+#[must_use]
+pub fn ledger_reservation_unresolved() -> CatalogError {
+    CatalogError::RequestFailed {
+        http_status: 503,
+        message: LEDGER_RESERVATION_UNRESOLVED.to_string(),
+    }
+}
+
+impl MetastoreLedger {
+    /// Appends `event` through the slot-ownership protocol.
+    ///
+    /// This is the entry point of the writers that exist only under the
+    /// protocol (bootstrap, the grant and principal services, migration).
+    /// [`Self::append_event`] takes the same path in a scope whose protocol
+    /// is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE`] in a scope
+    /// without an active protocol-activation record, a precondition error
+    /// when another event owns the slot or the slot was resolved without
+    /// this event, and the errors of [`Self::append_event`].
+    pub async fn append_owned(&self, event: &MetastoreEvent) -> Result<()> {
+        self.validate_event_scope(event)?;
+        crate::authz::formats::load_format_gate(
+            &self.storage,
+            crate::authz::formats::FormatAccess::Write,
+        )
+        .await?;
+        if active_ledger_protocol(&self.storage).await?.is_none() {
+            metrics::record_metastore_ledger_rejection("append", "protocol_not_active");
+            return Err(ledger_protocol_not_active());
+        }
+        self.owned_append(event)
+            .await
+            .map_err(OwnedFailure::into_error)
+    }
+
+    /// Appends a planned run of events through the slot-ownership protocol,
+    /// in order. After a sequence collision only the suffix that is not yet
+    /// published is re-planned: `replan` gets the state and next sequence of
+    /// a fresh view and the events still to publish, and returns their
+    /// replacement. Events already published keep their sequence and bytes.
+    ///
+    /// Returns every published event, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::append_owned`] other than a collision,
+    /// the error `replan` returns, and a CAS failure after repeated
+    /// collisions.
+    pub async fn append_owned_plan<F>(
+        &self,
+        plan: Vec<MetastoreEvent>,
+        mut replan: F,
+    ) -> Result<Vec<MetastoreEvent>>
+    where
+        F: FnMut(&MetastoreState, u64, &[MetastoreEvent]) -> Result<Vec<MetastoreEvent>>,
+    {
+        crate::authz::formats::load_format_gate(
+            &self.storage,
+            crate::authz::formats::FormatAccess::Write,
+        )
+        .await?;
+        if active_ledger_protocol(&self.storage).await?.is_none() {
+            metrics::record_metastore_ledger_rejection("append", "protocol_not_active");
+            return Err(ledger_protocol_not_active());
+        }
+        let mut published = Vec::with_capacity(plan.len());
+        let mut remaining = plan.into_iter();
+        let mut replans = 0;
+        while let Some(event) = remaining.next() {
+            self.validate_event_scope(&event)?;
+            match self.owned_append(&event).await {
+                Ok(()) => published.push(event),
+                Err(OwnedFailure::Collision { .. } | OwnedFailure::Lost { .. })
+                    if replans < MAX_REPLANS =>
+                {
+                    replans += 1;
+                    let (state, next) = self.governance_mutation_view().await?;
+                    let mut suffix = Vec::with_capacity(remaining.len() + 1);
+                    suffix.push(event);
+                    suffix.extend(remaining);
+                    remaining = replan(&state, next, &suffix)?.into_iter();
+                }
+                Err(failure) => return Err(failure.into_error()),
+            }
+        }
+        Ok(published)
+    }
+
+    /// Recovers slot `head + 1`, and every slot the pending watermark covers,
+    /// through the slot-ownership protocol, repeating until slot `head + 1`
+    /// is free. Governance writes run this before they read their view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::protocol::LEDGER_PROTOCOL_NOT_ACTIVE`] in a scope
+    /// without an active protocol-activation record,
+    /// [`LEDGER_RESERVATION_UNRESOLVED`] at a slot whose reservation has
+    /// neither an intent nor an event, and a storage or integrity error.
+    pub async fn recover_slots(&self) -> Result<Option<MetastoreLedgerWatermark>> {
+        if active_ledger_protocol(&self.storage).await?.is_none() {
+            return Err(ledger_protocol_not_active());
+        }
+        let mut actions = Vec::new();
+        let recovery = self
+            .recover_owned_head(Trigger::Writer, &mut actions)
+            .await?;
+        match recovery.blocked {
+            None => Ok(recovery.watermark),
+            Some(blocked) => {
+                self.log_blocked("recover", &blocked);
+                metrics::record_metastore_ledger_rejection("recover", blocked.reason.as_str());
+                Err(blocked_error(&blocked))
+            }
+        }
+    }
+
+    /// The owned append, after the scope, format and activation checks.
+    pub(super) async fn owned_append(
+        &self,
+        event: &MetastoreEvent,
+    ) -> std::result::Result<(), OwnedFailure> {
+        if matches!(event.mutation, MetastoreMutation::AppendAborted) {
+            crate::authz::formats::require_new_format_writes(&self.storage).await?;
+        }
+        let head = Box::pin(self.recover_slots()).await?;
+        let path = event_path(&event.event_id);
+        let candidate = Bytes::from(serde_json::to_vec_pretty(event).map_err(|err| {
+            CatalogError::Serialization {
+                message: format!("failed to serialize metastore event: {err}"),
+            }
+        })?);
+        // The event key must not hold another object, so this append never
+        // reserves a slot whose event could not land.
+        match self.read_own_event_key(&path).await? {
+            Some(existing) if existing == candidate => {
+                if head
+                    .as_ref()
+                    .is_none_or(|head| head.sequence < event.sequence)
+                    || self.read_reservation(event.sequence).await?.as_deref()
+                        != Some(event.event_id.as_str())
+                {
+                    return Err(OwnedFailure::Error(watermark_pending()));
+                }
+                return Ok(());
+            }
+            Some(existing) => {
+                let rejection = head::occupied_slot_rejection(event, &existing);
+                metrics::record_metastore_ledger_rejection("append", rejection.reason);
+                return Err(OwnedFailure::Error(rejection.error));
+            }
+            None => {}
+        }
+
+        if head
+            .as_ref()
+            .map_or(0, |watermark| watermark.sequence)
+            .checked_add(1)
+            != Some(event.sequence)
+        {
+            return Err(OwnedFailure::Collision {
+                sequence: event.sequence,
+            });
+        }
+        let event_json =
+            String::from_utf8(candidate.to_vec()).map_err(|err| CatalogError::Serialization {
+                message: format!("metastore event bytes are not UTF-8: {err}"),
+            })?;
+        let intent = MetastoreSlotIntentV1::new(self.storage.scope(), event, event_json)?;
+        self.write_intent(&intent).await?;
+        self.reserve_owned_slot(event).await?;
+        self.update_pending_watermark(event).await?;
+        self.publish_owned_event(event, &path, &candidate).await?;
+        Ok(self
+            .update_latest_watermark(event, Protocol::OWNED_WRITER)
+            .await?)
+    }
+
+    /// Writes the slot's intent. An intent already there for the same event
+    /// is this writer's own, from an earlier attempt; any other is a
+    /// collision.
+    async fn write_intent(
+        &self,
+        intent: &MetastoreSlotIntentV1,
+    ) -> std::result::Result<(), OwnedFailure> {
+        let path = metastore_slot_intent_path(intent.sequence);
+        let bytes = Bytes::from(serde_json::to_vec_pretty(intent).map_err(|err| {
+            CatalogError::Serialization {
+                message: format!("failed to serialize ledger-slot intent: {err}"),
+            }
+        })?);
+        match self.put_exact(&path, &bytes).await? {
+            ExactPut::Created => Ok(()),
+            ExactPut::Occupied(existing) => {
+                match MetastoreSlotIntentV1::decode(
+                    &existing,
+                    self.storage.scope(),
+                    intent.sequence,
+                ) {
+                    Ok(stored)
+                        if stored.event_id == intent.event_id
+                            && stored.event_json == intent.event_json =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(OwnedFailure::Collision {
+                        sequence: intent.sequence,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Takes the slot's reservation. A reservation that already names this
+    /// event is this writer's own, or recovery's adoption of its intent.
+    async fn reserve_owned_slot(
+        &self,
+        event: &MetastoreEvent,
+    ) -> std::result::Result<(), OwnedFailure> {
+        let owner = Bytes::copy_from_slice(event.event_id.as_bytes());
+        match self
+            .put_exact(&sequence_path(event.sequence), &owner)
+            .await?
+        {
+            ExactPut::Created => Ok(()),
+            ExactPut::Occupied(existing) if existing == owner => Ok(()),
+            ExactPut::Occupied(_) => Err(OwnedFailure::Collision {
+                sequence: event.sequence,
+            }),
+        }
+    }
+
+    /// Writes the event. Identical bytes already at its key are this
+    /// writer's own, or recovery's adoption of its intent. Anything else
+    /// decided the slot without this event, which the writer leaves to
+    /// recovery: it never fences or deletes.
+    async fn publish_owned_event(
+        &self,
+        event: &MetastoreEvent,
+        path: &str,
+        candidate: &Bytes,
+    ) -> std::result::Result<(), OwnedFailure> {
+        match self.put_exact(path, candidate).await {
+            Ok(ExactPut::Created) => Ok(()),
+            Ok(ExactPut::Occupied(existing)) if existing == *candidate => Ok(()),
+            Ok(ExactPut::Occupied(_)) => {
+                tracing::warn!(
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    event_id = %event.event_id,
+                    sequence = event.sequence,
+                    "metastore append found its slot resolved without its event"
+                );
+                Err(OwnedFailure::Lost {
+                    sequence: event.sequence,
+                })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    internal_error = %error,
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    event_id = %event.event_id,
+                    sequence = event.sequence,
+                    "metastore append could not confirm its event; recovery adopts its intent"
+                );
+                metrics::record_metastore_ledger_rejection("append", "storage_error");
+                Err(OwnedFailure::Error(error))
+            }
+        }
+    }
+
+    /// Writes `bytes` create-if-absent at `path`. A storage error may hide a
+    /// write that landed, so the key is read back and the exact bytes are
+    /// written again while it stays empty.
+    pub(super) async fn put_exact(&self, path: &str, bytes: &Bytes) -> Result<ExactPut> {
+        let mut last_error = None;
+        for _ in 0..=EXACT_RETRIES {
+            match self
+                .storage
+                .put_raw(path, bytes.clone(), WritePrecondition::DoesNotExist)
+                .await
+            {
+                Ok(WriteResult::Success { .. }) => return Ok(ExactPut::Created),
+                Ok(WriteResult::PreconditionFailed { .. }) => {}
+                Err(error) => last_error = Some(error),
+            }
+            match self.storage.get_raw(path).await {
+                Ok(existing) => return Ok(ExactPut::Occupied(existing)),
+                Err(Error::NotFound(_)) if last_error.is_none() => {
+                    return Err(CatalogError::CasFailed {
+                        message: "metastore ledger object vanished while it was written".into(),
+                    });
+                }
+                Err(Error::NotFound(_)) => {}
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.map_or_else(
+            || CatalogError::Storage {
+                message: format!("ledger write to '{path}' did not complete"),
+            },
+            CatalogError::from,
+        ))
+    }
+
+    /// Reads and validates slot `sequence`'s intent. `Err` carries a blocked
+    /// slot for an intent that does not decode for this scope and slot.
+    pub(super) async fn read_intent(
+        &self,
+        sequence: u64,
+    ) -> Result<std::result::Result<Option<MetastoreSlotIntentV1>, BlockedSlot>> {
+        let bytes = match self
+            .storage
+            .get_raw(&metastore_slot_intent_path(sequence))
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Ok(Ok(None)),
+            Err(error) => return Err(CatalogError::from(error)),
+        };
+        let decoded = MetastoreSlotIntentV1::decode(&bytes, self.storage.scope(), sequence)
+            .and_then(|intent| {
+                self.validate_event_scope(&intent.event()?)?;
+                Ok(intent)
+            });
+        match decoded {
+            Ok(intent) => {
+                if matches!(intent.event()?.mutation, MetastoreMutation::AppendAborted) {
+                    crate::authz::formats::require_new_format_writes(&self.storage).await?;
+                }
+                Ok(Ok(Some(intent)))
+            }
+            Err(error) => {
+                tracing::error!(
+                    internal_error = %error,
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    sequence,
+                    "metastore ledger-slot intent is invalid"
+                );
+                Ok(Err(BlockedSlot {
+                    sequence,
+                    reason: MetastoreLedgerBlockReason::SlotMismatch,
+                    idle_seconds: None,
+                }))
+            }
+        }
+    }
+
+    /// Recovers slot `head + 1` and every slot the pending watermark covers,
+    /// adopting at once, until slot `head + 1` is free or a slot stops it.
+    pub(super) async fn recover_owned_head(
+        &self,
+        trigger: Trigger,
+        actions: &mut Vec<MetastoreLedgerRepairAction>,
+    ) -> Result<Recovery> {
+        let walk = Walk {
+            trigger,
+            own_sequence: None,
+            capped: false,
+            protocol: Protocol::Owned { adopt_now: true },
+        };
+        for _ in 0..=MAX_AUTOMATIC_SETTLE_SLOTS {
+            let pending = self
+                .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
+                .await?;
+            let latest = self.read_latest_watermark_marker().await?;
+            let start = latest
+                .as_ref()
+                .map_or(0, |marker| marker.watermark.sequence);
+            let mut target = start.saturating_add(1);
+            if let Some(pending) = pending.as_ref() {
+                target = target.max(pending.watermark.sequence);
+            }
+            if latest.is_none()
+                && let Some(discovered) = self.latest_watermark_from_sequence_markers().await?
+            {
+                target = target.max(discovered.sequence.saturating_add(1));
+            }
+            let settlement = self.settle_head(latest, pending, target, walk).await?;
+            actions.extend(settlement.actions);
+            if settlement.blocked.is_some() {
+                return Ok(Recovery {
+                    watermark: settlement.watermark,
+                    blocked: settlement.blocked,
+                });
+            }
+            let reached = settlement
+                .watermark
+                .as_ref()
+                .map_or(0, |watermark| watermark.sequence);
+            if reached <= start {
+                return Ok(Recovery {
+                    watermark: settlement.watermark,
+                    blocked: None,
+                });
+            }
+        }
+        Err(CatalogError::CasFailed {
+            message: "metastore ledger slot recovery did not converge".into(),
+        })
+    }
+
+    /// Settles one slot under the slot-ownership protocol.
+    pub(super) async fn settle_owned_slot(
+        &self,
+        sequence: u64,
+        pending: Option<&LatestWatermarkMarker>,
+        walk: Walk,
+        adopt_now: bool,
+        actions: &mut Vec<MetastoreLedgerRepairAction>,
+    ) -> Result<SlotStep> {
+        let pending_here = pending.filter(|pending| pending.watermark.sequence == sequence);
+        let mut intent = None;
+        let owner = if let Some(owner) = self.read_reservation(sequence).await? {
+            owner
+        } else {
+            let found = if adopt_now {
+                match self.read_intent(sequence).await? {
+                    Ok(found) => found,
+                    Err(blocked) => return Ok(SlotStep::Blocked(blocked)),
+                }
+            } else {
+                None
+            };
+            if let Some(found) = found {
+                // An intent with no reservation: reserve for its event ID.
+                let owner = match self.restore_reservation(sequence, &found.event_id).await? {
+                    Reservation::Restored => {
+                        self.record_action(
+                            walk.trigger,
+                            MetastoreLedgerRepairKind::ReservationRestored,
+                            sequence,
+                            &found.event_id,
+                            actions,
+                        );
+                        found.event_id.clone()
+                    }
+                    Reservation::Held(owner) => owner,
+                };
+                intent = Some(found);
+                owner
+            } else if let Some(pending_here) = pending_here {
+                return self
+                    .settle_owned_stale_pending(sequence, pending_here, walk, actions)
+                    .await;
+            } else {
+                return Ok(SlotStep::Gap);
+            }
+        };
+
+        match self.read_slot_event(&owner, sequence).await? {
+            SlotEvent::Committed => {
+                if walk.own_sequence != Some(sequence) {
+                    self.record_action(
+                        walk.trigger,
+                        MetastoreLedgerRepairKind::RolledForward,
+                        sequence,
+                        &owner,
+                        actions,
+                    );
+                }
+                Ok(SlotStep::Settled(owner))
+            }
+            SlotEvent::Aborted => Ok(SlotStep::Settled(owner)),
+            SlotEvent::Mismatch => Ok(SlotStep::Blocked(BlockedSlot {
+                sequence,
+                reason: MetastoreLedgerBlockReason::SlotMismatch,
+                idle_seconds: None,
+            })),
+            SlotEvent::Absent => {
+                let intent = match intent {
+                    Some(intent) => Some(intent),
+                    None => match self.read_intent(sequence).await? {
+                        Ok(found) => found,
+                        Err(blocked) => return Ok(SlotStep::Blocked(blocked)),
+                    },
+                };
+                let Some(intent) = intent.filter(|intent| intent.event_id == owner) else {
+                    return Ok(SlotStep::Blocked(BlockedSlot {
+                        sequence,
+                        reason: MetastoreLedgerBlockReason::ReservationUnresolved,
+                        idle_seconds: None,
+                    }));
+                };
+                if !adopt_now {
+                    let covered =
+                        pending_here.filter(|pending| pending.watermark.event_id == owner);
+                    if let Some(blocked) = self
+                        .absent_slot_block(sequence, false, covered, Utc::now())
+                        .await?
+                    {
+                        return Ok(SlotStep::Blocked(blocked));
+                    }
+                }
+                self.adopt_intent(sequence, &owner, &intent, walk, actions)
+                    .await
+            }
+        }
+    }
+
+    /// A pending watermark names this slot but no reservation holds it. A
+    /// landed event keeps its slot: its reservation is restored and the
+    /// event rolled forward. Otherwise the marker is stale and the slot is
+    /// free; the next append to it replaces the marker.
+    async fn settle_owned_stale_pending(
+        &self,
+        sequence: u64,
+        pending: &LatestWatermarkMarker,
+        walk: Walk,
+        actions: &mut Vec<MetastoreLedgerRepairAction>,
+    ) -> Result<SlotStep> {
+        let event_id = &pending.watermark.event_id;
+        match self.read_slot_event(event_id, sequence).await? {
+            SlotEvent::Absent => {
+                tracing::info!(
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    sequence,
+                    "metastore pending watermark is stale; its slot is free"
+                );
+                Ok(SlotStep::Gap)
+            }
+            SlotEvent::Mismatch => Ok(SlotStep::Blocked(BlockedSlot {
+                sequence,
+                reason: MetastoreLedgerBlockReason::SlotMismatch,
+                idle_seconds: None,
+            })),
+            SlotEvent::Committed | SlotEvent::Aborted => {
+                let owner = match self.restore_reservation(sequence, event_id).await? {
+                    Reservation::Restored => {
+                        self.record_action(
+                            walk.trigger,
+                            MetastoreLedgerRepairKind::ReservationRestored,
+                            sequence,
+                            event_id,
+                            actions,
+                        );
+                        event_id.clone()
+                    }
+                    Reservation::Held(owner) => owner,
+                };
+                if owner != *event_id {
+                    return Err(CatalogError::CasFailed {
+                        message: "metastore sequence reservation changed while settling".into(),
+                    });
+                }
+                self.record_action(
+                    walk.trigger,
+                    MetastoreLedgerRepairKind::RolledForward,
+                    sequence,
+                    event_id,
+                    actions,
+                );
+                Ok(SlotStep::Settled(owner))
+            }
+        }
+    }
+
+    /// Appends the intent's exact bytes at the reserved event key, after the
+    /// pending watermark covers the slot. An in-flight owner writes the same
+    /// bytes, so whichever write lands, the slot holds them.
+    async fn adopt_intent(
+        &self,
+        sequence: u64,
+        owner: &str,
+        intent: &MetastoreSlotIntentV1,
+        walk: Walk,
+        actions: &mut Vec<MetastoreLedgerRepairAction>,
+    ) -> Result<SlotStep> {
+        self.update_watermark_marker_allowing_stale_pending_replacement(
+            METASTORE_LEDGER_PENDING_WATERMARK,
+            MetastoreLedgerWatermark {
+                event_id: owner.to_string(),
+                sequence,
+            },
+        )
+        .await?;
+        let bytes = Bytes::from(intent.event_json.clone().into_bytes());
+        let occupant = match self.put_exact(&event_path(owner), &bytes).await? {
+            ExactPut::Created => {
+                self.record_action(
+                    walk.trigger,
+                    MetastoreLedgerRepairKind::Adopted,
+                    sequence,
+                    owner,
+                    actions,
+                );
+                return Ok(SlotStep::Settled(owner.to_string()));
+            }
+            ExactPut::Occupied(occupant) => occupant,
+        };
+        match head::classify_slot_object(&occupant, owner, sequence) {
+            SlotEvent::Committed => {
+                self.record_action(
+                    walk.trigger,
+                    MetastoreLedgerRepairKind::RolledForward,
+                    sequence,
+                    owner,
+                    actions,
+                );
+                Ok(SlotStep::Settled(owner.to_string()))
+            }
+            SlotEvent::Aborted => Ok(SlotStep::Settled(owner.to_string())),
+            SlotEvent::Absent | SlotEvent::Mismatch => Ok(SlotStep::Blocked(BlockedSlot {
+                sequence,
+                reason: MetastoreLedgerBlockReason::SlotMismatch,
+                idle_seconds: None,
+            })),
+        }
+    }
+}

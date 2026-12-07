@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+mod ledger_repair;
+
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -59,8 +61,10 @@ async fn healthcheck(args: impl Iterator<Item = String>) -> ExitCode {
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("healthcheck") {
-        return Ok(healthcheck(args).await);
+    match args.next().as_deref() {
+        Some("healthcheck") => return Ok(healthcheck(args).await),
+        Some("metastore-ledger-repair") => return ledger_repair::run(args).await,
+        _ => {}
     }
 
     let config = Config::from_env()?;

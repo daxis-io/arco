@@ -174,7 +174,9 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events |
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation |
-| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark |
+| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/{sequence:020}.json` | if-absent | - | activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes |
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | - | - | the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/{watermark\|pending}.json` | if-absent | if-match | the permission compile reads the latest and pending watermarks; appends advance both by version match, and while the pending watermark is ahead any read of the ledger head settles it, as does a writer that collides with an idle reservation, advancing the latest watermark the same way and raising the pending watermark over a slot before it fences that slot |
 | `catalog-domain-locks` | `workspace` | `locks/{domain}.lock.json` | if-absent | if-match | the legacy writer holds the domain lock; the compactor acquires it for notifications and reads it to validate a sync compaction's fencing token |
 | `retention-gc-lock` | `workspace` | `locks/workspace-retention-gc.lock.json` | if-absent | if-match | control-store GC and maintenance hold the workspace retention lease; catalog repair takes it before it deletes |
@@ -256,14 +258,16 @@ empty prefix covers the whole root.
 
 | Family | Root | Prefix | Operations | Enabled when |
 |---|---|---|---|---|
-| `catalog-ledger-events` | `workspace` | `ledger/` | read, create | always |
+| `catalog-ledger-events` | `workspace` | `ledger/` | read, create; no write to `ledger/metastore-latest/protocol-activation.json` | always |
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | read, list | always |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/` | create | `unity-catalog` or `managed-delta` |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | read, list | always |
-| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | create, delete | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/` | create | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/` | read, create | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | read | always |
 | `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | read | always |
-| `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite | `unity-catalog` or `managed-delta` |
+| `metastore-ledger-watermarks` | `workspace` | `ledger/metastore-latest/` | create, overwrite; no write to `ledger/metastore-latest/protocol-activation.json` | `unity-catalog` or `managed-delta` |
 | `catalog-domain-locks` | `workspace` | `locks/` | read, create, overwrite | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `control-plane-root-lock` | `workspace` | `locks/root.lock.json` | read, create, overwrite | always |
@@ -507,6 +511,7 @@ builders outside the files that own the unreached writer.
 
 | Family | Root | Prefix | Why no deployed component writes it |
 |---|---|---|---|
+| `metastore-ledger-activation` | `workspace` | `ledger/metastore-latest/protocol-activation.json` | only offline cutover tooling activates or retires a drained deployment |
 | `workspace-restore-journal` | `workspace` | `transactions/restores/` | workspace restore has no caller in the deployed binaries |
 | `format-capability-marker` | `workspace` | `manifests/format-capability-marker.json` | only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/` | the workspace snapshot service has no caller in the deployed binaries; retention only reads the records a pin targets |
@@ -534,6 +539,7 @@ a grant that can write under such a prefix does not exclude the key.
 | Key | Root | Denied operations | Excluded from these grants | Only writer | Why |
 |---|---|---|---|---|---|
 | `manifests/format-capability-marker.json` | `workspace` | create, overwrite, delete | `api` (`catalog-domain-pointers`), `compactor` (`catalog-domain-pointers`), `api` (`catalog-manifest-snapshots`), `compactor` (`catalog-manifest-snapshots`), `api` (`orchestration-deploy-manifests`) | the offline bootstrap and cutover tooling | the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation |
+| `ledger/metastore-latest/protocol-activation.json` | `workspace` | create, overwrite, delete | `api` (`catalog-ledger-events`), `api` (`metastore-ledger-watermarks`) | the offline cutover tooling | only a drain attested for this deployment may switch the scope to slot ownership |
 
 <!-- generated:storage-access-contract:write-exclusions:end -->
 

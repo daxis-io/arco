@@ -35,6 +35,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arco_catalog::authz::formats::FORMAT_MARKER_PATH;
+use arco_catalog::metastore::ledger::protocol::LEDGER_PROTOCOL_ACTIVATION_PATH;
+use arco_catalog::metastore::slot_intent::{
+    METASTORE_SLOT_INTENT_PREFIX, metastore_slot_intent_path,
+};
 use arco_catalog::workspace_snapshot::{
     export_record_path, retention_pin_latest_path, retention_pin_revision_path,
     snapshot_record_path,
@@ -137,6 +141,8 @@ const MANAGED_ROOTS: &str = "crates/arco-catalog/src/storage_governance/managed_
 const MANIFEST_ROUTES: &str = "crates/arco-api/src/routes/manifests.rs";
 const MARKING: &str = "crates/arco-catalog/src/state_store/control_mvp/bounded/marking.rs";
 const METASTORE_LEDGER: &str = "crates/arco-catalog/src/metastore/ledger.rs";
+const LEDGER_PROTOCOL: &str = "crates/arco-catalog/src/metastore/ledger/protocol.rs";
+const LEDGER_SLOTS: &str = "crates/arco-catalog/src/metastore/ledger/slots.rs";
 const METASTORE_LEDGER_HEAD: &str = "crates/arco-catalog/src/metastore/ledger/head.rs";
 const METASTORE_PUBLISH: &str = "crates/arco-catalog/src/metastore/publish.rs";
 const NOTIFICATION_CONSUMER: &str = "crates/arco-compactor/src/notification_consumer.rs";
@@ -744,13 +750,22 @@ struct WriteExclusion {
 const EXCLUDED_OPS: [Op; 3] = [Op::Create, Op::Overwrite, Op::Delete];
 
 fn write_exclusions() -> Vec<WriteExclusion> {
-    vec![WriteExclusion {
-        family: "format-capability-marker",
-        root: Root::Workspace,
-        key: FORMAT_MARKER_PATH,
-        writer: "the offline bootstrap and cutover tooling",
-        reason: "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation",
-    }]
+    vec![
+        WriteExclusion {
+            family: "format-capability-marker",
+            root: Root::Workspace,
+            key: FORMAT_MARKER_PATH,
+            writer: "the offline bootstrap and cutover tooling",
+            reason: "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation",
+        },
+        WriteExclusion {
+            family: "metastore-ledger-activation",
+            root: Root::Workspace,
+            key: LEDGER_PROTOCOL_ACTIVATION_PATH,
+            writer: "the offline cutover tooling",
+            reason: "only a drain attested for this deployment may switch the scope to slot ownership",
+        },
+    ]
 }
 
 /// A writer that no deployed component reaches. Each `(needle, files)` pair
@@ -859,7 +874,7 @@ fn ledger_families() -> Vec<Family> {
         AntiEntropy, Api, Compactor, FlowAutomationReconciler, FlowCompactor, FlowDispatcher,
         FlowSweeper, FlowTimerIngest,
     };
-    use Op::{Create, Delete, List, Overwrite, Read};
+    use Op::{Create, List, Overwrite, Read};
     // The Unity Catalog governance routes and the native managed-root routes
     // append to the metastore ledger. The native routes are always mounted,
     // but creating a managed root needs ARCO_MANAGED_DELTA_ROOT, so without
@@ -878,7 +893,7 @@ fn ledger_families() -> Vec<Family> {
                 .map(|domain| CatalogPaths::ledger_event(domain, SAMPLE_ULID))
                 .collect(),
             access: vec![
-                always(Api, &[Read, Create]),
+                always(Api, &[Read, Create]).except(&[LEDGER_PROTOCOL_ACTIVATION_PATH]),
                 always(Compactor, &[Read, List]),
                 always(AntiEntropy, &[List]),
             ],
@@ -1055,7 +1070,7 @@ fn ledger_families() -> Vec<Family> {
             samples: strings(["ledger/metastore-sequences/00000000000000000001.event_id"]),
             access: vec![
                 always(Api, &[Read, List]),
-                gated(Api, &[Create, Delete], METASTORE_WRITERS),
+                gated(Api, &[Create], METASTORE_WRITERS),
             ],
             create: CREATE_ONLY,
             overwrite: NONE,
@@ -1085,12 +1100,6 @@ fn ledger_families() -> Vec<Family> {
                     "WritePrecondition::DoesNotExist,",
                 ),
                 does(
-                    Delete,
-                    METASTORE_LEDGER,
-                    Item::Fn("append_event"),
-                    ".delete(&sequence_path)",
-                ),
-                does(
                     List,
                     METASTORE_LEDGER,
                     Item::Fn("latest_watermark_from_sequence_markers"),
@@ -1108,7 +1117,81 @@ fn ledger_families() -> Vec<Family> {
                     "let latest = ledger.latest_watermark().await?;",
                 ),
             ],
-            note: "appends reserve a sequence marker create-only and delete it only when the event ID already names another slot, before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+            note: "appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark",
+        },
+        Family {
+            id: "metastore-ledger-intents",
+            root: Root::Workspace,
+            prefix: METASTORE_SLOT_INTENT_PREFIX.into(),
+            key_template: "ledger/metastore-intents/{sequence:020}.json",
+            samples: vec![metastore_slot_intent_path(1)],
+            access: vec![gated(Api, &[Read, Create], METASTORE_WRITERS)],
+            create: CREATE_ONLY,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    "crates/arco-catalog/src/metastore/slot_intent.rs",
+                    Item::Const("METASTORE_SLOT_INTENT_PREFIX"),
+                    r#""ledger/metastore-intents/""#,
+                ),
+                does(
+                    Read,
+                    LEDGER_SLOTS,
+                    Item::Fn("read_intent"),
+                    ".get_raw(&metastore_slot_intent_path(sequence))",
+                ),
+                does(
+                    Create,
+                    LEDGER_SLOTS,
+                    Item::Fn("put_exact"),
+                    "WritePrecondition::DoesNotExist",
+                ),
+                caller(
+                    LEDGER_SLOTS,
+                    Item::Fn("write_intent"),
+                    "self.put_exact(&path, &bytes)",
+                ),
+            ],
+            note: "activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes",
+        },
+        Family {
+            id: "metastore-ledger-activation",
+            root: Root::Workspace,
+            prefix: LEDGER_PROTOCOL_ACTIVATION_PATH.into(),
+            key_template: "ledger/metastore-latest/protocol-activation.json",
+            samples: strings([LEDGER_PROTOCOL_ACTIVATION_PATH]),
+            access: vec![always(Api, &[Read])],
+            create: NONE,
+            overwrite: NONE,
+            shared_prefix_group: None,
+            unreached: Some(Unreached {
+                reason: "only offline cutover tooling activates or retires a drained deployment",
+                confined: &[
+                    ("activate_ledger_protocol(", &[LEDGER_PROTOCOL]),
+                    ("retire_ledger_protocol(", &[LEDGER_PROTOCOL]),
+                ],
+            }),
+            anchors: vec![
+                key(
+                    LEDGER_PROTOCOL,
+                    Item::Const("LEDGER_PROTOCOL_ACTIVATION_PATH"),
+                    r#""ledger/metastore-latest/protocol-activation.json""#,
+                ),
+                does(
+                    Read,
+                    LEDGER_PROTOCOL,
+                    Item::Fn("read_activation"),
+                    ".head_raw(LEDGER_PROTOCOL_ACTIVATION_PATH)",
+                ),
+                caller(
+                    METASTORE_LEDGER,
+                    Item::Fn("append_event"),
+                    "protocol::active_ledger_protocol(&self.storage)",
+                ),
+            ],
+            note: "the scope's activation record selects the ledger protocol for this deployment; retirement invalidates its attested drain",
         },
         Family {
             id: "metastore-ledger-watermarks",
@@ -1121,7 +1204,8 @@ fn ledger_families() -> Vec<Family> {
             ]),
             access: vec![
                 always(Api, &[Read]),
-                gated(Api, &[Create, Overwrite], METASTORE_WRITERS),
+                gated(Api, &[Create, Overwrite], METASTORE_WRITERS)
+                    .except(&[LEDGER_PROTOCOL_ACTIVATION_PATH]),
             ],
             create: CREATE_ONLY,
             overwrite: COMPARE_AND_SWAP,

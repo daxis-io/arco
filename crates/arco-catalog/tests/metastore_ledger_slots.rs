@@ -1,0 +1,1310 @@
+//! ADR-045 P3a: the metastore ledger slot-ownership protocol.
+//!
+//! Deterministic crash-point and interleaving tests. A writer is paused at a
+//! chosen storage step (before that step's effect), then resumed or dropped
+//! (a crash); responses are lost by letting a write land and then reporting
+//! an error.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arco_catalog::CatalogError;
+use arco_catalog::authz::formats::{
+    FORMAT_MARKER_PATH, FormatCapabilityMarkerV1, MarkerAttestation,
+};
+use arco_catalog::metastore::events::{
+    LifecycleState, MetastoreEvent, MetastoreMutation, PrincipalKind, PrincipalRecord,
+};
+use arco_catalog::metastore::ledger::protocol::{
+    LEDGER_PROTOCOL_ACTIVATION_PATH, LEDGER_PROTOCOL_NOT_ACTIVE, LedgerDrainAttestation,
+    LedgerProtocolActivationV1, LedgerProtocolState,
+};
+use arco_catalog::metastore::ledger::slots::LEDGER_RESERVATION_UNRESOLVED;
+use arco_catalog::metastore::ledger::{
+    MetastoreLedger, MetastoreLedgerRepairKind, MetastoreLedgerSlotRepairOutcome,
+    MetastoreLedgerSlotState, MetastoreLedgerWatermark,
+};
+use arco_catalog::metastore::replay::MetastoreState;
+use arco_catalog::metastore::slot_intent::{MetastoreSlotIntentV1, metastore_slot_intent_path};
+use arco_core::storage::{
+    MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+};
+use arco_core::{ControlPlaneScope, ScopedStorage};
+use async_trait::async_trait;
+use bytes::Bytes;
+use tokio::sync::oneshot;
+
+const TENANT: &str = "tenant1";
+const WORKSPACE: &str = "workspace1";
+const SEQUENCES: &str = "ledger/metastore-sequences/";
+const PENDING: &str = "ledger/metastore-latest/pending.json";
+const LATEST: &str = "ledger/metastore-latest/watermark.json";
+
+// ============================================================================
+// Storage harness
+// ============================================================================
+
+/// A one-shot fault on the next PUT or GET of a key ending with a suffix.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// The PUT fails without writing.
+    FailPut,
+    /// The PUT writes, then reports an error, as a lost response does.
+    LandThenFailPut,
+}
+
+struct Pause {
+    suffix: String,
+    arrived: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+}
+
+/// Handle on a paused PUT.
+struct Paused {
+    arrived: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl Paused {
+    /// Waits until the paused PUT reaches its gate (before its effect).
+    async fn arrived(&mut self) {
+        (&mut self.arrived).await.expect("the paused write arrives");
+    }
+
+    /// Lets the paused PUT proceed.
+    fn release(self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// Memory storage with one-shot faults, paused PUTs, idle-time reporting and
+/// a log of every successful create and every delete.
+#[derive(Default)]
+struct SlotBackend {
+    inner: MemoryBackend,
+    faults: Mutex<Vec<(Fault, String)>>,
+    pauses: Mutex<Vec<Pause>>,
+    aged: Mutex<Vec<String>>,
+    creates: Mutex<Vec<String>>,
+    deletes: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Debug for SlotBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotBackend").finish_non_exhaustive()
+    }
+}
+
+impl SlotBackend {
+    fn inject(&self, fault: Fault, suffix: &str) {
+        self.faults
+            .lock()
+            .expect("faults")
+            .push((fault, suffix.to_string()));
+    }
+
+    /// Pauses the next PUT of a key ending with `suffix`, before its effect.
+    fn pause_put(&self, suffix: &str) -> Paused {
+        let (arrived_tx, arrived_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.pauses.lock().expect("pauses").push(Pause {
+            suffix: suffix.to_string(),
+            arrived: Some(arrived_tx),
+            release: Some(release_rx),
+        });
+        Paused {
+            arrived: arrived_rx,
+            release: release_tx,
+        }
+    }
+
+    /// Reports every key containing `fragment` as idle for an hour.
+    fn age(&self, fragment: &str) {
+        self.aged.lock().expect("aged").push(fragment.to_string());
+    }
+
+    fn creates_of(&self, suffix: &str) -> usize {
+        self.creates
+            .lock()
+            .expect("creates")
+            .iter()
+            .filter(|path| path.ends_with(suffix))
+            .count()
+    }
+
+    /// Scope-relative keys created, in order, under `prefix`.
+    fn created_under(&self, prefix: &str) -> Vec<String> {
+        self.creates
+            .lock()
+            .expect("creates")
+            .iter()
+            .filter_map(|path| {
+                path.split_once(prefix)
+                    .map(|(_, rest)| format!("{prefix}{rest}"))
+            })
+            .collect()
+    }
+
+    /// Fails the test if any reservation was ever deleted.
+    fn assert_no_reservation_deletes(&self) {
+        let deletes = self.deletes.lock().expect("deletes");
+        assert!(
+            deletes.iter().all(|path| !path.contains(SEQUENCES)),
+            "a reservation was deleted: {deletes:?}"
+        );
+    }
+
+    fn take_fault(&self, path: &str) -> Option<Fault> {
+        let mut faults = self.faults.lock().expect("faults");
+        let index = faults
+            .iter()
+            .position(|(_, suffix)| path.ends_with(suffix.as_str()))?;
+        Some(faults.remove(index).0)
+    }
+
+    fn take_pause(&self, path: &str) -> Option<Pause> {
+        let mut pauses = self.pauses.lock().expect("pauses");
+        let index = pauses
+            .iter()
+            .position(|pause| path.ends_with(pause.suffix.as_str()))?;
+        Some(pauses.remove(index))
+    }
+
+    fn injected(path: &str) -> arco_core::Error {
+        arco_core::Error::Storage {
+            message: format!("injected storage fault: {path}"),
+            source: None,
+        }
+    }
+
+    fn record_create(&self, path: &str, result: &WriteResult) {
+        if matches!(result, WriteResult::Success { .. }) {
+            self.creates.lock().expect("creates").push(path.to_string());
+        }
+    }
+}
+
+#[async_trait]
+impl StorageBackend for SlotBackend {
+    async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> arco_core::Result<WriteResult> {
+        let pause = self.take_pause(path);
+        if let Some(mut pause) = pause {
+            if let Some(arrived) = pause.arrived.take() {
+                let _ = arrived.send(());
+            }
+            if let Some(release) = pause.release.take() {
+                let _ = release.await;
+            }
+        }
+        match self.take_fault(path) {
+            Some(Fault::FailPut) => Err(Self::injected(path)),
+            Some(Fault::LandThenFailPut) => {
+                let result = self.inner.put(path, data, precondition).await?;
+                self.record_create(path, &result);
+                Err(Self::injected(path))
+            }
+            None => {
+                let result = self.inner.put(path, data, precondition).await?;
+                self.record_create(path, &result);
+                Ok(result)
+            }
+        }
+    }
+
+    async fn delete(&self, path: &str) -> arco_core::Result<()> {
+        self.deletes.lock().expect("deletes").push(path.to_string());
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+        let mut meta = self.inner.head(path).await?;
+        let aged = self
+            .aged
+            .lock()
+            .expect("aged")
+            .iter()
+            .any(|fragment| path.contains(fragment.as_str()));
+        if let (true, Some(meta)) = (aged, meta.as_mut()) {
+            meta.last_modified = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+        }
+        Ok(meta)
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+        self.inner.signed_url(path, expiry).await
+    }
+}
+
+// ============================================================================
+// Fixtures
+// ============================================================================
+
+struct Fixture {
+    backend: Arc<SlotBackend>,
+    storage: ScopedStorage,
+    ledger: MetastoreLedger,
+}
+
+fn fixture() -> Fixture {
+    let backend = Arc::new(SlotBackend::default());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("storage");
+    let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+    Fixture {
+        backend,
+        storage,
+        ledger,
+    }
+}
+
+fn scope() -> ControlPlaneScope {
+    ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("scope")
+}
+
+fn principal(event_id: &str, sequence: u64, principal_id: &str) -> MetastoreEvent {
+    MetastoreEvent::new_scoped(
+        &scope(),
+        event_id,
+        sequence,
+        MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+            principal_id: principal_id.into(),
+            name: principal_id.into(),
+            principal_kind: PrincipalKind::User,
+            owner: "admin".into(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: i64::try_from(sequence).expect("time"),
+            properties: BTreeMap::new(),
+        }),
+    )
+}
+
+fn event_bytes(event: &MetastoreEvent) -> Bytes {
+    Bytes::from(serde_json::to_vec_pretty(event).expect("event bytes"))
+}
+
+fn event_key(event_id: &str) -> String {
+    format!("ledger/metastore/{event_id}.json")
+}
+
+fn reservation_key(sequence: u64) -> String {
+    format!("{SEQUENCES}{sequence:020}.event_id")
+}
+
+fn drain(deployment: &str) -> LedgerDrainAttestation {
+    LedgerDrainAttestation {
+        attested_by: "operator".into(),
+        deployment_id: deployment.into(),
+        statement: "every pre-release-1 governance writer stopped".into(),
+        attested_at_ms: 1,
+    }
+}
+
+/// Stores an active activation record, as the offline cutover tooling does.
+/// The record writer itself is compiled only with `format-marker-admin`.
+async fn activate(storage: &ScopedStorage) -> LedgerProtocolActivationV1 {
+    let record =
+        LedgerProtocolActivationV1::first(storage.scope(), drain("release-1/a")).expect("record");
+    storage
+        .put_raw(
+            LEDGER_PROTOCOL_ACTIVATION_PATH,
+            serde_json::to_vec_pretty(&record).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("activate");
+    record
+}
+
+async fn publish_marker(storage: &ScopedStorage) {
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    storage
+        .put_raw(
+            FORMAT_MARKER_PATH,
+            serde_json::to_vec(&marker).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("publish marker");
+}
+
+fn watermark(event_id: &str, sequence: u64) -> MetastoreLedgerWatermark {
+    MetastoreLedgerWatermark {
+        event_id: event_id.into(),
+        sequence,
+    }
+}
+
+async fn read(storage: &ScopedStorage, key: &str) -> Option<Bytes> {
+    match storage.get_raw(key).await {
+        Ok(bytes) => Some(bytes),
+        Err(arco_core::Error::NotFound(_)) => None,
+        Err(error) => panic!("read {key}: {error}"),
+    }
+}
+
+/// Every slot in `1..=head` holds exactly one event, under the event ID its
+/// reservation names, and no event lies above the head.
+async fn assert_one_event_per_slot(fixture: &Fixture) -> MetastoreState {
+    let events = fixture.ledger.load_events().await.expect("events");
+    let head = fixture
+        .ledger
+        .latest_watermark()
+        .await
+        .expect("head settles")
+        .map_or(0, |head| head.sequence);
+    let mut by_slot = BTreeMap::<u64, Vec<&MetastoreEvent>>::new();
+    for event in &events {
+        by_slot.entry(event.sequence).or_default().push(event);
+    }
+    for (sequence, slot) in &by_slot {
+        assert_eq!(slot.len(), 1, "slot {sequence} holds {slot:?}");
+        assert!(*sequence <= head, "event above the head: {slot:?}");
+        let owner = read(&fixture.storage, &reservation_key(*sequence))
+            .await
+            .expect("every event slot is reserved");
+        assert_eq!(
+            owner.as_ref(),
+            slot.first().expect("one event").event_id.as_bytes()
+        );
+    }
+    fixture.backend.assert_no_reservation_deletes();
+    fixture.ledger.replay().await.expect("replay")
+}
+
+fn assert_message(error: &CatalogError, needle: &str) {
+    assert!(error.to_string().contains(needle), "{error:?}");
+}
+
+// ============================================================================
+// Activation (acceptance 6a, first half)
+// ============================================================================
+
+/// Without the activation record, new-protocol reservation and adoption
+/// refuse with `ledger_protocol_not_active`, and today's protocol keeps
+/// serving existing writers without writing an intent.
+#[tokio::test]
+async fn without_the_activation_record_the_new_protocol_refuses() {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("today's protocol still appends");
+
+    let refused = fixture
+        .ledger
+        .append_owned(&principal("evt-2", 2, "bob"))
+        .await
+        .expect_err("owned append refuses");
+    assert_message(&refused, LEDGER_PROTOCOL_NOT_ACTIVE);
+    assert!(matches!(
+        refused,
+        CatalogError::RequestFailed {
+            http_status: 409,
+            ..
+        }
+    ));
+    assert_message(
+        &fixture
+            .ledger
+            .recover_slots()
+            .await
+            .expect_err("adoption refuses"),
+        LEDGER_PROTOCOL_NOT_ACTIVE,
+    );
+    assert_message(
+        &fixture
+            .ledger
+            .repair_slots()
+            .await
+            .expect_err("repair refuses"),
+        LEDGER_PROTOCOL_NOT_ACTIVE,
+    );
+    assert_message(
+        &fixture
+            .ledger
+            .append_owned_plan(vec![principal("evt-2", 2, "bob")], |_, _, _| Ok(vec![]))
+            .await
+            .expect_err("planned append refuses"),
+        LEDGER_PROTOCOL_NOT_ACTIVE,
+    );
+
+    // An intent left in an unactivated scope is never adopted.
+    let orphan = principal("evt-2", 2, "bob");
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &orphan,
+        String::from_utf8(event_bytes(&orphan).to_vec()).expect("utf8"),
+    )
+    .expect("intent");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(2),
+            serde_json::to_vec(&intent).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("intent");
+    let (_, next) = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect("view");
+    assert_eq!(next, 2);
+    assert!(read(&fixture.storage, &event_key("evt-2")).await.is_none());
+    assert!(read(&fixture.storage, &reservation_key(2)).await.is_none());
+    assert_eq!(
+        fixture.backend.created_under("ledger/metastore-intents/"),
+        vec![metastore_slot_intent_path(2)]
+    );
+}
+
+/// A retired record (after a whole-scope rollback) activates nothing.
+#[tokio::test]
+async fn a_retired_activation_record_activates_nothing() {
+    let fixture = fixture();
+    let mut record = activate(&fixture.storage).await;
+    record.state = LedgerProtocolState::Retired {
+        retired_by: "operator".into(),
+        reason: "rollback".into(),
+        retired_at_ms: 2,
+    };
+    fixture
+        .storage
+        .put_raw(
+            LEDGER_PROTOCOL_ACTIVATION_PATH,
+            serde_json::to_vec_pretty(&record).expect("encode").into(),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("retire");
+
+    assert_message(
+        &fixture
+            .ledger
+            .append_owned(&principal("evt-1", 1, "alice"))
+            .await
+            .expect_err("refused"),
+        LEDGER_PROTOCOL_NOT_ACTIVE,
+    );
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("today's protocol");
+    assert!(
+        fixture
+            .backend
+            .created_under("ledger/metastore-intents/")
+            .is_empty()
+    );
+}
+
+// ============================================================================
+// Intent first, then reserve (acceptance 1)
+// ============================================================================
+
+/// An activated scope's writers record the intent before the reservation,
+/// and the intent holds the event's exact bytes.
+#[tokio::test]
+async fn an_owned_append_writes_the_intent_before_the_reservation() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let event = principal("evt-1", 1, "alice");
+    // Existing writers route through the protocol too.
+    let (_, next) = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect("view");
+    assert_eq!(next, 1);
+    fixture.ledger.append_event(&event).await.expect("append");
+
+    let order = fixture.backend.created_under("ledger/metastore");
+    let position = |key: &str| {
+        order
+            .iter()
+            .position(|created| created == key)
+            .unwrap_or_else(|| panic!("{key} not created: {order:?}"))
+    };
+    assert!(position(&metastore_slot_intent_path(1)) < position(&reservation_key(1)));
+    assert!(position(&reservation_key(1)) < position(&event_key("evt-1")));
+    let intent = MetastoreSlotIntentV1::decode(
+        &read(&fixture.storage, &metastore_slot_intent_path(1))
+            .await
+            .expect("intent"),
+        fixture.storage.scope(),
+        1,
+    )
+    .expect("decode");
+    assert_eq!(intent.event_json.as_bytes(), event_bytes(&event).as_ref());
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-1")).await,
+        Some(event_bytes(&event))
+    );
+    assert_eq!(
+        fixture.ledger.latest_watermark().await.expect("head"),
+        Some(watermark("evt-1", 1))
+    );
+    assert_one_event_per_slot(&fixture).await;
+}
+
+/// Adopting an in-flight intent produces identical bytes: a writer paused
+/// before each of its steps resumes after recovery adopted its slot and
+/// still succeeds, and the slot holds its exact bytes once.
+#[tokio::test]
+async fn adopting_an_in_flight_intent_produces_identical_bytes() {
+    for step in [reservation_key(2), PENDING.to_string(), event_key("evt-2")] {
+        let fixture = fixture();
+        activate(&fixture.storage).await;
+        fixture
+            .ledger
+            .append_owned(&principal("evt-1", 1, "alice"))
+            .await
+            .expect("first");
+        let event = principal("evt-2", 2, "bob");
+        let mut paused = fixture.backend.pause_put(&step);
+        let writer = {
+            let ledger = fixture.ledger.clone();
+            let event = event.clone();
+            tokio::spawn(async move { ledger.append_owned(&event).await })
+        };
+        paused.arrived().await;
+
+        // Another governance write recovers slot head + 1 first.
+        let (state, next) = fixture
+            .ledger
+            .governance_mutation_view()
+            .await
+            .expect("recovery adopts the intent");
+        assert_eq!(next, 3, "{step}");
+        assert!(state.principals.contains_key("bob"), "{step}");
+        assert_eq!(
+            read(&fixture.storage, &event_key("evt-2")).await,
+            Some(event_bytes(&event)),
+            "{step}"
+        );
+
+        paused.release();
+        writer
+            .await
+            .expect("join")
+            .unwrap_or_else(|error| panic!("{step}: the owner proceeds: {error}"));
+        assert_eq!(fixture.backend.creates_of(&event_key("evt-2")), 1, "{step}");
+        assert_eq!(
+            read(&fixture.storage, &event_key("evt-2")).await,
+            Some(event_bytes(&event)),
+            "{step}"
+        );
+        assert_eq!(
+            fixture.ledger.latest_watermark().await.expect("head"),
+            Some(watermark("evt-2", 2)),
+            "{step}"
+        );
+        assert_one_event_per_slot(&fixture).await;
+    }
+}
+
+/// A writer that crashes at any step after its intent landed, including
+/// before the pending watermark, is recovered by the next governance write:
+/// its exact event publishes at its slot and the next writer plans above it.
+#[tokio::test]
+async fn a_crash_at_each_step_is_recovered_by_the_next_governance_write() {
+    for step in [
+        reservation_key(2),
+        PENDING.to_string(),
+        event_key("evt-2"),
+        LATEST.to_string(),
+    ] {
+        let fixture = fixture();
+        activate(&fixture.storage).await;
+        fixture
+            .ledger
+            .append_owned(&principal("evt-1", 1, "alice"))
+            .await
+            .expect("first");
+        let event = principal("evt-2", 2, "bob");
+        let mut paused = fixture.backend.pause_put(&step);
+        let writer = {
+            let ledger = fixture.ledger.clone();
+            let event = event.clone();
+            tokio::spawn(async move { ledger.append_owned(&event).await })
+        };
+        paused.arrived().await;
+        // The writer crashes before this step's effect.
+        writer.abort();
+        assert!(writer.await.expect_err("aborted").is_cancelled());
+        drop(paused);
+
+        let (state, next) = fixture
+            .ledger
+            .governance_mutation_view()
+            .await
+            .unwrap_or_else(|error| panic!("{step}: recovery: {error}"));
+        assert_eq!(next, 3, "{step}");
+        assert!(state.principals.contains_key("bob"), "{step}");
+        assert_eq!(
+            read(&fixture.storage, &event_key("evt-2")).await,
+            Some(event_bytes(&event)),
+            "{step}"
+        );
+        fixture
+            .ledger
+            .append_event(&principal("evt-3", 3, "carol"))
+            .await
+            .unwrap_or_else(|error| panic!("{step}: next writer: {error}"));
+        assert_eq!(
+            fixture.ledger.latest_watermark().await.expect("head"),
+            Some(watermark("evt-3", 3)),
+            "{step}"
+        );
+        assert_one_event_per_slot(&fixture).await;
+    }
+}
+
+/// A lost or ambiguous response at any step is resolved by retrying the
+/// exact bytes: the append succeeds and each object is created once.
+#[tokio::test]
+async fn a_lost_or_ambiguous_append_is_resolved_with_exact_bytes() {
+    for (fault, step) in [
+        (Fault::LandThenFailPut, metastore_slot_intent_path(1)),
+        (Fault::LandThenFailPut, reservation_key(1)),
+        (Fault::LandThenFailPut, event_key("evt-1")),
+        (Fault::FailPut, metastore_slot_intent_path(1)),
+        (Fault::FailPut, reservation_key(1)),
+        (Fault::FailPut, event_key("evt-1")),
+    ] {
+        let fixture = fixture();
+        activate(&fixture.storage).await;
+        let event = principal("evt-1", 1, "alice");
+        fixture.backend.inject(fault, &step);
+        fixture
+            .ledger
+            .append_owned(&event)
+            .await
+            .unwrap_or_else(|error| panic!("{fault:?} {step}: {error}"));
+        assert_eq!(fixture.backend.creates_of(&step), 1, "{fault:?} {step}");
+        assert_eq!(
+            read(&fixture.storage, &event_key("evt-1")).await,
+            Some(event_bytes(&event)),
+            "{fault:?} {step}"
+        );
+        assert_eq!(
+            fixture.ledger.latest_watermark().await.expect("head"),
+            Some(watermark("evt-1", 1))
+        );
+        assert_one_event_per_slot(&fixture).await;
+    }
+}
+
+/// An event write that keeps failing leaves the slot to recovery: the
+/// writer never fences it, and the next governance write adopts the exact
+/// bytes.
+#[tokio::test]
+async fn an_unconfirmed_event_is_left_to_recovery_not_fenced() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let event = principal("evt-1", 1, "alice");
+    for _ in 0..4 {
+        fixture.backend.inject(Fault::FailPut, &event_key("evt-1"));
+    }
+    let error = fixture
+        .ledger
+        .append_owned(&event)
+        .await
+        .expect_err("the event write keeps failing");
+    assert!(matches!(error, CatalogError::Storage { .. }), "{error:?}");
+    assert!(read(&fixture.storage, &event_key("evt-1")).await.is_none());
+
+    let (state, next) = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect("recovery adopts");
+    assert_eq!(next, 2);
+    assert!(state.principals.contains_key("alice"));
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-1")).await,
+        Some(event_bytes(&event))
+    );
+    assert_one_event_per_slot(&fixture).await;
+}
+
+// ============================================================================
+// Readers and unresolved slots
+// ============================================================================
+
+/// Readers of an activated scope never fence. They adopt a matching intent
+/// once the slot is idle past its bound, and fail closed on a reservation
+/// with neither an intent nor an event, which governance writes refuse with
+/// `ledger_reservation_unresolved`.
+#[tokio::test]
+async fn readers_adopt_intents_and_never_fence_in_an_activated_scope() {
+    // A writer paused before its event, past the bound.
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let event = principal("evt-1", 1, "alice");
+    let mut paused = fixture.backend.pause_put(&event_key("evt-1"));
+    let writer = {
+        let ledger = fixture.ledger.clone();
+        let event = event.clone();
+        tokio::spawn(async move { ledger.append_owned(&event).await })
+    };
+    paused.arrived().await;
+    let reader = fixture.ledger.clone().with_abandon_after(Duration::ZERO);
+    assert_eq!(
+        reader.latest_watermark().await.expect("the reader adopts"),
+        Some(watermark("evt-1", 1))
+    );
+    paused.release();
+    writer.await.expect("join").expect("the owner proceeds");
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-1")).await,
+        Some(event_bytes(&event))
+    );
+
+    // A reservation with neither an intent nor an event, under a pending
+    // watermark and past every bound.
+    let fixture = fixture_with_unresolved_slot().await;
+    fixture.backend.age(PENDING);
+    fixture.backend.age(SEQUENCES);
+    let reader = fixture.ledger.clone().with_abandon_after(Duration::ZERO);
+    reader
+        .latest_watermark()
+        .await
+        .expect_err("readers fail closed");
+    assert!(
+        read(&fixture.storage, &event_key("evt-legacy"))
+            .await
+            .is_none(),
+        "no reader fences an activated scope"
+    );
+    let head = fixture.ledger.inspect_head().await.expect("inspect");
+    assert_eq!(head.slots.len(), 1);
+    assert_eq!(
+        head.slots.first().expect("slot").state,
+        MetastoreLedgerSlotState::Unresolved
+    );
+    let refused = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect_err("in-band writers stop");
+    assert_message(&refused, LEDGER_RESERVATION_UNRESOLVED);
+    assert!(matches!(
+        refused,
+        CatalogError::RequestFailed {
+            http_status: 503,
+            ..
+        }
+    ));
+    let legacy_repair = reader.repair_head().await.expect("operator settlement");
+    assert!(legacy_repair.actions.is_empty(), "{legacy_repair:?}");
+    assert!(
+        read(&fixture.storage, &event_key("evt-legacy"))
+            .await
+            .is_none()
+    );
+}
+
+/// A ledger with alice at slot 1, then a writer of today's protocol that
+/// reserved slot 2 for `evt-legacy` and raised the pending watermark, but
+/// whose event never landed; then the protocol was activated.
+async fn fixture_with_unresolved_slot() -> Fixture {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("first");
+    fixture
+        .storage
+        .put_raw(
+            &reservation_key(2),
+            Bytes::from_static(b"evt-legacy"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("reserve");
+    fixture
+        .storage
+        .put_raw(
+            PENDING,
+            serde_json::to_vec_pretty(&watermark("evt-legacy", 2))
+                .expect("encode")
+                .into(),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("pending");
+    activate(&fixture.storage).await;
+    fixture
+}
+
+// ============================================================================
+// Offline filler repair (acceptance 1)
+// ============================================================================
+
+/// Before the marker, filler repair writes a backward-readable filler that
+/// re-asserts an existing record verbatim and replays as no change; a paused
+/// writer that resumes afterwards cannot publish.
+#[tokio::test]
+async fn a_paused_writer_cannot_publish_after_pre_marker_filler_repair() {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("first");
+    // A writer of today's protocol, paused before its event.
+    let late = principal("evt-late", 2, "mallory");
+    let mut paused = fixture.backend.pause_put(&event_key("evt-late"));
+    let writer = {
+        let ledger = fixture.ledger.clone();
+        let late = late.clone();
+        tokio::spawn(async move { ledger.append_event(&late).await })
+    };
+    paused.arrived().await;
+    activate(&fixture.storage).await;
+    let before = fixture.ledger.replay().await.expect("replay");
+
+    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    assert!(
+        repair
+            .actions
+            .iter()
+            .any(|action| action.action == MetastoreLedgerRepairKind::Filled
+                && action.sequence == 2
+                && action.event_id == "evt-late"),
+        "{repair:?}"
+    );
+    let filler = read(&fixture.storage, &event_key("evt-late"))
+        .await
+        .expect("filler");
+    let mut filler_json: serde_json::Value = serde_json::from_slice(&filler).expect("json");
+    let mut source_json: serde_json::Value = serde_json::from_slice(
+        &read(&fixture.storage, &event_key("evt-1"))
+            .await
+            .expect("source"),
+    )
+    .expect("json");
+    // Verbatim apart from the event ID and sequence.
+    for value in [&mut filler_json, &mut source_json] {
+        let object = value.as_object_mut().expect("object");
+        object.remove("event_id");
+        object.remove("sequence");
+    }
+    assert_eq!(filler_json, source_json);
+    let after = fixture.ledger.replay().await.expect("replay");
+    assert_eq!(after.principals, before.principals);
+    assert_eq!(after.principal_names, before.principal_names);
+    assert!(!after.principals.contains_key("mallory"));
+
+    paused.release();
+    let error = writer
+        .await
+        .expect("join")
+        .expect_err("the paused writer cannot publish");
+    assert_message(&error, "already exists with different content");
+    assert_eq!(
+        read(&fixture.storage, &event_key("evt-late")).await,
+        Some(filler)
+    );
+    assert_eq!(
+        fixture.ledger.latest_watermark().await.expect("head"),
+        Some(watermark("evt-late", 2))
+    );
+    assert_one_event_per_slot(&fixture).await;
+}
+
+/// After the marker, filler repair writes the dedicated no-op.
+#[tokio::test]
+async fn post_marker_filler_repair_writes_the_dedicated_no_op() {
+    let fixture = fixture_with_unresolved_slot().await;
+    publish_marker(&fixture.storage).await;
+    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+    let filler: MetastoreEvent = serde_json::from_slice(
+        &read(&fixture.storage, &event_key("evt-legacy"))
+            .await
+            .expect("filler"),
+    )
+    .expect("decode");
+    assert_eq!(filler.mutation, MetastoreMutation::AppendAborted);
+    assert_eq!(filler.sequence, 2);
+    assert_one_event_per_slot(&fixture).await;
+}
+
+/// Repair racing a reserved writer: whichever create lands first decides
+/// the slot, and the other party finds it.
+#[tokio::test]
+async fn repair_racing_a_reserved_writer_has_one_winner() {
+    for writer_first in [true, false] {
+        let fixture = fixture();
+        fixture
+            .ledger
+            .append_event(&principal("evt-1", 1, "alice"))
+            .await
+            .expect("first");
+        let late = principal("evt-late", 2, "mallory");
+        let mut paused = fixture.backend.pause_put(&event_key("evt-late"));
+        let writer = {
+            let ledger = fixture.ledger.clone();
+            let late = late.clone();
+            tokio::spawn(async move { ledger.append_event(&late).await })
+        };
+        paused.arrived().await;
+        activate(&fixture.storage).await;
+        if writer_first {
+            // The writer's event lands while the repair is filling.
+            let mut repair_paused = fixture.backend.pause_put(&event_key("evt-late"));
+            let repair = {
+                let ledger = fixture.ledger.clone();
+                tokio::spawn(async move { ledger.repair_slots().await })
+            };
+            repair_paused.arrived().await;
+            paused.release();
+            writer.await.expect("join").expect("the writer wins");
+            repair_paused.release();
+            let repair = repair.await.expect("join").expect("repair");
+            assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+            assert!(
+                !repair
+                    .actions
+                    .iter()
+                    .any(|action| action.action == MetastoreLedgerRepairKind::Filled)
+            );
+            let state = assert_one_event_per_slot(&fixture).await;
+            assert!(state.principals.contains_key("mallory"));
+        } else {
+            let repair = fixture.ledger.repair_slots().await.expect("repair");
+            assert_eq!(repair.outcome, MetastoreLedgerSlotRepairOutcome::Resolved);
+            paused.release();
+            writer.await.expect("join").expect_err("the repair wins");
+            let state = assert_one_event_per_slot(&fixture).await;
+            assert!(!state.principals.contains_key("mallory"));
+        }
+    }
+}
+
+/// The empty-ledger orphan: the first slot is reserved but has no intent
+/// and no event. No compatible filler exists, so repair reports it orphaned
+/// and writes nothing, and the scope stays fail-closed.
+#[tokio::test]
+async fn an_orphaned_first_slot_stays_fail_closed() {
+    let fixture = fixture();
+    fixture
+        .storage
+        .put_raw(
+            &reservation_key(1),
+            Bytes::from_static(b"evt-orphan"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("reserve");
+    activate(&fixture.storage).await;
+
+    let repair = fixture.ledger.repair_slots().await.expect("repair");
+    assert_eq!(
+        repair.outcome,
+        MetastoreLedgerSlotRepairOutcome::Orphaned {
+            sequence: 1,
+            event_id: "evt-orphan".into(),
+        }
+    );
+    assert!(
+        read(&fixture.storage, &event_key("evt-orphan"))
+            .await
+            .is_none()
+    );
+    assert_message(
+        &fixture
+            .ledger
+            .governance_mutation_view()
+            .await
+            .expect_err("fail closed"),
+        LEDGER_RESERVATION_UNRESOLVED,
+    );
+    assert_eq!(fixture.ledger.load_events().await.expect("events").len(), 0);
+    fixture.backend.assert_no_reservation_deletes();
+}
+
+// ============================================================================
+// Collisions and stale markers
+// ============================================================================
+
+/// After a sequence collision only the unpublished suffix is re-planned:
+/// published events keep their sequence and bytes.
+#[tokio::test]
+async fn a_collision_re_plans_only_the_suffix() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let first = principal("plan-1", 1, "alice");
+    let second = principal("plan-2", 2, "bob");
+    let third = principal("plan-3", 3, "carol");
+    // A competitor's intent for slot 2, in flight.
+    let competitor = principal("other-2", 2, "dave");
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &competitor,
+        String::from_utf8(event_bytes(&competitor).to_vec()).expect("utf8"),
+    )
+    .expect("intent");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(2),
+            serde_json::to_vec_pretty(&intent).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("competitor intent");
+
+    let mut replans = Vec::new();
+    let published = fixture
+        .ledger
+        .append_owned_plan(vec![first.clone(), second, third], |state, next, suffix| {
+            replans.push((next, suffix.len()));
+            assert!(state.principals.contains_key("dave"));
+            Ok(suffix
+                .iter()
+                .zip(next..)
+                .map(|(event, sequence)| {
+                    let mut event = event.clone();
+                    event.event_id = format!("{}-replanned", event.event_id);
+                    event.sequence = sequence;
+                    event
+                })
+                .collect())
+        })
+        .await
+        .expect("plan");
+    assert_eq!(replans, vec![(3, 2)]);
+    assert_eq!(published.len(), 3);
+    assert_eq!(published.first(), Some(&first));
+    assert_eq!(
+        read(&fixture.storage, &event_key("plan-1")).await,
+        Some(event_bytes(&first))
+    );
+    assert_eq!(
+        published
+            .iter()
+            .map(|event| (event.event_id.as_str(), event.sequence))
+            .collect::<Vec<_>>(),
+        vec![
+            ("plan-1", 1),
+            ("plan-2-replanned", 3),
+            ("plan-3-replanned", 4)
+        ]
+    );
+    assert!(read(&fixture.storage, &event_key("plan-2")).await.is_none());
+    let state = assert_one_event_per_slot(&fixture).await;
+    assert!(state.principals.contains_key("dave"));
+    assert_eq!(
+        fixture.ledger.latest_watermark().await.expect("head"),
+        Some(watermark("plan-3-replanned", 4))
+    );
+}
+
+/// A pending watermark whose slot has no reservation, intent or event is
+/// stale: the slot is free and the next append replaces the marker.
+#[tokio::test]
+async fn a_stale_pending_marker_frees_its_slot() {
+    let fixture = fixture();
+    fixture
+        .ledger
+        .append_event(&principal("evt-1", 1, "alice"))
+        .await
+        .expect("first");
+    fixture
+        .storage
+        .put_raw(
+            PENDING,
+            serde_json::to_vec_pretty(&watermark("evt-gone", 2))
+                .expect("encode")
+                .into(),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("stale pending");
+    activate(&fixture.storage).await;
+    assert_eq!(
+        fixture
+            .ledger
+            .latest_watermark()
+            .await
+            .expect("readers serve"),
+        Some(watermark("evt-1", 1))
+    );
+    let (_, next) = fixture
+        .ledger
+        .governance_mutation_view()
+        .await
+        .expect("view");
+    assert_eq!(next, 2);
+    fixture
+        .ledger
+        .append_event(&principal("evt-2", 2, "bob"))
+        .await
+        .expect("append");
+    assert_eq!(
+        read(&fixture.storage, PENDING)
+            .await
+            .map(|bytes| serde_json::from_slice::<MetastoreLedgerWatermark>(&bytes).expect("json")),
+        Some(watermark("evt-2", 2))
+    );
+    assert_one_event_per_slot(&fixture).await;
+}
+
+// ============================================================================
+// No reservation deletes (acceptance 2)
+// ============================================================================
+
+/// An event ID reused at a new sequence is rejected before anything is
+/// reserved, so today's protocol never needs to release a reservation.
+#[tokio::test]
+async fn a_reused_event_id_is_rejected_before_it_reserves() {
+    for activated in [false, true] {
+        let fixture = fixture();
+        if activated {
+            activate(&fixture.storage).await;
+        }
+        fixture
+            .ledger
+            .append_event(&principal("evt-1", 1, "alice"))
+            .await
+            .expect("first");
+        let error = fixture
+            .ledger
+            .append_event(&principal("evt-1", 2, "bob"))
+            .await
+            .expect_err("reuse");
+        assert_message(&error, "already exists with different content");
+        assert!(read(&fixture.storage, &reservation_key(2)).await.is_none());
+        assert!(
+            read(&fixture.storage, &metastore_slot_intent_path(2))
+                .await
+                .is_none()
+        );
+        fixture
+            .ledger
+            .append_event(&principal("evt-2", 2, "bob"))
+            .await
+            .expect("the slot stays free");
+        assert_one_event_per_slot(&fixture).await;
+    }
+}
+
+/// Static check: no metastore ledger source deletes anything.
+#[test]
+fn no_ledger_source_deletes_a_reservation() {
+    let sources = [
+        ("ledger.rs", include_str!("../src/metastore/ledger.rs")),
+        (
+            "ledger/head.rs",
+            include_str!("../src/metastore/ledger/head.rs"),
+        ),
+        (
+            "ledger/slots.rs",
+            include_str!("../src/metastore/ledger/slots.rs"),
+        ),
+        (
+            "ledger/filler.rs",
+            include_str!("../src/metastore/ledger/filler.rs"),
+        ),
+        (
+            "ledger/protocol.rs",
+            include_str!("../src/metastore/ledger/protocol.rs"),
+        ),
+    ];
+    for (name, source) in sources {
+        for (line, text) in source.lines().enumerate() {
+            let code = text.split("//").next().unwrap_or_default();
+            assert!(
+                !code.contains(".delete(") && !code.contains("delete_raw"),
+                "{name}:{}: the metastore ledger must never delete: {text}",
+                line + 1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_append_cannot_bypass_an_unresolved_predecessor() {
+    let fixture = fixture_with_unresolved_slot().await;
+    let error = fixture
+        .ledger
+        .append_event(&principal("evt-3", 3, "bob"))
+        .await
+        .expect_err("unresolved head");
+    assert_message(&error, LEDGER_RESERVATION_UNRESOLVED);
+    assert!(
+        read(&fixture.storage, &metastore_slot_intent_path(3))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn recovery_validates_the_embedded_scope_before_adoption() {
+    let fixture = fixture();
+    activate(&fixture.storage).await;
+    let mut event = principal("foreign", 1, "bob");
+    event.scope.as_mut().expect("scoped event").tenant_id = "other".into();
+    let intent = MetastoreSlotIntentV1::new(
+        fixture.storage.scope(),
+        &event,
+        serde_json::to_string(&event).expect("event"),
+    )
+    .expect("envelope");
+    fixture
+        .storage
+        .put_raw(
+            &metastore_slot_intent_path(1),
+            serde_json::to_vec(&intent).expect("encode").into(),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("seed");
+    fixture
+        .ledger
+        .recover_slots()
+        .await
+        .expect_err("invalid embedded scope");
+    assert!(read(&fixture.storage, &reservation_key(1)).await.is_none());
+    assert!(
+        read(&fixture.storage, &event_key("foreign"))
+            .await
+            .is_none()
+    );
+}

@@ -46,12 +46,13 @@ use arco_core::{
     ControlPlaneTxRecord, ControlPlaneTxStatus, DeltaPaths, EventId, ScopedStorage, TableFormat,
 };
 
+use crate::authz::ownership::{WriteIdentity, record_ownerless_create};
 use crate::error::{CatalogError, Result};
 use crate::event_writer::EventWriter;
 use crate::idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, DEFAULT_STALE_TIMEOUT, IdempotencyCheck,
-    IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, canonical_request_hash,
-    check_idempotency,
+    IdempotencyStore, IdempotencyStoreImpl, ObjectVersion, ReplayBindings, canonical_request_hash,
+    check_idempotency_bound,
 };
 use crate::lock::DistributedLock;
 use crate::managed_delta::{
@@ -1670,8 +1671,7 @@ impl CatalogWriter {
     }
 
     fn idempotency_store(&self) -> IdempotencyStoreImpl<ScopedStorage> {
-        IdempotencyStoreImpl::new(Arc::new(self.storage.clone()))
-            .with_scope(self.storage.scope().clone())
+        IdempotencyStoreImpl::scoped(self.storage.clone())
     }
 
     fn idempotency_request_hash(value: &serde_json::Value) -> Result<String> {
@@ -1815,19 +1815,24 @@ impl CatalogWriter {
         &self,
         marker: CatalogIdempotencyMarker,
         version: ObjectVersion,
+        request: Option<&arco_core::ReplayBinding>,
     ) -> Result<(CatalogIdempotencyMarker, ObjectVersion)> {
         Self::reserved_idempotency_entity(&marker)?;
         let request_hash = marker.request_hash.clone();
-        match self.idempotency_store().takeover(&marker, &version).await? {
+        match self
+            .idempotency_store()
+            .takeover(&marker, &version, DEFAULT_STALE_TIMEOUT)
+            .await?
+        {
             crate::idempotency::TakeoverResult::Success { marker, version } => {
                 Ok((marker, version))
             }
+            crate::idempotency::TakeoverResult::Conflict => Err(Self::idempotency_conflict_error()),
             crate::idempotency::TakeoverResult::RaceDetected { current_marker, .. } => {
                 // The race winner may be another request: nothing about it
                 // is disclosed unless it admits this request (ADR-045
-                // section 7.1). This reader's request has no binding, so a
-                // bound winner is always the conflict.
-                if !current_marker.admits(&request_hash, None) {
+                // section 7.1).
+                if !current_marker.admits(&request_hash, request) {
                     return Err(Self::idempotency_conflict_error());
                 }
                 match current_marker.status {
@@ -2971,7 +2976,12 @@ impl CatalogWriter {
         payload: &T,
         opts: &WriteOptions,
     ) -> Result<EventId> {
-        let source = opts.actor.as_deref().unwrap_or("api");
+        // The admitted principal replaces the service actor (ADR-045 section
+        // 4.4).
+        let source = opts.caller.as_ref().map_or_else(
+            || opts.actor.as_deref().unwrap_or("api"),
+            |caller| caller.principal_id(),
+        );
         if let Some(identity) = &opts.transaction_identity {
             if opts.validated_transaction_request_hash.as_deref()
                 != Some(identity.request_hash.as_str())
@@ -3232,6 +3242,9 @@ impl CatalogWriter {
             });
         }
 
+        // The implicit `default` catalog is created for, and owned by, the
+        // request's caller after the marker (ADR-045 section 4.1).
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         let now = Utc::now().timestamp_millis();
         let default = Catalog {
             id: Uuid::now_v7().to_string(),
@@ -3241,7 +3254,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let event = CatalogDdlEventV2::CatalogCreated {
@@ -3254,7 +3267,7 @@ impl CatalogWriter {
                 guard,
                 CatalogDomain::Catalog,
                 &event,
-                opts.actor.as_deref().unwrap_or("api"),
+                &identity.actor(opts.actor.as_deref()),
             )
             .await?;
 
@@ -3266,6 +3279,16 @@ impl CatalogWriter {
         );
 
         let response = compactor.sync_compact(request).await?;
+        if identity.principal().is_none() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_catalog",
+                &format!("CATALOG:{}", default.id),
+            )
+            .await;
+        }
 
         Ok(DefaultCatalogOutcome {
             catalog: CatalogRecord::try_from(&default)?,
@@ -3339,13 +3362,22 @@ impl CatalogWriter {
             "storage_root": storage_root,
             "if_match": opts.if_match.map(|version| version.as_u64()),
         }))?;
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::CreateCatalog.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::CreateCatalog,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: request_binding.clone(),
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -3356,8 +3388,12 @@ impl CatalogWriter {
                     return Ok(catalog);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay { entity_name, .. } => {
@@ -3406,7 +3442,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let compactor = self.sync_compactor()?;
@@ -3418,17 +3454,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -3453,7 +3489,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -3482,7 +3518,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(catalog)) => {
                 self.finalize_idempotency_success(marker, version, &catalog.id, &catalog.name)
                     .await?;
@@ -3494,7 +3530,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("CATALOG:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Creates a new catalog and returns visible commit metadata for transaction APIs.
@@ -3516,6 +3565,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -3538,7 +3590,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let compactor = self.sync_compactor()?;
@@ -3548,17 +3600,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -3585,12 +3637,24 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await;
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_catalog",
+                &format!("CATALOG:{}", catalog.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates catalog metadata.
@@ -3649,17 +3713,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -3800,17 +3864,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -3987,13 +4051,22 @@ impl CatalogWriter {
             "storage_root": storage_root,
             "if_match": opts.if_match.map(|version| version.as_u64()),
         }))?;
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::CreateSchema.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::CreateSchema,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: request_binding.clone(),
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -4007,8 +4080,12 @@ impl CatalogWriter {
                     return Ok(schema);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay { entity_name, .. } => {
@@ -4056,17 +4133,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -4108,7 +4185,7 @@ impl CatalogWriter {
                 storage_root: storage_root.map(String::from),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let event = CatalogDdlEvent::NamespaceCreated {
@@ -4121,7 +4198,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -4138,7 +4215,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(schema)) => {
                 self.finalize_idempotency_success(marker, version, &schema.id, &schema.name)
                     .await?;
@@ -4150,7 +4227,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("SCHEMA:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Creates a schema and returns visible commit metadata for transaction APIs.
@@ -4177,6 +4267,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if catalog == "default" {
             return self
                 .create_namespace_transaction(schema, description, opts)
@@ -4203,17 +4296,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4254,7 +4347,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4270,12 +4363,24 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await;
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_schema",
+                &format!("SCHEMA:{}", namespace.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Creates a new namespace.
@@ -4322,17 +4427,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4394,6 +4499,7 @@ impl CatalogWriter {
     /// # Errors
     ///
     /// Returns the same errors as [`Self::create_namespace`].
+    #[allow(clippy::too_many_lines)]
     pub async fn create_namespace_transaction(
         &self,
         name: &str,
@@ -4409,6 +4515,9 @@ impl CatalogWriter {
                 description: description.map(str::to_string),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -4429,17 +4538,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4476,7 +4585,7 @@ impl CatalogWriter {
             storage_root: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let event = CatalogDdlEvent::NamespaceCreated {
             namespace: NamespaceRecord::try_from(&namespace)?,
@@ -4493,16 +4602,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "create_schema",
+                &format!("SCHEMA:{}", namespace.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates a schema's description within a catalog.
@@ -4564,17 +4685,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4747,17 +4868,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -4909,17 +5030,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5019,17 +5140,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5114,6 +5235,9 @@ impl CatalogWriter {
         opts: WriteOptions,
     ) -> Result<Table> {
         opts.reject_legacy_decision()?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         // Fast optimistic locking check. Revalidated under the Tier-1 lock before writing.
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
@@ -5136,17 +5260,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5208,7 +5332,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5274,6 +5398,9 @@ impl CatalogWriter {
                 columns: req.columns.clone(),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -5294,17 +5421,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5368,7 +5495,7 @@ impl CatalogWriter {
             properties: None,
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
 
         let columns: Vec<ColumnRecord> = req
@@ -5400,16 +5527,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "register_table",
+                &format!("TABLE:{}", table.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Registers a new table under a UC-like catalog + schema.
@@ -5521,13 +5660,22 @@ impl CatalogWriter {
         } else {
             Self::idempotency_request_hash(&request)?
         };
+        // What the create records about its caller (ADR-045 sections 4.1,
+        // 7.1 and 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
+        let family = CatalogOperation::RegisterTableInSchema.as_str();
+        let request_binding = identity.request_binding(family, &request_hash)?;
         let idempotency_store = self.idempotency_store();
-        let mut idempotency = match check_idempotency(
+        let mut idempotency = match check_idempotency_bound(
             &idempotency_store,
             opts.idempotency_key.as_ref().map(IdempotencyKey::as_str),
             CatalogOperation::RegisterTableInSchema,
             &request_hash,
             DEFAULT_STALE_TIMEOUT,
+            ReplayBindings {
+                request: request_binding.clone(),
+                record: identity.record_binding(family, &request_hash)?,
+            },
         )
         .await?
         {
@@ -5541,8 +5689,12 @@ impl CatalogWriter {
                     return Ok(table);
                 }
                 Some(
-                    self.refresh_stale_reserved_idempotency(*marker, version)
-                        .await?,
+                    self.refresh_stale_reserved_idempotency(
+                        *marker,
+                        version,
+                        request_binding.as_ref(),
+                    )
+                    .await?,
                 )
             }
             IdempotencyCheck::Replay {
@@ -5608,17 +5760,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
             let state =
                 tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path)
@@ -5715,7 +5867,7 @@ impl CatalogWriter {
                 properties: req.properties.clone(),
                 created_at: now,
                 updated_at: now,
-                owner_principal_id: None,
+                owner_principal_id: identity.owner_for_create(),
             };
 
             let columns: Vec<ColumnRecord> = req
@@ -5743,7 +5895,7 @@ impl CatalogWriter {
                     &guard,
                     CatalogDomain::Catalog,
                     &event,
-                    opts.actor.as_deref().unwrap_or("api"),
+                    &identity.actor(opts.actor.as_deref()),
                 )
                 .await?;
 
@@ -5760,7 +5912,7 @@ impl CatalogWriter {
         }
         .await;
 
-        match (idempotency, result) {
+        let outcome = match (idempotency, result) {
             (Some((marker, version)), Ok(table)) => {
                 self.finalize_idempotency_success(marker, version, &table.id, &table.name)
                     .await?;
@@ -5774,7 +5926,20 @@ impl CatalogWriter {
                 Err(err)
             }
             (None, result) => result,
+        };
+        if identity.principal().is_none()
+            && let Ok(created) = &outcome
+        {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                family,
+                &format!("TABLE:{}", created.id),
+            )
+            .await;
         }
+        outcome
     }
 
     /// Registers a table in a catalog/schema and returns visible commit metadata.
@@ -5816,6 +5981,9 @@ impl CatalogWriter {
                 columns: req.columns.clone(),
             },
         )?;
+        // What the create records about its caller (ADR-045 sections 4.1 and
+        // 14.3). It changes no allow or deny decision.
+        let identity = WriteIdentity::resolve(&self.storage, opts.caller.as_ref()).await?;
         if let Some(expected) = &opts.if_match {
             let manifest = self.tier1.read_manifest().await?;
             if manifest.catalog.snapshot_version != expected.as_u64() {
@@ -5836,17 +6004,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -5950,7 +6118,7 @@ impl CatalogWriter {
             properties: req.properties.clone(),
             created_at: now,
             updated_at: now,
-            owner_principal_id: None,
+            owner_principal_id: identity.owner_for_create(),
         };
         let columns: Vec<ColumnRecord> = req
             .columns
@@ -5981,16 +6149,28 @@ impl CatalogWriter {
             opts.request_id.clone(),
         );
 
-        self.finish_catalog_transaction(
-            guard,
-            event_id_string,
-            compactor.sync_compact(request).await,
-        )
-        .await
-        .map(|mut commit| {
-            commit.repair_pending |= default_catalog_repair_pending;
-            commit
-        })
+        let outcome = self
+            .finish_catalog_transaction(
+                guard,
+                event_id_string,
+                compactor.sync_compact(request).await,
+            )
+            .await
+            .map(|mut commit| {
+                commit.repair_pending |= default_catalog_repair_pending;
+                commit
+            });
+        if identity.principal().is_none() && outcome.is_ok() {
+            record_ownerless_create(
+                opts.decision_sink.as_ref(),
+                opts.request_id.as_deref(),
+                self.storage.scope(),
+                "register_table_in_schema",
+                &format!("TABLE:{}", table.id),
+            )
+            .await;
+        }
+        outcome
     }
 
     /// Updates a table.
@@ -6036,17 +6216,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6207,17 +6387,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6380,17 +6560,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let mut state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6572,17 +6752,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6698,17 +6878,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -6829,17 +7009,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -7011,17 +7191,17 @@ impl CatalogWriter {
                 .await?;
 
             let manifest = self.tier1.read_manifest().await?;
-            if let Some(expected) = &opts.if_match {
-                if manifest.catalog.snapshot_version != expected.as_u64() {
-                    guard.release().await?;
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "version mismatch: expected {}, got {}",
-                            expected.as_u64(),
-                            manifest.catalog.snapshot_version
-                        ),
-                    });
-                }
+            if let Some(expected) = &opts.if_match
+                && manifest.catalog.snapshot_version != expected.as_u64()
+            {
+                guard.release().await?;
+                return Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "version mismatch: expected {}, got {}",
+                        expected.as_u64(),
+                        manifest.catalog.snapshot_version
+                    ),
+                });
             }
 
             let state =
@@ -7090,17 +7270,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -7257,17 +7437,17 @@ impl CatalogWriter {
             .await?;
 
         let manifest = self.tier1.read_manifest().await?;
-        if let Some(expected) = &opts.if_match {
-            if manifest.catalog.snapshot_version != expected.as_u64() {
-                guard.release().await?;
-                return Err(CatalogError::PreconditionFailed {
-                    message: format!(
-                        "version mismatch: expected {}, got {}",
-                        expected.as_u64(),
-                        manifest.catalog.snapshot_version
-                    ),
-                });
-            }
+        if let Some(expected) = &opts.if_match
+            && manifest.catalog.snapshot_version != expected.as_u64()
+        {
+            guard.release().await?;
+            return Err(CatalogError::PreconditionFailed {
+                message: format!(
+                    "version mismatch: expected {}, got {}",
+                    expected.as_u64(),
+                    manifest.catalog.snapshot_version
+                ),
+            });
         }
         let state =
             tier1_state::load_catalog_state(&self.storage, &manifest.catalog.snapshot_path).await?;
@@ -7622,8 +7802,9 @@ mod tests {
     }
 
     /// ADR-045 P2 review (blocker 2): an owned record never reaches a ledger
-    /// event without a new-format permit: an active marker and a binary that
-    /// writes format level 1.
+    /// event without a new-format permit (an active marker and a binary that
+    /// writes format level 1), including an update that would carry an
+    /// existing owner.
     #[tokio::test]
     async fn owned_ledger_events_need_an_active_marker() {
         let writer = setup();
@@ -7662,23 +7843,52 @@ mod tests {
         ));
         assert_eq!(ledger_event_count(&writer).await, 0);
 
-        // P2a review round 2 (blocker 1): a marker whose minimums this
-        // binary meets (reader 1, writer 0) is not enough. This binary
-        // advertises writer level 0, so an owned event is still refused.
         crate::authz::formats::publish_format_marker(writer.storage(), &marker)
             .await
             .expect("publish");
-        let refused = writer
+        let event_id = writer
             .tier1
             .append_ledger_event(&guard, CatalogDomain::Catalog, &owned, "test")
             .await
-            .expect_err("owned event from a reader-level binary");
-        assert!(matches!(
-            refused,
-            CatalogError::UnsupportedAuthorityFormat { .. }
-        ));
-        assert_eq!(ledger_event_count(&writer).await, 0);
+            .expect("owned event with the marker");
+        let request = writer.single_event_sync_compact_request(
+            CatalogDomain::Catalog,
+            &event_id,
+            guard.fencing_token().sequence(),
+            None,
+        );
+        writer
+            .sync_compactor()
+            .expect("compactor")
+            .sync_compact(request)
+            .await
+            .expect("compact");
         guard.release().await.expect("release");
+
+        // Without the marker, an update of the owned catalog would carry its
+        // owner into the update event, so it is refused.
+        writer
+            .storage()
+            .delete(crate::authz::formats::FORMAT_MARKER_PATH)
+            .await
+            .expect("delete marker");
+        let events = ledger_event_count(&writer).await;
+        let error = writer
+            .update_catalog("owned", Some("described"), WriteOptions::default())
+            .await
+            .expect_err("owned update without a marker");
+        assert!(
+            matches!(error, CatalogError::UnsupportedAuthorityFormat { .. }),
+            "{error}"
+        );
+        assert_eq!(ledger_event_count(&writer).await, events);
+        let catalog = CatalogReader::new(writer.storage().clone())
+            .get_catalog("owned")
+            .await
+            .expect("read")
+            .expect("catalog");
+        assert_eq!(catalog.description, None);
+        assert_eq!(catalog.owner_principal_id.as_deref(), Some("alice"));
     }
 
     #[tokio::test]

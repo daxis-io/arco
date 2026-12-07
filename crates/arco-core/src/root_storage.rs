@@ -353,7 +353,7 @@ mod tests {
                 "dir/a"
             );
             assert!(
-                root.signed_url("dir/a", Duration::from_secs(60))
+                root.signed_url("dir/a", Duration::from_mins(1))
                     .await
                     .unwrap()
                     .contains(&physical)

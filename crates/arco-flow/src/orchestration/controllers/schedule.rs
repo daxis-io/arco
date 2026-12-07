@@ -615,13 +615,12 @@ mod tests {
             .iter()
             .find(|e| matches!(&e.data, OrchestrationEventData::RunRequested { .. }));
 
-        if let Some(e) = run_req {
-            if let OrchestrationEventData::RunRequested {
+        if let Some(e) = run_req
+            && let OrchestrationEventData::RunRequested {
                 asset_selection, ..
             } = &e.data
-            {
-                assert_eq!(asset_selection, &vec!["asset_b".to_string()]);
-            }
+        {
+            assert_eq!(asset_selection, &vec!["asset_b".to_string()]);
         }
     }
 
@@ -838,20 +837,20 @@ mod tests {
             .iter()
             .find(|e| matches!(&e.data, OrchestrationEventData::ScheduleTicked { .. }));
 
-        if let Some(e) = tick_event {
-            if let OrchestrationEventData::ScheduleTicked { tick_id, .. } = &e.data {
-                // Tick ID should use schedule_id (ULID), not human-readable name
-                assert!(
-                    tick_id.starts_with("01HQ123SCHEDXYZ:"),
-                    "tick_id should use schedule_id ULID: {}",
-                    tick_id
-                );
-                assert!(
-                    tick_id.contains(&format!("manual:{epoch}")),
-                    "tick_id should contain epoch: {}",
-                    tick_id
-                );
-            }
+        if let Some(e) = tick_event
+            && let OrchestrationEventData::ScheduleTicked { tick_id, .. } = &e.data
+        {
+            // Tick ID should use schedule_id (ULID), not human-readable name
+            assert!(
+                tick_id.starts_with("01HQ123SCHEDXYZ:"),
+                "tick_id should use schedule_id ULID: {}",
+                tick_id
+            );
+            assert!(
+                tick_id.contains(&format!("manual:{epoch}")),
+                "tick_id should contain epoch: {}",
+                tick_id
+            );
         }
     }
 

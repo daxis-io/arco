@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 
 use arco_core::ScopedStorage;
@@ -32,9 +32,13 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskOutcome, TimerType as EventTimerType,
 };
 use arco_flow::orchestration::flow_service::{
-    append_events_and_compact, refresh_lease_expiry_support,
+    append_events_and_compact, append_events_and_compact_from_snapshot,
+    refresh_lease_expiry_support,
 };
-use arco_flow::orchestration::interim_manifest_planning::partition_resolver;
+use arco_flow::orchestration::interim_manifest_planning::{
+    PartitionResolutionError, ProjectionPartitionResolver, freeze_rejection, legacy_backfill_shape,
+    load_backfill_manifest,
+};
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
@@ -49,6 +53,7 @@ struct AppState {
     orch_compactor_url: Option<arco_core::Redacted<String>>,
     max_reaps: usize,
     partition_time_string_cutoff: Option<DateTime<Utc>>,
+    orphan_request_grace: TimeDelta,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,6 +196,31 @@ async fn run_handler(
     let mut backfill_events = Vec::new();
     let mut global_error = None;
     let storage = state.ledger.storage();
+    if fold_state
+        .backfills
+        .values()
+        .any(|row| row.state == arco_flow::orchestration::events::BackfillState::Cancelled)
+    {
+        let mut service =
+            arco_flow::orchestration::state::OrchestrationStateService::new(storage.clone());
+        if let Some(url) = &state.orch_compactor_url {
+            service = service.with_orchestration_compactor_url(url.clone());
+        }
+        match service
+            .cancel_backfill_children(&fold_state, None, "automation")
+            .await
+        {
+            Ok(count) => {
+                summary.backfill_events += count;
+                published += count;
+            }
+            Err(error) => {
+                global_error = Some(Error::dispatch(format!(
+                    "retry backfill child cancellation: {error}"
+                )));
+            }
+        }
+    }
     for (id, backfill) in &fold_state.backfills {
         if backfill.state != arco_flow::orchestration::events::BackfillState::Running {
             continue;
@@ -198,49 +228,34 @@ async fn run_handler(
         let pin = match &backfill.partition_selector {
             arco_flow::orchestration::events::PartitionSelector::Range { .. }
             | arco_flow::orchestration::events::PartitionSelector::Filter { .. } => {
-                match arco_flow::orchestration::interim_manifest_planning::load_backfill_manifest(
-                    &storage, id,
-                )
-                .await
-                {
+                match load_backfill_manifest(&storage, id).await {
                     Ok(snapshot) => snapshot,
-                    Err(error @ (Error::Configuration { .. } | Error::Serialization { .. })) => {
+                    Err(Error::Configuration { message } | Error::Serialization { message }) => {
                         let failure = OrchestrationEvent::new(
                             &backfill.tenant_id,
                             &backfill.workspace_id,
                             OrchestrationEventData::BackfillPlanningFailed {
                                 backfill_id: id.clone(),
-                                reason: format!("integrity/backfill_manifest_corrupt: {error}"),
+                                reason: format!("integrity/backfill_manifest_corrupt: {message}"),
                             },
                         );
-                        match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(
-                            &storage, &failure,
-                        )
-                        .await
-                        {
+                        match freeze_rejection(&storage, &failure).await {
                             Ok(event) => backfill_events.push(event),
                             Err(error) => {
-                                global_error = Some(error);
-                                break;
+                                global_error.get_or_insert(error);
                             }
                         }
                         continue;
                     }
                     Err(error) => {
-                        global_error = Some(error);
-                        break;
+                        global_error.get_or_insert(error);
+                        continue;
                     }
                 }
             }
             arco_flow::orchestration::events::PartitionSelector::Explicit { .. } => None,
         };
-        if let Some(reason) =
-            arco_flow::orchestration::interim_manifest_planning::legacy_backfill_shape(
-                backfill,
-                &fold_state,
-                pin.is_some(),
-            )
-        {
+        if let Some(reason) = legacy_backfill_shape(backfill, &fold_state, pin.is_some()) {
             let has_active_run = fold_state.runs.values().any(|run| {
                 let belongs = run.labels.get("arco.backfill_id") == Some(id)
                     || fold_state.backfill_chunks.values().any(|chunk| {
@@ -267,28 +282,23 @@ async fn run_handler(
                         reason: format!("legacy_shape_unsupported/{reason}"),
                     },
                 );
-                match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(
-                    &storage, &rejection,
-                )
-                .await
-                {
+                match freeze_rejection(&storage, &rejection).await {
                     Ok(event) => backfill_events.push(event),
                     Err(error) => {
-                        global_error = Some(error);
-                        break;
+                        global_error.get_or_insert(error);
                     }
                 }
             }
             continue;
         }
         let backfills = HashMap::from([(id.clone(), backfill.clone())]);
-        let resolver = match partition_resolver(&storage, &backfills).await {
+        let resolver = match ProjectionPartitionResolver::for_backfill(backfill, pin.as_ref()) {
             Ok(resolver) => resolver,
-            Err(arco_flow::orchestration::interim_manifest_planning::PartitionResolutionError::Global(error)) => {
-                global_error = Some(error);
-                break;
+            Err(PartitionResolutionError::Global(error)) => {
+                global_error.get_or_insert(error);
+                continue;
             }
-            Err(arco_flow::orchestration::interim_manifest_planning::PartitionResolutionError::Rejected { reason, message }) => {
+            Err(PartitionResolutionError::Rejected { reason, message }) => {
                 let rejection = OrchestrationEvent::new(
                     &backfill.tenant_id,
                     &backfill.workspace_id,
@@ -297,9 +307,11 @@ async fn run_handler(
                         reason: format!("invalid_partition_selector/{reason}: {message}"),
                     },
                 );
-                match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(&storage, &rejection).await {
+                match freeze_rejection(&storage, &rejection).await {
                     Ok(event) => backfill_events.push(event),
-                    Err(error) => { global_error = Some(error); break; }
+                    Err(error) => {
+                        global_error.get_or_insert(error);
+                    }
                 }
                 continue;
             }
@@ -318,24 +330,19 @@ async fn run_handler(
                             reason: format!("integrity/backfill_request_conflict: {message}"),
                         },
                     );
-                    match arco_flow::orchestration::interim_manifest_planning::freeze_rejection(
-                        &storage, &rejection,
-                    )
-                    .await
-                    {
+                    match freeze_rejection(&storage, &rejection).await {
                         Ok(event) => backfill_events.push(event),
                         Err(error) => {
-                            global_error = Some(error);
-                            break;
+                            global_error.get_or_insert(error);
                         }
                     }
                     continue;
                 }
                 Err(error) => {
-                    global_error = Some(Error::configuration(format!(
-                        "backfill request recovery failed: {error}"
-                    )));
-                    break;
+                    global_error.get_or_insert_with(|| {
+                        Error::configuration(format!("backfill request recovery failed: {error}"))
+                    });
+                    continue;
                 }
             };
         let controller = BackfillController::new(Arc::new(resolver));
@@ -347,24 +354,26 @@ async fn run_handler(
         ));
         backfill_events.extend(recovered);
     }
-    summary.backfill_events = backfill_events.len();
+    summary.backfill_events += backfill_events.len();
     pending.extend(backfill_events);
     published += pending.len();
     if !pending.is_empty() {
-        append_events_and_compact(
+        append_events_and_compact_from_snapshot(
             &state.ledger,
             state
                 .orch_compactor_url
                 .as_ref()
                 .map(arco_core::Redacted::expose_str),
             std::mem::take(&mut pending),
+            Some(&manifest),
         )
         .await?;
     }
 
-    let (_, refreshed) = state.compactor.load_state().await?;
+    let (run_manifest, refreshed) = state.compactor.load_state().await?;
     let run_request_processor = RunRequestProcessor::new()
-        .with_partition_time_string_cutoff(state.partition_time_string_cutoff);
+        .with_partition_time_string_cutoff(state.partition_time_string_cutoff)
+        .with_orphan_request_grace(state.orphan_request_grace);
     let run_request_events = run_request_processor
         .reconcile_accepted(&state.ledger.storage(), &refreshed)
         .await?;
@@ -374,13 +383,14 @@ async fn run_handler(
     published += pending.len();
     summary.total_events = published;
     if !pending.is_empty() {
-        append_events_and_compact(
+        append_events_and_compact_from_snapshot(
             &state.ledger,
             state
                 .orch_compactor_url
                 .as_ref()
                 .map(arco_core::Redacted::expose_str),
             pending,
+            Some(&run_manifest),
         )
         .await?;
     }
@@ -631,6 +641,24 @@ async fn main() -> Result<()> {
     exit.finish(serve_after_startup(&lifecycle, async { start() }).await)
 }
 
+fn orphan_request_grace_from_env() -> Result<TimeDelta> {
+    const KEY: &str = "ARCO_FLOW_ORPHAN_REQUEST_GRACE_SECONDS";
+    match std::env::var(KEY) {
+        Ok(value) => value
+            .parse::<i64>()
+            .ok()
+            .filter(|seconds| *seconds >= 0)
+            .and_then(TimeDelta::try_seconds)
+            .ok_or_else(|| Error::configuration(format!("invalid {KEY}"))),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE)
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(Error::configuration(format!("invalid {KEY}")))
+        }
+    }
+}
+
 /// Builds the service from the environment; `serve_after_startup` abandons
 /// it if a shutdown signal arrives first.
 fn start() -> Result<FlowService> {
@@ -666,6 +694,7 @@ fn start() -> Result<FlowService> {
         orch_compactor_url,
         max_reaps,
         partition_time_string_cutoff,
+        orphan_request_grace: orphan_request_grace_from_env()?,
     };
 
     let app = Router::new()
@@ -690,7 +719,7 @@ mod tests {
     use arco_flow::orchestration::controllers::PartitionResolver;
     use arco_flow::orchestration::events::{BackfillState, PartitionSelector};
     use arco_flow::orchestration::interim_manifest_planning::{
-        load_deployed_manifest, pin_backfill_manifest,
+        load_deployed_manifest, partition_resolver, pin_backfill_manifest,
     };
     use bytes::Bytes;
 
@@ -730,7 +759,7 @@ mod tests {
             path: &str,
         ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
             if path.contains("backfill_planning/")
-                && self.fail.load(std::sync::atomic::Ordering::SeqCst)
+                && self.fail.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(arco_core::Error::storage("injected pin outage"));
             }
@@ -742,6 +771,153 @@ mod tests {
             expiry: std::time::Duration,
         ) -> arco_core::Result<String> {
             self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    async fn deploy_test_manifest(storage: &ScopedStorage, id: &str, assets: &serde_json::Value) {
+        let manifest = serde_json::json!({
+            "manifestId": id, "tenantId": "tenant", "workspaceId": "workspace",
+            "codeVersionId": "v1", "manifestVersion": "1.0", "fingerprint": "fp",
+            "git": {}, "schedules": [], "deployedAt": "2025-01-01T00:00:00Z",
+            "deployedBy": "test", "metadata": null, "assets": assets
+        });
+        let index = serde_json::json!({
+            "latestManifestId": id, "deployedAt": "2025-01-01T00:00:00Z"
+        });
+        for (path, value) in [
+            (arco_core::ApiPaths::manifest_path(id), manifest),
+            (
+                arco_core::ApiPaths::manifest_latest_index_path().to_string(),
+                index,
+            ),
+        ] {
+            storage
+                .put_raw(
+                    &path,
+                    Bytes::from(value.to_string()),
+                    WritePrecondition::None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn ledger_events(storage: &ScopedStorage) -> Vec<OrchestrationEvent> {
+        let mut events = Vec::new();
+        for path in storage.list("ledger/orchestration").await.unwrap() {
+            let bytes = storage.get_raw(path.as_str()).await.unwrap();
+            events.push(serde_json::from_slice(&bytes).unwrap());
+        }
+        events
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn large_range_fails_once_if_redeploy_drops_or_repartitions_asset() {
+        for (assets, expected) in [
+            (serde_json::json!([]), "AssetNotInManifest"),
+            (
+                serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+                "partitioning":{"dimensions":[{"name":"other","kind":"time","granularity":"day"}]}}]),
+                "DimensionMismatch",
+            ),
+            (
+                serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+                "partitioning":{"dimensions":[{"name":"day","kind":"static","values":["east"]}]}}]),
+                "PartitionValueTypeMismatch",
+            ),
+            (
+                serde_json::json!([{"key":{"namespace":"a","name":"x"},"id":"x",
+                "partitioning":{"dimensions":[{"name":"day","kind":"time","granularity":"month"}]}}]),
+                "GranularityMismatch",
+            ),
+        ] {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+            let ledger = LedgerWriter::new(storage.clone());
+            let state = AppState {
+                tenant_id: "tenant".into(),
+                workspace_id: "workspace".into(),
+                compactor: MicroCompactor::new(storage.clone()),
+                ledger: ledger.clone(),
+                orch_compactor_url: None,
+                max_reaps: 100,
+                partition_time_string_cutoff: None,
+                orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+            };
+            deploy_test_manifest(&storage, "original", &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x",
+                 "partitioning":{"dimensions":[{"name":"day","kind":"time","granularity":"day"}]}}
+            ])).await;
+            let pin = load_deployed_manifest(&storage).await.unwrap();
+            let total_partitions = u32::try_from(
+                pin.partition_range("a.x", "2000-01-02", "2030-01-01")
+                    .unwrap()
+                    .len(),
+            )
+            .unwrap();
+            assert!(total_partitions > 10_000);
+            pin_backfill_manifest(&storage, "large", &pin.manifest)
+                .await
+                .unwrap();
+            append_events_and_compact(
+                &ledger,
+                None,
+                vec![OrchestrationEvent::new(
+                    "tenant",
+                    "workspace",
+                    OrchestrationEventData::BackfillCreated {
+                        backfill_id: "large".into(),
+                        client_request_id: "large".into(),
+                        asset_selection: vec!["a.x".into()],
+                        code_version: None,
+                        partition_selector: PartitionSelector::Range {
+                            start: "2000-01-02".into(),
+                            end: "2030-01-01".into(),
+                        },
+                        total_partitions,
+                        chunk_size: 10,
+                        max_concurrent_runs: 1,
+                        parent_backfill_id: None,
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+
+            deploy_test_manifest(&storage, "redeployed", &assets).await;
+            let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+            let (_, folded) = state.compactor.load_state().await.unwrap();
+            assert_eq!(
+                folded.backfills["large"].state,
+                BackfillState::Failed,
+                "{expected}"
+            );
+            assert!(folded.runs.is_empty());
+            assert_eq!(
+                Box::pin(run_handler(State(state)))
+                    .await
+                    .unwrap()
+                    .0
+                    .total_events,
+                0
+            );
+            let events = ledger_events(&storage).await;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        &event.data,
+                        OrchestrationEventData::BackfillPlanningFailed { backfill_id, reason }
+                            if backfill_id == "large" && reason.contains(expected)
+                    ))
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event.data,
+                OrchestrationEventData::RunRequestRejected { .. }
+            )));
         }
     }
 
@@ -773,16 +949,15 @@ mod tests {
             orch_compactor_url: None,
             max_reaps: 100,
             partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
-        append_events_and_compact(
-            &ledger,
-            None,
-            vec![OrchestrationEvent::new(
+        let make = |id: &str| {
+            OrchestrationEvent::new(
                 "tenant",
                 "workspace",
                 OrchestrationEventData::BackfillCreated {
-                    backfill_id: "legacy".into(),
-                    client_request_id: "request".into(),
+                    backfill_id: id.into(),
+                    client_request_id: id.into(),
                     asset_selection: vec!["a.x".into()],
                     code_version: None,
                     partition_selector: PartitionSelector::Range {
@@ -794,10 +969,11 @@ mod tests {
                     max_concurrent_runs: 1,
                     parent_backfill_id: None,
                 },
-            )],
-        )
-        .await
-        .unwrap();
+            )
+        };
+        append_events_and_compact(&ledger, None, vec![make("legacy"), make("other")])
+            .await
+            .unwrap();
         let key = "schedule:tick";
         let tick = OrchestrationEvent::new(
             "tenant",
@@ -835,25 +1011,34 @@ mod tests {
             .unwrap();
         assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());
         let (_, folded) = state.compactor.load_state().await.unwrap();
-        assert_eq!(folded.backfills["legacy"].state, BackfillState::Running);
+        let mut running = 0;
+        let mut failed = 0;
+        for backfill in folded.backfills.values() {
+            match backfill.state {
+                BackfillState::Running => running += 1,
+                BackfillState::Failed => failed += 1,
+                other => panic!("unexpected backfill state: {other:?}"),
+            }
+        }
+        assert_eq!(
+            (running, failed),
+            (1, 1),
+            "the second pin read must still run"
+        );
         assert!(
             folded
                 .runs
                 .values()
                 .any(|run| run.run_key.as_deref() == Some(key))
         );
-
-        assert!(
-            !folded
-                .idempotency_keys
-                .contains_key("backfill_legacy_rejected:legacy")
-        );
-        backend
-            .fail
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
         let (_, folded) = state.compactor.load_state().await.unwrap();
-        assert_eq!(folded.backfills["legacy"].state, BackfillState::Failed);
+        assert!(
+            folded
+                .backfills
+                .values()
+                .all(|backfill| backfill.state == BackfillState::Failed)
+        );
     }
 
     #[tokio::test]
@@ -863,7 +1048,7 @@ mod tests {
         storage
             .put_raw(
                 "backfill_planning/bf.json",
-                Bytes::from_static(b"not json"),
+                Bytes::from_static(br#"{"manifestId":"invalid/id","sha256":"unused"}"#),
                 WritePrecondition::None,
             )
             .await
@@ -877,6 +1062,7 @@ mod tests {
             orch_compactor_url: None,
             max_reaps: 100,
             partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
         append_events_and_compact(
             &ledger,
@@ -908,7 +1094,7 @@ mod tests {
         assert!(
             folded.idempotency_keys["backfill_planning_failed:bf"]
                 .event_type
-                .contains("integrity/backfill_manifest_corrupt")
+                .eq("BackfillPlanningFailed:integrity/backfill_manifest_corrupt: invalid backfill manifest identifier")
         );
         assert!(
             !folded
@@ -921,7 +1107,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn fired_retry_is_published_before_manifest_outage() {
         use arco_flow::orchestration::events::{
-            SourceRef, TaskDef, TimerType as EventTimerType, TriggerInfo,
+            SourceRef, TaskDef, TickStatus, TimerType as EventTimerType, TriggerInfo,
         };
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
@@ -998,14 +1184,26 @@ mod tests {
             task_key: Some("task".into()),
             attempt: Some(1),
         });
-        let orphan = event(OrchestrationEventData::RunRequested {
-            run_key: "orphan".into(),
+        let run_key = "sched:manifest-outage:1";
+        let tick = event(OrchestrationEventData::ScheduleTicked {
+            schedule_id: "manifest-outage".into(),
+            tick_id: "tick".into(),
+            scheduled_for: Utc::now(),
+            definition_version: "v1".into(),
+            asset_selection: vec!["missing".into()],
+            partition_selection: None,
+            status: TickStatus::Triggered,
+            run_key: Some(run_key.into()),
+            request_fingerprint: Some("fp".into()),
+        });
+        let request = event(OrchestrationEventData::RunRequested {
+            run_key: run_key.into(),
             request_fingerprint: "fp".into(),
             asset_selection: vec!["missing".into()],
             partition_selection: None,
-            trigger_source_ref: SourceRef::Manual {
-                user_id: "u".into(),
-                request_id: "request".into(),
+            trigger_source_ref: SourceRef::Schedule {
+                schedule_id: "manifest-outage".into(),
+                tick_id: "tick".into(),
             },
             labels: HashMap::new(),
             code_version: None,
@@ -1015,7 +1213,7 @@ mod tests {
             &ledger,
             None,
             vec![
-                triggered, planned, dispatched, started, failed, timer, fired, orphan,
+                triggered, planned, dispatched, started, failed, timer, fired, tick, request,
             ],
         )
         .await
@@ -1028,6 +1226,7 @@ mod tests {
             orch_compactor_url: None,
             max_reaps: 100,
             partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
         assert!(Box::pin(run_handler(State(state.clone()))).await.is_err());
         let (_, folded) = state.compactor.load_state().await.unwrap();
@@ -1050,15 +1249,25 @@ mod tests {
     async fn legacy_backfill_fails_once_and_cancelled_backfill_stays_cancelled() {
         let storage =
             ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        deploy_test_manifest(
+            &storage,
+            "current",
+            &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x",
+                 "partitioning":{"dimensions":[{"name":"day","kind":"time","granularity":"day"}]}}
+            ]),
+        )
+        .await;
         let ledger = LedgerWriter::new(storage.clone());
         let state = AppState {
             tenant_id: "tenant".into(),
             workspace_id: "workspace".into(),
-            compactor: MicroCompactor::new(storage),
+            compactor: MicroCompactor::new(storage.clone()),
             ledger: ledger.clone(),
             orch_compactor_url: None,
             max_reaps: 100,
             partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
         let make = |id: &str| {
             OrchestrationEvent::new(
@@ -1075,7 +1284,7 @@ mod tests {
                     },
                     total_partitions: 2,
                     chunk_size: 2,
-                    max_concurrent_runs: 1,
+                    max_concurrent_runs: 2,
                     parent_backfill_id: None,
                 },
             )
@@ -1100,7 +1309,7 @@ mod tests {
             unreachable!()
         };
         *partition_selector = PartitionSelector::Explicit {
-            partition_keys: vec!["day=d:2025-01-01".into()],
+            partition_keys: vec!["day=d:2025-01-01".into(), "day=d:2025-01-02".into()],
         };
         let chunk = OrchestrationEvent::new(
             "tenant",
@@ -1112,6 +1321,35 @@ mod tests {
                 partition_keys: vec!["day=d:2025-01-01".into()],
                 run_key: "backfill:inflight:chunk:0".into(),
                 request_fingerprint: "fp".into(),
+            },
+        );
+        let pending_key = "backfill:inflight:chunk:1";
+        let pending_chunk = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: "inflight".into(),
+                chunk_id: "inflight:1".into(),
+                chunk_index: 1,
+                partition_keys: vec!["day=d:2025-01-02".into()],
+                run_key: pending_key.into(),
+                request_fingerprint: "pending-fp".into(),
+            },
+        );
+        let pending_request = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::RunRequested {
+                run_key: pending_key.into(),
+                request_fingerprint: "pending-fp".into(),
+                asset_selection: vec!["a.x".into()],
+                partition_selection: Some(vec!["day=d:2025-01-02".into()]),
+                trigger_source_ref: arco_flow::orchestration::events::SourceRef::Backfill {
+                    backfill_id: "inflight".into(),
+                    chunk_id: "inflight:1".into(),
+                },
+                labels: HashMap::new(),
+                code_version: None,
             },
         );
         let triggered = OrchestrationEvent::new(
@@ -1139,6 +1377,8 @@ mod tests {
                 inflight,
                 chunk,
                 triggered,
+                pending_chunk,
+                pending_request,
             ],
         )
         .await
@@ -1146,6 +1386,16 @@ mod tests {
         let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
         let (_, before) = state.compactor.load_state().await.unwrap();
         assert_eq!(before.backfills["inflight"].state, BackfillState::Running);
+        assert!(
+            !before
+                .runs
+                .values()
+                .any(|run| run.run_key.as_deref() == Some(pending_key))
+        );
+        assert_eq!(
+            before.idempotency_keys[&format!("run_request_rejected:{pending_key}")].event_type,
+            "RunRequestRejected:legacy_shape_unsupported"
+        );
         append_events_and_compact(
             &ledger,
             None,
@@ -1162,27 +1412,172 @@ mod tests {
         .await
         .unwrap();
         let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
-        let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
         let (_, folded) = state.compactor.load_state().await.unwrap();
         assert_eq!(folded.backfills["inflight"].state, BackfillState::Failed);
         assert!(
             folded.idempotency_keys["backfill_legacy_rejected:inflight"]
                 .event_type
-                .contains("legacy_chunk_started")
+                .starts_with("BackfillLegacyRejected:legacy_shape_unsupported/")
         );
         assert_eq!(folded.backfills["legacy"].state, BackfillState::Failed);
         assert_eq!(
             folded.backfills["cancelled"].state,
             BackfillState::Cancelled
         );
-        assert_eq!(
-            folded
-                .idempotency_keys
-                .keys()
-                .filter(|key| key.starts_with("backfill_legacy_rejected:legacy"))
-                .count(),
-            1
+        let events = ledger_events(&storage).await;
+        for id in ["legacy", "inflight"] {
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        &event.data,
+                        OrchestrationEventData::BackfillLegacyRejected { backfill_id, .. }
+                            if backfill_id == id
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn controls_gate_admission_and_recover_partial_chunk_and_cancel() {
+        let storage =
+            ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").unwrap();
+        deploy_test_manifest(
+            &storage,
+            "current",
+            &serde_json::json!([
+                {"key":{"namespace":"a","name":"x"},"id":"x",
+                 "partitioning":{"dimensions":[{"name":"day","kind":"time","granularity":"day"}]}}
+            ]),
+        )
+        .await;
+        let state = AppState {
+            tenant_id: "tenant".into(),
+            workspace_id: "workspace".into(),
+            ledger: LedgerWriter::new(storage.clone()),
+            compactor: MicroCompactor::new(storage),
+            orch_compactor_url: None,
+            max_reaps: 100,
+            partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
+        };
+        let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+        let change = |from_state, to_state, state_version| {
+            event(OrchestrationEventData::BackfillStateChanged {
+                backfill_id: "bf".into(),
+                from_state,
+                to_state,
+                state_version,
+                changed_by: Some("operator".into()),
+            })
+        };
+        let chunk = |index| {
+            event(OrchestrationEventData::BackfillChunkPlanned {
+                backfill_id: "bf".into(),
+                chunk_id: format!("bf:{index}"),
+                chunk_index: index,
+                partition_keys: vec![format!("day=d:2025-01-0{}", index + 1)],
+                run_key: format!("backfill:bf:chunk:{index}:v2"),
+                request_fingerprint: "fp".into(),
+            })
+        };
+        let created = event(OrchestrationEventData::BackfillCreated {
+            backfill_id: "bf".into(),
+            client_request_id: "bf".into(),
+            asset_selection: vec!["a.x".into()],
+            code_version: None,
+            partition_selector: PartitionSelector::Explicit {
+                partition_keys: (1..=3).map(|i| format!("day=d:2025-01-0{i}")).collect(),
+            },
+            total_partitions: 3,
+            chunk_size: 1,
+            max_concurrent_runs: 2,
+            parent_backfill_id: None,
+        });
+        append_events_and_compact(&state.ledger, None, vec![created, chunk(0)])
+            .await
+            .unwrap();
+        let (snapshot, _) = state.compactor.load_state().await.unwrap();
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Running, BackfillState::Paused, 2)],
+        )
+        .await
+        .unwrap();
+        assert!(
+            append_events_and_compact_from_snapshot(
+                &state.ledger,
+                None,
+                vec![chunk(1)],
+                Some(&snapshot)
+            )
+            .await
+            .is_err()
         );
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
+        let (_, paused) = state.compactor.load_state().await.unwrap();
+        assert_eq!(paused.backfills["bf"].planned_chunks, 1);
+        assert!(paused.run_key_index.is_empty());
+
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Paused, BackfillState::Running, 3)],
+        )
+        .await
+        .unwrap();
+        let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+        let (_, resumed) = state.compactor.load_state().await.unwrap();
+        assert_eq!(resumed.backfills["bf"].planned_chunks, 2);
+        assert_eq!(resumed.runs.len(), 2);
+        assert_eq!(
+            resumed.backfill_chunks["bf:0"].run_key,
+            paused.backfill_chunks["bf:0"].run_key
+        );
+        assert_eq!(
+            resumed.backfill_chunks["bf:1"].partition_keys,
+            vec!["day=d:2025-01-02"]
+        );
+        // Simulate a caller that committed the parent and disconnected before cancelling children.
+        append_events_and_compact(
+            &state.ledger,
+            None,
+            vec![change(BackfillState::Running, BackfillState::Cancelled, 4)],
+        )
+        .await
+        .unwrap();
+        let _ = Box::pin(run_handler(State(state.clone()))).await.unwrap();
+        assert_eq!(
+            Box::pin(run_handler(State(state.clone())))
+                .await
+                .unwrap()
+                .0
+                .total_events,
+            0
+        );
+        let (_, cancelled) = state.compactor.load_state().await.unwrap();
+        assert_eq!(cancelled.backfills["bf"].state, BackfillState::Cancelled);
+        assert_eq!(cancelled.backfills["bf"].planned_chunks, 2);
+        assert!(cancelled.runs.values().all(|run| run.cancel_requested));
     }
 
     #[tokio::test]
@@ -1208,6 +1603,7 @@ mod tests {
             orch_compactor_url: None,
             max_reaps: 100,
             partition_time_string_cutoff: None,
+            orphan_request_grace: RunRequestProcessor::DEFAULT_ORPHAN_REQUEST_GRACE,
         };
         let row = BackfillRow {
             tenant_id: "tenant".into(),

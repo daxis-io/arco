@@ -820,6 +820,136 @@ async fn an_applying_migration_is_refused_under_a_marker_above_this_writer() {
     assert_eq!(harness.objects().await, before);
 }
 
+/// ADR-045 P2b review round 6 (blocker): an applying migration recovers a
+/// native client commit left in flight after the scope's marker with that
+/// in-flight's own request fingerprint. The commit's receipt write fails
+/// after its log is written, its reservation expires, and the operator's
+/// apply finalizes it; once the staged object is deleted, the original
+/// caller's identical retry still settles the key from the receipt.
+#[tokio::test]
+async fn a_migration_recovers_a_post_marker_native_commit_with_its_fingerprint() {
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker,
+    };
+
+    let harness = Harness::new(true).await;
+    let marker = FormatCapabilityMarkerV1::new(
+        harness.storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&harness.storage, &marker)
+        .await
+        .expect("publish marker");
+    let location = "warehouse/sales/recovered_orders";
+    let table_id = harness
+        .create_table("recovered_orders", Some(location))
+        .await;
+    let paths = DeltaPaths::new(table_id, location).expect("registered root");
+    let id = table_id.to_string();
+
+    let (status, _, staged) = harness
+        .post(
+            &format!("/api/v1/delta/tables/{id}/commits/stage"),
+            &json!({ "payload": "{\"commitInfo\":{\"after\":\"marker\"}}\n" }),
+            &[("X-User-Id", WRITER)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    let key = Uuid::now_v7().to_string();
+    let request = json!({
+        "read_version": -1,
+        "staged_path": staged["staged_path"],
+        "staged_version": staged["staged_version"],
+    });
+    let commit = || async {
+        harness
+            .post(
+                &format!("/api/v1/delta/tables/{id}/commits"),
+                &request,
+                &[("X-User-Id", WRITER), ("Idempotency-Key", &key)],
+            )
+            .await
+    };
+
+    // The receipt write fails after the log is written: the commit stays in
+    // flight, with its fingerprint recorded in the coordinator state.
+    harness
+        .backend
+        .arm(&paths.idempotency_marker(&key), Fault::Fail);
+    let (status, _, body) = commit().await;
+    assert!(status.is_server_error(), "{status}: {body}");
+    assert!(
+        harness
+            .storage
+            .head_raw(&paths.delta_log_json(0).expect("log path"))
+            .await
+            .expect("head")
+            .is_some()
+    );
+    let state_path = paths.coordinator_state();
+    let state_version = harness
+        .storage
+        .head_raw(&state_path)
+        .await
+        .expect("head")
+        .expect("state")
+        .version;
+    let mut state: Value =
+        serde_json::from_slice(&harness.storage.get_raw(&state_path).await.expect("state"))
+            .expect("state json");
+    assert!(state["inflight"].is_object(), "{state}");
+    let now_ms = Utc::now().timestamp_millis();
+    state["inflight"]["started_at_ms"] = json!(now_ms - 600_000);
+    state["inflight"]["expires_at_ms"] = json!(now_ms - 300_000);
+    assert!(matches!(
+        harness
+            .storage
+            .put_raw(
+                &state_path,
+                Bytes::from(serde_json::to_vec(&state).expect("state bytes")),
+                WritePrecondition::MatchesVersion(state_version),
+            )
+            .await
+            .expect("expire the reservation"),
+        WriteResult::Success { .. }
+    ));
+
+    let (status, _, report) = harness
+        .migrate(&id, &json!({ "apply": true }), Some(OPERATOR_GROUP))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["outcome"], "recovered", "{report}");
+    assert_eq!(report["finalized_version"], 0, "{report}");
+    let receipt: Value = serde_json::from_slice(
+        &harness
+            .storage
+            .get_raw(&paths.idempotency_marker(&key))
+            .await
+            .expect("receipt"),
+    )
+    .expect("receipt json");
+    assert!(
+        receipt["request_fingerprint"].is_string(),
+        "the recovered receipt records the in-flight's fingerprint: {receipt}"
+    );
+
+    harness
+        .storage
+        .delete(staged["staged_path"].as_str().expect("staged path"))
+        .await
+        .expect("delete the staged object");
+    for _ in 0..2 {
+        let (status, _, replayed) = commit().await;
+        assert_eq!(status, StatusCode::OK, "{replayed}");
+        assert_eq!(replayed["version"], 0);
+    }
+}
+
 #[tokio::test]
 async fn the_route_is_not_mounted_without_the_operator_endpoints() {
     let harness = Harness::new(false).await;

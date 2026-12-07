@@ -89,10 +89,11 @@ version is created. Assets publish output by default.
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
-Missing or unreadable manifest data prevents acceptance and can be retried.
+Unavailable manifest storage prevents acceptance and can be retried. Backfill
+creation rejects malformed or mismatched manifest metadata with HTTP 400.
 Backfill chunks group work for progress tracking; each partition key has a
-separate run. A partition key is applied to every selected task, matching the
-current manual-run planner. Range and filter backfills bind the manifest used
+separate run. Each run's key is scoped to its tasks as described in
+[Partition scope](#partition-scope). Range and filter backfills bind the manifest used
 to resolve their partition list when the backfill is accepted; each resulting
 run separately binds the deployed manifest when that run is accepted. Range
 selection supports a single static or time dimension. Multi-asset backfills
@@ -102,12 +103,73 @@ assets are not added. Select every desired asset in a schedule. Automation is
 unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+A partition planning rejection fails its chunk and causes the backfill to fail
+once its chunks have settled. If a redeploy removes the selected asset or makes
+the pinned range or filter incompatible with its partitioning, planning fails
+the entire backfill once instead of rejecting each partition.
 
-Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
-in-flight runs, then fail once with a reason and must be recreated. The API
-provides create, list, get, resume and chunks routes; it has no pause or cancel
-routes. Terminal states remain terminal. Projection merges select the greatest
-state version and then row version.
+Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
+`/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
+runs continue. Resume continues planning from the existing chunks. Cancel makes
+the backfill `CANCELLED` immediately and requests cancellation of each child
+whose execution is still non-terminal, using the same operation as cancelling
+that run directly. Children that have finished computing may finish publishing
+required outputs. Their chunks settle normally and the parent stays cancelled.
+A cancelled child's chunk shows `FAILED`. A requested chunk whose children never
+started stays `PLANNED`. Repeating pause or cancel returns the current backfill.
+If a child cancellation request fails, cancel returns HTTP 503 with the parent
+already `CANCELLED`. A repeat cancel or an automation activation retries
+outstanding requests.
+
+The first terminal transition folded wins. Invalid transitions return HTTP 409.
+A missing backfill or a foreign workspace returns HTTP 404. Pre-upgrade backfills
+with legacy chunks or unpinned range/filter selectors can be cancelled. If left
+running, they finish in-flight runs and then fail with a reason. Resuming one
+requires recreation. Failed backfills, chunks, and partition runs can expose
+a `failureReason`. Projection merges select the greatest state version and then
+row version.
+
+## Partition scope
+
+A run selects at most one partition key. Manual runs, schedules, sensors and
+backfills plan through one shared manifest planner, which scopes that key to
+each planned task:
+
+- When a key is selected, every selected root asset must be partitioned and
+  the roots must share identical partitioning.
+- A task for a partitioned asset carries the key, normalized by that asset's
+  own partition declaration. Every partitioned asset in the plan, including
+  upstreams and downstreams added by `includeUpstream` or
+  `includeDownstream`, must accept the key. Otherwise the run is rejected:
+  `400` for a manual run, `RunRequestRejected` for automation. Partition
+  mappings between differently partitioned assets are not defined, and the
+  manifest's per-dependency `mapping` field is not read.
+- A task for an unpartitioned asset carries no key, even in a partitioned run.
+  Its dispatch envelope has no `partitionKey`, and the run's selected key
+  creates no `partition_status` row for it. A row can still appear if the
+  worker reports a physical Delta partition (`deltaPartition`) in the task's
+  output. Such a row records what the worker wrote and is keyed by the
+  reported value, not by the run's key.
+- A rerun keeps the parent run's frozen task graph and inherits each task's
+  key, validated against that task's partition declaration frozen in the
+  parent's accepted plan:
+  - A task whose asset is unpartitioned runs without a key.
+  - A partitioned asset must accept the inherited key with the same
+    dimension, type and value checks as a new run. The only relaxation is
+    the time-string cutoff: a key accepted with a time string before the
+    cutoff stays valid and keeps its accepted spelling.
+  - When the parent's task payload froze no declaration, the declaration is
+    recovered from the parent plan's frozen manifest, read by identity and
+    checksum.
+  - A rerun with an inherited key that its asset does not accept, or whose
+    declaration cannot be recovered, is rejected with `400`.
+  - A retried rerun request whose run key is already reserved, with a
+    matching fingerprint, returns that rerun and recovers its frozen plan
+    before any of these checks run.
+- Accepted plans are frozen. Runs and reruns accepted before this scoping,
+  whose plans carry the key on unpartitioned upstream tasks, recover, replay
+  and fold with the keys they were accepted with, including their
+  `partition_status` rows.
 
 ## Run Code Version
 

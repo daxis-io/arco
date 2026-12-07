@@ -121,36 +121,36 @@ async fn observe<'a>(
             Ok(())
         },
     )?);
-    if let (Some(saved), Some(p)) = (saved_key.value().as_deref(), position.value()) {
-        if p.leaf.last.as_slice() == saved {
-            let (descriptor, mut floor_chunk) = read_descriptor(io, chunk.finish(), p).await?;
-            drop(decode_with_reservation(
-                io,
-                &mut RestorePhysicalRoute::FinalMicrochunk(&mut floor_chunk),
-                Some(MODEL_BYTES),
-                || {
-                    if descriptor.value().segment.logical_sequence == 0
-                        || descriptor.value().segment.logical_sequence > sequence
-                        || (p.leaf.bytes as usize > MAX_BLOCK_BYTES
-                            && (p.leaf.first != p.leaf.last || p.leaf.rows != 1))
-                    {
-                        return Err(invariant_violation(
-                            "singleton final consumed floor differs",
-                        ));
-                    }
-                    Ok(())
-                },
-            )?);
-            drop(descriptor);
-            chunk = FinalMicrochunk::begin(floor_chunk.finish(), 0, io)?;
-            position = directory::restore::first_after(
-                io,
-                &mut RestorePhysicalRoute::FinalMicrochunk(&mut chunk),
-                root,
-                Some(saved),
-            )
-            .await?;
-        }
+    if let (Some(saved), Some(p)) = (saved_key.value().as_deref(), position.value())
+        && p.leaf.last.as_slice() == saved
+    {
+        let (descriptor, mut floor_chunk) = read_descriptor(io, chunk.finish(), p).await?;
+        drop(decode_with_reservation(
+            io,
+            &mut RestorePhysicalRoute::FinalMicrochunk(&mut floor_chunk),
+            Some(MODEL_BYTES),
+            || {
+                if descriptor.value().segment.logical_sequence == 0
+                    || descriptor.value().segment.logical_sequence > sequence
+                    || (p.leaf.bytes as usize > MAX_BLOCK_BYTES
+                        && (p.leaf.first != p.leaf.last || p.leaf.rows != 1))
+                {
+                    return Err(invariant_violation(
+                        "singleton final consumed floor differs",
+                    ));
+                }
+                Ok(())
+            },
+        )?);
+        drop(descriptor);
+        chunk = FinalMicrochunk::begin(floor_chunk.finish(), 0, io)?;
+        position = directory::restore::first_after(
+            io,
+            &mut RestorePhysicalRoute::FinalMicrochunk(&mut chunk),
+            root,
+            Some(saved),
+        )
+        .await?;
     }
     let Some(p) = position.value() else {
         let observation = decode_with_reservation(
@@ -229,16 +229,14 @@ async fn observe<'a>(
             .value()
             .as_deref()
             .filter(|saved| p.leaf.first.as_slice() <= *saved && p.leaf.last.as_slice() > *saved)
-        {
-            if rows
+            && rows
                 .value()
                 .binary_search_by(|r| r.key.as_slice().cmp(saved))
                 .is_err()
-            {
-                return Err(invariant_violation(
-                    "singleton final partial floor key missing",
-                ));
-            }
+        {
+            return Err(invariant_violation(
+                "singleton final partial floor key missing",
+            ));
         }
         let next = rows.value().iter().find(|r| {
             saved_key

@@ -115,7 +115,8 @@ pub struct TransactionRecord {
     /// Transaction ID (same as Idempotency-Key, must be `UUIDv7`).
     pub tx_id: String,
 
-    /// SHA256 hash of the canonical request body (RFC 8785 JCS).
+    /// SHA256 hash of the RFC 8785 canonical array of pre-stopgap typed table
+    /// changes, using legacy action spelling and excluding unmodeled metadata fields.
     ///
     /// Used for idempotency conflict detection: same `tx_id` with different
     /// `request_hash` returns 409 Conflict.
@@ -204,36 +205,12 @@ impl TransactionRecord {
         self
     }
 
-    /// The store's write check for this record's binding (ADR-045 section
-    /// 14.3), into a store for `destination`:
-    ///
-    /// - an unbound record is always written;
-    /// - a binding this process introduced ([`Self::bind`]) needs a permit
-    ///   for the destination's scope, which must also be the binding's;
-    /// - a binding decoded from storage is written only by a version-matched
-    ///   rewrite of its own record (`rewrite`), such as aborting a stale
-    ///   transaction, which keeps it byte for byte and introduces nothing; it
-    ///   is never written by a create, and never into another scope.
-    fn require_binding_write(
-        &self,
-        destination: Option<&arco_core::AuthorityScope>,
-        rewrite: bool,
-    ) -> IcebergResult<()> {
-        let Some(binding) = &self.binding else {
-            return Ok(());
-        };
-        let allowed = self.binding_permit.as_ref().map_or_else(
-            || rewrite && destination.is_none_or(|destination| binding.scope.is(destination)),
-            |permit| {
-                destination.is_some_and(|destination| {
-                    permit.covers(destination) && binding.scope.is(destination)
-                })
-            },
-        );
-        if allowed {
-            Ok(())
-        } else {
-            Err(unpermitted_binding())
+    /// Whether this record carries a binding introduced in this process
+    /// with a permit for `scope`, which must also be the binding's scope.
+    fn binding_introduced_for(&self, scope: &arco_core::AuthorityScope) -> bool {
+        match (&self.binding, &self.binding_permit) {
+            (Some(binding), Some(permit)) => permit.covers(scope) && binding.scope.is(scope),
+            _ => false,
         }
     }
 
@@ -384,13 +361,15 @@ pub trait TransactionStore: Send + Sync {
 /// Implementation of `TransactionStore` using `StorageBackend`.
 pub struct TransactionStoreImpl<S> {
     storage: Arc<S>,
-    /// The scope the store writes into, for the binding check.
+    /// The scope of the storage the store writes into, taken from its
+    /// [`ScopedStorage`] handle. A store without one refuses every write of a
+    /// bound record.
     scope: Option<arco_core::AuthorityScope>,
 }
 
 impl<S: StorageBackend> TransactionStoreImpl<S> {
-    /// Creates a new transaction store. Without [`Self::with_scope`] it
-    /// introduces no binding.
+    /// Creates a transaction store over a backend whose scope it does not
+    /// know: it reads every record, and refuses every write of a bound one.
     #[must_use]
     pub fn new(storage: Arc<S>) -> Self {
         Self {
@@ -399,19 +378,159 @@ impl<S: StorageBackend> TransactionStoreImpl<S> {
         }
     }
 
-    /// The scope the store writes into: a binding is introduced only with a
-    /// new-format permit for this scope.
+    /// Checks a caller-built replacement for the record at
+    /// `expected_version` against the stored predecessor (ADR-045 section
+    /// 14.3). The store owns this check, so a caller cannot introduce,
+    /// replace or erase a binding by supplying a different record:
+    ///
+    /// - neither record is bound: allowed;
+    /// - the predecessor is unbound and the replacement introduces a binding
+    ///   with a permit for this store's scope: allowed;
+    /// - both carry the same binding: allowed only with a permit for this
+    ///   store's scope, for the owning request's own transitions out of
+    ///   `Preparing` with the same request hash (the permit-free rewrite of
+    ///   a bound record is [`Self::abort_stale_preparing`]);
+    /// - anything else (an erased or changed binding, or any bound write in
+    ///   a store without a scope): refused.
+    fn admit_replacement(
+        &self,
+        predecessor: &TransactionRecord,
+        replacement: &TransactionRecord,
+    ) -> IcebergResult<()> {
+        if predecessor.binding.is_none() && replacement.binding.is_none() {
+            return Ok(());
+        }
+        let Some(scope) = &self.scope else {
+            return Err(unpermitted_binding());
+        };
+        let allowed = match (&predecessor.binding, &replacement.binding) {
+            (None, Some(_)) => replacement.binding_introduced_for(scope),
+            (Some(before), Some(after)) => {
+                before == after
+                    && replacement.binding_introduced_for(scope)
+                    && predecessor.status == TransactionStatus::Preparing
+                    && predecessor.tx_id == replacement.tx_id
+                    && predecessor.request_hash == replacement.request_hash
+            }
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(unpermitted_binding())
+        }
+    }
+
+    /// Loads the record at exactly `expected_version`, or the version it is
+    /// at now: empty when it is missing, as the backend's own conditional
+    /// write reports it.
+    async fn load_at(
+        &self,
+        tx_id: &str,
+        expected_version: &ObjectVersion,
+    ) -> IcebergResult<Result<TransactionRecord, ObjectVersion>> {
+        Ok(match self.load(tx_id).await? {
+            Some((record, version)) if &version == expected_version => Ok(record),
+            Some((_, version)) => Err(version),
+            None => Err(ObjectVersion::new(String::new())),
+        })
+    }
+
+    /// Aborts a stale `Preparing` transaction, the one permit-free rewrite
+    /// of a bound record (ADR-045 section 14.3).
+    ///
+    /// The store loads the record at `expected_version`, requires it to be
+    /// `Preparing` and stale under `timeout`, and builds the replacement
+    /// itself by changing only the status and the abort bookkeeping, so the
+    /// binding, tables, metadata locations and request hash stay byte for
+    /// byte. A bound record is aborted only in a store whose scope is the
+    /// binding's. Nothing about the record is returned to the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is not stale and `Preparing`, for a
+    /// bound record outside its own scope, and on storage failures.
+    pub async fn abort_stale_preparing(
+        &self,
+        tx_id: &str,
+        expected_version: &ObjectVersion,
+        timeout: Duration,
+        reason: &str,
+    ) -> IcebergResult<TransactionCasResult> {
+        let predecessor = match self.load_at(tx_id, expected_version).await? {
+            Ok(predecessor) => predecessor,
+            Err(current_version) => return Ok(TransactionCasResult::Conflict { current_version }),
+        };
+        if !predecessor.is_stale(timeout) {
+            return Err(IcebergError::Conflict {
+                message: "only a stale preparing transaction is aborted".to_string(),
+                error_type: "CommitFailedException",
+            });
+        }
+        if let Some(binding) = &predecessor.binding
+            && !self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| binding.scope.is(scope))
+        {
+            return Err(unpermitted_binding());
+        }
+        let aborted = predecessor.abort(reason);
+        self.put_cas(&aborted, expected_version).await
+    }
+
+    async fn put_cas(
+        &self,
+        record: &TransactionRecord,
+        expected_version: &ObjectVersion,
+    ) -> IcebergResult<TransactionCasResult> {
+        let path = TransactionRecord::storage_path(&record.tx_id);
+        let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
+            message: format!("Failed to serialize transaction record: {e}"),
+        })?;
+        let precondition = WritePrecondition::MatchesVersion(expected_version.as_str().to_string());
+        match self
+            .storage
+            .put(&path, Bytes::from(bytes), precondition)
+            .await
+        {
+            Ok(WriteResult::Success { version }) => Ok(TransactionCasResult::Success {
+                version: ObjectVersion::new(version),
+            }),
+            Ok(WriteResult::PreconditionFailed { current_version }) => {
+                Ok(TransactionCasResult::Conflict {
+                    current_version: ObjectVersion::new(current_version),
+                })
+            }
+            Err(e) => Err(IcebergError::Internal {
+                message: format!("Failed to CAS transaction record: {e}"),
+            }),
+        }
+    }
+}
+
+impl TransactionStoreImpl<arco_core::ScopedStorage> {
+    /// Creates a transaction store over scoped storage. Its scope, the only
+    /// scope a binding may be introduced or rewritten in, is the storage's.
     #[must_use]
-    pub fn with_scope(mut self, scope: arco_core::AuthorityScope) -> Self {
-        self.scope = Some(scope);
-        self
+    pub fn scoped(storage: Arc<arco_core::ScopedStorage>) -> Self {
+        let scope = Some(storage.scope().clone());
+        Self { storage, scope }
     }
 }
 
 #[async_trait]
 impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
     async fn create(&self, record: &TransactionRecord) -> IcebergResult<CreateTransactionResult> {
-        record.require_binding_write(self.scope.as_ref(), false)?;
+        // A create introduces whatever binding the record carries.
+        if record.binding.is_some()
+            && !self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| record.binding_introduced_for(scope))
+        {
+            return Err(unpermitted_binding());
+        }
         let path = TransactionRecord::storage_path(&record.tx_id);
         let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
             message: format!("Failed to serialize transaction record: {e}"),
@@ -459,13 +578,18 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
             return Ok(None);
         };
 
-        let bytes = self
-            .storage
-            .get(&path)
-            .await
-            .map_err(|e| IcebergError::Internal {
-                message: format!("Failed to read transaction record: {e}"),
-            })?;
+        let bytes = match self.storage.get(&path).await {
+            Ok(bytes) => bytes,
+            // Deleted after the HEAD above: the record is missing, which a
+            // version-matched write reports as a conflict at the empty
+            // version, as the backend's own conditional write does.
+            Err(arco_core::Error::NotFound(_)) => return Ok(None),
+            Err(e) => {
+                return Err(IcebergError::Internal {
+                    message: format!("Failed to read transaction record: {e}"),
+                });
+            }
+        };
 
         let record: TransactionRecord =
             serde_json::from_slice(&bytes).map_err(|e| IcebergError::Internal {
@@ -480,31 +604,12 @@ impl<S: StorageBackend> TransactionStore for TransactionStoreImpl<S> {
         record: &TransactionRecord,
         expected_version: &ObjectVersion,
     ) -> IcebergResult<TransactionCasResult> {
-        record.require_binding_write(self.scope.as_ref(), true)?;
-        let path = TransactionRecord::storage_path(&record.tx_id);
-        let bytes = serde_json::to_vec(record).map_err(|e| IcebergError::Internal {
-            message: format!("Failed to serialize transaction record: {e}"),
-        })?;
-
-        let precondition = WritePrecondition::MatchesVersion(expected_version.as_str().to_string());
-
-        match self
-            .storage
-            .put(&path, Bytes::from(bytes), precondition)
-            .await
-        {
-            Ok(WriteResult::Success { version }) => Ok(TransactionCasResult::Success {
-                version: ObjectVersion::new(version),
-            }),
-            Ok(WriteResult::PreconditionFailed { current_version }) => {
-                Ok(TransactionCasResult::Conflict {
-                    current_version: ObjectVersion::new(current_version),
-                })
-            }
-            Err(e) => Err(IcebergError::Internal {
-                message: format!("Failed to CAS transaction record: {e}"),
-            }),
-        }
+        let predecessor = match self.load_at(&record.tx_id, expected_version).await? {
+            Ok(predecessor) => predecessor,
+            Err(current_version) => return Ok(TransactionCasResult::Conflict { current_version }),
+        };
+        self.admit_replacement(&predecessor, record)?;
+        self.put_cas(record, expected_version).await
     }
 }
 
@@ -517,6 +622,9 @@ pub const MAX_TABLES_PER_TRANSACTION: usize = 10;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A named edit of a stored record's JSON.
+    type Mutation = fn(&mut serde_json::Value);
     use arco_core::storage::MemoryBackend;
 
     fn make_tx_id() -> String {
@@ -567,30 +675,33 @@ mod tests {
         );
     }
 
-    /// ADR-045 P2a review rounds 3 and 4 (blocker 2): a bound record
-    /// decoded from storage is never created by this binary, which holds no
-    /// permit, but a version-matched rewrite of its own record (aborting a
-    /// stale transaction) keeps the binding byte for byte and needs none; a
-    /// rewrite into another scope is refused.
-    #[tokio::test]
-    async fn decoded_bindings_are_never_introduced_and_only_rewritten_in_place() {
-        let storage = Arc::new(MemoryBackend::new());
-        let analytics = arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope");
-        let store = TransactionStoreImpl::new(Arc::clone(&storage)).with_scope(analytics);
-        let mut value: serde_json::Value = serde_json::from_str(PRE_P2_RECORD).expect("fixture");
+    /// A bound, stale `Preparing` record as a writer-level binary wrote it,
+    /// at `scope`'s storage, with its version.
+    async fn bound_stale_record(
+        storage: &arco_core::ScopedStorage,
+        stale: bool,
+    ) -> (serde_json::Value, String, ObjectVersion) {
+        let mut value = serde_json::to_value(
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash123".into())
+                .with_table(TransactionTableEntry {
+                    table_uuid: Uuid::new_v4(),
+                    namespace: "sales".into(),
+                    table_name: "orders".into(),
+                    base_pointer_version: "v1".into(),
+                    new_metadata_location: "gs://bucket/metadata/alice.json".into(),
+                    new_snapshot_id: Some(1),
+                    new_last_sequence_number: 1,
+                }),
+        )
+        .expect("encode");
         value["binding"] = serde_json::to_value(alice_binding()).expect("binding");
-        value["status"] = "PREPARING".into();
-        value
-            .as_object_mut()
-            .expect("object")
-            .remove("committed_at");
-        let record: TransactionRecord = serde_json::from_value(value.clone()).expect("decode");
-        assert!(store.create(&record).await.is_err());
-        assert!(storage.list("").await.expect("list").is_empty());
-
-        let path = TransactionRecord::storage_path(&record.tx_id);
+        if stale {
+            value["started_at"] =
+                serde_json::to_value(Utc::now() - Duration::hours(1)).expect("started_at");
+        }
+        let path = TransactionRecord::storage_path(value["tx_id"].as_str().expect("tx_id"));
         let WriteResult::Success { version } = storage
-            .put(
+            .put_raw(
                 &path,
                 Bytes::from(serde_json::to_vec(&value).expect("bytes")),
                 WritePrecondition::DoesNotExist,
@@ -600,32 +711,148 @@ mod tests {
         else {
             panic!("written");
         };
-        let (loaded, loaded_version) = store
-            .load(&record.tx_id)
-            .await
-            .expect("load")
-            .expect("record");
-        assert_eq!(loaded_version.as_str(), version);
-        let foreign = TransactionStoreImpl::new(Arc::clone(&storage))
-            .with_scope(arco_core::AuthorityScope::workspace("acme", "other").expect("scope"));
-        let aborted = loaded.abort("stale");
+        (value, path, ObjectVersion::new(version))
+    }
+
+    /// ADR-045 P2a review round 5 (blocker 1): the store, not the caller,
+    /// owns the binding of a bound record. Through the generic CAS, without
+    /// a permit, a replacement cannot replace or erase the binding, change
+    /// the tables, metadata locations, request hash or status, or even abort
+    /// it; a bound record decoded from storage is never created; and an
+    /// unbound record cannot gain a binding. Every refusal leaves the stored
+    /// bytes unchanged.
+    #[tokio::test]
+    async fn caller_built_replacements_never_change_a_binding_without_a_permit() {
+        let storage = Arc::new(
+            arco_core::ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics")
+                .expect("scope"),
+        );
+        let store = TransactionStoreImpl::scoped(Arc::clone(&storage));
+        let (value, path, version) = bound_stale_record(&storage, true).await;
+        let before = storage.get_raw(&path).await.expect("bytes");
+        let mutations: [(&str, Mutation); 7] = [
+            ("replace the binding", |v| {
+                v["binding"]["principalId"] = "bob".into();
+            }),
+            ("erase the binding", |v| {
+                v.as_object_mut().expect("object").remove("binding");
+            }),
+            ("change the tables", |v| {
+                v["tables"] = serde_json::json!([]);
+            }),
+            ("change a metadata location", |v| {
+                v["tables"][0]["new_metadata_location"] = "gs://bucket/metadata/bob.json".into();
+            }),
+            ("change the request hash", |v| {
+                v["request_hash"] = "other".into();
+            }),
+            ("commit it", |v| {
+                v["status"] = "COMMITTED".into();
+            }),
+            ("abort it outside the store", |v| {
+                v["status"] = "ABORTED".into();
+                v["abort_reason"] = "caller".into();
+            }),
+        ];
+        for (what, mutate) in mutations {
+            let mut replacement = value.clone();
+            mutate(&mut replacement);
+            let replacement: TransactionRecord =
+                serde_json::from_value(replacement).expect("decode");
+            assert!(
+                store
+                    .compare_and_swap(&replacement, &version)
+                    .await
+                    .is_err(),
+                "{what}"
+            );
+            assert_eq!(
+                storage.get_raw(&path).await.expect("bytes"),
+                before,
+                "{what}"
+            );
+        }
+        let decoded: TransactionRecord = serde_json::from_value(value.clone()).expect("decode");
         assert!(
-            foreign
-                .compare_and_swap(&aborted, &loaded_version)
+            store.create(&decoded).await.is_err(),
+            "create a decoded binding"
+        );
+
+        // An unbound record cannot gain a binding without a permit.
+        let unbound =
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash123".into());
+        let CreateTransactionResult::Success {
+            version: unbound_version,
+        } = store.create(&unbound).await.expect("create unbound")
+        else {
+            panic!("created");
+        };
+        let mut gains = serde_json::to_value(&unbound).expect("encode");
+        gains["binding"] = serde_json::to_value(alice_binding()).expect("binding");
+        let gains: TransactionRecord = serde_json::from_value(gains).expect("decode");
+        assert!(
+            store
+                .compare_and_swap(&gains, &unbound_version)
                 .await
                 .is_err()
         );
+        let (stored, _) = store
+            .load(&unbound.tx_id)
+            .await
+            .expect("load")
+            .expect("record");
+        assert_eq!(stored.binding(), None);
+    }
+
+    /// ADR-045 P2a review round 5 (blockers 1 and 2): the one permit-free
+    /// rewrite of a bound record is the store's own stale abort. It needs a
+    /// stale `Preparing` record, changes only the status and abort
+    /// bookkeeping, and runs only in a store whose scope (from its storage
+    /// handle) is the binding's; an unscoped store refuses it.
+    #[tokio::test]
+    async fn only_the_store_aborts_a_stale_bound_record_keeping_everything_else() {
+        let backend = Arc::new(MemoryBackend::new());
+        let storage = Arc::new(
+            arco_core::ScopedStorage::new(backend.clone(), "acme", "analytics").expect("scope"),
+        );
+        let store = TransactionStoreImpl::scoped(Arc::clone(&storage));
+        let (fresh, _, fresh_version) = bound_stale_record(&storage, false).await;
+        assert!(
+            store
+                .abort_stale_preparing(
+                    fresh["tx_id"].as_str().expect("tx_id"),
+                    &fresh_version,
+                    DEFAULT_TRANSACTION_TIMEOUT,
+                    "stale",
+                )
+                .await
+                .is_err(),
+            "a transaction that is not stale is never aborted"
+        );
+
+        let (value, path, version) = bound_stale_record(&storage, true).await;
+        let tx_id = value["tx_id"].as_str().expect("tx_id");
+        let unscoped = TransactionStoreImpl::new(Arc::clone(&storage));
+        assert!(
+            unscoped
+                .abort_stale_preparing(tx_id, &version, DEFAULT_TRANSACTION_TIMEOUT, "stale")
+                .await
+                .is_err(),
+            "a store without a scope refuses every bound write"
+        );
         assert!(matches!(
             store
-                .compare_and_swap(&aborted, &loaded_version)
+                .abort_stale_preparing(tx_id, &version, DEFAULT_TRANSACTION_TIMEOUT, "stale")
                 .await
-                .expect("abort in place"),
+                .expect("abort"),
             TransactionCasResult::Success { .. }
         ));
         let stored: serde_json::Value =
-            serde_json::from_slice(&storage.get(&path).await.expect("bytes")).expect("json");
-        assert_eq!(stored["binding"], value["binding"]);
+            serde_json::from_slice(&storage.get_raw(&path).await.expect("bytes")).expect("json");
         assert_eq!(stored["status"], "ABORTED");
+        for field in ["binding", "tables", "request_hash", "tx_id", "started_at"] {
+            assert_eq!(stored[field], value[field], "{field} is kept");
+        }
     }
 
     #[test]
@@ -802,5 +1029,180 @@ mod tests {
             .await
             .expect("cas");
         assert!(matches!(result, TransactionCasResult::Conflict { .. }));
+    }
+
+    /// Memory storage that deletes one armed object just before the next
+    /// `GET` of it, as a concurrent delete between a `HEAD` and the `GET`
+    /// that follows it would.
+    #[derive(Debug, Default)]
+    struct VanishingBackend {
+        inner: MemoryBackend,
+        armed: std::sync::Mutex<Option<String>>,
+    }
+
+    impl VanishingBackend {
+        fn vanish_before_next_get(&self, path: &str) {
+            *self.armed.lock().expect("lock") = Some(path.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for VanishingBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            let armed = {
+                let mut armed = self.armed.lock().expect("lock");
+                if armed.as_deref() == Some(path) {
+                    armed.take()
+                } else {
+                    None
+                }
+            };
+            if armed.is_some() {
+                self.inner.delete(path).await?;
+            }
+            self.inner.get(path).await
+        }
+
+        async fn get_range(
+            &self,
+            path: &str,
+            range: std::ops::Range<u64>,
+        ) -> arco_core::Result<Bytes> {
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.inner.delete(path).await
+        }
+
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> arco_core::Result<Vec<arco_core::storage::ObjectMeta>> {
+            self.inner.list(prefix).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            start_after: Option<&str>,
+            limit: usize,
+        ) -> arco_core::Result<arco_core::storage::ListPage> {
+            self.inner.list_page(prefix, start_after, limit).await
+        }
+
+        async fn head(
+            &self,
+            path: &str,
+        ) -> arco_core::Result<Option<arco_core::storage::ObjectMeta>> {
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(
+            &self,
+            path: &str,
+            expiry: std::time::Duration,
+        ) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
+
+    /// ADR-045 P2a review round 7 (blocker 4): a record deleted between the
+    /// store's `HEAD` and its `GET` is a missing record, so both the generic
+    /// CAS and the store's stale abort report the conflict at the empty
+    /// version, as the backend's own conditional write does, and never an
+    /// internal error.
+    #[tokio::test]
+    async fn a_record_deleted_between_head_and_get_is_a_conflict() {
+        let backend = Arc::new(VanishingBackend::default());
+        let store = TransactionStoreImpl::new(Arc::clone(&backend));
+        let mut record =
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        record.started_at = Utc::now() - Duration::hours(1);
+        let path = TransactionRecord::storage_path(&record.tx_id);
+        for abort in [false, true] {
+            let CreateTransactionResult::Success { version } =
+                store.create(&record).await.expect("create")
+            else {
+                panic!("created");
+            };
+            backend.vanish_before_next_get(&path);
+            let result = if abort {
+                store
+                    .abort_stale_preparing(&record.tx_id, &version, Duration::minutes(15), "stale")
+                    .await
+            } else {
+                store
+                    .compare_and_swap(&record.clone().commit(), &version)
+                    .await
+            }
+            .expect("a conflict, not an error");
+            let TransactionCasResult::Conflict { current_version } = result else {
+                panic!("conflict, got {result:?}");
+            };
+            assert_eq!(current_version, ObjectVersion::new(String::new()));
+        }
+    }
+
+    /// ADR-045 P2a review round 6 (blocker 4): a version-matched write that
+    /// loses its race reports the winner's version, as the backend's own
+    /// conditional write did before the store checked replacements, both
+    /// through the generic CAS and the store's stale abort; a missing record
+    /// reports the backend's empty version.
+    #[tokio::test]
+    async fn a_stale_cas_reports_the_winners_version() {
+        let storage = Arc::new(MemoryBackend::new());
+        let store = TransactionStoreImpl::new(storage);
+        let mut record =
+            TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        record.started_at = Utc::now() - Duration::hours(1);
+        let CreateTransactionResult::Success { version: created } =
+            store.create(&record).await.expect("create")
+        else {
+            panic!("created");
+        };
+        let TransactionCasResult::Success { version: winner } = store
+            .compare_and_swap(&record.clone().commit(), &created)
+            .await
+            .expect("cas")
+        else {
+            panic!("the winner commits");
+        };
+        assert_ne!(winner, created);
+        let losers = [
+            store
+                .compare_and_swap(&record.clone().commit(), &created)
+                .await
+                .expect("cas"),
+            store
+                .abort_stale_preparing(&record.tx_id, &created, Duration::minutes(15), "stale")
+                .await
+                .expect("abort"),
+        ];
+        for result in losers {
+            let TransactionCasResult::Conflict { current_version } = result else {
+                panic!("conflict, got {result:?}");
+            };
+            assert_eq!(current_version, winner);
+        }
+
+        let missing = TransactionRecord::new_preparing(Uuid::now_v7().to_string(), "hash".into());
+        let result = store
+            .compare_and_swap(&missing.commit(), &created)
+            .await
+            .expect("cas");
+        let TransactionCasResult::Conflict { current_version } = result else {
+            panic!("conflict, got {result:?}");
+        };
+        assert_eq!(current_version, ObjectVersion::new(String::new()));
     }
 }

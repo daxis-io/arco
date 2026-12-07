@@ -208,7 +208,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/{plan_id}.json` | if-absent | - | manual and automation runs freeze plans create-only; dispatch and sweep load them |
 | `orchestration-backfill-manifests` | `workspace` | `backfill_planning/{backfill_id}.json` | if-absent | - | backfill admission pins the manifest defining range partitions; the reconciler reads the reference |
 | `orchestration-automation-rejections` | `workspace` | `automation_rejections/{request_digest}.json` | if-absent | - | automation reserves a stable event identity for each rejected request or legacy backfill |
-| `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | the task-token callback and the user upload route both store each attempt's log create-only; log reads page through a run's logs by listing |
+| `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/{l0/{delta_id}\|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json` | if-absent | - | the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | if-absent | if-match | control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match |
@@ -546,10 +546,10 @@ request.
 
 If your provider cannot deny a single key under a granted prefix, the runtime
 components keep write access to it, and that is a residual risk. Arco limits
-it in code: no runtime binary's normal build contains a code path that writes
-a protected key (the format-capability marker writer is compiled only with a
-feature that the normal build of no binary target selects, which a test
-checks), so only a compromised component could use that access.
+it in code: no released binary contains a code path that writes a protected
+key (the format-capability marker writer is compiled only with a feature that
+neither the binary packages' normal builds nor the release image select,
+which a test checks), so only a compromised component could use that access.
 
 ## Deriving least-privilege access
 

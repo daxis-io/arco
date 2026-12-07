@@ -375,7 +375,7 @@ async fn inventory(
             .list_page(&worker.lifecycle, prefix, cursor.as_deref(), 256)
             .await?;
         for object in page.objects {
-            let path = object.path.to_string();
+            let path = object.path.clone();
             if !path.starts_with(prefix)
                 || object.version.is_empty()
                 || result

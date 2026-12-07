@@ -586,10 +586,11 @@ impl StorageBackend for LedgerFaultBackend {
                 source: None,
             });
         }
-        if self.age_ledger_heads.load(Ordering::SeqCst) && Self::is_ledger_head(path) {
-            if let Some(meta) = meta.as_mut() {
-                meta.last_modified = Some(chrono::Utc::now() - chrono::Duration::hours(1));
-            }
+        if self.age_ledger_heads.load(Ordering::SeqCst)
+            && Self::is_ledger_head(path)
+            && let Some(meta) = meta.as_mut()
+        {
+            meta.last_modified = Some(chrono::Utc::now() - chrono::Duration::hours(1));
         }
         Ok(meta)
     }

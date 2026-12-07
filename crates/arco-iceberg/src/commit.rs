@@ -259,24 +259,33 @@ pub struct CommitService<S> {
     storage: Arc<S>,
     in_progress_timeout: Duration,
     governance: TableLocationGovernance,
+    tx_store: TransactionStoreImpl<S>,
 }
 
-impl<S: StorageBackend> CommitService<S> {
-    /// Creates a new commit service using the provided storage.
+impl CommitService<arco_core::ScopedStorage> {
+    /// Creates a commit service over one request's scoped storage.
     ///
-    /// `governance` is required rather than optional: this service is the
-    /// authoritative single-table write path and is reached from more than one
-    /// route, so #358 enforcement has to be a property of the service itself.
-    /// A caller cannot construct a commit service that skips the check.
+    /// Governance is always enforced: this service is the authoritative
+    /// single-table write path and is reached from more than one route, so
+    /// #358 enforcement has to be a property of the service itself. The
+    /// governance and the transaction store's scope (ADR-045 section 14.3)
+    /// both come from `storage`, so they cannot disagree with the storage the
+    /// service writes.
     #[must_use]
-    pub fn new(storage: Arc<S>, governance: TableLocationGovernance) -> Self {
+    pub fn new(storage: Arc<arco_core::ScopedStorage>) -> Self {
+        let governance =
+            TableLocationGovernance::new((*storage).clone(), storage.workspace_id().to_string());
+        let tx_store = TransactionStoreImpl::scoped(Arc::clone(&storage));
         Self {
             storage,
             in_progress_timeout: IN_PROGRESS_TIMEOUT,
             governance,
+            tx_store,
         }
     }
+}
 
+impl<S: StorageBackend> CommitService<S> {
     /// Executes the 12-step commit flow for `commit_table`.
     ///
     /// # Errors
@@ -303,8 +312,7 @@ impl<S: StorageBackend> CommitService<S> {
 
         // Aborting a stale pending transaction rewrites a record in the
         // request's own storage scope.
-        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage))
-            .with_scope(self.governance.scope().clone());
+        let tx_store = &self.tx_store;
 
         for _ in 0..MAX_TAKEOVER_ATTEMPTS {
             let (pointer, mut pointer_version) = pointer_store
@@ -323,7 +331,7 @@ impl<S: StorageBackend> CommitService<S> {
                     &table_uuid,
                     &pointer,
                     &pointer_version,
-                    &tx_store,
+                    tx_store,
                 )
                 .await?
             {
@@ -385,8 +393,7 @@ impl<S: StorageBackend> CommitService<S> {
                             .0;
 
                         let effective =
-                            resolve_effective_metadata_location(&current_pointer, &tx_store)
-                                .await?;
+                            resolve_effective_metadata_location(&current_pointer, tx_store).await?;
 
                         if effective.metadata_location == existing.metadata_location {
                             let response = self
@@ -624,11 +631,16 @@ impl<S: StorageBackend> CommitService<S> {
                             started_at = %tx_record.started_at,
                             "Aborting stale multi-table transaction"
                         );
-                        let aborted_record =
-                            tx_record.abort("Stale transaction aborted by single-table commit");
-
+                        // The store builds the abort from the record it holds,
+                        // keeping any binding byte for byte (ADR-045 section
+                        // 14.3).
                         if let TransactionCasResult::Success { .. } = tx_store
-                            .compare_and_swap(&aborted_record, &tx_version)
+                            .abort_stale_preparing(
+                                &pending.tx_id,
+                                &tx_version,
+                                DEFAULT_TRANSACTION_TIMEOUT,
+                                "Stale transaction aborted by single-table commit",
+                            )
                             .await?
                         {
                             let cleared_pointer = IcebergTablePointer {
@@ -981,12 +993,12 @@ impl<S: StorageBackend> CommitService<S> {
         context: &TakeoverFenceContext<'_>,
     ) -> Result<FenceConflict, CommitError> {
         let idempotency_store = IdempotencyStoreImpl::new(Arc::clone(&self.storage));
-        let tx_store = TransactionStoreImpl::new(Arc::clone(&self.storage));
+        let tx_store = &self.tx_store;
         let (current_pointer, current_version) = pointer_store
             .load(&context.table_uuid)
             .await?
             .ok_or_else(|| IcebergError::table_not_found(context.namespace, context.table))?;
-        let effective = resolve_effective_metadata_location(&current_pointer, &tx_store).await?;
+        let effective = resolve_effective_metadata_location(&current_pointer, tx_store).await?;
         let superseded = context.superseded_marker;
         if effective.metadata_location == superseded.metadata_location {
             return self
@@ -1264,6 +1276,15 @@ fn apply_update(
             metadata.table_uuid = TableUuid::new(*uuid);
         }
         TableUpdate::UpgradeFormatVersion { format_version } => {
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            if *format_version >= 3 {
+                return Err(IcebergError::BadRequest {
+                    message:
+                        "Upgrading to Iceberg v3 or higher requires row-lineage support (ADR-047)"
+                            .to_string(),
+                    error_type: "BadRequestException",
+                });
+            }
             if *format_version < metadata.format_version {
                 return Err(IcebergError::BadRequest {
                     message: "format-version cannot be downgraded".to_string(),
@@ -1279,10 +1300,10 @@ fn apply_update(
             metadata.schemas.push(schema.clone());
             last_added.schema = Some(schema.schema_id);
             let max_field_id = schema.fields.iter().map(|f| f.id).max();
-            if let Some(max_field_id) = max_field_id {
-                if max_field_id > metadata.last_column_id {
-                    metadata.last_column_id = max_field_id;
-                }
+            if let Some(max_field_id) = max_field_id
+                && max_field_id > metadata.last_column_id
+            {
+                metadata.last_column_id = max_field_id;
             }
             if let Some(last_column_id) = last_column_id {
                 if *last_column_id < metadata.last_column_id {
@@ -1310,10 +1331,10 @@ fn apply_update(
         }
         TableUpdate::AddPartitionSpec { spec } => {
             let max_field_id = spec.fields.iter().map(|f| f.field_id).max();
-            if let Some(max_field_id) = max_field_id {
-                if max_field_id > metadata.last_partition_id {
-                    metadata.last_partition_id = max_field_id;
-                }
+            if let Some(max_field_id) = max_field_id
+                && max_field_id > metadata.last_partition_id
+            {
+                metadata.last_partition_id = max_field_id;
             }
             metadata.partition_specs.push(spec.clone());
             last_added.partition_spec = Some(spec.spec_id);
@@ -1353,6 +1374,14 @@ fn apply_update(
             metadata.default_sort_order_id = sort_order_id;
         }
         TableUpdate::AddSnapshot { snapshot } => {
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            if metadata.format_version >= 3 {
+                return Err(IcebergError::BadRequest {
+                    message: "Adding snapshots to Iceberg v3 or higher requires row-lineage support (ADR-047)"
+                        .to_string(),
+                    error_type: "BadRequestException",
+                });
+            }
             metadata.last_sequence_number =
                 metadata.last_sequence_number.max(snapshot.sequence_number);
             metadata.snapshots.push(snapshot.clone());
@@ -1361,7 +1390,10 @@ fn apply_update(
             ref_name,
             ref_type,
             snapshot_id,
-            ..
+            max_ref_age_ms,
+            max_snapshot_age_ms,
+            min_snapshots_to_keep,
+            extra,
         } => {
             let exists = metadata
                 .snapshots
@@ -1377,16 +1409,44 @@ fn apply_update(
                 UpdateSnapshotRefType::Branch => "branch",
                 UpdateSnapshotRefType::Tag => "tag",
             };
+            // Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+            let mut attributes = metadata
+                .refs
+                .get(ref_name)
+                .filter(|r| r.ref_type == ref_type)
+                .map(|r| r.extra.clone())
+                .unwrap_or_default();
+            attributes.extend(extra.clone());
+            for (key, value) in [
+                (
+                    "max-ref-age-ms",
+                    max_ref_age_ms.map(serde_json::Value::from),
+                ),
+                (
+                    "max-snapshot-age-ms",
+                    max_snapshot_age_ms.map(serde_json::Value::from),
+                ),
+                (
+                    "min-snapshots-to-keep",
+                    min_snapshots_to_keep.map(serde_json::Value::from),
+                ),
+            ] {
+                if let Some(value) = value {
+                    attributes.insert(key.to_string(), value);
+                }
+            }
             metadata.refs.insert(
                 ref_name.clone(),
                 SnapshotRefMetadata {
                     snapshot_id: *snapshot_id,
                     ref_type: ref_type.to_string(),
+                    extra: attributes,
                 },
             );
             if ref_name == "main" {
                 metadata.current_snapshot_id = Some(*snapshot_id);
                 metadata.snapshot_log.push(SnapshotLogEntry {
+                    extra: serde_json::Map::new(),
                     snapshot_id: *snapshot_id,
                     timestamp_ms: Utc::now().timestamp_millis(),
                 });
@@ -1465,6 +1525,7 @@ fn finalize_metadata(
         .is_none_or(|entry| entry.metadata_file != previous)
     {
         metadata.metadata_log.push(MetadataLogEntry {
+            extra: serde_json::Map::new(),
             metadata_file: previous,
             timestamp_ms: base_metadata.last_updated_ms,
         });
@@ -1532,6 +1593,7 @@ mod tests {
 
     fn test_metadata() -> TableMetadata {
         TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: TableUuid::new(
                 Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid uuid"),
@@ -1553,6 +1615,7 @@ mod tests {
             refs: [(
                 "main".to_string(),
                 SnapshotRefMetadata {
+                    extra: serde_json::Map::new(),
                     snapshot_id: 100,
                     ref_type: "branch".to_string(),
                 },
@@ -1622,6 +1685,7 @@ mod tests {
         let mut metadata = test_metadata();
         let spec: crate::types::PartitionSpec = serde_json::from_value(serde_json::json!({
             "spec-id": 3,
+            "future-spec-field": [1, 2],
             "fields": [
                 {"field-id": 1001, "source-id": 1, "name": "c1_bucket", "transform": "bucket[4]"}
             ]
@@ -1629,6 +1693,7 @@ mod tests {
         .expect("spec json");
         let sort_order: crate::types::SortOrder = serde_json::from_value(serde_json::json!({
             "order-id": 2,
+            "future-order-field": {"enabled": true},
             "fields": [
                 {"source-id": 1, "transform": "identity", "direction": "asc", "null-order": "nulls-first"}
             ]
@@ -1646,6 +1711,15 @@ mod tests {
         assert_eq!(metadata.default_spec_id, 3);
         assert_eq!(metadata.default_sort_order_id, 2);
         assert_eq!(metadata.last_partition_id, 1001);
+        let stored = serde_json::to_value(&metadata).expect("metadata json");
+        assert_eq!(
+            stored["partition-specs"][0]["future-spec-field"],
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(
+            stored["sort-orders"][0]["future-order-field"],
+            serde_json::json!({"enabled": true})
+        );
     }
 
     #[test]

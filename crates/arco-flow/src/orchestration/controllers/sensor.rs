@@ -276,10 +276,10 @@ impl PollSensorController {
         }
 
         // Check min interval since last evaluation
-        if let Some(last_eval) = state.last_evaluation_at {
-            if now - last_eval < self.min_poll_interval {
-                return false;
-            }
+        if let Some(last_eval) = state.last_evaluation_at
+            && now - last_eval < self.min_poll_interval
+        {
+            return false;
         }
 
         true

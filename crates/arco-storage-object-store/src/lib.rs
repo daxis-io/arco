@@ -389,38 +389,38 @@ impl StorageBackend for ObjectStoreBackend {
     }
 
     async fn get_range(&self, path: &str, range: Range<u64>) -> Result<Bytes> {
-        if range.start < range.end {
-            if let Ok(start) = usize::try_from(range.start) {
-                let end = usize::try_from(range.end).unwrap_or(usize::MAX);
-                let options = GetOptions {
-                    range: Some(GetRange::Bounded(start..end)),
-                    ..Default::default()
-                };
-                match self
-                    .store
-                    .get_opts(&ObjectStorePath::from(path), options)
-                    .await
-                {
-                    Ok(result) => return collect_range(result, start..end).await,
-                    Err(error @ object_store::Error::NotFound { .. }) => {
-                        return Err(map_object_store_error(error));
+        if range.start < range.end
+            && let Ok(start) = usize::try_from(range.start)
+        {
+            let end = usize::try_from(range.end).unwrap_or(usize::MAX);
+            let options = GetOptions {
+                range: Some(GetRange::Bounded(start..end)),
+                ..Default::default()
+            };
+            match self
+                .store
+                .get_opts(&ObjectStorePath::from(path), options)
+                .await
+            {
+                Ok(result) => return collect_range(result, start..end).await,
+                Err(error @ object_store::Error::NotFound { .. }) => {
+                    return Err(map_object_store_error(error));
+                }
+                Err(error) => {
+                    // Native range requests reject EOF/empty objects; Arco accepts empty ranges.
+                    let Some(meta) = self.head(path).await? else {
+                        return Err(Error::NotFound(format!("object not found: {path}")));
+                    };
+                    if range.start == meta.size {
+                        return Ok(Bytes::new());
                     }
-                    Err(error) => {
-                        // Native range requests reject EOF/empty objects; Arco accepts empty ranges.
-                        let Some(meta) = self.head(path).await? else {
-                            return Err(Error::NotFound(format!("object not found: {path}")));
-                        };
-                        if range.start == meta.size {
-                            return Ok(Bytes::new());
-                        }
-                        if range.start > meta.size {
-                            return Err(Error::InvalidInput(format!(
-                                "range start {} exceeds object length {}",
-                                range.start, meta.size
-                            )));
-                        }
-                        return Err(map_object_store_error(error));
+                    if range.start > meta.size {
+                        return Err(Error::InvalidInput(format!(
+                            "range start {} exceeds object length {}",
+                            range.start, meta.size
+                        )));
                     }
+                    return Err(map_object_store_error(error));
                 }
             }
         }

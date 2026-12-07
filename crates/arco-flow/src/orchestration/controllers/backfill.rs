@@ -1765,24 +1765,20 @@ mod tests {
     fn test_backfill_skip_non_running() {
         let controller = BackfillController::new(test_partition_resolver());
 
-        let mut backfills = HashMap::new();
-        backfills.insert(
-            "bf_paused".into(),
-            BackfillRow {
-                backfill_id: "bf_paused".into(),
-                state: BackfillState::Paused,
-                ..default_backfill_row()
-            },
-        );
-
         let watermarks = fresh_watermarks();
-        let events =
-            controller.reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new());
-
-        assert!(
-            events.is_empty(),
-            "Should not plan chunks for paused backfill"
-        );
+        for state in [BackfillState::Paused, BackfillState::Cancelled] {
+            let row = BackfillRow {
+                state,
+                planned_chunks: 1,
+                ..default_backfill_row()
+            };
+            let backfills = HashMap::from([(row.backfill_id.clone(), row)]);
+            assert!(
+                controller
+                    .reconcile(&watermarks, &backfills, &HashMap::new(), &HashMap::new())
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

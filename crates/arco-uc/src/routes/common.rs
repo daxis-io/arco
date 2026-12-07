@@ -148,10 +148,30 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
     }
 }
 
-pub(crate) fn writer_options(ctx: &UnityCatalogRequestContext) -> WriteOptions {
-    let options = WriteOptions::default()
+/// Write options for a UC mutation.
+///
+/// They carry the request's verified principal as the catalog caller
+/// (ADR-045 phase P2): the write records it as actor and, after the scope's
+/// format-capability marker, as the owner of a create, and binds the
+/// receipt. They change no allow or deny decision.
+pub(crate) fn writer_options(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> WriteOptions {
+    let mut options = WriteOptions::default()
         .with_actor(format!("uc:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
+    if let Some(caller) = arco_catalog::authz::ownership::workspace_request_caller(
+        &ctx.tenant,
+        &ctx.workspace,
+        ctx.user_id.as_deref(),
+        &ctx.request_id,
+    ) {
+        options = options.with_caller(caller);
+    }
+    if let Some(sink) = state.decision_sink.clone() {
+        options = options.with_decision_sink(sink);
+    }
 
     if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)
@@ -324,10 +344,10 @@ pub(crate) fn authz_context_denial_reason_for_watermark(
     if !compiled_permissions.fresh {
         return Some("authz_stale_projection".to_string());
     }
-    if let Some(expected_ledger_watermark) = expected_ledger_watermark {
-        if compiled_permissions.ledger_watermark != expected_ledger_watermark {
-            return Some("authz_stale_projection".to_string());
-        }
+    if let Some(expected_ledger_watermark) = expected_ledger_watermark
+        && compiled_permissions.ledger_watermark != expected_ledger_watermark
+    {
+        return Some("authz_stale_projection".to_string());
     }
     if principal_id.is_empty() {
         return Some("unauthenticated_principal".to_string());

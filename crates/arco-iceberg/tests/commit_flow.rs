@@ -3397,6 +3397,28 @@ async fn test_transactions_commit_multi_table_returns_406_when_disabled() {
 
 mod multi_table_transactions {
     use super::*;
+    use arco_catalog::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, NewFormatPermit, PermittedBinding,
+        publish_format_marker, require_new_format_writes,
+    };
+
+    /// Publishes the scope's format-capability marker and returns this
+    /// binary's new-format permit there, from the real activation check.
+    async fn new_format_permit(storage: &ScopedStorage) -> NewFormatPermit {
+        let marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        publish_format_marker(storage, &marker)
+            .await
+            .expect("publish");
+        require_new_format_writes(storage).await.expect("permit")
+    }
     use arco_iceberg::coordinator::{
         CoordinatorConfig, MultiTableCommitError, MultiTableTransactionCoordinator,
         TableCommitInput,
@@ -3746,6 +3768,98 @@ mod multi_table_transactions {
         );
     }
 
+    /// ADR-045 P2: a transaction record written with a binding replays only
+    /// for that binding; another principal, or none, gets the same conflict
+    /// as a reused key with another request.
+    #[tokio::test]
+    async fn bound_transaction_records_replay_only_for_their_principal() {
+        let fixture = MultiTableFixture::new().await;
+        let table1_uuid = fixture.table1_uuid;
+        let tenant = fixture.tenant.clone();
+        let workspace = fixture.workspace.clone();
+        let storage = Arc::new(fixture.storage);
+        let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+        let coordinator =
+            MultiTableTransactionCoordinator::new(Arc::clone(&storage), Arc::clone(&pointer_store));
+        let binding = |principal: &str| {
+            arco_core::ReplayBinding::new(
+                storage.scope(),
+                principal,
+                "iceberg_multi_table_commit",
+                "same_hash",
+            )
+            .expect("binding")
+        };
+        let permit = new_format_permit(&storage).await;
+        let bindings = |principal: Option<&str>, record: bool| arco_catalog::ReplayBindings {
+            request: principal.map(binding),
+            record: record.then(|| {
+                PermittedBinding::new(binding(principal.expect("principal")), &permit)
+                    .expect("permitted")
+            }),
+        };
+        let source = || UpdateSource::IcebergRest {
+            client_info: None,
+            principal: None,
+        };
+
+        let tx_id = Uuid::now_v7().to_string();
+        let inputs = vec![table_commit_input(table1_uuid, "sales", "orders", 3101)];
+        let first = coordinator
+            .commit_with_bindings(
+                tx_id.clone(),
+                "same_hash".to_string(),
+                inputs.clone(),
+                source(),
+                &tenant,
+                &workspace,
+                bindings(Some("alice"), true),
+            )
+            .await
+            .expect("first commit");
+        let replay = coordinator
+            .commit_with_bindings(
+                tx_id.clone(),
+                "same_hash".to_string(),
+                inputs.clone(),
+                source(),
+                &tenant,
+                &workspace,
+                bindings(Some("alice"), false),
+            )
+            .await
+            .expect("same principal replays");
+        assert_eq!(
+            first.tables[0].metadata_location,
+            replay.tables[0].metadata_location
+        );
+        for principal in [Some("bob"), None] {
+            let error = coordinator
+                .commit_with_bindings(
+                    tx_id.clone(),
+                    "same_hash".to_string(),
+                    inputs.clone(),
+                    source(),
+                    &tenant,
+                    &workspace,
+                    bindings(principal, false),
+                )
+                .await
+                .expect_err("binding mismatch");
+            assert!(
+                matches!(
+                    &error,
+                    MultiTableCommitError::Iceberg(arco_iceberg::error::IcebergError::Conflict {
+                        message,
+                        ..
+                    })
+                        if message == "Idempotency key reused with different request"
+                ),
+                "{principal:?}: {error:?}"
+            );
+        }
+    }
+
     /// Writes `winner` at the transaction record path just before the next
     /// `DoesNotExist` write there, so the request under test loses the
     /// record create (`Exists`) to another request: a controlled race.
@@ -3901,6 +4015,121 @@ mod multi_table_transactions {
                     result.expect("an unbound winner").tables[0].metadata_location,
                     "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json"
                 ),
+            }
+        }
+    }
+
+    /// Review round 2, blocker 2: a request that loses the transaction
+    /// record create to another principal's request applies the same digest
+    /// and binding checks as a found record, so it never receives the other
+    /// principal's committed metadata locations or progress. The winner's
+    /// own principal still receives its result. Review round 3 (non-blocking):
+    /// the same holds while the winner is still preparing: another principal
+    /// gets the conflict, not the in-progress status.
+    #[tokio::test]
+    async fn the_loser_of_a_create_race_never_sees_another_principals_record() {
+        let binding = |principal: &str| {
+            arco_core::ReplayBinding::new(
+                &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+                principal,
+                "iceberg_multi_table_commit",
+                "same_hash",
+            )
+            .expect("binding")
+        };
+        for (preparing, requester, expect_conflict) in [
+            (false, "bob", true),
+            (false, "alice", false),
+            (true, "bob", true),
+            (true, "alice", false),
+        ] {
+            let race = Arc::new(TransactionCreateRaceBackend {
+                inner: Arc::new(TracingMemoryBackend::new()),
+                winner: Mutex::new(None),
+            });
+            let fixture = MultiTableFixture::with_backend(race.clone()).await;
+            let table1_uuid = fixture.table1_uuid;
+            let tenant = fixture.tenant.clone();
+            let workspace = fixture.workspace.clone();
+            let storage = Arc::new(fixture.storage);
+            let pointer_store = Arc::new(PointerStoreImpl::new(Arc::clone(&storage)));
+            let coordinator = MultiTableTransactionCoordinator::new(
+                Arc::clone(&storage),
+                Arc::clone(&pointer_store),
+            );
+            let tx_id = Uuid::now_v7().to_string();
+
+            // Alice's record, committed or still preparing, wins the create.
+            let preparing_winner = arco_iceberg::transactions::TransactionRecord::new_preparing(
+                tx_id.clone(),
+                "same_hash".into(),
+            )
+            .with_table(arco_iceberg::transactions::TransactionTableEntry {
+                table_uuid: table1_uuid,
+                namespace: "sales".into(),
+                table_name: "orders".into(),
+                base_pointer_version: "v1".into(),
+                new_metadata_location:
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json".into(),
+                new_snapshot_id: Some(1),
+                new_last_sequence_number: 1,
+            });
+            let winner = if preparing {
+                preparing_winner
+            } else {
+                preparing_winner.commit()
+            };
+            // Alice's request wrote its record with her binding.
+            let mut winner = serde_json::to_value(&winner).expect("encode");
+            winner["binding"] = serde_json::to_value(binding("alice")).expect("binding");
+            *race.winner.lock().expect("winner") =
+                Some(Bytes::from(serde_json::to_vec(&winner).expect("encode")));
+            let permit = new_format_permit(&storage).await;
+
+            let result = coordinator
+                .commit_with_bindings(
+                    tx_id,
+                    "same_hash".to_string(),
+                    vec![table_commit_input(table1_uuid, "sales", "orders", 3201)],
+                    UpdateSource::IcebergRest {
+                        client_info: None,
+                        principal: None,
+                    },
+                    &tenant,
+                    &workspace,
+                    arco_catalog::ReplayBindings {
+                        request: Some(binding(requester)),
+                        record: Some(
+                            PermittedBinding::new(binding(requester), &permit).expect("permitted"),
+                        ),
+                    },
+                )
+                .await;
+            if expect_conflict {
+                let error = result.expect_err("binding mismatch");
+                assert!(
+                    matches!(
+                        &error,
+                        MultiTableCommitError::Iceberg(arco_iceberg::error::IcebergError::Conflict {
+                            message,
+                            ..
+                        }) if message == "Idempotency key reused with different request"
+                    ),
+                    "preparing={preparing}: {error:?}"
+                );
+            } else if preparing {
+                // The winner's own principal learns it is still in progress.
+                let error = result.expect_err("in progress");
+                assert!(
+                    matches!(error, MultiTableCommitError::RetryAfter { .. }),
+                    "{error:?}"
+                );
+            } else {
+                let result = result.expect("the winner's own principal");
+                assert_eq!(
+                    result.tables[0].metadata_location,
+                    "tenant=acme/workspace=analytics/warehouse/orders/metadata/alice.json"
+                );
             }
         }
     }

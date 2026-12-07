@@ -242,9 +242,7 @@ async fn create_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -926,9 +924,7 @@ async fn drop_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -1191,9 +1187,7 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);

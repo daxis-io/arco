@@ -15,8 +15,6 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tracing::instrument;
 
-use arco_catalog::write_options::WriteOptions;
-
 use crate::audit::{
     REASON_COMMIT_CACHED_FAILURE, REASON_COMMIT_CAS_CONFLICT, REASON_COMMIT_IN_PROGRESS,
     REASON_COMMIT_INTERNAL_ERROR, REASON_COMMIT_MULTI_TABLE, REASON_COMMIT_REQUIREMENTS_FAILED,
@@ -31,6 +29,26 @@ use crate::error::{IcebergError, IcebergResult};
 use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
 use crate::routes::authority;
+
+/// The operation family a multi-table transaction binding records.
+const ICEBERG_MULTI_TABLE_COMMIT_FAMILY: &str = "iceberg_multi_table_commit";
+
+/// Caller bindings of one multi-table transaction record (ADR-045 section
+/// 7.1). They change no allow or deny decision.
+async fn transaction_bindings(
+    storage: &arco_core::ScopedStorage,
+    ctx: &IcebergRequestContext,
+    request_hash: &str,
+) -> IcebergResult<arco_catalog::ReplayBindings> {
+    arco_catalog::authz::ownership::request_replay_bindings(
+        storage,
+        authority::caller(ctx).as_ref(),
+        ICEBERG_MULTI_TABLE_COMMIT_FAMILY,
+        request_hash,
+    )
+    .await
+    .map_err(IcebergError::from)
+}
 use crate::routes::utils::{
     commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
 };
@@ -104,9 +122,7 @@ async fn rename_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -426,17 +442,19 @@ async fn handle_multi_table_commit(
         principal: None,
     };
 
+    let bindings = transaction_bindings(&storage, &ctx, &request_hash).await?;
     let pointer_store = Arc::new(PointerStoreImpl::new(Arc::new(storage.clone())));
     let coordinator = MultiTableTransactionCoordinator::new(Arc::new(storage), pointer_store);
 
     match coordinator
-        .commit(
+        .commit_with_bindings(
             tx_id,
             request_hash,
             table_inputs,
             source,
             &ctx.tenant,
             &ctx.workspace,
+            bindings,
         )
         .await
     {

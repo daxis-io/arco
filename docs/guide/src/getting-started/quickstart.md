@@ -29,7 +29,7 @@ command:
 4. appends two more rows and prints all five.
 
 Run it again to start over with a fresh table. To stop the stack and delete
-its data and keys, run `docker compose down --volumes`.
+its data and keys, run `docker compose --profile '*' down --volumes`.
 
 ## What runs
 

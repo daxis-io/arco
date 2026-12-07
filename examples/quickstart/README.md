@@ -27,5 +27,5 @@ current limits. The `Engine Quickstart` workflow
 (`.github/workflows/engine-quickstart.yml`) runs every engine here on pull
 requests.
 
-Stop and delete everything, including the keys, with
-`docker compose down --volumes`.
+To remove the quickstart containers, data and keys, run
+`docker compose --profile '*' down --volumes`.

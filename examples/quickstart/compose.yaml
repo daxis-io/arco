@@ -13,7 +13,7 @@
 #   docker compose --profile trino up --detach --wait trino
 #   docker compose run --rm trino-smoke
 #
-# `docker compose down --volumes` deletes the stack, its data and its keys.
+# `docker compose --profile '*' down --volumes` deletes the stack, its data and its keys.
 #
 # LOCAL ONLY posture:
 # - Authentication takes the production path: arco-api runs with

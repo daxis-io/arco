@@ -188,4 +188,12 @@ jobs:
 
       - name: Stop the stack
         if: always()
-        run: docker compose --profile pyiceberg --profile spark --profile trino down --volumes
+        shell: bash
+        run: |
+          docker compose --profile '*' down --volumes
+          project=$(docker compose config --format json | jq -er '.name')
+          label="com.docker.compose.project=$project"
+          containers=$(docker ps --all --quiet --filter "label=$label")
+          volumes=$(docker volume ls --quiet --filter "label=$label")
+          test -z "$containers"
+          test -z "$volumes"

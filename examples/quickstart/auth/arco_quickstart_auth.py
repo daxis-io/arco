@@ -6,8 +6,8 @@ callback token key, once per volume, readable only by the arco-api user.
 `mint-token` signs a short-lived user token for the query engines.
 
 Nothing here is a production identity provider. The keys are random per
-install and never leave the local Docker volumes; `docker compose down -v`
-deletes them. Uses only the Python standard library.
+install and never leave the local Docker volumes. To delete them, run
+`docker compose --profile '*' down --volumes`. Uses only the Python standard library.
 """
 
 from __future__ import annotations

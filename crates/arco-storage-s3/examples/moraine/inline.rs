@@ -377,6 +377,24 @@ pub async fn verify_pair(store: &ScopedStorage, workspace: &str, arm: &str) -> R
         "second":exact(cut.memory, scope).await?}))
 }
 
+async fn replay(
+    authority: &ControlCatalogAuthority,
+    key: &str,
+    name: &str,
+    description: &str,
+) -> Result<Value> {
+    let Some((catalog, receipt)) = authority
+        .replay_inline_fixture_create(key, name, description)
+        .await?
+    else {
+        return Ok(json!({"status": "unresolved", "boundary": "receipt-absent"}));
+    };
+    Ok(json!({
+        "status": "replayed", "value": super::keyed::catalog_value(&catalog),
+        "receipt": serde_json::from_slice::<Value>(&receipt)?
+    }))
+}
+
 pub async fn operation(
     store: ScopedStorage,
     workspace: &str,
@@ -388,7 +406,7 @@ pub async fn operation(
     }
     let scope = StateScope::new(TENANT, workspace, "catalog");
     let seed_format = match command {
-        "inline-first" => Some(VERSION),
+        "inline-first" | "inline-replay" => Some(VERSION),
         "inline-retention-first" => Some(retention::VERSION),
         _ => None,
     };
@@ -412,24 +430,26 @@ pub async fn operation(
     let [key, name, description] = args else {
         return Err("expected keyed create".into());
     };
-    let inline = match (command, previous["logical_sequence"].as_u64(), spill.len()) {
-        ("inline-canonical", Some(2), 4) | ("inline-replay", Some(_), _) => false,
-        ("inline-first" | "inline-retention-first", Some(1), 0)
-        | ("inline-successor", Some(2), 4) => true,
+    let authority = ControlCatalogAuthority::new(memory.clone(), scope)?
+        .with_inline_fixture_ids()
+        .with_projection_notifier(Arc::new(NoDelivery));
+    let seq = sequence(&previous)?;
+    let inline = match (command, seq, spill.len()) {
+        ("inline-replay", _, _)
+        | ("inline-first" | "inline-retention-first", 2..=3, _)
+        | ("inline-successor" | "inline-canonical", 3, _) => {
+            return replay(&authority, key, name, description).await;
+        }
+        ("inline-canonical", 2, 4) => false,
+        ("inline-first" | "inline-retention-first", 1, 0) | ("inline-successor", 2, 4) => true,
         _ => return Err("unsupported writer or cut".into()),
     };
     let paths = ControlMvpPaths::new("catalog");
     let before = memory.list(&paths.base_prefix()).await?;
-    let authority = ControlCatalogAuthority::new(memory.clone(), scope)?
-        .with_inline_fixture_ids()
-        .with_projection_notifier(Arc::new(NoDelivery));
     let value = keyed_create(&authority, key, name, description).await?;
     let pointer = serde_json::from_slice::<Value>(&memory.get_raw(HEAD).await?)?;
     if pointer == previous {
         return Ok(json!({"status": "replayed", "value": value}));
-    }
-    if command == "inline-replay" {
-        return Err("missing committed receipt".into());
     }
     let mut objects = Objects::new();
     for path in memory.list(&paths.base_prefix()).await? {
@@ -466,17 +486,14 @@ pub async fn operation(
     if !inline {
         materialize(&store, objects).await?;
     }
-    match store
-        .put_raw(
-            HEAD,
-            bytes.into(),
-            WritePrecondition::MatchesVersion(meta.version),
-        )
-        .await?
-    {
-        WriteResult::Success { .. } => {
+    let condition = WritePrecondition::MatchesVersion(meta.version);
+    match store.put_raw(HEAD, bytes.into(), condition).await {
+        Ok(WriteResult::Success { .. }) => {
             Ok(json!({"status":"returned", "value":value, "revision":revision(&head.pointer)}))
         }
-        WriteResult::PreconditionFailed { .. } => Err("HEAD CAS lost".into()),
+        Ok(WriteResult::PreconditionFailed { .. }) => Err("HEAD CAS lost".into()),
+        Err(error) => Ok(json!({
+            "status": "unresolved", "boundary": "final-head-put", "error": error.to_string()
+        })),
     }
 }

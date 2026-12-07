@@ -2401,6 +2401,40 @@ impl ControlCatalogAuthority {
         self
     }
 
+    /// Looks up an unbound keyed create on a hydrated inline qualification cut.
+    /// Absence leaves the result of an in-flight publication unresolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns read, decoding or replay admission errors for the selected receipt.
+    #[cfg(feature = "test-utils")]
+    pub async fn replay_inline_fixture_create(
+        &self,
+        key: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<Option<(Catalog, Bytes)>> {
+        let command = FrozenCommand::CreateCatalog {
+            // Generated IDs are excluded from the create request digest.
+            id: String::new(),
+            name: name.to_owned(),
+            description: Some(description.to_owned()),
+            properties: None,
+            storage_root: None,
+        };
+        let request = freeze_mutation(
+            "create_catalog",
+            &command,
+            WriteOptions::with_idempotency(key),
+        )?;
+        let Some(bytes) = self.store.get(&request.receipt_key).await? else {
+            return Ok(None);
+        };
+        let response =
+            StoredReceipt::decode(&bytes)?.replay(request.family, &request.digest, None)?;
+        Ok(Some((response_catalog(response)?, bytes)))
+    }
+
     /// Replaces the default process-local wake-up with an injected
     /// cloud-neutral notifier. The notifier remains best effort after commit.
     #[must_use]

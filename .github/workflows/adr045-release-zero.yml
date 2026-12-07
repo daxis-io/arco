@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/adr045-release-zero.yml'
       - 'scripts/release-zero/**'
+      - 'crates/arco-api/examples/release_zero_fixture.rs'
   workflow_dispatch:
 
 permissions:
@@ -73,14 +74,17 @@ jobs:
             cargo -V
             echo 'dev profile, default package features, dev debug=0, incremental=0'
           } > ../bundle/identity.txt
-          cargo tree --locked -e features -p arco-api -p arco-compactor > ../bundle/features.txt
-          cargo build --locked -p arco-api --bin arco-api -p arco-compactor --bin arco-compactor
+          cargo build --locked --message-format=json-render-diagnostics \
+            -p arco-api --bin arco-api --bin arco_control_store_worker \
+            -p arco-compactor --bin arco-compactor > "$RUNNER_TEMP/products.jsonl"
+          jq -cs '[.[] | select(.reason == "compiler-artifact") | {package_id, target: .target.name, features}] | sort_by(.package_id, .target)' \
+            "$RUNNER_TEMP/products.jsonl" > ../bundle/features.txt
           target_dir="$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)"
-          cp "$target_dir/debug/arco-api" "$target_dir/debug/arco-compactor" ../bundle/
+          cp "$target_dir/debug/arco-api" "$target_dir/debug/arco-compactor" "$target_dir/debug/arco_control_store_worker" ../bundle/
           test -z "$(git status --porcelain)"
           if [[ "$ROLE" == writer ]]; then
             mkdir -p crates/arco-api/examples
-            cp ../scripts/release-zero/fixture.rs crates/arco-api/examples/release_zero_fixture.rs
+            cp ../crates/arco-api/examples/release_zero_fixture.rs crates/arco-api/examples/release_zero_fixture.rs
             cargo build --locked -p arco-api --example release_zero_fixture
             cp "$target_dir/debug/examples/release_zero_fixture" ../bundle/
           fi
@@ -106,7 +110,7 @@ jobs:
       - name: Verify executable digests before execution
         run: |
           for role in writer tagged reader; do
-            (cd "binaries/binary-$role" && sha256sum -c SHA256SUMS && chmod +x arco-api arco-compactor)
+            (cd "binaries/binary-$role" && sha256sum -c SHA256SUMS && chmod +x arco-api arco-compactor arco_control_store_worker)
           done
           chmod +x binaries/binary-writer/release_zero_fixture
       - name: Exercise fresh copies in the S3 emulator

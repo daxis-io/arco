@@ -251,6 +251,8 @@ The sink is wired in at `crates/arco-api/src/server.rs`.
 4. **Binding.** A replay by a different principal is `idempotency_conflict`.
 5. **Writer commit.** It changes no allow or deny decision.
 6. **The release-0 decision** is checked in, with its qualification report.
+   The [P2 real-process qualification report](../reports/2026-12-07-adr045-release-zero.md)
+   records failures for both historical candidates. D12 remains with the owner.
 
 **Tests**
 

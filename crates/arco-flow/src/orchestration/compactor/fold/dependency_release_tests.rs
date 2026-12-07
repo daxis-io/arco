@@ -1513,3 +1513,177 @@ fn held_facts_are_bounded_and_discarded_with_their_attempt() {
     assert_eq!(task(&state, "leaf").state, TaskState::Cancelled);
     assert!(task(&state, "leaf").held_output_visibility.is_empty());
 }
+
+/// Events of a run `run`, bound to the verified-output rule or not, whose one
+/// task `up` (requiring a visible output when `required`) is dispatched and
+/// started; IDs start at `seq`.
+fn run_on_up(run: &str, bound: bool, required: bool, seq: u64) -> Vec<OrchestrationEvent> {
+    let mut plan = for_run(plan_created(&[("up", &[], required)]), run);
+    if bound {
+        plan.fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+    }
+    let [dispatched, started] = start_events("up", 1);
+    vec![
+        with_id(for_run(run_triggered(bound, HashMap::new()), run), seq),
+        with_id(plan, seq + 1),
+        with_id(for_run(dispatched, run), seq + 2),
+        with_id(for_run(started, run), seq + 3),
+    ]
+}
+
+fn failed_terminally(run: &str, seq: u64) -> OrchestrationEvent {
+    let mut failed = with_id(
+        for_run(completion_event("up", 1, TaskOutcome::Failed, None), run),
+        seq,
+    );
+    if let OrchestrationEventData::TaskCompletionRecorded {
+        error: Some(error), ..
+    } = &mut failed.data
+    {
+        error.retryable = Some(false);
+    }
+    failed
+}
+
+/// The partition already holds a materialization recorded at its completion
+/// (by unbound run `p` at 10). Run A completes at 40 awaiting verification,
+/// bound run B fails on the same partition at 50, and A's output is then
+/// verified. In both orders of A's completion and B's failure, B owns the
+/// latest attempt and A the latest materialization, and freshness sees A's
+/// data. A computation-only completion C at 45, folded after B, then owns the
+/// latest materialization while B keeps the latest attempt.
+#[test]
+fn a_populated_partition_orders_attempts_and_materializations_independently() {
+    use crate::orchestration::controllers::partition_status::{
+        FreshnessPolicy, StalenessReason, compute_staleness,
+    };
+
+    let populated: Vec<_> = run_on_up("p", false, false, 1)
+        .into_iter()
+        .chain([with_id(
+            for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), "p"),
+            10,
+        )])
+        .collect();
+    let a_setup = run_on_up(RUN, true, true, 11);
+    let b_setup = run_on_up("b", true, true, 21);
+    let a_completed = with_id(
+        completion_event(
+            "up",
+            1,
+            TaskOutcome::Succeeded,
+            Some(OutputVisibilityState::Pending),
+        ),
+        40,
+    );
+    let b_failed = failed_terminally("b", 50);
+    let a_verified = with_id(claimed_visibility("up", OutputVisibilityState::Visible), 60);
+    let base = || populated.iter().chain(&a_setup).chain(&b_setup);
+    let a_first = fold_all(base().chain([&a_completed, &b_failed, &a_verified]));
+    let b_first = fold_all(base().chain([&b_failed, &a_completed, &a_verified]));
+
+    let policy = FreshnessPolicy {
+        maximum_lag_minutes: u32::MAX,
+    };
+    for (order, state) in [
+        ("A's completion first", &a_first),
+        ("B's failure first", &b_first),
+    ] {
+        let partition = partition_of(state, "up");
+        assert_eq!(
+            partition.last_attempt_run_id.as_deref(),
+            Some("b"),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_attempt_outcome,
+            Some(TaskOutcome::Failed),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_run_id.as_deref(),
+            Some(RUN),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_at,
+            Some(a_verified.timestamp),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_code_version.as_deref(),
+            Some("code-v1"),
+            "{order}"
+        );
+        assert_eq!(
+            partition.last_materialization_version.as_deref(),
+            Some(a_completed.event_id.as_str()),
+            "{order}"
+        );
+        let now = a_verified.timestamp;
+        assert!(
+            !compute_staleness(partition, &policy, Some("code-v1"), now).is_stale,
+            "{order}"
+        );
+        assert_eq!(
+            compute_staleness(partition, &policy, Some("code-v2"), now).reason,
+            Some(StalenessReason::CodeChanged),
+            "{order}"
+        );
+    }
+    assert_eq!(a_first.partition_status, b_first.partition_status);
+
+    // C, computation-only in an unbound run, completes at 45 after B's
+    // failure: the row records an explicit materialization version, so C is
+    // ordered against A's materialization, not B's attempt.
+    let mut with_c = a_first;
+    let c_completed = with_id(
+        for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), "c"),
+        45,
+    );
+    for event in run_on_up("c", false, false, 31)
+        .iter()
+        .chain([&c_completed])
+    {
+        with_c.fold_event(event);
+    }
+    let partition = partition_of(&with_c, "up");
+    assert_eq!(partition.last_attempt_run_id.as_deref(), Some("b"));
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some("c"));
+    assert_eq!(
+        partition.last_materialization_at,
+        Some(c_completed.timestamp)
+    );
+    assert_eq!(
+        partition.last_materialization_version.as_deref(),
+        Some(c_completed.event_id.as_str())
+    );
+    assert_eq!(partition.row_version, b_failed.event_id);
+    assert!(
+        !compute_staleness(partition, &policy, Some("code-v1"), c_completed.timestamp).is_stale
+    );
+}
+
+/// Scoping: a partition touched only by runs without the binding keeps the
+/// single legacy ordering and never records a materialization version, so
+/// those rows serialize exactly as before.
+#[test]
+fn unbound_runs_keep_the_single_partition_ordering() {
+    let state = fold_all(
+        run_on_up("p", false, false, 1)
+            .iter()
+            .chain([&with_id(
+                for_run(completion_event("up", 1, TaskOutcome::Succeeded, None), "p"),
+                10,
+            )])
+            .chain(&run_on_up("q", false, false, 21))
+            .chain([&failed_terminally("q", 50)]),
+    );
+    let partition = partition_of(&state, "up");
+    assert_eq!(partition.last_materialization_run_id.as_deref(), Some("p"));
+    assert_eq!(partition.last_attempt_run_id.as_deref(), Some("q"));
+    assert_eq!(partition.last_materialization_version, None);
+    let json = serde_json::to_value(partition).unwrap();
+    assert!(json.get("last_materialization_version").is_none(), "{json}");
+}

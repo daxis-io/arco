@@ -224,10 +224,12 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
   never by a run label. Both events carry the identical binding: a plan bound
   on only one of them is refused when frozen and fails closed when recovered.
   The task projection gains four nullable columns, and `partition_status`
-  gains `last_materialization_version`, set only by a deferred
-  materialization, so attempts and materializations are ordered
-  independently: a later failed attempt does not supersede a verified
-  materialization, and a rejection records the attempt it judges as failed. `fold_capabilities` carries
+  gains `last_materialization_version`, so attempts and materializations are
+  ordered independently for facts of bound runs and on rows that already
+  record a materialization version: a later failed attempt does not supersede
+  a materialization, a later materialization at completion still does, and a
+  rejection records the attempt it judges as failed. Rows touched only by
+  unbound runs never record the version and keep the single ordering. `fold_capabilities` carries
   the plan's binding, so a replay that folds task events before their run
   event still holds dependents and materializations until verification.
   `materialization_code_version` and `materialization_event_id` keep the code

@@ -183,9 +183,12 @@ fold-capability barrier described in ADR-046 ("Fold capability barrier"):
   fold holds a verdict or claim that still arrives before its attempt's
   completion until that completion folds, for the attempt in flight and the
   next one only. The partition row orders attempts and materializations
-  independently (`last_materialization_version` for deferred
-  materializations), so a later failed attempt does not supersede a verified
-  materialization. Partition rows, task rows, edges and run state do
+  independently for facts of bound runs and on rows that already record a
+  `last_materialization_version`: every materialization is ordered against
+  the latest materialization and records its version, and an attempt that
+  moves the row's version past a materialization first records that
+  materialization's version. Rows touched only by unbound runs keep the single
+  ordering, so their replay is unchanged. Partition rows, task rows, edges and run state do
   not depend on fold order.
   Before the first bound plan in a workspace, the writer establishes the barrier
   for the capability and checks that the selected manifest supports it. If it

@@ -243,10 +243,13 @@ Under this rule:
   row and applied when that completion folds. Only facts for the attempt in
   flight and the next one are held, and they are discarded when that attempt
   ends without success, its lease expires or the run is cancelled.
-- `partition_status` orders attempts and materializations independently. A
-  later attempt on the partition, even a failed one, owns `last_attempt_*`
-  but does not supersede a verified materialization; only a later
-  materialization does. A definitive rejection records the attempt it judges
+- `partition_status` orders attempts and materializations independently for
+  every fact of a bound run, and for any fact on a row that already records a
+  materialization version. A later attempt on the partition, even a failed
+  one, owns `last_attempt_*` but does not supersede a materialization; only a
+  later materialization does, whether recorded at completion or after
+  verification. Rows touched only by runs without the binding keep the single
+  ordering they always had. A definitive rejection records the attempt it judges
   as failed even when its event ID sorts below that attempt's completion.
 
 In the worker-pull pilot, native Delta publication records the output as

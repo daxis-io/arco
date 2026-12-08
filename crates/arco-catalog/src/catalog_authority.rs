@@ -2393,6 +2393,14 @@ impl ControlCatalogAuthority {
         })
     }
 
+    /// Gives privately rendered qualification candidates disjoint immutable identities.
+    #[cfg(feature = "test-utils")]
+    #[must_use]
+    pub fn with_inline_fixture_ids(mut self) -> Self {
+        self.store.inline_fixture_ids = true;
+        self
+    }
+
     /// Replaces the default process-local wake-up with an injected
     /// cloud-neutral notifier. The notifier remains best effort after commit.
     #[must_use]

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use super::events::{OrchestrationEvent, OrchestrationEventData};
+use super::fold_capabilities::{self, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1};
 pub use super::retry_policy::{RETRY_POLICY_LABEL, RIVERS_RETRY_PROFILE};
 use crate::error::{Error, Result};
 
@@ -89,6 +90,70 @@ pub(super) fn plan_path(plan_id: &str) -> Result<String> {
 }
 
 impl AcceptedRunPlan {
+    /// Binds the verified-output dependency-release rule before the plan is frozen.
+    ///
+    /// The rule is recorded as the server-authored fold capability
+    /// [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`] on the frozen run event and on
+    /// the frozen plan event, both part of the plan's canonical bytes. The plan
+    /// event carries it so that task events a replay folds before the run
+    /// event still follow the rule. Plans persisted without it keep releasing
+    /// dependencies on computation success. Writers bind it through
+    /// `interim_manifest_planning::persist_plan`, which first establishes the
+    /// rollout barrier.
+    ///
+    /// # Errors
+    /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
+    pub fn with_verified_output_release(mut self) -> Result<Self> {
+        self.bind_verified_output_release()?;
+        Ok(self)
+    }
+
+    /// In-place form of [`Self::with_verified_output_release`].
+    ///
+    /// # Errors
+    /// Rejects plans that lack a run event, are already bound, or carry a checksum label.
+    pub fn bind_verified_output_release(&mut self) -> Result<()> {
+        let Some((run_event, rest)) = self.events.split_first_mut() else {
+            return Err(Error::configuration("accepted plan lacks run event"));
+        };
+        let OrchestrationEventData::RunTriggered { labels, .. } = &run_event.data else {
+            return Err(Error::configuration("accepted plan lacks run event"));
+        };
+        let plan_event = rest
+            .iter_mut()
+            .find(|event| matches!(event.data, OrchestrationEventData::PlanCreated { .. }));
+        if !run_event.fold_capabilities.is_empty()
+            || labels.contains_key(ACCEPTED_PLAN_SHA256_LABEL)
+            || plan_event
+                .as_ref()
+                .is_some_and(|event| !event.fold_capabilities.is_empty())
+        {
+            return Err(Error::configuration(
+                "incompatible dependency release binding",
+            ));
+        }
+        run_event
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        if let Some(plan_event) = plan_event {
+            plan_event
+                .fold_capabilities
+                .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.into());
+        }
+        Ok(())
+    }
+
+    /// Returns whether the plan's frozen run event binds the verified-output
+    /// dependency-release rule.
+    #[must_use]
+    pub fn binds_verified_output_release(&self) -> bool {
+        self.events.first().is_some_and(|event| {
+            event
+                .fold_capabilities
+                .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+        })
+    }
+
     /// Binds the pinned Rivers compatibility policy and final event order before acceptance.
     ///
     /// # Errors
@@ -211,6 +276,24 @@ impl AcceptedRunPlan {
                 || run_event.event_id >= plan_event.event_id)
         {
             return Err(Error::configuration("unsupported accepted retry policy"));
+        }
+        if let Some(capability) = fold_capabilities::first_unsupported(
+            self.events
+                .iter()
+                .flat_map(|event| event.fold_capabilities.iter()),
+        ) {
+            return Err(Error::configuration(format!(
+                "accepted plan requires unsupported fold capability '{capability}'"
+            )));
+        }
+        // The run and plan events carry the identical binding: both bound or
+        // both unbound. A plan bound on only one of them would fold its task
+        // events under a rule that depends on fold order, so it is invalid,
+        // and recovering one fails closed.
+        if plan_event.fold_capabilities != run_event.fold_capabilities {
+            return Err(Error::configuration(
+                "accepted plan integrity: the run and plan events bind different fold capabilities",
+            ));
         }
         if run != run_id
             || plan != plan_id

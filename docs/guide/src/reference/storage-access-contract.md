@@ -172,7 +172,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | Family | Root | Key template | Create | Overwrite | Notes |
 |---|---|---|---|---|---|
 | `catalog-ledger-events` | `workspace` | `ledger/{domain}/{event_id}.json` | if-absent | - | legacy catalog DDL appends Tier-1 events and reads a conflicting event back; the compactor's automatic anti-entropy and repair checks and the anti-entropy job list each domain's events |
-| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
+| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/{date}/{event_id}.json` | if-absent | - | every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead |
 | `metastore-ledger-events` | `workspace` | `ledger/metastore/{event_id}.json` | if-absent | - | native Delta writes compile catalog permissions by replaying the metastore ledger, so the API lists and reads it on every deployment; Unity Catalog governance routes and the native managed-root routes append events create-only, and an append whose event never landed is settled with a no-op abort event written create-only at that append's own event key, by the failing writer or, once the slot is idle past its bound, by a later read of the ledger head or by the next writer that collides with its reservation |
 | `metastore-ledger-sequences` | `workspace` | `ledger/metastore-sequences/{sequence:020}.event_id` | if-absent | - | appends reserve an immutable sequence marker create-only before raising the pending watermark; settlement restores the marker the pending watermark names when an older binary deleted it; without a latest-watermark marker the permission compile lists the markers to find the watermark |
 | `metastore-ledger-intents` | `workspace` | `ledger/metastore-intents/{sequence:020}.json` | if-absent | - | activated governance writers record exact event bytes before reserving a slot; settlement reads the intent by slot to adopt those bytes |
@@ -204,7 +204,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `delta-table-logs` | `table` | `_delta_log/{version:020}.json` | if-absent | - | coordinated commits create each log version create-only; before it binds a coordinator state without committed history to a registered location, the coordinator lists that location's log, and otherwise it reads the next log version by exact key, and also the `_last_checkpoint` pointer of a default location without committed history; it lists the default location when it adopts a coordinator state that predates root binding; the operator root migration lists the registered and default locations' logs page by page and copies versions that exist only at the default location create-only; and the Unity Catalog preview lists a table's log |
 | `table-data-files` | `table` | `{data_file}` | if-absent | - | event-stream and usage ingest write Parquet data files directly under the bound table's location, create-only |
 | `flow-worker-smoke-data` | `workspace` | `warehouse/pipeline_smoke/{run_id}/{task_key}/part-00000-{suffix}.parquet` | if-absent | - | the reference worker writes its smoke table's data file create-only; the API commits the table's log |
-| `flow-task-outputs` | `workspace` | `outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet` | if-absent | - | the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run |
+| `flow-task-outputs` | `workspace` | `outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet` | if-absent | - | the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification |
 | `orchestration-run-key-reservations` | `workspace` | `run_keys/{hex_run_key}.json` | if-absent | if-match | run-key reservations are created once; the fingerprint backfill updates them by version match |
 | `orchestration-backfill-idempotency` | `workspace` | `orchestration/backfills/idempotency/{encoded_key}.json` | if-absent | if-match or unconditional | create_backfill claims the key create-only and finalizes it by version match, or without a precondition when it holds no version |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/{plan_id}.json` | if-absent | - | manual and automation runs freeze plans create-only; dispatch and sweep load them |
@@ -213,6 +213,7 @@ when the API sets `ARCO_ORCH_COMPACTOR_URL` and every flow controller sets
 | `orchestration-task-logs` | `workspace` | `logs/{run_id}/{task_key}/attempt-{attempt}.log` | if-absent | - | only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/{l0/{delta_id}\|base/{snapshot_id}}/{table}.parquet, state/orchestration/manifests/{revision}.json` | if-absent | - | the flow compactor writes immutable L0, base and manifest objects create-only and lists them for on-demand checks or opt-in periodic repair checks; any controller or API without a remote compactor URL compacts in-process and writes them itself |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | if-absent | if-match | every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that |
+| `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/{sealed-cut}.json` | - | - | an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest |
 | `retention-mutation-epoch` | `workspace` | `retention/coordination/mutation-epoch.json` | if-absent | if-match | control-store GC, maintenance root publication and catalog repair claim the workspace retention epoch create-only, then by version match |
 | `maintenance-retention-pins` | `workspace` | `retention/pins/{pin_id}/{latest\|revisions/{revision}}.json` | if-absent | - | maintenance activation publishes a source pin create-only under the retention epoch; GC lists pins to protect their targets and deletes expired ones; catalog repair lists them to build its protection set |
 | `workspace-snapshot-records` | `workspace` | `retention/snapshots/{snapshot_id}.json` | - | - | workspace snapshot records that retention pins can target |
@@ -374,11 +375,12 @@ empty prefix covers the whole root.
 
 | Family | Root | Prefix | Operations | Enabled when |
 |---|---|---|---|---|
-| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read | always |
+| `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read, create, list | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | delete | `orchestration-repair` |
 | `orchestration-manifest-pointer` | `workspace` | `state/orchestration/manifest.pointer.json` | read, create, overwrite | always |
+| `orchestration-retained-cuts` | `workspace` | `state/orchestration/recovery-cuts/` | read | always |
 
 ### `flow-dispatcher` (`arco_flow_dispatcher`)
 
@@ -400,6 +402,7 @@ empty prefix covers the whole root.
 | `orchestration-ledger-events` | `workspace` | `ledger/orchestration/` | read, create | always |
 | `orchestration-compaction-lock` | `bucket` | `locks/orchestration.compaction.lock.json` | read, create, overwrite | always |
 | `orchestration-deploy-manifests` | `workspace` | `manifests/` | read | always |
+| `flow-task-outputs` | `workspace` | `outputs/` | read | always |
 | `orchestration-accepted-plans` | `workspace` | `accepted_plans/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | read | always |
 | `orchestration-state-artifacts` | `workspace` | `state/orchestration/` | create | `flow-local-compaction` |

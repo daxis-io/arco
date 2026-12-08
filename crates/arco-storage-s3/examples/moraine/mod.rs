@@ -182,7 +182,7 @@ async fn mutate(
 }
 
 // No downstream activity is in the measured authority path.
-struct NoDelivery;
+pub struct NoDelivery;
 impl CatalogProjectionNotifier for NoDelivery {
     fn notify(&self, _: &ProjectionIntentV1) -> arco_catalog::Result<()> {
         Ok(())

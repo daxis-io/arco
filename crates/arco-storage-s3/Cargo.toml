@@ -33,6 +33,7 @@ tokio = { workspace = true, optional = true }
 ulid = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 tokio = { workspace = true }
 ulid = { workspace = true }
 

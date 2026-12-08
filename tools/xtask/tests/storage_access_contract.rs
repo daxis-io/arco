@@ -110,6 +110,8 @@ const DIRECTORY: &str = "crates/arco-catalog/src/state_store/control_mvp/directo
 const FLOW_AUTOMATION_RECONCILER: &str =
     "crates/arco-flow/src/bin/arco_flow_automation_reconciler.rs";
 const FLOW_COMPACTOR_MAIN: &str = "crates/arco-flow/src/bin/arco_flow_compactor.rs";
+const FLOW_COMPACTOR_REPLAY: &str =
+    "crates/arco-flow/src/orchestration/compactor/service/replay.rs";
 const FLOW_COMPACTOR_SERVICE: &str = "crates/arco-flow/src/orchestration/compactor/service.rs";
 const FLOW_DISPATCHER: &str = "crates/arco-flow/src/bin/arco_flow_dispatcher.rs";
 const FLOW_LEDGER: &str = "crates/arco-flow/src/orchestration/ledger.rs";
@@ -549,12 +551,12 @@ impl Gate {
             ),
             Self::ApiLocalOrchestrationCompaction => (
                 API_ORCHESTRATION_COMPACTION,
-                Item::Fn("compact_orchestration_events_with_fencing"),
+                Item::Fn("compact_orchestration_events_requiring"),
                 "let compactor = MicroCompactor::new(storage);",
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_events_and_compact_from_snapshot"),
+                Item::Fn("append_checked_events_and_compact"),
                 "let compactor = MicroCompactor::new(storage.clone());",
             ),
             Self::UnityCatalog => (
@@ -959,7 +961,7 @@ fn ledger_families() -> Vec<Family> {
                 always(FlowSweeper, &[Read, Create]),
                 always(FlowAutomationReconciler, &[Read, Create]),
                 always(FlowTimerIngest, &[Read, Create]),
-                always(FlowCompactor, &[Read]),
+                always(FlowCompactor, &[Read, Create]),
             ],
             create: CREATE_ONLY,
             overwrite: NONE,
@@ -983,8 +985,14 @@ fn ledger_families() -> Vec<Family> {
                     Item::Fn("append"),
                     "let existing = self.storage.get_raw(&path).await?;",
                 ),
+                does(
+                    Create,
+                    FLOW_COMPACTOR_REPLAY,
+                    Item::Fn("put_immutable"),
+                    ".put_raw(path, data.clone(), WritePrecondition::DoesNotExist)",
+                ),
             ],
-            note: "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
+            note: "every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
         },
         Family {
             id: "metastore-ledger-events",
@@ -1444,7 +1452,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("append_events_and_compact_from_snapshot"),
+                    Item::Fn("append_checked_events_and_compact"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 does(
@@ -2257,7 +2265,7 @@ fn manifest_families() -> Vec<Family> {
 
 #[allow(clippy::too_many_lines)]
 fn delta_families() -> Vec<Family> {
-    use Component::{Api, FlowWorker};
+    use Component::{Api, FlowSweeper, FlowWorker};
     use Op::{Create, Delete, List, Overwrite, Read};
     let delta = sample_delta_paths();
     let registered =
@@ -2582,7 +2590,7 @@ fn delta_families() -> Vec<Family> {
             prefix: "outputs/".into(),
             key_template: "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
             samples: strings(["outputs/run/analytics.daily/attempt-1-att_1/part-00000.parquet"]),
-            access: vec![always(Api, &[Read, Create])],
+            access: vec![always(Api, &[Read, Create]), always(FlowSweeper, &[Read])],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -2611,8 +2619,13 @@ fn delta_families() -> Vec<Family> {
                     Item::Fn("read"),
                     ".get_range_with_ownership(path, offset..end)",
                 ),
+                caller(
+                    FLOW_SWEEPER_SERVICE,
+                    Item::Fn("retry_pending_publications"),
+                    "ScopedStoragePublicationVerifier::new(state.storage.clone())",
+                ),
             ],
-            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
+            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification",
         },
     ]
 }
@@ -2978,6 +2991,32 @@ fn orchestration_families() -> Vec<Family> {
                 ),
             ],
             note: "every orchestration compaction publishes the manifest pointer, create-only the first time and by version match after that",
+        },
+        Family {
+            id: "orchestration-retained-cuts",
+            root: Root::Workspace,
+            prefix: "state/orchestration/recovery-cuts/".into(),
+            key_template: "state/orchestration/recovery-cuts/{sealed-cut}.json",
+            samples: strings(["state/orchestration/recovery-cuts/cut-01.json"]),
+            access: vec![always(FlowCompactor, &[Read])],
+            create: NONE,
+            overwrite: NONE,
+            unreached: None,
+            shared_prefix_group: None,
+            anchors: vec![
+                key(
+                    FLOW_COMPACTOR_MAIN,
+                    Item::Const("RETAINED_CUT_PREFIX"),
+                    r#""state/orchestration/recovery-cuts/""#,
+                ),
+                does(
+                    Read,
+                    FLOW_COMPACTOR_MAIN,
+                    Item::Fn("restore_handler"),
+                    ".get_raw(&request.retained_cut_path)",
+                ),
+            ],
+            note: "an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest",
         },
     ]
 }

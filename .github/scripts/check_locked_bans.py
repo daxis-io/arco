@@ -32,13 +32,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Crates with open advisories that only test-only workspace members may reach,
-# directly or transitively. Each key is a cargo-deny package spec.
-TEST_ONLY: dict[str, tuple[str, ...]] = {
-    # RUSTSEC-2026-0194 and RUSTSEC-2026-0195 (tracking #327): production
-    # storage resolves quick-xml 0.41; the iceberg 0.8 REST client still
-    # resolves older copies through reqsign and opendal.
-    "quick-xml:<0.41": ("arco-integration-tests",),
-}
+# directly or transitively. Each key is a cargo-deny package spec. Empty since
+# the Iceberg REST test client moved to iceberg 0.11, which locks no opendal,
+# reqsign or quick-xml <0.41 (#327).
+TEST_ONLY: dict[str, tuple[str, ...]] = {}
 
 _COMPARATOR_RE = re.compile(r"(<=|>=|<|>|=)\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")

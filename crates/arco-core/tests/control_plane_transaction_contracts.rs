@@ -8,7 +8,8 @@
 #![allow(clippy::expect_used)]
 
 use arco_core::orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
+    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRestoreCutRequest,
+    OrchestrationSalvageRebuildRequest,
 };
 use arco_core::sync_compact::{SyncCompactRequest, SyncCompactResponse, VisibilityStatus};
 
@@ -81,9 +82,9 @@ fn orchestration_compact_request_requires_canonical_fencing_fields() {
 }
 
 #[test]
-fn orchestration_rebuild_request_serializes_canonical_fencing_field() {
-    let request = OrchestrationRebuildRequest {
-        rebuild_manifest_path: "state/orchestration/rebuilds/rebuild-01.json".to_string(),
+fn orchestration_salvage_request_serializes_canonical_fencing_field() {
+    let request = OrchestrationSalvageRebuildRequest {
+        salvage_manifest_path: "state/orchestration/rebuilds/rebuild-01.json".to_string(),
         fencing_token: 7,
         lock_path: "locks/orchestration.compaction.lock.json".to_string(),
         request_id: Some("req_rebuild".to_string()),
@@ -99,10 +100,10 @@ fn orchestration_rebuild_request_serializes_canonical_fencing_field() {
 }
 
 #[test]
-fn orchestration_rebuild_request_rejects_legacy_epoch_alias() {
-    let err = serde_json::from_str::<OrchestrationRebuildRequest>(
+fn orchestration_salvage_request_rejects_legacy_epoch_alias() {
+    let err = serde_json::from_str::<OrchestrationSalvageRebuildRequest>(
         r#"{
-            "rebuild_manifest_path": "state/orchestration/rebuilds/rebuild-01.json",
+            "salvage_manifest_path": "state/orchestration/rebuilds/rebuild-01.json",
             "epoch": 7,
             "lock_path": "locks/orchestration.compaction.lock.json",
             "request_id": "req_rebuild_legacy"
@@ -114,6 +115,27 @@ fn orchestration_rebuild_request_rejects_legacy_epoch_alias() {
         err.to_string().contains("epoch"),
         "expected legacy alias error, got {err}"
     );
+}
+
+#[test]
+fn orchestration_restore_request_requires_trusted_cut_and_fence() {
+    let request = OrchestrationRestoreCutRequest {
+        retained_cut_path: "state/orchestration/recovery-cuts/cut-01.json".to_string(),
+        retained_cut_sha256: "sha256:abc123".to_string(),
+        expected_destination_pointer_version: Some("destination-v1".to_string()),
+        fencing_token: 9,
+        lock_path: "locks/orchestration.compaction.lock.json".to_string(),
+        request_id: Some("req_restore".to_string()),
+    };
+
+    let json = serde_json::to_value(&request).expect("serialize");
+    assert_eq!(json["retained_cut_sha256"], "sha256:abc123");
+    assert_eq!(json["fencing_token"], 9);
+    assert_eq!(
+        json["lock_path"],
+        "locks/orchestration.compaction.lock.json"
+    );
+    assert!(json.get("epoch").is_none());
 }
 
 #[test]

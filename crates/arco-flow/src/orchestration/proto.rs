@@ -161,6 +161,8 @@ pub fn event_from_proto_envelope(
             .clone()
             .or_else(|| data.run_id().map(ToString::to_string)),
         causation_id: envelope.causation_id.clone(),
+        // Client-supplied protobuf envelopes cannot select fold semantics.
+        fold_capabilities: std::collections::BTreeSet::new(),
         data,
     })
 }

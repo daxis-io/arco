@@ -53,6 +53,15 @@ while holding it, rejects terminal runs unless cancellation was already
 requested, appends the cancel event, and requires the resulting projection to be
 visible before reporting a requested outcome.
 
+A run bound to `dependency_release.verified_output.v1` whose tasks have all
+finished, and that is held open only by owner verification of a required
+output, has stopped executing. `cancel_run` refuses it with
+`StateServiceError::AwaitingPublication` and appends nothing; the API maps it to
+`409` with code `run_awaiting_publication`. A caller that cancels many runs,
+such as a backfill cancel, can skip it as it skips `TerminalRun`.
+`FoldState::run_awaits_publication` reports the same condition from a loaded
+projection.
+
 ## Attempt Identity
 
 Task callbacks are scoped by task key, tenant, workspace, run id, attempt, and

@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -644,16 +644,25 @@ async fn the_dispatch_envelope_carries_the_bindings_the_route_serves() -> Result
     Ok(())
 }
 
+/// Under the verified-output dependency-release rule, a bound run never
+/// dispatches `mart.joined` while `raw.customers` is unverified
+/// (`flow_publication_gate.rs`). The route's 409 is reached by a run that keeps
+/// the legacy rule: one accepted before the rule or, as here, one whose writer
+/// could not establish the fold-capability barrier.
 #[tokio::test]
 async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> Result<()> {
+    let backend = Arc::new(FaultyBackend::default());
+    // The barrier's manifest publication fails, so the run keeps the legacy rule.
+    backend.failing_manifest_writes.store(1, Ordering::SeqCst);
     let run = JoinedRun::new(
-        Arc::new(MemoryBackend::new()),
+        backend.clone(),
         config(DEFAULT_CAP, 8),
         Upstreams {
             customers_published: false,
         },
     )
     .await?;
+    assert_eq!(backend.failing_manifest_writes.load(Ordering::SeqCst), 0);
     let read = run.flow.read(&run.joined, CUSTOMERS).await?;
     assert_eq!(read.status, StatusCode::CONFLICT, "{:?}", read.json());
     assert_eq!(read.error(), "input_not_visible");
@@ -665,6 +674,55 @@ async fn an_upstream_output_that_is_not_verified_yet_is_409_and_retryable() -> R
     // The other, verified input is still served.
     let orders = run.flow.read(&run.joined, ORDERS).await?;
     assert_eq!(orders.status, StatusCode::OK);
+    Ok(())
+}
+
+/// In a run bound to the verified-output rule, `mart.joined` is held while
+/// `raw.customers` is unverified, so no attempt of it can read the unverified
+/// input. Once the late publication verifies, the reader is dispatched and
+/// reads exactly the verified bytes.
+#[tokio::test]
+async fn a_bound_run_holds_the_reader_until_its_input_is_verified() -> Result<()> {
+    let mut flow = Flow::new(Arc::new(MemoryBackend::new()), config(DEFAULT_CAP, 8)).await?;
+    flow.trigger(&[JOINED], true).await?;
+    let ready = flow.dispatch_ready().await?;
+    let customers = ready.get(CUSTOMERS).context("customers is ready")?.clone();
+    for (task_key, attempt) in &ready {
+        flow.start(attempt).await?;
+        match task_key.as_str() {
+            AUDIT | CUSTOMERS => flow.complete(attempt, None).await?,
+            _ => flow.publish(attempt, &parquet_bytes(&[1, 2, 3])).await?,
+        }
+    }
+
+    // The gate holds the reader: nothing is dispatched, so the held task has
+    // no current attempt. A direct read with a token for one is refused before
+    // any input lookup (401), and no bytes are served.
+    assert!(flow.dispatch_ready().await?.is_empty());
+    let held = DispatchedTask {
+        task_key: JOINED.to_string(),
+        task_id: callback_task_id(&flow.run_id, JOINED),
+        attempt: 1,
+        attempt_id: "att_held".to_string(),
+    };
+    let refused = flow.read(&held, CUSTOMERS).await?;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{:?}",
+        refused.json()
+    );
+    assert!(!refused.bytes.starts_with(b"PAR1"));
+
+    // The late publication verifies the output and releases the reader.
+    let verified = parquet_bytes(&[10, 20]);
+    flow.publish(&customers, &verified).await?;
+    let mut ready = flow.dispatch_ready().await?;
+    let joined = ready.remove(JOINED).context("joined is ready")?;
+    flow.start(&joined).await?;
+    let read = flow.read(&joined, CUSTOMERS).await?;
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.json());
+    assert_eq!(read.bytes, verified);
     Ok(())
 }
 
@@ -1101,12 +1159,14 @@ fn watched_body() -> (Body, Arc<AtomicBool>) {
     (Body::from_stream(stream), polled)
 }
 
-/// Memory storage that can fail or corrupt reads of task output objects only.
+/// Memory storage that can fail or corrupt reads of task output objects, and
+/// fail a number of orchestration manifest writes.
 #[derive(Default)]
 struct FaultyBackend {
     inner: MemoryBackend,
     fail_output_reads: AtomicBool,
     corrupt_output_reads: AtomicBool,
+    failing_manifest_writes: AtomicUsize,
 }
 
 impl FaultyBackend {
@@ -1175,6 +1235,18 @@ impl StorageBackend for FaultyBackend {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if path.contains("/state/orchestration/manifests/")
+            && self
+                .failing_manifest_writes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(arco_core::Error::storage(format!(
+                "injected manifest write failure: {path}"
+            )));
+        }
         self.inner.put(path, data, precondition).await
     }
 

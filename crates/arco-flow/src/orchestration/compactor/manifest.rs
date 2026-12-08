@@ -46,11 +46,17 @@ pub const MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL: u32 = 2;
 /// Manifest schema version that makes the selected revision the worker-pull authority.
 pub const MANIFEST_SCHEMA_VERSION_WORKER_PULL: u32 = 3;
 
+/// Required-understanding marker for capability-dependent folds.
+///
+/// A manifest at this version lists its enabled
+/// [`OrchestrationManifest::fold_capabilities`] and keeps its delete-channel and
+/// worker-pull level in [`OrchestrationManifest::fold_capability_base_schema_version`].
+/// Compactors released before this version refuse it, which is the fold-capability
+/// rollout barrier (see [`crate::orchestration::fold_capabilities`]).
+pub const MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES: u32 = 4;
+
 /// Highest manifest schema version this build knows how to reconstruct.
 pub const MANIFEST_SCHEMA_VERSION_MAX: u32 = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
-
-/// Required-understanding marker for capability-dependent folds.
-pub const MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES: u32 = 4;
 
 /// Checked lease-expiry and versioned heartbeat folding.
 pub const LEASE_EXPIRY_V1: &str = "lease_expiry.v1";
@@ -171,6 +177,10 @@ pub struct OrchestrationManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_witness: Option<OrchestrationPublicationWitness>,
 
+    /// Effective inputs for replay of this push publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PublicationReplay>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_pull: Option<PullState>,
 }
@@ -202,6 +212,7 @@ impl OrchestrationManifest {
             l0_count: 0,
             l0_limits: L0Limits::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         }
     }
@@ -311,12 +322,13 @@ impl OrchestrationManifest {
             {
                 return Err("invalid fold capability manifest barrier".to_string());
             }
-            if self
-                .fold_capabilities
-                .iter()
-                .any(|cap| cap != LEASE_EXPIRY_V1)
+            if let Some(capability) =
+                crate::orchestration::fold_capabilities::first_unsupported(&self.fold_capabilities)
             {
-                return Err("manifest requires an unsupported fold capability".to_string());
+                return Err(format!(
+                    "manifest requires an unsupported fold capability '{capability}'; refusing \
+                     to fold forward. Deploy a compactor that implements it."
+                ));
             }
         } else if !self.fold_capabilities.is_empty()
             || self.fold_capability_base_schema_version.is_some()
@@ -437,6 +449,46 @@ impl OrchestrationManifest {
 
         Ok(())
     }
+}
+
+/// How the publishing compactor obtained the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationOrigin {
+    /// The selected writer supplied the batch directly.
+    Live,
+    /// An operator supplied paths without the original publication boundaries.
+    LedgerSalvage,
+}
+
+/// Versioned inputs that cannot be recovered from event envelopes alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent settings of the recorded publication.
+pub struct PublicationReplay {
+    /// Tenant selected by the publishing compactor.
+    pub tenant_id: String,
+    /// Workspace selected by the publishing compactor.
+    pub workspace_id: String,
+    /// Version of the replay contract and persisted-row encoding.
+    pub format_version: u32,
+    /// Version of the pre-event prune, fold, and materialization rules.
+    pub fold_version: u32,
+    /// Origin of this batch. Older manifests can lack provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PublicationOrigin>,
+    /// First publication folded against a verified empty workspace.
+    pub from_genesis: bool,
+    /// Whether pre-event pruning and delta deletions were enabled.
+    pub emit_tombstones: bool,
+    /// Effective terminal run retention window; zero disables pruning those runs.
+    pub terminal_run_days: u32,
+    /// Stable fingerprint identifying the tenant HMAC key used by the fold.
+    pub tenant_key_version: String,
+    /// Whether this publication replaced the entire base.
+    pub merged_to_base: bool,
+    /// Whether an advancing committed watermark also advanced visibility.
+    pub visible_durability: bool,
 }
 
 /// Exact immutable evidence for the event batch processed by one manifest revision.
@@ -798,57 +850,64 @@ impl TablePaths {
     /// Returns all non-empty table paths.
     #[must_use]
     pub fn all(&self) -> HashMap<String, &str> {
+        self.artifacts()
+            .into_iter()
+            .map(|(name, artifact)| (name, artifact.path()))
+            .collect()
+    }
+
+    pub(crate) fn artifacts(&self) -> HashMap<String, &TableArtifact> {
         let mut paths = HashMap::new();
         if let Some(ref p) = self.runs {
-            paths.insert("runs".to_string(), p.path());
+            paths.insert("runs".to_string(), p);
         }
         if let Some(ref p) = self.tasks {
-            paths.insert("tasks".to_string(), p.path());
+            paths.insert("tasks".to_string(), p);
         }
         for (org_id, p) in &self.catalog_run_index_by_org {
-            paths.insert(format!("catalog_run_index:{org_id}"), p.path());
+            paths.insert(format!("catalog_run_index:{org_id}"), p);
         }
         if let Some(ref p) = self.dep_satisfaction {
-            paths.insert("dep_satisfaction".to_string(), p.path());
+            paths.insert("dep_satisfaction".to_string(), p);
         }
         if let Some(ref p) = self.timers {
-            paths.insert("timers".to_string(), p.path());
+            paths.insert("timers".to_string(), p);
         }
         if let Some(ref p) = self.dispatch_outbox {
-            paths.insert("dispatch_outbox".to_string(), p.path());
+            paths.insert("dispatch_outbox".to_string(), p);
         }
         if let Some(ref p) = self.sensor_state {
-            paths.insert("sensor_state".to_string(), p.path());
+            paths.insert("sensor_state".to_string(), p);
         }
         if let Some(ref p) = self.sensor_evals {
-            paths.insert("sensor_evals".to_string(), p.path());
+            paths.insert("sensor_evals".to_string(), p);
         }
         if let Some(ref p) = self.run_key_index {
-            paths.insert("run_key_index".to_string(), p.path());
+            paths.insert("run_key_index".to_string(), p);
         }
         if let Some(ref p) = self.run_key_conflicts {
-            paths.insert("run_key_conflicts".to_string(), p.path());
+            paths.insert("run_key_conflicts".to_string(), p);
         }
         if let Some(ref p) = self.partition_status {
-            paths.insert("partition_status".to_string(), p.path());
+            paths.insert("partition_status".to_string(), p);
         }
         if let Some(ref p) = self.idempotency_keys {
-            paths.insert("idempotency_keys".to_string(), p.path());
+            paths.insert("idempotency_keys".to_string(), p);
         }
         if let Some(ref p) = self.schedule_definitions {
-            paths.insert("schedule_definitions".to_string(), p.path());
+            paths.insert("schedule_definitions".to_string(), p);
         }
         if let Some(ref p) = self.schedule_state {
-            paths.insert("schedule_state".to_string(), p.path());
+            paths.insert("schedule_state".to_string(), p);
         }
         if let Some(ref p) = self.schedule_ticks {
-            paths.insert("schedule_ticks".to_string(), p.path());
+            paths.insert("schedule_ticks".to_string(), p);
         }
         if let Some(ref p) = self.backfills {
-            paths.insert("backfills".to_string(), p.path());
+            paths.insert("backfills".to_string(), p);
         }
         if let Some(ref p) = self.backfill_chunks {
-            paths.insert("backfill_chunks".to_string(), p.path());
+            paths.insert("backfill_chunks".to_string(), p);
         }
         paths
     }
@@ -1252,13 +1311,12 @@ mod tests {
                 base >= MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL
             );
         }
+        // Every registered capability is supported; an unregistered one fails closed.
         let mut manifest = OrchestrationManifest::new("revision");
-        manifest.enable_fold_capability("dependency_release.verified_output.v1");
-        assert!(!manifest_supports(
-            &manifest,
-            "dependency_release.verified_output.v1"
-        ));
-        assert!(manifest.validate_delete_channel().is_err());
+        manifest.enable_fold_capability("future_area.feature.v9");
+        assert!(!manifest_supports(&manifest, "future_area.feature.v9"));
+        let error = manifest.validate_delete_channel().unwrap_err();
+        assert!(error.contains("future_area.feature.v9"), "{error}");
     }
     #[test]
     fn test_manifest_serialization() {
@@ -1642,6 +1700,60 @@ mod tests {
             .validate_delete_channel()
             .expect_err("an unknown future manifest schema must fail closed");
         assert!(error.contains("newer than this build supports"), "{error}");
+    }
+
+    #[test]
+    fn dependency_release_shares_the_capability_barrier_with_lease_expiry() {
+        use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let mut manifest = tombstone_bearing_manifest();
+        manifest.enable_fold_capability(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1);
+        // Compactors released before the barrier accepted at most version 3.
+        assert_eq!(
+            manifest.schema_version,
+            MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+        );
+        assert_eq!(
+            manifest.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
+        );
+        assert!(manifest.declares_delete_channel());
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+
+        // Both capabilities share one barrier and one base schema level.
+        manifest.enable_fold_capability(LEASE_EXPIRY_V1);
+        manifest.promote_base_schema(MANIFEST_SCHEMA_VERSION_LEGACY);
+        assert_eq!(
+            manifest.fold_capability_base_schema_version,
+            Some(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL)
+        );
+        let round_trip: OrchestrationManifest =
+            serde_json::from_slice(&serde_json::to_vec(&manifest).expect("serialize"))
+                .expect("deserialize");
+        assert!(manifest_supports(
+            &round_trip,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        assert!(manifest_supports(&round_trip, LEASE_EXPIRY_V1));
+
+        // A barrier stripped of its capabilities, or capabilities without the
+        // barrier, fail closed.
+        let mut stripped = manifest.clone();
+        stripped.fold_capabilities.clear();
+        assert!(stripped.validate_delete_channel().is_err());
+        let mut unmarked = OrchestrationManifest::new("01HQXYZ123REV");
+        unmarked
+            .fold_capabilities
+            .insert(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string());
+        assert!(unmarked.validate_delete_channel().is_err());
+        assert!(!manifest_supports(
+            &unmarked,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
     }
 
     #[test]

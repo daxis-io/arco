@@ -210,6 +210,9 @@ async fn operator_can_host_the_real_dispatcher_router() {
 async fn http_mode_refuses_timer_without_an_enqueue_acknowledgement() {
     let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("provision timer fixture");
     append_events_and_compact(
         &LedgerWriter::new(storage.clone()),
         None,

@@ -494,7 +494,7 @@ impl OrchestrationLedgerWriter for CompactingLedgerWriter {
 }
 
 #[cfg(test)]
-pub(crate) fn provision_test_workspace(storage: &ScopedStorage) -> Result<(), FlowError> {
+pub fn provision_test_workspace(storage: &ScopedStorage) -> Result<(), FlowError> {
     futures::executor::block_on(MicroCompactor::provision_workspace(storage))
 }
 

@@ -42,6 +42,20 @@ older row versions. Existing deltas retain their original merge rules. Without
 this distinction, a reconstructed projection could discard an accepted
 heartbeat, completion, or expiry while retaining its idempotency key.
 
+Manifest order also holds, whether or not lease expiry is enabled, for every new
+delta in a workspace whose selected manifest carries any fold capability, and
+for a delta whose batch requires one. Readers released with the barrier
+(#548 onward) validate the manifest's capabilities before they use its
+projection, and they merge ordered deltas. Compactors released before the
+barrier refuse the manifest's schema. A projection reader released before #548
+does not: an API, dispatcher, sweeper or controller of that age loads the
+projection without validating the schema and would merge these deltas by event
+ID. Readers must therefore be upgraded first (see "Deployment order" under
+"Fold capability barrier"). Without ordered deltas, a late publication claim
+accepted after a completion, but minted with a lower event ID by another API
+replica, could be dropped on reload while its idempotency key blocks the retry.
+Workspaces without a capability keep the original merge rule.
+
 The deadline is the later of attempt start and the last accepted heartbeat,
 plus the configured timeout and 30 seconds of grace. Only the reaper clock being
 ahead of the heartbeat receiver consumes the skew budget. Wake and activation
@@ -87,3 +101,85 @@ sweeper, reconciler and compactors; then enable compactor advertisement and
 confirm the selected manifest before enabling dependent writers.
 Future fold changes add their own versioned capability name and reader support;
 unknown capabilities fail closed, and existing names are not repurposed.
+
+Two capabilities use this barrier: `lease_expiry.v1` and
+`dependency_release.verified_output.v1` (ADR-020, "verified-output dependency
+release"). One registry, `orchestration::fold_capabilities`, lists every
+capability a build implements, and manifest validation refuses any other. Both
+capabilities are enabled through the same path, which adds the name to
+`fold_capabilities` and raises the schema. They differ only in what triggers the
+enabling:
+
+- Compactors configured as ready (`ARCO_FLOW_LEASE_EXPIRY_FOLD_READY`) enable
+  `lease_expiry.v1`, and writers refresh it through the compactor. No other path
+  enables it: a compaction request, local or a remote fenced `/compact`, that
+  names `lease_expiry.v1` while the marker is absent is refused (400) by a
+  compactor that is not ready, and nothing is folded or published.
+- The writer that binds the first run enables
+  `dependency_release.verified_output.v1`. Before it writes any bound event, it
+  requests a capability-only fenced compaction, either locally or as a remote
+  `/compact` request whose `required_fold_capabilities` names the capability. It
+  then checks that the selected manifest supports the capability. If it does
+  not, the run keeps the legacy rule.
+
+Remote compaction requests for bound work carry the same field, and compactors
+released before it reject the request as an unknown field. A compaction that
+folds an event naming a capability in its server-authored envelope also enables
+that capability, and it refuses capabilities this build does not implement.
+
+Each capability is first enabled only under its own readiness rule. A marker
+the selected manifest already carries is never removed: a compactor rolled back
+to a configuration that would not enable it keeps it on every manifest it
+publishes.
+
+Deployment order. Every state reader and every compactor must run a release
+with the barrier before any workspace gets its first capability marker. A
+workspace gets one when a ready compactor publishes `lease_expiry.v1`, or when
+an upgraded API or automation reconciler binds its first run to
+`dependency_release.verified_output.v1`. Roll out in this order:
+
+1. compactors, with `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` off;
+2. the other state readers: dispatcher, sweeper and other controllers;
+3. the writers that bind runs: the API and the automation reconciler.
+
+Set `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` only after all three steps are done.
+Once any workspace carries a marker, never roll a reader back to a release
+before #548: it would read the projection without validating the schema and
+merge ordered deltas by event ID. A reader from #548 onward that lacks one of
+the manifest's capabilities fails closed instead, and a compactor rollback
+halts compaction for the workspace.
+
+A new capability adds its name to the registry, defines its readiness rule,
+binds new work only through a server-authored field, and establishes the
+barrier before its first dependent fact.
+
+## Exact recovery through a selected cut
+
+A push cut pins the tenant, workspace, pointer bytes and immutable revision.
+Follow the selected parent links from verified genesis and fold each witnessed
+batch in event-ID order. Empty publications and repeated occurrences in separate
+publications retain their positions. Within a batch, distinct events with the
+same ID are ambiguous. The receipt witness keeps its original encoding.
+
+Version 1 records the fold version, delete-channel setting, terminal retention
+window, tenant key fingerprint, watermark durability and base replacement
+decision. The selected delta records its merge rule. A reader applies the same
+prune before each event and reconstructs the materialized predecessor before
+the next batch. Exact recovery requires the corresponding key and understood
+inputs throughout the chain. An older publication without these inputs requires
+a new genesis for version 1. This format has no legacy checkpoint importer.
+A salvage publication disqualifies its descendants from exact export.
+
+Each replayed publication uses its own selected manifest's exact capability
+set, including empty capability barriers. Destination rollout flags govern live
+promotion only. Restore rejects any recorded capability the build cannot
+implement and checks the reconstructed capability set in every replayed
+revision's projection digest. Existing verified-output manifests and historical receipt witnesses
+remain readable without replay metadata. Reading them does not establish an
+exact recovery baseline.
+
+An independently retained cut bounds recovery after loss of the primary
+pointer. Preserve transaction records and root super-manifests alongside the
+cut for outstanding root read tokens. The cut retains the original selected
+manifest identities and referenced projection artifacts. Ledger-only salvage
+cannot establish which published claims won.

@@ -566,6 +566,7 @@ dependencies = [
  "arco-core",
  "arco-storage-object-store",
  "async-trait",
+ "base64",
  "bytes",
  "chrono",
  "futures",

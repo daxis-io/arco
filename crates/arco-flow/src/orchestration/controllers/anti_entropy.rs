@@ -537,6 +537,10 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, ready_at: Option<DateTime<Utc>>) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run1".to_string(),
             task_key: task_key.to_string(),
             state,

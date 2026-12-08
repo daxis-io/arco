@@ -49,6 +49,11 @@ pub trait OrchestrationLedgerWriter: Send + Sync {
     ) -> impl Future<Output = std::result::Result<(), String>> + Send;
 }
 
+/// Error text the ledger reports when an event ID is already taken by a
+/// different payload. A writer that minted the ID itself may mint another and
+/// retry.
+pub const EVENT_ID_TAKEN: &str = "already exists with a different payload";
+
 /// Largest forward clock slack accepted in an appended event id.
 ///
 /// Event ids are the fold's replay order, and the compactor advances the
@@ -195,7 +200,7 @@ impl LedgerWriter {
                 } else {
                     Err(Error::Storage {
                         message: format!(
-                            "orchestration event '{}' already exists with a different payload",
+                            "orchestration event '{}' {EVENT_ID_TAKEN}",
                             event.event_id
                         ),
                         source: None,

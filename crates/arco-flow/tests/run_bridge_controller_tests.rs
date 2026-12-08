@@ -88,6 +88,7 @@ fn sensor_eval_row(
 
 fn existing_run(run_id: &str) -> RunRow {
     RunRow {
+        fold_capabilities: std::collections::BTreeSet::default(),
         run_id: run_id.to_string(),
         plan_id: "plan-existing".to_string(),
         state: RunState::Triggered,

@@ -7,9 +7,8 @@
 //! In cloud deployments, this is done via the `arco-flow-compactor` Cloud Run service.
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-use arco_core::orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse,
-};
+use arco_core::orchestration_compaction::OrchestrationCompactRequest;
+use arco_core::orchestration_compaction::OrchestrationCompactionResponse;
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 use std::sync::OnceLock;
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -77,7 +76,37 @@ pub async fn compact_orchestration_events_fenced(
     lock_path: &str,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCompactionResponse> {
-    if event_paths.is_empty() {
+    compact_orchestration_events_fenced_requiring(
+        url,
+        event_paths,
+        fencing_token,
+        lock_path,
+        request_id,
+        &std::collections::BTreeSet::new(),
+    )
+    .await
+}
+
+/// Requests fenced orchestration compaction of events that depend on fold capabilities.
+///
+/// A non-empty `required_fold_capabilities` is sent with the request. A
+/// compactor that predates the field rejects the request instead of folding the
+/// events, and a newer compactor rejects capabilities it does not implement.
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request fails, the service returns a non-success
+/// status, or the response cannot be decoded.
+pub async fn compact_orchestration_events_fenced_requiring(
+    url: &str,
+    event_paths: Vec<String>,
+    fencing_token: u64,
+    lock_path: &str,
+    request_id: Option<&str>,
+    required_fold_capabilities: &std::collections::BTreeSet<String>,
+) -> Result<OrchestrationCompactionResponse> {
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    if event_paths.is_empty() && required_fold_capabilities.is_empty() {
         return Ok(OrchestrationCompactionResponse {
             events_processed: 0,
             delta_id: None,
@@ -89,23 +118,25 @@ pub async fn compact_orchestration_events_fenced(
         });
     }
 
-    compact_orchestration_events_fenced_impl(
+    publish_fenced_compaction(
         url,
         &event_paths,
         fencing_token,
         lock_path,
         request_id,
+        required_fold_capabilities,
     )
     .await
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-async fn compact_orchestration_events_fenced_impl(
+pub(crate) async fn publish_fenced_compaction(
     url: &str,
     event_paths: &[String],
     fencing_token: u64,
     lock_path: &str,
     request_id: Option<&str>,
+    required_fold_capabilities: &std::collections::BTreeSet<String>,
 ) -> Result<OrchestrationCompactionResponse> {
     const MAX_ATTEMPTS: usize = 3;
     let client = shared_http_client()?;
@@ -126,6 +157,7 @@ async fn compact_orchestration_events_fenced_impl(
                 fencing_token,
                 lock_path: lock_path.to_string(),
                 request_id: request_id.map(str::to_string),
+                required_fold_capabilities: required_fold_capabilities.iter().cloned().collect(),
             })
             .timeout(REQUEST_TIMEOUT);
 
@@ -386,7 +418,21 @@ pub async fn compact_orchestration_events_fenced(
     _fencing_token: u64,
     _lock_path: &str,
     _request_id: Option<&str>,
-) -> Result<arco_core::OrchestrationCompactionResponse> {
+) -> Result<OrchestrationCompactionResponse> {
+    Err(Error::configuration(
+        "orchestration compaction requires the 'gcp', 'test-utils', or 'http-client' feature",
+    ))
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn publish_fenced_compaction(
+    _url: &str,
+    _event_paths: &[String],
+    _fencing_token: u64,
+    _lock_path: &str,
+    _request_id: Option<&str>,
+    _required_fold_capabilities: &std::collections::BTreeSet<String>,
+) -> Result<OrchestrationCompactionResponse> {
     Err(Error::configuration(
         "orchestration compaction requires the 'gcp', 'test-utils', or 'http-client' feature",
     ))

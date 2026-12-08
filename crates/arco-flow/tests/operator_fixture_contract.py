@@ -138,15 +138,50 @@ class FixtureContract(unittest.TestCase):
                 'headers': {'Authorization': 'Bearer task-token'},
                 'payload': {'output': {'publication': {'objectPath': 'outputs/run-1/result.parquet'}}},
             }))
+            pending = fixture.PENDING / 'transport-task.json'
+            pending.write_text(json.dumps({'taskId': 'transport-task', 'body': json.dumps({'taskId': 'task-1'})}))
             body = json.dumps({'taskId': 'task-1', 'changeImmutableField': 'objectPath'}).encode()
             handler = object.__new__(fixture.Handler)
             handler.path = '/replay'
             handler.headers = {'Content-Length': str(len(body))}
             handler.rfile = io.BytesIO(body)
             handler.respond = MagicMock()
-            with patch.object(fixture, 'urlopen', side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, None)):
+            refusal = io.BytesIO(json.dumps({'error': 'invalid_argument'}).encode())
+            with patch.object(fixture, 'urlopen',
+                              side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, refusal)):
                 handler.do_POST()
-            handler.respond.assert_called_once_with(200, {'replayed': False, 'status': 409})
+            handler.respond.assert_called_once_with(
+                200, {'replayed': False, 'status': 409, 'error': 'invalid_argument'})
+            # A refused changed claim leaves the queue message for the attempt's own replay.
+            self.assertTrue(pending.exists())
+
+    def test_replay_reports_a_terminal_attempt_and_acknowledges_its_queue_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            os.environ['ARCO_FLOW_FIXTURE_ROOT'] = directory
+            spec = importlib.util.spec_from_file_location('fixture', Path(__file__).with_name('pilot_flow_http_fixture.py'))
+            fixture = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fixture)
+            fixture.callback_record_path('task-1').write_text(json.dumps({
+                'url': 'http://127.0.0.1:5187/api/v1/tasks/task-1/completed',
+                'headers': {}, 'payload': {'attempt': 1},
+            }))
+            pending = fixture.PENDING / 'transport-task.json'
+            pending.write_text(json.dumps({'taskId': 'transport-task', 'body': json.dumps({'taskId': 'task-1'})}))
+            body = json.dumps({'taskId': 'task-1'}).encode()
+            handler = object.__new__(fixture.Handler)
+            handler.path = '/replay'
+            handler.headers = {'Content-Length': str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.respond = MagicMock()
+            refusal = io.BytesIO(json.dumps({'error': 'task_already_terminal', 'state': 'FAILED'}).encode())
+            with patch.object(fixture, 'urlopen',
+                              side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, refusal)):
+                handler.do_POST()
+            # The refusal is reported, never raised: raising would drop the connection.
+            handler.respond.assert_called_once_with(
+                200, {'replayed': False, 'status': 409, 'error': 'task_already_terminal'})
+            self.assertFalse(pending.exists())
+            self.assertTrue((fixture.DONE / pending.name).exists())
 
     def test_optimized_python_refuses_before_starting_processes_or_creating_receipts(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -262,6 +262,8 @@ pub struct ControlMvpStateStore {
     cache_namespace: Option<DurableAuthorityBinding>,
     durable_authority_binding: Option<Arc<DurableAuthorityBinding>>,
     absent_restore_fence: Option<Arc<ControlMvpRestoreFenceWitness>>,
+    #[cfg(feature = "test-utils")]
+    pub(crate) inline_fixture_ids: bool,
     bounded_recovery_bytes: Option<Arc<std::sync::Mutex<usize>>>,
 }
 
@@ -664,6 +666,8 @@ impl ControlMvpStateStore {
             cache_namespace: None,
             durable_authority_binding: None,
             absent_restore_fence: None,
+            #[cfg(feature = "test-utils")]
+            inline_fixture_ids: false,
             bounded_recovery_bytes: None,
         };
         store.with_read_cache_config(ControlMvpReadCacheConfig::default())
@@ -957,6 +961,18 @@ impl ControlMvpStateStore {
             |request_id| format!("tx-{next_sequence:020}-{request_id}-{suffix}"),
         );
         let manifest_id = format!("manifest-{next_sequence:020}-{suffix}");
+
+        // The loopback renderer may race stock prewrites or another render of the same key.
+        #[cfg(feature = "test-utils")]
+        let (tx_id, manifest_id) = if self.inline_fixture_ids {
+            let nonce = Ulid::new();
+            (
+                format!("inline-{nonce}-{tx_id}"),
+                format!("inline-{nonce}-{manifest_id}"),
+            )
+        } else {
+            (tx_id, manifest_id)
+        };
 
         Ok(ControlMvpTxn {
             store: self.clone(),

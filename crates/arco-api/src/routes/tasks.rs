@@ -174,10 +174,13 @@ struct ParquetTaskStateLookup {
 impl ParquetTaskStateLookup {
     async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
         let compactor = MicroCompactor::new(storage.clone());
-        let (manifest, state) = compactor
-            .load_state()
-            .await
-            .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
+        let (manifest, state) = compactor.load_state().await.map_err(|error| match error {
+            arco_flow::error::Error::MissingManifestPointer { .. } => {
+                tracing::warn!(%error, "task lookup has no selected Flow state");
+                ApiError::not_found("task not found")
+            }
+            error => ApiError::internal(format!("failed to load orchestration state: {error}")),
+        })?;
         Ok(Self {
             state: Arc::new(state),
             run_id_scope,

@@ -494,6 +494,11 @@ impl OrchestrationLedgerWriter for CompactingLedgerWriter {
 }
 
 #[cfg(test)]
+pub(crate) fn provision_test_workspace(storage: &ScopedStorage) -> Result<(), FlowError> {
+    futures::executor::block_on(MicroCompactor::provision_workspace(storage))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ops::Range;
@@ -674,7 +679,7 @@ mod tests {
 
     fn sample_storage_with_backend<B: StorageBackend>(backend: Arc<B>) -> ScopedStorage {
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
-        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        provision_test_workspace(&storage).unwrap();
         storage
     }
 

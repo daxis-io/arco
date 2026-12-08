@@ -59,7 +59,9 @@ Stop writers and destructive repairs. Preserve the ledger, snapshots and
 projections. A snapshot at any ID could have been staged before the pointer
 CAS or previously selected. Even an empty listing can omit that history.
 Live push and pull refuse to bootstrap. Upstream push producers may already
-have appended events before receiving the compaction error.
+have appended events before receiving the compaction error. Scoped task and
+individual run lookups return HTTP 404 when no selected state can authorize
+the resource. The API logs the missing-pointer diagnostic.
 
 If provisioning lost its acknowledgement, inspect the exact pointer key. A
 pending pointer in the independently allocated scope allows the first writer

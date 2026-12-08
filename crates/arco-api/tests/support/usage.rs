@@ -53,6 +53,9 @@ async fn production_usage_owner_minio() {
 async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
     let activity =
         event_streams::seed_activity_table(backend.clone(), root, WORKSPACE, RECORDER).await;
+    MicroCompactor::provision_workspace(&activity.storage)
+        .await
+        .expect("provision usage fixture");
     let table_id = seed_usage_table(&activity.storage).await;
     let mut config = production_rs256_config(root);
     config.unity_catalog.activity_tables = serde_json::from_value(json!({

@@ -114,10 +114,7 @@ struct NoListFaultBackend {
 fn workspace_backend() -> Arc<MemoryBackend> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).unwrap();
-    futures::executor::block_on(
-        arco_flow::orchestration::compactor::MicroCompactor::provision_workspace(&storage),
-    )
-    .unwrap();
+    crate::orchestration_compaction::provision_test_workspace(&storage).unwrap();
     backend
 }
 

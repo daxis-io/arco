@@ -114,10 +114,7 @@ impl Fixture {
             .unwrap()
             .with_storage_prefix(PREFIX)
             .unwrap();
-        futures::executor::block_on(
-            arco_flow::orchestration::compactor::MicroCompactor::provision_workspace(&storage),
-        )
-        .unwrap();
+        crate::orchestration_compaction::provision_test_workspace(&storage).unwrap();
         Self { backend, file }
     }
 

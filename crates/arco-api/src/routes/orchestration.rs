@@ -5337,11 +5337,15 @@ pub(crate) async fn get_run(
 
     ensure_workspace(&ctx, &workspace_id)?;
     let service = state_service_for_request(&ctx, &state)?;
-    let run = service
-        .get_run(&run_id)
-        .await
-        .map_err(api_error_from_state_service_error)?
-        .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+    let run = match service.get_run(&run_id).await {
+        Ok(run) => run,
+        Err(FlowStateServiceError::Flow(error @ FlowError::MissingManifestPointer { .. })) => {
+            tracing::warn!(%error, "run lookup has no selected Flow state");
+            None
+        }
+        Err(error) => return Err(api_error_from_state_service_error(error)),
+    }
+    .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
     let response = run_response_from_flow(workspace_id, run);
 
     Ok(Json(response))

@@ -1872,7 +1872,13 @@ mod manifests {
 
     #[tokio::test]
     async fn test_manifest_deploy_get_list_idempotent() -> Result<()> {
-        let router = test_router();
+        let backend = std::sync::Arc::new(arco_core::MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
+        let router = ServerBuilder::new()
+            .debug(true)
+            .storage_backend(backend)
+            .build()
+            .test_router();
 
         let request = serde_json::json!({
             "manifestVersion": "1.0",

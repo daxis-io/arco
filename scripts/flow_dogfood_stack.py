@@ -926,6 +926,13 @@ class Stack:
             )
             self._wait_ready("s3", self.s3_url)
         self._ensure_bucket()
+        if self.config.s3_endpoint is None:
+            # This invocation allocated the private, empty Moto process.
+            subprocess.run(  # noqa: S603 - fixed binary and subcommand
+                [str(bin_dir / "arco_flow_compactor"), "provision-workspace"],
+                env={**self._scope_env(), **self._storage_env()},
+                check=True,
+            )
 
         compactor_url = self._compactor_client_url(self._internal_token())
         self._start(

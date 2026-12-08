@@ -23,6 +23,59 @@ PI-3 production behavior in the checked-in repo:
 - if temporary compatibility fallback is required, roll back the affected services to the last
   PI-2-compatible build; there is no runtime compatibility switch in PI-3
 
+## Provisioning a Flow workspace
+
+An existing selected pointer needs no migration. For a new workspace, have the
+allocator assign a never-used physical scope (bucket, optional prefix, tenant,
+workspace). Keep push, pull, restore and repair processes stopped until the
+one-time command succeeds. Use the same storage credentials/configuration and
+scope as the deployment.
+
+```bash
+export ARCO_STORAGE_BUCKET=s3://my-bucket ARCO_TENANT_ID=my-tenant ARCO_WORKSPACE_ID=my-new-workspace
+arco_flow_compactor provision-workspace
+# For a worker-pull pilot with storagePrefix, pass the exact configured prefix:
+# arco_flow_compactor provision-workspace my/pilot/prefix
+```
+
+Provisioning creates a permanent create-only
+`state/orchestration/bootstrap-reservation.v1`, then creates a pending
+`state/orchestration/manifest.pointer.json`. Every live first publication
+must replace that pending pointer by version match. Retain both keys outside
+object expiration, deletion and rollback policies. Upgrade all writers,
+including inline API/controllers, before admitting traffic. Old binaries cannot
+read the pending format and can recreate a deleted pointer.
+
+A pre-pointer **push** deployment may use the same command only while quiesced
+and after independently establishing that the mutable legacy manifest was
+always its sole authority. Preserve that manifest and its projection files.
+The first push carries its state forward. Worker pull requires its own unused
+scope. An empty listing, an available lock or the presence of a legacy manifest
+cannot establish the migration precondition.
+
+### Missing pointer or uncertain provisioning
+
+Stop writers and destructive repairs. Preserve the ledger, snapshots and
+projections. A snapshot at any ID could have been staged before the pointer
+CAS or previously selected. Even an empty listing can omit that history.
+Live push and pull refuse to bootstrap. Upstream push producers may already
+have appended events before receiving the compaction error.
+
+If provisioning lost its acknowledgement, inspect the exact pointer key. A
+pending pointer in the independently allocated scope allows the first writer
+to proceed. An already selected pointer allows normal operation. If the
+pointer is absent after an uncertain write, quarantine the scope. Reserve a
+different never-used scope for new work. Repeating the command cannot reclaim
+an occupied reservation. Never delete the reservation, restore the pending
+value or hand-select a staged snapshot to unblock a workspace.
+
+For a push workspace with an independently retained, digest-pinned sealed cut,
+follow the [fenced exact restore procedure](disaster-recovery-coordinator-orchestration.md#22-restore-a-verified-cut). Agree on the recovery point and
+quiesce writers first. For worker pull, preserve the evidence and recover the
+actual selected head from an independent authoritative backup before resuming.
+A push cut cannot restore worker ownership. If the selected head cannot be
+established, keep the workspace offline.
+
 ## Runtime Controls
 
 Writer and repair targeting:

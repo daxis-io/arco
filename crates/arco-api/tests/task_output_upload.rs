@@ -137,6 +137,8 @@ impl Harness {
         task_output_max_bytes: u64,
         task_output_max_concurrent_uploads: usize,
     ) -> Result<Self> {
+        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let router = ServerBuilder::new()
             .config(config(
                 task_output_max_bytes,
@@ -182,7 +184,6 @@ impl Harness {
             .context("runId")?
             .to_string();
 
-        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
         let compactor = MicroCompactor::new(storage.clone());
         let (manifest, state) = compactor.load_state().await?;
         let events: Vec<_> = ReadyDispatchController::with_defaults()

@@ -23,6 +23,9 @@ use arco_flow::orchestration::events::{
 async fn dispatch_e2e_loop_creates_outbox_and_enqueued_event() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
     let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+    MicroCompactor::provision_workspace(&storage)
+        .await
+        .expect("new fixture workspace");
     let ledger = LedgerWriter::new(storage.clone());
     let compactor = MicroCompactor::new(storage.clone());
 

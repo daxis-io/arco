@@ -83,6 +83,10 @@ impl StorageBackend for FaultBackend {
             }
             Fault::RejectPointerCas
                 if path.ends_with(POINTER_PATH)
+                    && serde_json::from_slice::<
+                        arco_flow::orchestration::compactor::OrchestrationManifestPointer,
+                    >(&data)
+                    .is_ok()
                     && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
             {
                 Ok(WriteResult::PreconditionFailed {
@@ -91,6 +95,10 @@ impl StorageBackend for FaultBackend {
             }
             Fault::LosePointerReply
                 if path.ends_with(POINTER_PATH)
+                    && serde_json::from_slice::<
+                        arco_flow::orchestration::compactor::OrchestrationManifestPointer,
+                    >(&data)
+                    .is_ok()
                     && self.matching_puts.fetch_add(1, Ordering::SeqCst) == 0 =>
             {
                 assert!(matches!(
@@ -142,6 +150,7 @@ fn source_event() -> OrchestrationEvent {
 
 async fn populated_source() -> Result<(MicroCompactor, ScopedStorage, Vec<u8>)> {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -183,6 +192,7 @@ fn cas_loser_destination() -> Result<(MicroCompactor, ScopedStorage)> {
 async fn worker_pull_compactor() -> (MicroCompactor, ScopedStorage) {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)
         .expect("worker-pull scope is valid");
+    MicroCompactor::provision_workspace(&storage).await.unwrap();
     let pull = WorkerPull::new(
         storage.clone(),
         WorkerPullConfig {
@@ -310,6 +320,7 @@ async fn restore_replays_selected_capability_barriers_across_readiness_changes()
     };
 
     let (source, source_storage) = empty_destination()?;
+    MicroCompactor::provision_workspace(&source_storage).await?;
     let source = source.with_lease_expiry_fold_support(false);
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -568,6 +579,7 @@ async fn restore_same_fence_retry_succeeds_after_lost_pointer_reply() -> Result<
 async fn export_refuses_salvage_ancestors_from_both_entry_points() -> Result<()> {
     for fenced in [false, true] {
         let (source, storage) = empty_destination()?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let event = source_event();
         let salvage = LedgerRebuildManifest {
             event_paths: vec![LedgerWriter::event_path(&event)],
@@ -615,6 +627,7 @@ async fn export_refuses_salvage_ancestors_from_both_entry_points() -> Result<()>
 #[tokio::test]
 async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
     let (source, storage) = cas_loser_destination()?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let source = source.with_durability_mode(DurabilityMode::Persisted);
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -624,7 +637,7 @@ async fn persisted_cas_loser_has_no_selected_cut_to_restore() -> Result<()> {
         result.visibility_status,
         CompactionVisibility::PersistedNotVisible
     );
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(source.visible_manifest().await?.is_none());
     source
         .export_selected_cut()
         .await
@@ -651,6 +664,7 @@ async fn crash_after_all_event_puts_and_snapshot_before_cas_stays_unselected() -
         TENANT,
         WORKSPACE,
     )?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -666,7 +680,7 @@ async fn crash_after_all_event_puts_and_snapshot_before_cas_stays_unselected() -
         .compact_events(vec![path])
         .await
         .expect_err("injected CAS loss must fail after the immutable snapshot write");
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(compactor.visible_manifest().await?.is_none());
     assert!(
         storage
             .head_raw("state/orchestration/manifests/00000000000000000001.json")
@@ -706,6 +720,7 @@ async fn empty_repair_skips_occupied_id_and_restores_only_linked_ancestors() -> 
 #[tokio::test]
 async fn selected_source_survives_lost_publication_reply() -> Result<()> {
     let (source, storage) = lost_reply_destination()?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let ledger = LedgerWriter::new(storage.clone());
     let event = source_event();
     let path = LedgerWriter::event_path(&event);
@@ -767,6 +782,7 @@ async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> 
     assert!(storage.head_raw(&second_path).await?.is_none());
     assert!(storage.head_raw(POINTER_PATH).await?.is_none());
     let source = MicroCompactor::new(storage.clone());
+    MicroCompactor::provision_workspace(&storage).await?;
     publish_empty_boundary(&source, &storage).await?;
     let (destination, target) = empty_destination()?;
     restore_fenced(
@@ -785,6 +801,7 @@ async fn failure_after_first_of_two_event_puts_creates_no_selected_history() -> 
 async fn crash_after_both_event_puts_before_compaction_keeps_them_out_of_empty_repair() -> Result<()>
 {
     let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE)?;
+    MicroCompactor::provision_workspace(&storage).await?;
     let compactor = MicroCompactor::new(storage.clone());
     let first = source_event();
     let mut second = source_event();
@@ -807,7 +824,7 @@ async fn crash_after_both_event_puts_before_compaction_keeps_them_out_of_empty_r
             )
             .await?;
     }
-    assert!(storage.head_raw(POINTER_PATH).await?.is_none());
+    assert!(compactor.visible_manifest().await?.is_none());
     publish_empty_boundary(&compactor, &storage).await?;
     let sealed_cut = compactor.export_selected_cut().await?;
     let (destination, destination_storage) = empty_destination()?;
@@ -1046,6 +1063,7 @@ async fn restore_accepts_an_ancestor_prefix_and_refuses_a_sibling_cursor() -> Re
     .await?;
 
     let (sibling, sibling_storage) = empty_destination()?;
+    MicroCompactor::provision_workspace(&sibling_storage).await?;
     let sibling_event = source_event();
     let sibling_path = LedgerWriter::event_path(&sibling_event);
     sibling_storage

@@ -20,6 +20,9 @@ const TEST_JWT_SECRET: &str = "test-jwt-secret";
 const TEST_JWT_ISSUER: &str = "https://issuer.test";
 const TEST_JWT_AUDIENCE: &str = "arco-api";
 
+#[path = "support/flow_workspace.rs"]
+mod flow_workspace;
+
 fn test_router() -> axum::Router {
     ServerBuilder::new().debug(true).build().test_router()
 }
@@ -2054,6 +2057,7 @@ mod orchestration {
     async fn manual_computation_only_completion_and_default_output_requirement() -> Result<()> {
         for publishes_output in [false, true] {
             let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            flow_workspace::provision(backend.clone());
             let router = ServerBuilder::new()
                 .debug(true)
                 .storage_backend(backend.clone())
@@ -2129,6 +2133,7 @@ mod orchestration {
     #[tokio::test]
     async fn test_arco_flow_deploy_run_callbacks_and_logs() -> Result<()> {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())
@@ -2318,6 +2323,7 @@ mod orchestration {
     #[tokio::test]
     async fn test_manual_sensor_evaluate_endpoint() -> Result<()> {
         let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        flow_workspace::provision(backend.clone());
         let router = ServerBuilder::new()
             .debug(true)
             .storage_backend(backend.clone())

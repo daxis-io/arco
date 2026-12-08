@@ -204,6 +204,8 @@ struct JoinedRun {
 
 impl Flow {
     async fn new(backend: Arc<dyn StorageBackend>, config: Config) -> Result<Self> {
+        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let router = ServerBuilder::new()
             .config(config)
             .storage_backend(Arc::clone(&backend))
@@ -218,7 +220,7 @@ impl Flow {
         )
         .await?;
         anyhow::ensure!(status == StatusCode::CREATED, "deploy: {status} {body}");
-        let storage = ScopedStorage::new(Arc::clone(&backend), TENANT, WORKSPACE)?;
+
         Ok(Self {
             router,
             backend,

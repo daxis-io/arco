@@ -47,6 +47,18 @@ pub enum Error {
         asset_key: String,
     },
 
+    /// No selected head and no usable one-time provisioning grant.
+    #[error(
+        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: {snapshots:?})"
+    )]
+    MissingManifestPointer {
+        /// Canonical snapshots returned by storage. An incomplete listing is possible.
+        snapshots: Vec<String>,
+        /// Storage failure when snapshot diagnostics were unavailable.
+        #[source]
+        listing_error: Option<arco_core::Error>,
+    },
+
     /// A stale fencing token was provided for a lock-protected write.
     #[error("stale fencing token: expected {expected}, got {provided}")]
     StaleFencingToken {

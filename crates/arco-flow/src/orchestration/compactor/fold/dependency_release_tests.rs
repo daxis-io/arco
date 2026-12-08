@@ -1736,6 +1736,7 @@ mod exact_recovery {
     async fn exact_restore_preserves_pending_then_verified_output_across_a_later_failed_attempt()
     -> crate::error::Result<()> {
         let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let live = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
         let mut populated = run_on_up("p", false, false, 1);
         populated.push(with_id(

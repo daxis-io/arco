@@ -323,6 +323,7 @@ mod tests {
     fn test_state() -> AppState {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
         AppState {
             tenant_id: "tenant".to_string(),
             workspace_id: "workspace".to_string(),
@@ -334,6 +335,7 @@ mod tests {
     fn test_state_with_storage() -> (AppState, ScopedStorage) {
         let backend = Arc::new(MemoryBackend::new());
         let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
         (
             AppState {
                 tenant_id: "tenant".to_string(),

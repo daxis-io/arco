@@ -448,7 +448,8 @@ fn require_visible_compaction(
 #[allow(clippy::needless_pass_by_value)]
 fn map_flow_compaction_error(error: FlowError) -> ApiError {
     match error {
-        FlowError::StaleFencingToken { .. }
+        FlowError::MissingManifestPointer { .. }
+        | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::Core(arco_core::Error::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
@@ -668,12 +669,13 @@ mod tests {
     }
 
     fn sample_storage() -> ScopedStorage {
-        let backend = Arc::new(arco_core::MemoryBackend::new());
-        ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage")
+        sample_storage_with_backend(Arc::new(arco_core::MemoryBackend::new()))
     }
 
     fn sample_storage_with_backend<B: StorageBackend>(backend: Arc<B>) -> ScopedStorage {
-        ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage")
+        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("scoped storage");
+        futures::executor::block_on(MicroCompactor::provision_workspace(&storage)).unwrap();
+        storage
     }
 
     #[tokio::test]

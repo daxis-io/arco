@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlparse
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -81,7 +82,7 @@ if R2_VALIDATION_ONLY:
 
 r2 = r2_environment() if R2_MODE else None
 TENANT = 'pilot'
-WORKSPACE = (f'flow-r2-{os.getpid()}-{int(time.time())}' if R2_MODE else 'flow')
+WORKSPACE = (f'flow-r2-{uuid.uuid4().hex}' if R2_MODE else 'flow')
 ROOT.mkdir(mode=0o700, parents=True, exist_ok=False)
 
 # Clear inherited provider and Arco configuration before assigning this profile.
@@ -279,6 +280,7 @@ try:
         boto3.client('s3', endpoint_url=S3, aws_access_key_id='local-test',
                      aws_secret_access_key='local-test', region_name='us-east-1',
                      config=Config(proxies={})).create_bucket(Bucket='arco-local-proof')
+    seed('provision-workspace')
     start('fixture', [sys.executable, str(SOURCE / 'crates/arco-flow/tests/pilot_flow_http_fixture.py')])
     ready(CONTROL + '/state')
     api = start('api', [str(BIN / 'arco-api')])

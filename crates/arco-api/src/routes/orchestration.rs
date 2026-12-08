@@ -7166,6 +7166,7 @@ mod tests {
             .build()
             .test_router();
         let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let compactor = MicroCompactor::new(storage.clone());
         let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
         let keys = vec!["a".to_string(), "b".to_string()];
@@ -8866,6 +8867,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -8925,6 +8927,12 @@ mod tests {
         Ok(())
     }
 
+    async fn provision_flow_fixture(state: &AppState) {
+        let storage =
+            ScopedStorage::new(state.storage_backend().unwrap(), "tenant", "workspace").unwrap();
+        MicroCompactor::provision_workspace(&storage).await.unwrap();
+    }
+
     async fn seed_daily_backfill_manifest(state: &AppState, ctx: &RequestContext) -> Result<()> {
         let storage = ctx
             .scoped_storage(
@@ -8967,6 +8975,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9009,6 +9018,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9052,6 +9062,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9136,6 +9147,7 @@ mod tests {
         let backend = Arc::new(FailLedgerPutsBackend::new());
         let storage_backend: Arc<dyn StorageBackend> = backend.clone();
         let state = Arc::new(AppState::new(config, storage_backend));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -9521,6 +9533,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::new(config, backend.clone()));
+        provision_flow_fixture(&state).await;
         let ctx = RequestContext {
             tenant: "tenant".into(),
             workspace: "workspace".into(),
@@ -9834,6 +9847,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10064,6 +10078,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10139,6 +10154,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
         let overlong_key = "x".repeat(MAX_RUN_KEY_LEN + 1);
 
         let ctx = RequestContext {
@@ -10191,6 +10207,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10288,6 +10305,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10366,6 +10384,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10466,6 +10485,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10548,6 +10568,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
 
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
@@ -10737,6 +10758,7 @@ mod tests {
             ..Default::default()
         };
         let state = Arc::new(AppState::with_memory_storage(config));
+        provision_flow_fixture(&state).await;
         let ctx = RequestContext {
             tenant: "tenant".to_string(),
             workspace: "workspace".to_string(),

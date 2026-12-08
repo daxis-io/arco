@@ -109,10 +109,16 @@ impl Fixture {
             })
         )
         .unwrap();
-        Self {
-            backend: Arc::new(PointerFaultBackend::default()),
-            file,
-        }
+        let backend = Arc::new(PointerFaultBackend::default());
+        let storage = arco_core::ScopedStorage::new(backend.clone(), TENANT, WORKSPACE)
+            .unwrap()
+            .with_storage_prefix(PREFIX)
+            .unwrap();
+        futures::executor::block_on(
+            arco_flow::orchestration::compactor::MicroCompactor::provision_workspace(&storage),
+        )
+        .unwrap();
+        Self { backend, file }
     }
 
     fn router(&self, pilot: bool) -> Router {
@@ -552,21 +558,25 @@ async fn pilot_cancel_recovers_before_and_after_publication_and_keeps_the_operat
     for fault in [1, 2] {
         let fixture = Fixture::new();
         let first = fixture.router(true);
+        let scope = format!("{PREFIX}/tenant={TENANT}/workspace={WORKSPACE}/");
+        let inventory = || async {
+            fixture
+                .backend
+                .inner
+                .list(&scope)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.path, m.version))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = inventory().await;
         let user = jwt(WORKSPACE);
         assert_eq!(
             cancel(&first, &user, "missing", "unknown run").await.0,
             StatusCode::NOT_FOUND
         );
-        assert!(
-            fixture
-                .backend
-                .inner
-                .list("")
-                .await
-                .unwrap()
-                .iter()
-                .all(|object| !object.path.ends_with(orchestration_manifest_pointer_path()))
-        );
+        assert_eq!(inventory().await, before);
         assert_eq!(
             call(&first, Method::POST, MANIFESTS, &user, None, manifest())
                 .await

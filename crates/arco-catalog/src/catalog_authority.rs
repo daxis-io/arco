@@ -5762,8 +5762,16 @@ impl ControlCatalogAuthority {
         response_deleted(&response)
     }
 
+    fn execute(&self, frozen: FrozenMutation) -> impl Future<Output = Result<MutationResponseV1>> {
+        let execution = self.execute_mutation(frozen);
+        // Keep qualification state out of every caller's async stack frame.
+        #[cfg(feature = "test-utils")]
+        let execution = Box::pin(execution);
+        execution
+    }
+
     #[allow(clippy::too_many_lines)]
-    async fn execute(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
+    async fn execute_mutation(&self, frozen: FrozenMutation) -> Result<MutationResponseV1> {
         match (self.class_b_enabled, frozen.decision_audit.as_ref()) {
             (true, Some(record))
                 if record.kind() == &arco_core::audit::DecisionAuditKind::Allow

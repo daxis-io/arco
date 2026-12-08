@@ -217,7 +217,7 @@ pub async fn operation(
     let store = ScopedAuthorityStore::new(storage.clone().into());
     Ok(match (command, rest) {
         ("stock-create", [_, _, _]) | ("stock-outbox", []) => {
-            Box::pin(stock(storage, workspace, rest)).await?
+            stock(storage, workspace, rest).await?
         }
         ("bootstrap", []) => {
             put(

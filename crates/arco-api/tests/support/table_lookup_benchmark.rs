@@ -76,7 +76,7 @@ async fn seed() -> Result<Vec<u8>> {
 
 async fn fixture(path: &Path) -> Result<Arc<TracingMemoryBackend>> {
     if !path.try_exists()? {
-        let bytes = seed().await?;
+        let bytes = Box::pin(seed()).await?;
         std::fs::File::create_new(path)?.write_all(&bytes)?;
     }
     let bytes = std::fs::read(path)?;

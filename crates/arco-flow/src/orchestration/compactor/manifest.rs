@@ -177,6 +177,10 @@ pub struct OrchestrationManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_witness: Option<OrchestrationPublicationWitness>,
 
+    /// Effective inputs for replay of this push publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<PublicationReplay>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) worker_pull: Option<PullState>,
 }
@@ -208,6 +212,7 @@ impl OrchestrationManifest {
             l0_count: 0,
             l0_limits: L0Limits::default(),
             publication_witness: None,
+            replay: None,
             worker_pull: None,
         }
     }
@@ -444,6 +449,46 @@ impl OrchestrationManifest {
 
         Ok(())
     }
+}
+
+/// How the publishing compactor obtained the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationOrigin {
+    /// The selected writer supplied the batch directly.
+    Live,
+    /// An operator supplied paths without the original publication boundaries.
+    LedgerSalvage,
+}
+
+/// Versioned inputs that cannot be recovered from event envelopes alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // Independent settings of the recorded publication.
+pub struct PublicationReplay {
+    /// Tenant selected by the publishing compactor.
+    pub tenant_id: String,
+    /// Workspace selected by the publishing compactor.
+    pub workspace_id: String,
+    /// Version of the replay contract and persisted-row encoding.
+    pub format_version: u32,
+    /// Version of the pre-event prune, fold, and materialization rules.
+    pub fold_version: u32,
+    /// Origin of this batch. Older manifests can lack provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PublicationOrigin>,
+    /// First publication folded against a verified empty workspace.
+    pub from_genesis: bool,
+    /// Whether pre-event pruning and delta deletions were enabled.
+    pub emit_tombstones: bool,
+    /// Effective terminal run retention window; zero disables pruning those runs.
+    pub terminal_run_days: u32,
+    /// Stable fingerprint identifying the tenant HMAC key used by the fold.
+    pub tenant_key_version: String,
+    /// Whether this publication replaced the entire base.
+    pub merged_to_base: bool,
+    /// Whether an advancing committed watermark also advanced visibility.
+    pub visible_durability: bool,
 }
 
 /// Exact immutable evidence for the event batch processed by one manifest revision.
@@ -805,57 +850,64 @@ impl TablePaths {
     /// Returns all non-empty table paths.
     #[must_use]
     pub fn all(&self) -> HashMap<String, &str> {
+        self.artifacts()
+            .into_iter()
+            .map(|(name, artifact)| (name, artifact.path()))
+            .collect()
+    }
+
+    pub(crate) fn artifacts(&self) -> HashMap<String, &TableArtifact> {
         let mut paths = HashMap::new();
         if let Some(ref p) = self.runs {
-            paths.insert("runs".to_string(), p.path());
+            paths.insert("runs".to_string(), p);
         }
         if let Some(ref p) = self.tasks {
-            paths.insert("tasks".to_string(), p.path());
+            paths.insert("tasks".to_string(), p);
         }
         for (org_id, p) in &self.catalog_run_index_by_org {
-            paths.insert(format!("catalog_run_index:{org_id}"), p.path());
+            paths.insert(format!("catalog_run_index:{org_id}"), p);
         }
         if let Some(ref p) = self.dep_satisfaction {
-            paths.insert("dep_satisfaction".to_string(), p.path());
+            paths.insert("dep_satisfaction".to_string(), p);
         }
         if let Some(ref p) = self.timers {
-            paths.insert("timers".to_string(), p.path());
+            paths.insert("timers".to_string(), p);
         }
         if let Some(ref p) = self.dispatch_outbox {
-            paths.insert("dispatch_outbox".to_string(), p.path());
+            paths.insert("dispatch_outbox".to_string(), p);
         }
         if let Some(ref p) = self.sensor_state {
-            paths.insert("sensor_state".to_string(), p.path());
+            paths.insert("sensor_state".to_string(), p);
         }
         if let Some(ref p) = self.sensor_evals {
-            paths.insert("sensor_evals".to_string(), p.path());
+            paths.insert("sensor_evals".to_string(), p);
         }
         if let Some(ref p) = self.run_key_index {
-            paths.insert("run_key_index".to_string(), p.path());
+            paths.insert("run_key_index".to_string(), p);
         }
         if let Some(ref p) = self.run_key_conflicts {
-            paths.insert("run_key_conflicts".to_string(), p.path());
+            paths.insert("run_key_conflicts".to_string(), p);
         }
         if let Some(ref p) = self.partition_status {
-            paths.insert("partition_status".to_string(), p.path());
+            paths.insert("partition_status".to_string(), p);
         }
         if let Some(ref p) = self.idempotency_keys {
-            paths.insert("idempotency_keys".to_string(), p.path());
+            paths.insert("idempotency_keys".to_string(), p);
         }
         if let Some(ref p) = self.schedule_definitions {
-            paths.insert("schedule_definitions".to_string(), p.path());
+            paths.insert("schedule_definitions".to_string(), p);
         }
         if let Some(ref p) = self.schedule_state {
-            paths.insert("schedule_state".to_string(), p.path());
+            paths.insert("schedule_state".to_string(), p);
         }
         if let Some(ref p) = self.schedule_ticks {
-            paths.insert("schedule_ticks".to_string(), p.path());
+            paths.insert("schedule_ticks".to_string(), p);
         }
         if let Some(ref p) = self.backfills {
-            paths.insert("backfills".to_string(), p.path());
+            paths.insert("backfills".to_string(), p);
         }
         if let Some(ref p) = self.backfill_chunks {
-            paths.insert("backfill_chunks".to_string(), p.path());
+            paths.insert("backfill_chunks".to_string(), p);
         }
         paths
     }

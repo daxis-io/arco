@@ -33,7 +33,7 @@ The first normal call costs **two provider PUTs** including activation. The phas
 
 ## Reproduce
 
-Use Python 3.10 or newer and a clean checkout of this branch. Supply an unmodified stock worktree pinned to the commit above. The runner checks both Git trees, issues two narrow locked Cargo builds, and saves each binary before the next build uses the shared target. It records the compiler artifact, tree, lockfile digest, toolchain and executable hash, plus the actors' arguments, PIDs, results and HTTP traces. Use a new private output directory. Keep those environment-specific receipts outside the PR.
+Use Python 3.10 or newer and a clean checkout of this branch. Supply an unmodified stock worktree pinned to the commit above. The runner checks both Git trees, issues two narrow locked Cargo builds with separate empty target directories, and retains both binaries. A shared-target trial produced identical executable hashes despite different compiler-artifact source paths. The isolated builds must report a freshly compiled example under the requested target. Incremental compilation is disabled for these retained targets. It records the compiler artifact, tree, lockfile digest, toolchain and executable hash, plus the actors' arguments, PIDs, results and HTTP traces. Use a new private output directory. Keep those environment-specific receipts outside the PR.
 
 ```sh
 df -h .

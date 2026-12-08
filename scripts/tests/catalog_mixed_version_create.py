@@ -477,14 +477,19 @@ def build(source, output, role):
     assert not run("git", "status", "--porcelain", "--untracked-files=all"), source
     if role == "stock":
         assert rev == STOCK
+    # Shared Cargo example paths can alias across worktrees even when Cargo reports Fresh.
+    target = output / f"{role}-target"
+    target.mkdir()
     command = [
         "cargo",
         "shared",
         "build",
+        "--target-dir",
+        str(target),
         "--locked",
         "--offline",
         "-j",
-        "1",
+        "2",
         "-p",
         "arco-storage-s3",
         "--features",
@@ -495,7 +500,14 @@ def build(source, output, role):
     ]
     log = output / f"{role}-build.jsonl"
     with log.open("x") as stdout, (output / f"{role}-build.stderr").open("x") as stderr:
-        subprocess.run(command, cwd=source, stdout=stdout, stderr=stderr, check=True)
+        subprocess.run(
+            command,
+            cwd=source,
+            env={**os.environ, "CARGO_INCREMENTAL": "0"},
+            stdout=stdout,
+            stderr=stderr,
+            check=True,
+        )
     (artifact,) = [
         m
         for line in log.read_text().splitlines()
@@ -506,6 +518,7 @@ def build(source, output, role):
         Path(artifact["target"]["src_path"]).resolve()
         == source / "crates/arco-storage-s3/examples/moraine_one_put.rs"
     )
+    assert not artifact["fresh"] and Path(artifact["executable"]).is_relative_to(target)
     binary = output / role
     shutil.copy2(artifact["executable"], binary)
     assert run("git", "rev-parse", "HEAD") == rev and not run(
@@ -518,6 +531,7 @@ def build(source, output, role):
             "tree": run("git", "rev-parse", "HEAD^{tree}"),
             "source": str(source),
             "command": command,
+            "CARGO_INCREMENTAL": "0",
             "rustc": run("rustc", "-vV"),
             "cargo": run("cargo", "-V"),
             "compiler_artifact": artifact,

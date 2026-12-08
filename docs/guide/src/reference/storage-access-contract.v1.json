@@ -958,7 +958,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn append_events_and_compact_from_snapshot",
+          "item": "fn append_checked_events_and_compact",
           "shows": [
             "caller"
           ]
@@ -2518,7 +2518,7 @@
       "root": "workspace",
       "prefix": "outputs/",
       "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
-      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification",
       "conditions": {
         "create": [
           "if-absent"
@@ -2531,6 +2531,13 @@
           "operations": [
             "read",
             "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
           ],
           "when": []
         }
@@ -2564,6 +2571,13 @@
           "item": "fn read",
           "shows": [
             "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
+          "item": "fn retry_pending_publications",
+          "shows": [
+            "caller"
           ]
         }
       ]

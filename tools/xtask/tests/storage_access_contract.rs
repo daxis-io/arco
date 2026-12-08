@@ -550,7 +550,7 @@ impl Gate {
             ),
             Self::FlowLocalCompaction => (
                 FLOW_SERVICE,
-                Item::Fn("append_events_and_compact_from_snapshot"),
+                Item::Fn("append_checked_events_and_compact"),
                 "let compactor = MicroCompactor::new(storage.clone());",
             ),
             Self::UnityCatalog => (
@@ -1365,7 +1365,7 @@ fn lock_families() -> Vec<Family> {
                 ),
                 caller(
                     FLOW_SERVICE,
-                    Item::Fn("append_events_and_compact_from_snapshot"),
+                    Item::Fn("append_checked_events_and_compact"),
                     "let guard = orchestration_compaction_lock(&storage)",
                 ),
                 does(
@@ -2178,7 +2178,7 @@ fn manifest_families() -> Vec<Family> {
 
 #[allow(clippy::too_many_lines)]
 fn delta_families() -> Vec<Family> {
-    use Component::{Api, FlowWorker};
+    use Component::{Api, FlowSweeper, FlowWorker};
     use Op::{Create, Delete, List, Overwrite, Read};
     let delta = sample_delta_paths();
     let registered =
@@ -2503,7 +2503,7 @@ fn delta_families() -> Vec<Family> {
             prefix: "outputs/".into(),
             key_template: "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
             samples: strings(["outputs/run/analytics.daily/attempt-1-att_1/part-00000.parquet"]),
-            access: vec![always(Api, &[Read, Create])],
+            access: vec![always(Api, &[Read, Create]), always(FlowSweeper, &[Read])],
             create: CREATE_ONLY,
             overwrite: NONE,
             unreached: None,
@@ -2532,8 +2532,13 @@ fn delta_families() -> Vec<Family> {
                     Item::Fn("read"),
                     ".get_range_with_ownership(path, offset..end)",
                 ),
+                caller(
+                    FLOW_SWEEPER_SERVICE,
+                    Item::Fn("retry_pending_publications"),
+                    "ScopedStoragePublicationVerifier::new(state.storage.clone())",
+                ),
             ],
-            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run",
+            note: "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification",
         },
     ]
 }

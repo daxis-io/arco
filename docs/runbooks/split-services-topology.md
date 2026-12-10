@@ -61,12 +61,14 @@ Required env:
 - `ARCO_STORAGE_BUCKET`
 - Optional `ARCO_ORCH_DELTA_TOMBSTONES` (default off): enables L0 delta tombstone emission and, with it, orchestration retention. See "Delta tombstone rollout" below — this flag must not be turned on until every process that compacts the workspace understands tombstones, and turning it on does not repair pre-existing history.
 - Optional `ARCO_ORCH_TERMINAL_RUN_RETENTION_DAYS` (default `90`; `0` disables): terminal runs (succeeded/failed/cancelled) older than this many days are expired from the orchestration projection via delta tombstones during compaction. Set it consistently on every process that performs orchestration compaction (this service and `arco-api`). Retention only runs when `ARCO_ORCH_DELTA_TOMBSTONES` is enabled, because an expiry that cannot be recorded as a tombstone would resurrect from the delta chain on the next load.
-- Optional internal OIDC for `/compact`, `/rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
+- Required internal OIDC for `/compact`, `/export`, `/restore`, `/legacy/salvage-rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
 
 HTTP:
 - `GET /health`
 - `POST /compact`
-- `POST /rebuild`
+- `POST /export`
+- `POST /restore`
+- `POST /legacy/salvage-rebuild`
 - `POST /internal/reconcile`
 
 ### `arco_flow_dispatcher`
@@ -131,6 +133,11 @@ Storage access:
   `locks/orchestration.compaction.lock.json`. The record sits at the root of
   the storage bucket, outside every tenant and workspace prefix, and every
   workspace in the bucket shares it.
+- Reads metadata and byte ranges under the workspace’s `outputs/` prefix to
+  verify pending task uploads. An unavailable owner read leaves the claim
+  pending for the next activation. A successful `/run` returns HTTP 200 and
+  counts these deferrals in `publication_verification_unavailable`. A failure
+  to append or compact a verdict still fails the sweep.
 - Never lists. To tell an idle workspace from a lagging one, the sweeper reads
   the lock record by exact key: the projection is current when the lock is
   free and its `sequenceNumber` equals the `epoch` of the workspace's visible
@@ -138,7 +145,7 @@ Storage access:
   list permission.
 - If that read fails or finds no record, or the lock was taken after the
   workspace's last publish, the sweeper keeps its compaction-lag guard: while
-  compaction looks more than five minutes stale it skips every repair. Where
+  compaction looks more than five minutes stale it skips dispatch repairs. Where
   the ledger listing that 0.3.0 sweepers used instead was denied, they always
   did this. Because the record is shared, acquisitions for other workspaces in
   the bucket, cancels that append nothing (an unknown, terminal or already
@@ -270,9 +277,9 @@ appending tombstone-free deltas to it.
 `deletions` references and the base-snapshot marker are fields it drops. A
 manifest that declares the channel but lacks those artifacts is therefore
 self-contradictory, and compaction fails closed with an error naming the strip
-and demanding a rebuild. Recover by rebuilding the projections from the ledger
-(`POST /rebuild` on `arco_flow_compactor`) into a clean projection state — do
-not attempt to fold the stripped manifest forward.
+and demanding a rebuild. Restore the last intact selected cut into a clean destination. If only bare
+ledger paths survive, the legacy salvage procedure can produce a different
+projection. See the [recovery runbook](disaster-recovery-coordinator-orchestration.md).
 
 ### Pre-feature history requires a rebuild
 

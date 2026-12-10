@@ -24,7 +24,8 @@ use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::storage::StorageBackend;
 
 use crate::compaction_client::{
-    compact_orchestration_events_fenced_requiring, refresh_remote_capability,
+    compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
+    refresh_remote_capability,
 };
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
@@ -227,21 +228,39 @@ pub async fn append_events_and_compact_from_snapshot(
     if events.is_empty() {
         return Ok(());
     }
+    append_checked_events_and_compact(ledger, orch_compactor_url, async |storage| {
+        if let Some(manifest) = planned_from {
+            check_backfill_admissions(storage, manifest, &events).await?;
+        }
+        Ok(events)
+    })
+    .await
+    .map(|_| ())
+}
 
+/// Admits an event batch under the same lock that fences its append and compaction.
+pub(super) async fn append_checked_events_and_compact(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    admit: impl AsyncFnOnce(&ScopedStorage) -> Result<Vec<OrchestrationEvent>>,
+) -> Result<usize> {
     let storage = ledger.storage();
     let guard = orchestration_compaction_lock(&storage)
         .acquire(DEFAULT_LOCK_TTL, 10)
         .await?;
-    if let Some(manifest) = planned_from
-        && let Err(error) = check_backfill_admissions(&storage, manifest, &events).await
-    {
-        if let Err(release_error) = guard.release().await {
-            tracing::warn!(%release_error, "failed to release compaction lock after backfill admission check failed");
+    let events = match admit(&storage).await {
+        Ok(events) => events,
+        Err(error) => {
+            if let Err(release_error) = guard.release().await {
+                tracing::warn!(%release_error, "failed to release compaction lock after backfill admission check failed");
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
+    let count = events.len();
     let compactor = MicroCompactor::new(storage);
-    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await
+    append_with_guard(ledger, orch_compactor_url, events, guard, &compactor).await?;
+    Ok(count)
 }
 
 /// Publishes proposals only if no acquisition followed the projection used to plan them.
@@ -339,9 +358,9 @@ async fn append_with_guard(
     let result = async {
         ledger.append_all(events).await?;
         if let Some(url) = orch_compactor_url {
-            let response = compact_orchestration_events_fenced_requiring(
+            let response = publish_fenced_compaction(
                 url,
-                event_paths,
+                &event_paths,
                 guard.fencing_token().sequence(),
                 lock_path,
                 None,
@@ -917,6 +936,66 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn remotely_compacts_the_fence_when_admission_discards_all_verdicts() {
+        use arco_core::{
+            OrchestrationCompactRequest, OrchestrationCompactionResponse, VisibilityStatus,
+        };
+        use axum::{Json, Router, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let storage = memory_storage();
+        let compactor = MicroCompactor::new(storage.clone());
+        let route = post(move |Json(request): Json<OrchestrationCompactRequest>| {
+            let compactor = compactor.clone();
+            async move {
+                assert!(request.event_paths.is_empty());
+                let result = compactor
+                    .compact_events_fenced(
+                        request.event_paths,
+                        request.fencing_token,
+                        &request.lock_path,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+                Json(OrchestrationCompactionResponse {
+                    events_processed: result.events_processed,
+                    delta_id: result.delta_id,
+                    manifest_id: result.manifest_id,
+                    manifest_revision: result.manifest_revision,
+                    pointer_version: result.pointer_version,
+                    visibility_status: VisibilityStatus::Visible,
+                    repair_pending: result.repair_pending,
+                })
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/compact", route))
+                .await
+                .unwrap();
+        });
+        let count = append_checked_events_and_compact(
+            &LedgerWriter::new(storage.clone()),
+            Some(&url),
+            async |_| Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        let manifest = MicroCompactor::new(storage.clone())
+            .load_current_manifest_only()
+            .await
+            .unwrap();
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
+        );
+        server.abort();
     }
 
     #[tokio::test]

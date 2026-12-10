@@ -21,12 +21,14 @@ use chrono::Utc;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use arco_core::lifecycle::{Lifecycle, Shutdown};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
+    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRestoreCutRequest,
+    OrchestrationSalvageRebuildRequest,
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
@@ -44,6 +46,7 @@ use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serv
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
+const RETAINED_CUT_PREFIX: &str = "state/orchestration/recovery-cuts/";
 const ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV: &str =
     "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE";
 const ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV: &str =
@@ -276,21 +279,24 @@ async fn metrics_handler() -> impl IntoResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactorEndpoint {
     Compact,
-    Rebuild,
+    Salvage,
+    Restore,
 }
 
 impl CompactorEndpoint {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Compact => "compact",
-            Self::Rebuild => "rebuild",
+            Self::Salvage => "salvage_rebuild",
+            Self::Restore => "restore",
         }
     }
 
     const fn fenced_contract_message(self) -> &'static str {
         match self {
             Self::Compact => "compact requests must include fencing_token and lock_path",
-            Self::Rebuild => "rebuild requests must include fencing_token and lock_path",
+            Self::Salvage => "salvage rebuild requests must include fencing_token and lock_path",
+            Self::Restore => "restore requests must include fencing_token and lock_path",
         }
     }
 }
@@ -463,21 +469,23 @@ async fn compact_handler(
     }))
 }
 
-async fn rebuild_handler(
+async fn salvage_rebuild_handler(
     State(state): State<AppState>,
     Json(raw_request): Json<serde_json::Value>,
 ) -> std::result::Result<Json<OrchestrationCompactionResponse>, ApiError> {
     log_compactor_request(
-        CompactorEndpoint::Rebuild,
+        CompactorEndpoint::Salvage,
         request_id_from_raw(&raw_request),
     );
-    let request =
-        parse_request::<OrchestrationRebuildRequest>(CompactorEndpoint::Rebuild, raw_request)?;
-    if !is_valid_rebuild_manifest_path(&request.rebuild_manifest_path) {
+    let request = parse_request::<OrchestrationSalvageRebuildRequest>(
+        CompactorEndpoint::Salvage,
+        raw_request,
+    )?;
+    if !is_valid_rebuild_manifest_path(&request.salvage_manifest_path) {
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
             message: format!(
-                "invalid rebuild_manifest_path: expected '{REBUILD_MANIFEST_PREFIX}*.json'"
+                "invalid salvage_manifest_path: expected '{REBUILD_MANIFEST_PREFIX}*.json'"
             ),
         });
     }
@@ -492,8 +500,8 @@ async fn rebuild_handler(
         repair_pending,
     } = state
         .compactor
-        .rebuild_from_ledger_manifest_path_fenced(
-            &request.rebuild_manifest_path,
+        .salvage_from_ledger_manifest_path_fenced(
+            &request.salvage_manifest_path,
             request.fencing_token,
             &request.lock_path,
         )
@@ -508,6 +516,76 @@ async fn rebuild_handler(
         visibility_status: visibility_status.into(),
         repair_pending,
     }))
+}
+
+async fn restore_handler(
+    State(state): State<AppState>,
+    Json(raw_request): Json<serde_json::Value>,
+) -> std::result::Result<Json<OrchestrationCompactionResponse>, ApiError> {
+    log_compactor_request(
+        CompactorEndpoint::Restore,
+        request_id_from_raw(&raw_request),
+    );
+    let request =
+        parse_request::<OrchestrationRestoreCutRequest>(CompactorEndpoint::Restore, raw_request)?;
+    if !is_valid_retained_cut_path(&request.retained_cut_path) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("invalid retained_cut_path: expected '{RETAINED_CUT_PREFIX}*.json'"),
+        });
+    }
+    let cut = state
+        .storage
+        .get_raw(&request.retained_cut_path)
+        .await
+        .map_err(Error::from)?;
+    let actual_digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
+    if actual_digest != request.retained_cut_sha256 {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "retained cut digest does not match the trusted recovery inventory".into(),
+        });
+    }
+    let CompactionResult {
+        events_processed,
+        delta_id,
+        manifest_id,
+        manifest_revision,
+        pointer_version,
+        visibility_status,
+        repair_pending,
+    } = state
+        .compactor
+        .restore_selected_cut(
+            &cut,
+            request.expected_destination_pointer_version.as_deref(),
+            request.fencing_token,
+            &request.lock_path,
+        )
+        .await?;
+    Ok(Json(OrchestrationCompactionResponse {
+        events_processed,
+        delta_id,
+        manifest_id,
+        manifest_revision,
+        pointer_version,
+        visibility_status: visibility_status.into(),
+        repair_pending,
+    }))
+}
+
+async fn export_handler(State(state): State<AppState>) -> std::result::Result<Response, ApiError> {
+    let cut = state.compactor.export_selected_cut().await?;
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("x-arco-retained-cut-sha256", digest)
+        .body(Body::from(cut))
+        .map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to build retained-cut response: {error}"),
+        })
 }
 
 async fn reconcile_handler(
@@ -744,6 +822,14 @@ fn is_valid_rebuild_manifest_path(path: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
+fn is_valid_retained_cut_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with(RETAINED_CUT_PREFIX)
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 fn resolve_port() -> Result<u16> {
     if let Ok(port) = std::env::var("PORT") {
         return port
@@ -807,7 +893,7 @@ fn build_internal_auth_from_config(
 ) -> Result<Arc<InternalAuthState>> {
     let config = config.ok_or_else(|| {
         Error::configuration(
-            "internal auth is required for /compact, /rebuild, and /internal/reconcile; configure ARCO_INTERNAL_AUTH_ISSUER, ARCO_INTERNAL_AUTH_AUDIENCE, and an allowed principal",
+            "internal auth is required for /compact, /export, /legacy/salvage-rebuild, /restore, and /internal/reconcile; configure ARCO_INTERNAL_AUTH_ISSUER, ARCO_INTERNAL_AUTH_AUDIENCE, and an allowed principal",
         )
     })?;
     if !config.enforce {
@@ -868,7 +954,9 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
             "/internal/refresh-verified-output",
             post(refresh_verified_output_handler),
         )
-        .route("/rebuild", post(rebuild_handler))
+        .route("/legacy/salvage-rebuild", post(salvage_rebuild_handler))
+        .route("/restore", post(restore_handler))
+        .route("/export", post(export_handler))
         .route("/internal/reconcile", post(reconcile_handler))
         .route_layer(middleware::from_fn_with_state(
             internal_auth,
@@ -913,8 +1001,23 @@ fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
         "loaded orchestration compactor production config"
     );
 
+    let mut compactor = MicroCompactor::with_tenant_secret(storage.clone(), tenant_secret);
+    if let Some(raw) = std::env::var_os("ARCO_FLOW_REPLAY_KEYS_B64") {
+        let keys: Vec<String> =
+            serde_json::from_str(raw.to_str().unwrap_or_default()).map_err(|_| {
+                Error::configuration(
+                    "ARCO_FLOW_REPLAY_KEYS_B64 must be a JSON array of base64 keys",
+                )
+            })?;
+        for encoded in keys {
+            let key = STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::configuration("invalid base64 in ARCO_FLOW_REPLAY_KEYS_B64"))?;
+            compactor = compactor.with_historical_replay_key(key);
+        }
+    }
     let state = AppState {
-        compactor: MicroCompactor::with_tenant_secret(storage.clone(), tenant_secret),
+        compactor,
         storage,
         repair_automation: repair_automation.clone(),
         repair_backlog: Arc::new(Mutex::new(RepairBacklogState::default())),
@@ -1163,10 +1266,10 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_request_requires_fencing_token() {
-        let raw = r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json"}"#;
-        let error =
-            serde_json::from_str::<OrchestrationRebuildRequest>(raw).expect_err("must reject");
+    fn salvage_request_requires_fencing_token() {
+        let raw = r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json"}"#;
+        let error = serde_json::from_str::<OrchestrationSalvageRebuildRequest>(raw)
+            .expect_err("must reject");
         assert!(
             error.to_string().contains("fencing_token") || error.to_string().contains("lock_path"),
             "expected missing fenced field error, got {error}"
@@ -1174,13 +1277,13 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_request_rejects_epoch_payload() {
+    fn salvage_request_rejects_epoch_payload() {
         let raw = r#"{
-            "rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json",
+            "salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json",
             "epoch":9
         }"#;
-        let error =
-            serde_json::from_str::<OrchestrationRebuildRequest>(raw).expect_err("must reject");
+        let error = serde_json::from_str::<OrchestrationSalvageRebuildRequest>(raw)
+            .expect_err("must reject");
         assert!(
             error.to_string().contains("epoch"),
             "expected legacy alias error, got {error}"
@@ -1710,10 +1813,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":7,"lock_path":"locks/orchestration.compaction.lock.json"}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":7,"lock_path":"locks/orchestration.compaction.lock.json"}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),
@@ -1721,6 +1824,72 @@ mod tests {
             .await
             .expect("request failed");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn export_endpoint_requires_auth_when_internal_auth_enforced() {
+        let router = build_router(test_state(), test_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/export")
+                    .body(Body::empty())
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn restore_request_requires_digest_and_fence() {
+        let router = build_router(test_state(), test_report_only_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/restore")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"retained_cut_path":"state/orchestration/recovery-cuts/cut.json"}"#
+                            .to_string(),
+                    ))
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_cut_when_inventory_digest_differs() {
+        let state = test_state();
+        state
+            .storage
+            .put_raw(
+                "state/orchestration/recovery-cuts/cut.json",
+                Bytes::from_static(b"sealed-cut"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed retained cut");
+        let router = build_router(state, test_report_only_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/restore")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"retained_cut_path":"state/orchestration/recovery-cuts/cut.json","retained_cut_sha256":"sha256:wrong","fencing_token":9,"lock_path":"locks/orchestration.compaction.lock.json"}"#
+                            .to_string(),
+                    ))
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1811,10 +1980,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":9,"request_id":"req-partial-token"}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":9,"request_id":"req-partial-token"}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),
@@ -1827,7 +1996,7 @@ mod tests {
         let rendered = handle.render();
         assert!(
             rendered.contains(
-                "arco_flow_orch_compactor_request_contract_rejections_total{endpoint=\"rebuild\",reason=\"missing_lock_path\"}"
+                "arco_flow_orch_compactor_request_contract_rejections_total{endpoint=\"salvage_rebuild\",reason=\"missing_lock_path\"}"
             ),
             "expected compatibility rejection metric in rendered output, got {rendered}"
         );
@@ -1841,10 +2010,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","epoch":9}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","epoch":9}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),

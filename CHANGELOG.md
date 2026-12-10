@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Flow push workspaces with recorded replay inputs from genesis can export a
+  selected cut and restore its original event batches, projection rows and
+  manifest receipts. Exact recovery excludes pre-format and salvaged ancestry.
+  See the [disaster recovery runbook](docs/runbooks/disaster-recovery-coordinator-orchestration.md).
+
 - `POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` reports the
   deployed manifest identity and the direct upstreams omitted by a fresh manual
   asset selection. Previewing a selection creates no run.
@@ -96,6 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The table-read, event-stream, Usage, activity-event and governed-read surfaces stay off until they are configured through `ARCO_UNITY_CATALOG_TABLE_READS_ENABLED`, `ARCO_EVENT_STREAM_BINDINGS` or `ARCO_ACTIVITY_TABLE_BINDINGS`, `ARCO_USAGE_TABLE_BINDINGS` or `ARCO_GOVERNED_CATALOG_READ`, and event streams and Usage also stay off in debug mode. The managed-delta allocation and storage-probe routes are mounted by default and return 503 without `ARCO_MANAGED_DELTA_ROOT` (the probe checks `CREATE_TABLE` before the root); managed-root approval (`PUT`) also needs that root, while revocation (`DELETE`) does not. These surfaces authorize from metastore principal, catalog-object and grant records. The owner API above writes direct table `SELECT` grants for a caller that already holds table `MANAGE`, but no production API writes principal or catalog-object records or `MODIFY`, `CREATE_TABLE` or `MANAGE` grants yet (UC `PATCH /permissions/{securable_type}/{full_name}` still returns 501), so every one of these checks, including that API's own `MANAGE` check, denies every caller until those records exist. `docs/guide/src/reference/table-read-extension.md` documents the read, event stream, Usage, managed-root and table `SELECT` contracts.
 
 ### Changed
+
+- **Flow compactor migration:** replace `POST /rebuild` with
+  `POST /legacy/salvage-rebuild`, rename `rebuild_manifest_path` to
+  `salvage_manifest_path`, and update the request metric label from `rebuild`
+  to `salvage_rebuild` for that endpoint.
 
 - Raised the supported Rust toolchain and workspace MSRV to Rust 1.95.
 
@@ -311,6 +321,7 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - Literal carriage returns and CRLF pairs in that text become line feeds, as XML 1.0 requires, while character references such as `&#13;` are kept. A listed key or prefix that contains a carriage return or line feed still fails as an invalid path, as before.
 - **Breaking for custom image builds:** the repository `Dockerfile` builds one distroless image with every service binary and all storage providers, instead of one Debian image per `BIN`. `arco-api` runs by default; select another service by naming its binary as the command. The `BIN` and `FEATURES` build arguments are gone; `ARCO_BINARIES` selects a subset that must include `arco-api`. The image runs as uid 65532 with no shell or package manager, pins every base image by digest, carries OCI labels and the license, and its `HEALTHCHECK` runs `arco-api healthcheck`.
 - `Dockerfile.local-uat` runs the local pipeline UAT as the unprivileged user 10001 instead of root, and the `Container Image` workflow runs that UAT in it. `release-sbom.yml` declares permissions per job instead of for the whole workflow.
+- `arco-iceberg` depends on iceberg 0.11 for Iceberg table metadata (ADR-047). Nothing calls it at runtime yet: a corpus test checks every metadata shape Arco writes against it. iceberg, iceberg-catalog-rest and iceberg-property-macro 0.11.0 come straight from crates.io, unpatched, now that the toolchain is Rust 1.95. The Iceberg REST integration-test client moves from 0.8 to 0.11, which drops opendal, reqsign and every quick-xml below 0.41 from `Cargo.lock`, so the RUSTSEC-2026-0194 and RUSTSEC-2026-0195 exceptions, the test-only `[bans]` chain and the webpki-roots license exception are removed (#327). The tiny-keccak 2.0.2 license exception is removed too: that crate stays in `Cargo.lock`, but only wasm32 builds reach it (through ahash and const-random), and cargo-deny checks none. Arrow and Parquet 58.4.2 build alongside Arco's Arrow 54 until Arco upgrades Arrow.
 
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 

@@ -103,7 +103,7 @@ existing configuration. There is no bypass.
 - **Workers** use the per-dispatch task token for callbacks and output
   uploads. The dispatcher signs those with the generated task-token secret,
   and the worker checks the generated dispatch secret on every delivery.
-- **The compactor** enforces internal auth on `/compact`, `/rebuild` and
+- **The compactor** enforces internal auth on `/compact`, `/export`, `/restore`, `/legacy/salvage-rebuild` and
   `/internal/reconcile`. The stack uses the explicit local-development posture
   `ARCO_INTERNAL_AUTH_ALLOW_HS256=true` with a generated secret, instead of a
   JWKS. Writers send a generated token through the compaction client's

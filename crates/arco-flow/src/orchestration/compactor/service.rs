@@ -5221,9 +5221,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_events_bootstraps_pointer_from_legacy_manifest_without_resetting_state()
-    -> Result<()> {
+    async fn pending_pointer_carries_forward_previously_provisioned_legacy_state() -> Result<()> {
         let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        MicroCompactor::provision_workspace(&storage).await?;
         let compactor = MicroCompactor::new(storage.clone());
 
         let mut legacy = OrchestrationManifest::new("01HQLEGACYREV00000000000001");
@@ -5240,11 +5240,6 @@ mod tests {
             )
             .await?;
 
-        assert!(matches!(
-            compactor.compact_events(vec![]).await,
-            Err(Error::MissingManifestPointer { .. })
-        ));
-        MicroCompactor::provision_workspace(&storage).await?;
         let result = compactor.compact_events(vec![]).await?;
         assert_eq!(result.visibility_status, CompactionVisibility::Visible);
         assert_eq!(result.manifest_id, legacy.manifest_id);
@@ -5263,6 +5258,38 @@ mod tests {
             legacy.watermarks.events_processed_through
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provision_refuses_pre_upgrade_state_without_canonical_snapshots() -> Result<()> {
+        for path in [
+            arco_core::FlowPaths::orchestration_manifest_path(),
+            "state/orchestration/l0/old-delta/tasks.parquet",
+        ] {
+            let storage =
+                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+            storage
+                .put_raw(
+                    path,
+                    Bytes::from_static(b"retained"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await?;
+            assert!(matches!(
+                MicroCompactor::provision_workspace(&storage).await,
+                Err(Error::MissingManifestPointer { snapshots, listing_error: None }) if snapshots.is_empty()
+            ));
+            assert_eq!(
+                storage
+                    .list("")
+                    .await?
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>(),
+                [path]
+            );
+        }
         Ok(())
     }
 

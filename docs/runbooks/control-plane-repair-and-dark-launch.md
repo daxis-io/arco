@@ -46,12 +46,10 @@ object expiration, deletion and rollback policies. Upgrade all writers,
 including inline API/controllers, before admitting traffic. Old binaries cannot
 read the pending format and can recreate a deleted pointer.
 
-A pre-pointer **push** deployment may use the same command only while quiesced
-and after independently establishing that the mutable legacy manifest was
-always its sole authority. Preserve that manifest and its projection files.
-The first push carries its state forward. Worker pull requires its own unused
-scope. An empty listing, an available lock or the presence of a legacy manifest
-cannot establish the migration precondition.
+Provisioning refuses a scope with a legacy manifest or any observed object in
+`state/orchestration/`. Keep pre-pointer push deployments quiesced and preserve
+their legacy manifest and projection files for migration. An empty listing
+alone cannot establish that a physical scope is unused.
 
 ### Missing pointer or uncertain provisioning
 
@@ -60,8 +58,8 @@ projections. A snapshot at any ID could have been staged before the pointer
 CAS or previously selected. Even an empty listing can omit that history.
 Live push and pull refuse to bootstrap. Upstream push producers may already
 have appended events before receiving the compaction error. Scoped task and
-individual run lookups return HTTP 404 when no selected state can authorize
-the resource. The API logs the missing-pointer diagnostic.
+individual run lookups return HTTP 409 with the missing-pointer diagnostic
+when the workspace has lost its pointer.
 
 If provisioning lost its acknowledgement, inspect the exact pointer key. A
 pending pointer in the independently allocated scope allows the first writer

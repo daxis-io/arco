@@ -397,6 +397,42 @@ async fn restore_replays_selected_capability_barriers_across_readiness_changes()
 }
 
 #[tokio::test]
+async fn fenced_cut_restores_lost_pointer_with_surviving_reservation() -> Result<()> {
+    let (compactor, storage, cut) = populated_source().await?;
+    let selected = storage.get_raw(POINTER_PATH).await?;
+    let reservation_path = "state/orchestration/bootstrap-reservation.v1";
+    let reservation = storage
+        .head_raw(reservation_path)
+        .await?
+        .expect("provisioned scope");
+    storage.delete(POINTER_PATH).await?;
+    assert!(matches!(
+        compactor.compact_events(vec![]).await,
+        Err(arco_flow::error::Error::MissingManifestPointer { .. })
+    ));
+
+    restore_fenced(&compactor, &storage, &cut, None).await?;
+    assert_eq!(storage.get_raw(POINTER_PATH).await?, selected);
+    assert_eq!(
+        storage
+            .head_raw(reservation_path)
+            .await?
+            .expect("retained reservation")
+            .version,
+        reservation.version
+    );
+    assert!(
+        compactor
+            .load_state()
+            .await?
+            .1
+            .runs
+            .contains_key("restore-failure-run")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_rejects_changed_destination_head_before_install() -> Result<()> {
     let (_source, _source_storage, cut) = populated_source().await?;
     let (destination, storage) = empty_destination()?;

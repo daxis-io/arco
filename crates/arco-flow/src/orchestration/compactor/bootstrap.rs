@@ -13,13 +13,12 @@ pub(super) const PENDING: &[u8] = br#"{"bootstrap":"pending-v1"}"#;
 const MANIFESTS: &str = "state/orchestration/manifests/";
 
 impl MicroCompactor {
-    /// Authorizes first publication in an independently allocated, unused scope
-    /// or a quiesced, independently verified legacy-only push scope. The caller
+    /// Authorizes first publication in an independently allocated, unused scope. The caller
     /// must exclude all writers and restore jobs until provisioning finishes.
     /// Never use this to repair a missing pointer. Retain the reservation.
     ///
     /// # Errors
-    /// Refuses an occupied reservation, pointer, or observed canonical snapshot.
+    /// Refuses an occupied reservation, legacy manifest, or other observed orchestration state.
     /// An uncertain write outcome requires operator inspection.
     pub async fn provision_workspace(storage: &ScopedStorage) -> Result<()> {
         if storage.scope().workspace_id().is_none() {
@@ -34,7 +33,14 @@ impl MicroCompactor {
             ));
         }
         let snapshots = canonical_snapshots(storage).await?;
-        if !snapshots.is_empty() || !reserve(storage).await? {
+        if !snapshots.is_empty()
+            || storage
+                .head_raw(arco_core::FlowPaths::orchestration_manifest_path())
+                .await?
+                .is_some()
+            || !storage.list("state/orchestration/").await?.is_empty()
+            || !reserve(storage).await?
+        {
             return Err(Error::MissingManifestPointer {
                 snapshots,
                 listing_error: None,

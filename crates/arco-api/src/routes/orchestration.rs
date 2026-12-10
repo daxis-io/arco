@@ -2969,7 +2969,8 @@ fn api_error_from_flow_error(error: FlowError) -> ApiError {
         FlowError::TaskNotFound { task_id } => {
             ApiError::not_found(format!("task not found: {task_id}"))
         }
-        FlowError::StaleFencingToken { .. }
+        FlowError::MissingManifestPointer { .. }
+        | FlowError::StaleFencingToken { .. }
         | FlowError::FencingLockUnavailable { .. }
         | FlowError::Core(CoreError::PreconditionFailed { .. }) => {
             ApiError::conflict(error.to_string())
@@ -5317,6 +5318,7 @@ pub(crate) async fn backfill_run_key(
     responses(
         (status = 200, description = "Run details", body = RunResponse),
         (status = 404, description = "Run not found", body = ApiErrorBody),
+        (status = 409, description = "Orchestration manifest pointer is missing", body = ApiErrorBody),
         (status = 500, description = "Internal error", body = ApiErrorBody),
     ),
     tag = "Orchestration",
@@ -5337,15 +5339,11 @@ pub(crate) async fn get_run(
 
     ensure_workspace(&ctx, &workspace_id)?;
     let service = state_service_for_request(&ctx, &state)?;
-    let run = match service.get_run(&run_id).await {
-        Ok(run) => run,
-        Err(FlowStateServiceError::Flow(error @ FlowError::MissingManifestPointer { .. })) => {
-            tracing::warn!(%error, "run lookup has no selected Flow state");
-            None
-        }
-        Err(error) => return Err(api_error_from_state_service_error(error)),
-    }
-    .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+    let run = service
+        .get_run(&run_id)
+        .await
+        .map_err(api_error_from_state_service_error)?
+        .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
     let response = run_response_from_flow(workspace_id, run);
 
     Ok(Json(response))

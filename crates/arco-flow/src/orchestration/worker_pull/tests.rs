@@ -504,6 +504,7 @@ enum Fault {
 struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     armed: AtomicU8,
+    pointer_writes: std::sync::Mutex<Vec<(WritePrecondition, WriteResult)>>,
     projection_reads: AtomicUsize,
     lock_acquisitions: AtomicUsize,
     hold_release: AtomicBool,
@@ -523,6 +524,7 @@ impl FaultBackend {
         Self {
             inner,
             armed: AtomicU8::new(0),
+            pointer_writes: std::sync::Mutex::default(),
             projection_reads: AtomicUsize::new(0),
             lock_acquisitions: AtomicUsize::new(0),
             hold_release: AtomicBool::new(false),
@@ -654,7 +656,14 @@ impl StorageBackend for FaultBackend {
                 current_version: "fixture-conflict".into(),
             });
         }
+        let pointer_condition = Self::pointer(path).then(|| precondition.clone());
         let result = self.inner.put(path, data, precondition).await?;
+        if let Some(condition) = pointer_condition {
+            self.pointer_writes
+                .lock()
+                .unwrap()
+                .push((condition, result.clone()));
+        }
         if matches!(result, WriteResult::Success { .. })
             && lock.is_some_and(|info| !info.is_expired())
         {
@@ -795,7 +804,10 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
     let mut report = reconciler.check().await.unwrap();
     assert!(report.orphan_manifest_snapshots.contains(&high));
     report.checked_at -= chrono::Duration::days(1);
-    assert!(reconciler.repair(&report).await.is_err());
+    assert!(matches!(
+        reconciler.repair(&report).await,
+        Err(Error::Storage { message, .. }) if message == "refusing destructive repair without a selected orchestration pointer"
+    ));
     assert_eq!(inventory().await, before);
 }
 
@@ -828,6 +840,56 @@ async fn cold_reader_of_pre_upgrade_scope_refuses_an_omitted_high_snapshot() {
     let paths = storage.list("").await.unwrap();
     assert_eq!(paths.len(), 1);
     assert_eq!(paths[0].as_str(), high);
+}
+
+#[tokio::test]
+async fn pending_pointer_cas_loser_retries_from_the_winning_publication() {
+    use crate::orchestration::ledger::LedgerWriter;
+
+    let backend = Arc::new(FaultBackend::new(Arc::new(MemoryBackend::new())));
+    let storage = backend.scope();
+    let pointer = crate::orchestration_manifest_pointer_path();
+    let pending = storage.head_raw(pointer).await.unwrap().unwrap().version;
+    let winner = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let loser = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+    let event = plan("winning-run", 1).events.remove(0);
+    let path = LedgerWriter::event_path(&event);
+    LedgerWriter::new(storage.clone())
+        .append(event)
+        .await
+        .unwrap();
+
+    // Pause the empty publication at its pointer CAS so the event publication selects first.
+    backend.arm(Fault::Pause);
+    let (first_attempt, selected) = tokio::join!(loser.compact_events(vec![]), async {
+        tokio::time::timeout(Duration::from_secs(5), backend.arrived.notified())
+            .await
+            .unwrap();
+        let selected = winner.compact_events(vec![path]).await.unwrap();
+        backend.resume.notify_one();
+        selected
+    });
+    assert!(matches!(first_attempt, Err(Error::Storage { message, .. })
+        if message == "manifest publish failed - concurrent write"));
+    let retry = loser.compact_events(vec![]).await.unwrap();
+    assert_eq!(retry.pointer_version, selected.pointer_version);
+    assert_eq!(retry.manifest_revision, selected.manifest_revision);
+    assert!(
+        loser
+            .load_state()
+            .await
+            .unwrap()
+            .1
+            .runs
+            .contains_key("winning-run")
+    );
+    assert!(matches!(
+        backend.pointer_writes.lock().unwrap().as_slice(),
+        [
+            (WritePrecondition::MatchesVersion(a), WriteResult::Success { version }),
+            (WritePrecondition::MatchesVersion(b), WriteResult::PreconditionFailed { current_version }),
+        ] if a == &pending && b == &pending && version == &selected.pointer_version && current_version == version
+    ));
 }
 
 #[tokio::test]

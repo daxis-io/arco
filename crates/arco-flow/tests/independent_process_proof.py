@@ -344,15 +344,14 @@ try:
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication', token='invalid-task-token', expected=401)
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
             token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'] + 1, 'stale-attempt'), expected=401)
-    request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
-            token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'], envelope['attemptId'],
-                           tenant='other-tenant'), expected=404)
-    request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
-            token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'], envelope['attemptId'],
-                           workspace='other-workspace'), expected=404)
+    for scope in [{'tenant': 'other-tenant'}, {'workspace': 'other-workspace'}]:
+        refusal = request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
+                          token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'],
+                                         envelope['attemptId'], **scope), expected=409)
+        assert refusal['code'] == 'CONFLICT' and 'manifest pointer is missing' in refusal['message']
     receipt['scopeCases'] = {
         'wrongWorkspaceRunRead': 'pending', 'crossTenantRunRead': 'pending',
-        'taskWrongTenant': 'executed-404', 'taskWrongWorkspace': 'executed-404',
+        'taskWrongTenant': 'executed-409', 'taskWrongWorkspace': 'executed-409',
         'taskMetastore': 'unsupported-by-task-token-contract',
     }
     receipt['cases']['invalidAndStaleTaskAuthorization'] = 'passed'
@@ -361,9 +360,10 @@ try:
     request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
             token=jwt(workspace='other-workspace'), expected=404)
     receipt['scopeCases']['wrongWorkspaceRunRead'] = 'executed-404'
-    request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
-            token=jwt(tenant='other-tenant'), expected=404)
-    receipt['scopeCases']['crossTenantRunRead'] = 'executed-404'
+    refusal = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
+                      token=jwt(tenant='other-tenant'), expected=409)
+    assert refusal['code'] == 'CONFLICT' and 'manifest pointer is missing' in refusal['message']
+    receipt['scopeCases']['crossTenantRunRead'] = 'executed-409'
     receipt['cases']['frozenPayloadAfterDeployment'] = 'passed'
     receipt['cases']['uncertainAcceptanceRecovery'] = 'passed'
     receipt['cases']['dispatcherRestart'] = 'passed'

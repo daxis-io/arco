@@ -992,12 +992,12 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
         (
             "foreign tenant",
             Some(foreign_tenant.clone()),
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
         (
             "foreign workspace",
             Some(foreign_workspace.clone()),
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
     ] {
         let (body, polled) = watched_body();
@@ -1042,13 +1042,13 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             "foreign tenant",
             &foreign_tenant,
             joined,
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
         (
             "foreign workspace",
             &foreign_workspace,
             joined,
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
     ] {
         let read = flow

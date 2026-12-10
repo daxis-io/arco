@@ -49,7 +49,11 @@ pub enum Error {
 
     /// No selected head and no usable one-time provisioning grant.
     #[error(
-        "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: {snapshots:?})"
+        "orchestration manifest pointer is missing; bootstrap refused ({})",
+        .listing_error.as_ref().map_or_else(
+            || format!("observed canonical snapshots: {snapshots:?}"),
+            |error| format!("snapshot listing failed: {error}"),
+        )
     )]
     MissingManifestPointer {
         /// Canonical snapshots returned by storage. An incomplete listing is possible.
@@ -259,6 +263,26 @@ mod tests {
         assert!(msg.contains("pending"));
         assert!(msg.contains("completed"));
         assert!(msg.contains("must transition"));
+    }
+
+    #[test]
+    fn missing_pointer_display_distinguishes_listing_failure_from_observed_snapshots() {
+        let error = Error::MissingManifestPointer {
+            snapshots: vec!["retained.json".into()],
+            listing_error: None,
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: ["retained.json"])"#
+        );
+        let error = Error::MissingManifestPointer {
+            snapshots: Vec::new(),
+            listing_error: Some(arco_core::Error::storage("LIST unavailable")),
+        };
+        assert_eq!(
+            error.to_string(),
+            "orchestration manifest pointer is missing; bootstrap refused (snapshot listing failed: storage error: LIST unavailable)"
+        );
     }
 
     #[test]

@@ -144,3 +144,9 @@ pub use transactions::{
 // Re-export credential types
 #[cfg(feature = "gcp")]
 pub use credentials::{GcsCredentialConfig, GcsCredentialProvider};
+
+#[cfg(test)]
+mod test_authz {
+    use crate as arco_iceberg;
+    include!("../tests/support/authz.rs");
+}

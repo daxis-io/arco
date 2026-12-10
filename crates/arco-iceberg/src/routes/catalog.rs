@@ -15,6 +15,8 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tracing::instrument;
 
+use arco_catalog::authz::privileges::Privilege;
+
 use crate::audit::{
     REASON_COMMIT_CACHED_FAILURE, REASON_COMMIT_CAS_CONFLICT, REASON_COMMIT_IN_PROGRESS,
     REASON_COMMIT_INTERNAL_ERROR, REASON_COMMIT_MULTI_TABLE, REASON_COMMIT_REQUIREMENTS_FAILED,
@@ -28,7 +30,7 @@ use crate::coordinator::{
 use crate::error::{IcebergError, IcebergResult};
 use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
-use crate::routes::authority;
+use crate::routes::{authority, authz};
 
 /// The operation family a multi-table transaction binding records.
 const ICEBERG_MULTI_TABLE_COMMIT_FAMILY: &str = "iceberg_multi_table_commit";
@@ -49,9 +51,7 @@ async fn transaction_bindings(
     .await
     .map_err(IcebergError::from)
 }
-use crate::routes::utils::{
-    commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
-};
+use crate::routes::utils::{commit_idempotency_key, ensure_prefix, join_namespace};
 use crate::state::{IcebergConfig, IcebergState};
 use crate::types::{CommitTransactionRequest, RenameTableRequest};
 
@@ -119,6 +119,16 @@ async fn rename_table(
 
     let separator = state.config.namespace_separator_decoded();
     let source_namespace = join_namespace(&req.source.namespace, &separator)?;
+    authz::require_namespace(&ctx, &source_namespace, Privilege::CreateTable)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
+    authz::require_table(
+        &ctx,
+        &catalog,
+        &source_namespace,
+        &req.source.name,
+        Privilege::Manage,
+    )
+    .await?;
 
     let catalog = authority::write(&state, &ctx).await?;
 
@@ -252,12 +262,14 @@ async fn commit_transaction(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::read_for_write(&state, &ctx).await?;
 
-    let table = catalog
-        .get_native_table(&namespace_name, &identifier.name)
-        .await
-        .map_err(IcebergError::from)?
-        .filter(|table| is_iceberg_table(table.format.as_deref()))
-        .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &identifier.name))?;
+    let (table, _) = authz::require_table(
+        &ctx,
+        &catalog,
+        &namespace_name,
+        &identifier.name,
+        Privilege::Modify,
+    )
+    .await?;
 
     let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
         message: format!("Invalid table UUID: {}", table.id),
@@ -270,7 +282,7 @@ async fn commit_transaction(
 
     let source = UpdateSource::IcebergRest {
         client_info,
-        principal: None,
+        principal: ctx.user_id.clone(),
     };
 
     let commit_service = CommitService::new(Arc::new(storage));
@@ -413,12 +425,14 @@ async fn handle_multi_table_commit(
             })?;
 
         let namespace_name = join_namespace(&identifier.namespace, &separator)?;
-        let table = catalog
-            .get_native_table(&namespace_name, &identifier.name)
-            .await
-            .map_err(IcebergError::from)?
-            .filter(|t| is_iceberg_table(t.format.as_deref()))
-            .ok_or_else(|| IcebergError::table_not_found(&namespace_name, &identifier.name))?;
+        let (table, _) = authz::require_table(
+            &ctx,
+            &catalog,
+            &namespace_name,
+            &identifier.name,
+            Privilege::Modify,
+        )
+        .await?;
 
         let table_uuid = uuid::Uuid::parse_str(&table.id).map_err(|_| IcebergError::Internal {
             message: format!("Invalid table UUID: {}", table.id),
@@ -439,7 +453,7 @@ async fn handle_multi_table_commit(
 
     let source = UpdateSource::IcebergRest {
         client_info,
-        principal: None,
+        principal: ctx.user_id.clone(),
     };
 
     let bindings = transaction_bindings(&storage, &ctx, &request_hash).await?;
@@ -527,12 +541,7 @@ mod tests {
     }
 
     fn app(state: IcebergState) -> Router {
-        Router::new()
-            .nest("/v1/:prefix", routes())
-            .layer(axum::middleware::from_fn(
-                crate::context::context_middleware,
-            ))
-            .with_state(state)
+        crate::test_authz::authorized_router(state)
     }
 
     #[tokio::test]
@@ -590,7 +599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rename_table_not_found_returns_404() {
+    async fn test_rename_table_not_found_is_forbidden() {
         let state = build_state_with_table_crud_enabled();
         seed_table(&state, "sales", "orders").await;
 
@@ -613,7 +622,7 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

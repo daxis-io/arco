@@ -1,6 +1,7 @@
 //! Route handlers for Iceberg REST Catalog endpoints.
 
 pub(crate) mod authority;
+mod authz;
 pub mod catalog;
 pub mod config;
 pub mod namespaces;

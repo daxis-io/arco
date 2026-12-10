@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
 use arco_core::ScopedStorage;
 use arco_core::audit::AuditEmitter;
@@ -237,12 +238,20 @@ pub struct CredentialRequest {
     pub table: TableInfo,
     /// Delegation mode requested by the client.
     pub delegation: AccessDelegation,
+    /// The principal, object, and privilege authorized for this request.
+    pub authorization_request: AuthzRequest,
+    /// The compiled grant decision permitting this delegation.
+    pub authorization_decision: AuthzDecision,
 }
 
 /// Provider for storage credentials.
 #[async_trait]
 pub trait CredentialProvider: Send + Sync + 'static {
     /// Returns storage credentials for a table.
+    ///
+    /// Scope credentials to the table and operation authorized in the request:
+    /// SELECT permits read access and MODIFY permits write access. On table
+    /// creation the MODIFY decision applies to the containing schema.
     async fn vended_credentials(
         &self,
         request: CredentialRequest,

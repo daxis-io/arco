@@ -13,6 +13,10 @@
     reason = "route integration helpers own and index JSON fixtures and fail fast on setup errors"
 )]
 
+#[path = "support/authz.rs"]
+#[allow(dead_code)]
+mod authz;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -27,7 +31,6 @@ use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{CatalogWriter, Tier1Compactor};
 use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
 use arco_core::{ControlPlaneScope, ScopedStorage};
-use arco_iceberg::router::iceberg_router;
 use arco_iceberg::state::{IcebergConfig, IcebergState, Tier1CompactorFactory};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -39,7 +42,7 @@ const WORKSPACE: &str = "workspace1";
 #[tokio::test]
 async fn ungoverned_scope_preserves_client_location_behavior() {
     let backend = setup_catalog().await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request(
@@ -61,7 +64,7 @@ async fn ungoverned_scope_preserves_client_location_behavior() {
 async fn governed_scope_rejects_foreign_bucket_location() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request(
@@ -83,7 +86,7 @@ async fn governed_scope_rejects_foreign_bucket_location() {
 async fn governed_scope_rejects_other_tenant_prefix_alias() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     // The bucket matches the governed one, but the path is outside every
     // declared authority (an aliased "tenant=victim" advertisement).
@@ -107,7 +110,7 @@ async fn governed_scope_rejects_other_tenant_prefix_alias() {
 async fn governed_scope_rejects_unparseable_client_location() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request(
@@ -129,7 +132,7 @@ async fn governed_scope_rejects_unparseable_client_location() {
 async fn governed_scope_accepts_location_under_bound_external_location() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request(
@@ -151,7 +154,7 @@ async fn governed_scope_accepts_location_under_bound_external_location() {
 async fn governed_scope_default_location_still_works() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request("events", None))
@@ -190,7 +193,7 @@ async fn governed_scope_stale_projection_denies_closed() {
         4,
     )
     .await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request(
@@ -230,7 +233,7 @@ async fn governed_scope_stale_projection_denies_closed() {
 async fn governed_scope_rejects_foreign_write_data_path_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request_with_properties(
@@ -257,7 +260,7 @@ async fn governed_scope_rejects_foreign_write_data_path_property() {
 async fn governed_scope_accepts_benign_and_governed_location_properties() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request_with_properties(
@@ -285,7 +288,7 @@ async fn governed_scope_accepts_benign_and_governed_location_properties() {
 #[tokio::test]
 async fn ungoverned_scope_ignores_location_bearing_properties() {
     let backend = setup_catalog().await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(create_table_request_with_properties(
@@ -311,7 +314,7 @@ async fn governed_scope_register_table_rejects_ungoverned_metadata_location() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
     put_registerable_metadata(&backend, "gs://attacker-bucket/warehouse/evil").await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(register_table_request(
@@ -341,7 +344,7 @@ async fn governed_scope_register_table_rejects_foreign_write_data_path_property(
         }),
     )
     .await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(register_table_request(
@@ -364,7 +367,7 @@ async fn governed_scope_register_table_accepts_governed_metadata_location() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
     put_registerable_metadata(&backend, "gs://bucket/warehouse/orders/registered").await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     let response = app
         .oneshot(register_table_request(
@@ -598,7 +601,7 @@ async fn body_string(response: axum::response::Response) -> String {
 async fn governed_scope_commit_rejects_foreign_write_data_path_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     let table_uuid = create_governed_table(&app, "events").await;
 
     let before = storage_snapshot(&backend).await;
@@ -625,7 +628,7 @@ async fn governed_scope_commit_rejects_foreign_write_data_path_property() {
 async fn governed_scope_one_table_transaction_rejects_foreign_write_data_path_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     let table_uuid = create_governed_table(&app, "events").await;
 
     let before = storage_snapshot(&backend).await;
@@ -652,7 +655,7 @@ async fn governed_scope_one_table_transaction_rejects_foreign_write_data_path_pr
 async fn governed_scope_multi_table_transaction_rejects_foreign_object_storage_path_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     let first_uuid = create_governed_table(&app, "events").await;
     let second_uuid = create_governed_table(&app, "clicks").await;
 
@@ -687,7 +690,7 @@ async fn governed_scope_multi_table_transaction_rejects_foreign_object_storage_p
 async fn governed_scope_commit_accepts_governed_location_bearing_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     create_governed_table(&app, "events").await;
 
     let response = app
@@ -713,7 +716,7 @@ async fn governed_scope_commit_accepts_governed_location_bearing_property() {
 async fn governed_scope_commit_accepts_removal_of_location_bearing_property() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     create_governed_table_with_properties(
         &app,
         "events",
@@ -751,7 +754,7 @@ async fn governed_scope_commit_accepts_removal_of_location_bearing_property() {
 async fn governed_scope_commit_stale_projection_denies_closed() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(commit_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(commit_state(Arc::clone(&backend)));
     let table_uuid = create_governed_table(&app, "events").await;
 
     append_governance_event(
@@ -802,7 +805,7 @@ async fn governed_scope_commit_stale_projection_denies_closed() {
 async fn governed_scope_rejects_duplicate_slash_location_aliases() {
     let backend = setup_catalog().await;
     seed_and_publish_governance(&backend).await;
-    let app = iceberg_router(crud_state(Arc::clone(&backend)));
+    let app = authz::authorized_router(crud_state(Arc::clone(&backend)));
 
     for (index, alias) in [
         "gs://bucket/warehouse//orders/events",

@@ -200,6 +200,7 @@ mod tests {
         IcebergRequestContext {
             tenant: "test-tenant".to_string(),
             workspace: "test-workspace".to_string(),
+            permissions: None,
             request_id: "req-123".to_string(),
             idempotency_key: None,
             user_id: None,

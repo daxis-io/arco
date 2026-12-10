@@ -131,7 +131,7 @@ impl GcsCredentialProvider {
 
 #[async_trait]
 impl CredentialProvider for GcsCredentialProvider {
-    #[instrument(skip(self), fields(table = %request.table.ident.name))]
+    #[instrument(skip_all, fields(table = %request.table.ident.name))]
     async fn vended_credentials(
         &self,
         request: CredentialRequest,
@@ -301,10 +301,22 @@ mod tests {
 
     #[tokio::test]
     async fn gcs_vending_fails_closed_before_minting_raw_platform_token() {
+        use crate::test_authz::{PRINCIPAL, compile, owned};
+        use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest};
+        use arco_catalog::authz::privileges::Privilege;
+
         let provider = GcsCredentialProvider {
             config: GcsCredentialConfig::default(),
         };
+        let authorization_request =
+            AuthzRequest::new(PRINCIPAL, "table-123", "TABLE", Privilege::Select);
+        let authorization_decision = AuthzDecision::evaluate(
+            &authorization_request,
+            &compile(&[owned("table-123", "TABLE")]),
+        );
         let request = CredentialRequest {
+            authorization_request,
+            authorization_decision,
             table: TableInfo {
                 ident: TableIdent::simple("db", "orders"),
                 table_id: "table-123".to_string(),

@@ -1005,6 +1005,14 @@ async fn reads_are_authenticated_only_by_the_current_attempts_task_token() -> Re
             .read_with(joined, token.as_deref(), ORDERS, &query, body)
             .await?;
         assert_eq!(read.status, expected, "{name}: {:?}", read.json());
+        if name == "foreign tenant" || name == "foreign workspace" {
+            // These signed tokens select their own empty scope, even though the task ID exists elsewhere.
+            assert_eq!(read.json()["code"], "CONFLICT");
+            assert_eq!(
+                read.json()["message"],
+                "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+            );
+        }
         assert!(!read.bytes.starts_with(b"PAR1"), "{name}: bytes served");
         assert!(!polled.load(Ordering::SeqCst), "{name}: the body was read");
     }

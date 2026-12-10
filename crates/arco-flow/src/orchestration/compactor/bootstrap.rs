@@ -1,7 +1,7 @@
 //! Provisioning reserves the scope once. Ordinary publishers can replace the
 //! pending pointer by version match, but can never recreate a missing pointer.
 use super::MicroCompactor;
-use crate::error::{Error, Result};
+use crate::error::{Error, MissingPointerReason, Result};
 use crate::orchestration::compactor::parse_manifest_id;
 use crate::paths::orchestration_manifest_pointer_path;
 use arco_core::ScopedStorage;
@@ -33,18 +33,23 @@ impl MicroCompactor {
             ));
         }
         let snapshots = canonical_snapshots(storage).await?;
-        if !snapshots.is_empty()
-            || storage
-                .head_raw(arco_core::FlowPaths::orchestration_manifest_path())
-                .await?
-                .is_some()
-            || !storage.list("state/orchestration/").await?.is_empty()
-            || !reserve(storage).await?
-        {
+        if !snapshots.is_empty() {
             return Err(Error::MissingManifestPointer {
-                snapshots,
-                listing_error: None,
+                reason: MissingPointerReason::CanonicalSnapshots(snapshots),
             });
+        }
+        let legacy = arco_core::FlowPaths::orchestration_manifest_path();
+        if storage.head_raw(legacy).await?.is_some() {
+            return Err(retained_keys(vec![legacy.into()]));
+        }
+        let retained = storage.list("state/orchestration/").await?;
+        if !retained.is_empty() {
+            return Err(retained_keys(
+                retained.into_iter().map(|p| p.to_string()).collect(),
+            ));
+        }
+        if !reserve(storage).await? {
+            return Err(retained_keys(vec![RESERVATION.into()]));
         }
         if let WriteResult::PreconditionFailed { .. } = storage
             .put_raw(
@@ -62,6 +67,21 @@ impl MicroCompactor {
     }
 }
 
+fn retained_keys(mut keys: Vec<String>) -> Error {
+    let total = keys.len();
+    keys.sort_unstable();
+    keys.truncate(8);
+    for key in &mut keys {
+        if key.len() > 256 {
+            key.truncate(key.floor_char_boundary(256));
+            key.push_str("...");
+        }
+    }
+    Error::MissingManifestPointer {
+        reason: MissingPointerReason::RetainedKeys { keys, total },
+    }
+}
+
 pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
     Ok(matches!(
         storage
@@ -76,16 +96,11 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
 }
 
 pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {
-    match canonical_snapshots(storage).await {
-        Ok(snapshots) => Error::MissingManifestPointer {
-            snapshots,
-            listing_error: None,
-        },
-        Err(error) => Error::MissingManifestPointer {
-            snapshots: Vec::new(),
-            listing_error: Some(error),
-        },
-    }
+    let reason = match canonical_snapshots(storage).await {
+        Ok(snapshots) => MissingPointerReason::CanonicalSnapshots(snapshots),
+        Err(error) => MissingPointerReason::SnapshotListingFailed(error),
+    };
+    Error::MissingManifestPointer { reason }
 }
 
 async fn canonical_snapshots(storage: &ScopedStorage) -> arco_core::Result<Vec<String>> {

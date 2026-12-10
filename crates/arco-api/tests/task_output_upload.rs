@@ -1403,7 +1403,7 @@ async fn run_and_task_reads_report_missing_selected_pointer() -> Result<()> {
         .await?;
     let refusal = compactor.load_state().await.unwrap_err();
     assert!(
-        matches!(&refusal, arco_flow::error::Error::MissingManifestPointer { snapshots, .. }
+        matches!(&refusal, arco_flow::error::Error::MissingManifestPointer { reason: arco_flow::error::MissingPointerReason::CanonicalSnapshots(snapshots) }
         if snapshots.contains(&format!("state/orchestration/manifests/{}.json", selected.manifest_id)))
     );
     for (url, token) in [
@@ -1433,30 +1433,119 @@ async fn run_and_task_reads_report_missing_selected_pointer() -> Result<()> {
 }
 
 #[tokio::test]
-async fn tokens_for_another_tenant_or_workspace_cannot_upload() -> Result<()> {
+async fn workspace_url_and_task_id_mismatches_are_rejected_before_state_access() -> Result<()> {
+    use arco_test_utils::storage::TracingMemoryBackend;
+
+    let backend = Arc::new(TracingMemoryBackend::new());
+    let h = Harness::new(backend.clone(), DEFAULT_CAP).await?;
+    let foreign = ScopedStorage::new(backend.clone(), TENANT, "other-workspace")?;
+    let user = user_jwt();
+    let task = h.scoped_token_for(
+        TENANT,
+        "other-workspace",
+        "another-task",
+        h.attempt,
+        &h.attempt_id,
+    );
+    for provisioned in [false, true] {
+        if provisioned {
+            MicroCompactor::provision_workspace(&foreign).await?;
+            MicroCompactor::new(foreign.clone())
+                .compact_events(vec![])
+                .await?;
+        }
+        backend.clear_operations();
+        let runs = "/api/v1/workspaces/other-workspace/runs";
+        for (method, url, token, expected, message) in [
+            (
+                Method::GET,
+                runs.to_string(),
+                &user,
+                StatusCode::NOT_FOUND,
+                "workspace not found",
+            ),
+            (
+                Method::GET,
+                format!("{runs}/{}", h.run_id),
+                &user,
+                StatusCode::NOT_FOUND,
+                "workspace not found",
+            ),
+            (
+                Method::POST,
+                format!("{runs}/{}/cancel", h.run_id),
+                &user,
+                StatusCode::NOT_FOUND,
+                "workspace not found",
+            ),
+            (
+                Method::GET,
+                format!("/api/v1/tasks/{}/publication", h.task_id),
+                &task,
+                StatusCode::UNAUTHORIZED,
+                "task_id_mismatch",
+            ),
+        ] {
+            let (status, body) = send(
+                &h.router,
+                method,
+                &url,
+                Some(token),
+                Body::from("{}"),
+                Some("application/json"),
+            )
+            .await?;
+            assert_eq!(status, expected, "{url}: {body}");
+            assert_eq!(body["message"], message, "{url}: {body}");
+        }
+        assert!(
+            backend.operations().is_empty(),
+            "{:?}",
+            backend.operations()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_and_heartbeat_observe_only_the_task_tokens_own_scope() -> Result<()> {
     let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
     let query = format!(
         "?attempt={}&attemptId={}",
         harness.attempt, harness.attempt_id
     );
-    for (tenant, workspace) in [("tenant-b", WORKSPACE), (TENANT, "workspace-b")] {
-        let token = harness.scoped_token_for(
-            tenant,
-            workspace,
-            &harness.task_id,
-            harness.attempt,
-            &harness.attempt_id,
-        );
-        let (status, body) = harness
-            .upload_with(Some(&token), &query, Body::from(parquet_bytes(&[1])))
-            .await?;
-        let (heartbeat, _) = harness
-            .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
-            .await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{tenant}/{workspace}: {body}");
-        assert_eq!(status, heartbeat, "{tenant}/{workspace}: heartbeat parity");
-        let foreign = ScopedStorage::new(harness.storage_backend(), tenant, workspace)?;
-        assert!(foreign.head_raw(&harness.output_key()).await?.is_none());
+    for selected in [true, false] {
+        if !selected {
+            harness
+                .storage
+                .delete(arco_flow::orchestration_manifest_pointer_path())
+                .await?;
+        }
+        for (tenant, workspace) in [("tenant-b", WORKSPACE), (TENANT, "workspace-b")] {
+            let token = harness.scoped_token_for(
+                tenant,
+                workspace,
+                &harness.task_id,
+                harness.attempt,
+                &harness.attempt_id,
+            );
+            let upload = harness
+                .upload_with(Some(&token), &query, Body::from(parquet_bytes(&[1])))
+                .await?;
+            let heartbeat = harness
+                .callback("heartbeat", &token, harness.attempt, &harness.attempt_id)
+                .await?;
+            for (status, body) in [upload, heartbeat] {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(body["code"], "CONFLICT");
+                assert_eq!(
+                    body["message"],
+                    "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+                );
+            }
+            let caller = ScopedStorage::new(harness.storage_backend(), tenant, workspace)?;
+            assert!(caller.head_raw(&harness.output_key()).await?.is_none());
+        }
     }
     assert!(harness.stored_output().await?.is_none());
     Ok(())

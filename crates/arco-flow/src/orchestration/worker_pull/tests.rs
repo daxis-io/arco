@@ -7,6 +7,7 @@
 
 use super::callbacks::Callback;
 use super::*;
+use crate::error::MissingPointerReason;
 use crate::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TriggerInfo,
 };
@@ -759,8 +760,7 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
         }
         let assert_refused = |err| {
             let Error::MissingManifestPointer {
-                snapshots,
-                listing_error: None,
+                reason: MissingPointerReason::CanonicalSnapshots(snapshots),
             } = err
             else {
                 panic!("unexpected refusal: {err}");
@@ -791,11 +791,16 @@ async fn missing_pointer_refuses_push_and_idle_pull_even_when_list_omits_history
             panic!("idle claim must refuse missing selection");
         };
         assert_refused(err);
-        assert_refused(
-            MicroCompactor::provision_workspace(&storage)
-                .await
-                .unwrap_err(),
-        );
+        let refusal = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        if hidden {
+            assert!(matches!(refusal, Error::MissingManifestPointer {
+                reason: MissingPointerReason::RetainedKeys { total, .. }
+            } if total > 0));
+        } else {
+            assert_refused(refusal);
+        }
         assert_eq!(inventory().await, before);
     }
     // Even a report aged before a listing omission cannot delete this history.
@@ -825,12 +830,12 @@ async fn cold_reader_of_pre_upgrade_scope_refuses_an_omitted_high_snapshot() {
         .await
         .unwrap();
     assert!(
-        matches!(MicroCompactor::provision_workspace(&storage).await, Err(Error::MissingManifestPointer { snapshots, .. }) if snapshots.as_slice() == std::slice::from_ref(&high))
+        matches!(MicroCompactor::provision_workspace(&storage).await, Err(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(snapshots) }) if snapshots.as_slice() == std::slice::from_ref(&high))
     );
     backend.arm(Fault::OmitSnapshots);
     let host = WorkerPull::new(storage.clone(), config()).unwrap();
     assert!(
-        matches!(host.claim("left", "idle").await, Err(PullError::Authority(Error::MissingManifestPointer { snapshots, .. })) if snapshots.is_empty())
+        matches!(host.claim("left", "idle").await, Err(PullError::Authority(Error::MissingManifestPointer { reason: MissingPointerReason::CanonicalSnapshots(snapshots) })) if snapshots.is_empty())
     );
     assert!(matches!(
         host.compactor.compact_events(vec![]).await,

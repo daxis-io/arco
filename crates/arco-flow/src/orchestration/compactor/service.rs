@@ -5262,34 +5262,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provision_refuses_pre_pointer_legacy_manifest() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let legacy = arco_core::FlowPaths::orchestration_manifest_path();
+        storage
+            .put_raw(
+                legacy,
+                Bytes::from_static(b"retained"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        let err = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "orchestration manifest pointer is missing; bootstrap refused (observed retained orchestration keys (1 total): [{legacy:?}])"
+            )
+        );
+        assert_eq!(storage.list("").await?.len(), 1);
+        assert_eq!(
+            storage.get_raw(legacy).await?,
+            Bytes::from_static(b"retained")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn provision_refuses_pre_upgrade_state_without_canonical_snapshots() -> Result<()> {
-        for path in [
-            arco_core::FlowPaths::orchestration_manifest_path(),
-            "state/orchestration/l0/old-delta/tasks.parquet",
-        ] {
-            let storage =
-                ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        use crate::error::MissingPointerReason;
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace")?;
+        let mut paths = Vec::new();
+        for i in 0..10 {
+            let path = format!("state/orchestration/l0/delta-{i}/tasks.parquet");
             storage
                 .put_raw(
-                    path,
+                    &path,
                     Bytes::from_static(b"retained"),
                     WritePrecondition::DoesNotExist,
                 )
                 .await?;
-            assert!(matches!(
-                MicroCompactor::provision_workspace(&storage).await,
-                Err(Error::MissingManifestPointer { snapshots, listing_error: None }) if snapshots.is_empty()
-            ));
-            assert_eq!(
-                storage
-                    .list("")
-                    .await?
-                    .iter()
-                    .map(|p| p.as_str())
-                    .collect::<Vec<_>>(),
-                [path]
-            );
+            paths.push(path);
         }
+        let err = MicroCompactor::provision_workspace(&storage)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::MissingManifestPointer {
+            reason: MissingPointerReason::RetainedKeys { keys, total: 10 }
+        } if keys == paths[..8]));
+        let mut observed: Vec<_> = storage
+            .list("")
+            .await?
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        observed.sort();
+        assert_eq!(observed, paths);
         Ok(())
     }
 

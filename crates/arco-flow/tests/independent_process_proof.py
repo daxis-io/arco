@@ -344,11 +344,13 @@ try:
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication', token='invalid-task-token', expected=401)
     request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
             token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'] + 1, 'stale-attempt'), expected=401)
+    # Each signed token selects its own empty scope. The task ID cannot select the original scope.
+    empty_scope = 'orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])'
     for scope in [{'tenant': 'other-tenant'}, {'workspace': 'other-workspace'}]:
         refusal = request(API + '/api/v1/tasks/' + envelope['taskId'] + '/publication',
                           token=task_jwt(envelope['taskId'], envelope['runId'], envelope['attempt'],
                                          envelope['attemptId'], **scope), expected=409)
-        assert refusal['code'] == 'CONFLICT' and 'manifest pointer is missing' in refusal['message']
+        assert refusal['code'] == 'CONFLICT' and refusal['message'] == empty_scope
     receipt['scopeCases'] = {
         'wrongWorkspaceRunRead': 'pending', 'crossTenantRunRead': 'pending',
         'taskWrongTenant': 'executed-409', 'taskWrongWorkspace': 'executed-409',
@@ -362,7 +364,7 @@ try:
     receipt['scopeCases']['wrongWorkspaceRunRead'] = 'executed-404'
     refusal = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + run['runId'],
                       token=jwt(tenant='other-tenant'), expected=409)
-    assert refusal['code'] == 'CONFLICT' and 'manifest pointer is missing' in refusal['message']
+    assert refusal['code'] == 'CONFLICT' and refusal['message'] == empty_scope
     receipt['scopeCases']['crossTenantRunRead'] = 'executed-409'
     receipt['cases']['frozenPayloadAfterDeployment'] = 'passed'
     receipt['cases']['uncertainAcceptanceRecovery'] = 'passed'

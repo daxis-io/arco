@@ -46,10 +46,12 @@ object expiration, deletion and rollback policies. Upgrade all writers,
 including inline API/controllers, before admitting traffic. Old binaries cannot
 read the pending format and can recreate a deleted pointer.
 
-Provisioning refuses a scope with a legacy manifest or any observed object in
-`state/orchestration/`. Keep pre-pointer push deployments quiesced and preserve
-their legacy manifest and projection files for migration. An empty listing
-alone cannot establish that a physical scope is unused.
+This beta refuses pre-pointer (legacy) scopes and provides no migration path
+for their orchestration history. Keep the old scope offline and retain it for
+inspection. For new work, allocate a never-used physical scope and run
+`arco_flow_compactor provision-workspace` there before starting writers.
+Provisioning refuses any observed object in `state/orchestration/`. An empty
+listing alone cannot establish that a physical scope is unused.
 
 ### Missing pointer or uncertain provisioning
 

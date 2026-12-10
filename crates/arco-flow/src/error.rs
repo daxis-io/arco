@@ -5,6 +5,25 @@ use arco_core::{RunId, TaskId};
 /// The result type used throughout arco-flow.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Evidence available when a missing Flow pointer prevents bootstrap.
+#[derive(Debug, thiserror::Error)]
+pub enum MissingPointerReason {
+    /// Canonical snapshot keys observed by a live reader or provisioner.
+    #[error("observed canonical snapshots: {0:?}")]
+    CanonicalSnapshots(Vec<String>),
+    /// Storage could not list the snapshots for the diagnostic.
+    #[error("snapshot listing failed: {0}")]
+    SnapshotListingFailed(#[source] arco_core::Error),
+    /// Provisioning found state that must be preserved.
+    #[error("observed retained orchestration keys ({total} total): {keys:?}")]
+    RetainedKeys {
+        /// A bounded sample of the observed keys.
+        keys: Vec<String>,
+        /// Number of observed keys before bounding the sample.
+        total: usize,
+    },
+}
+
 /// Errors that can occur in orchestration operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,19 +67,11 @@ pub enum Error {
     },
 
     /// No selected head and no usable one-time provisioning grant.
-    #[error(
-        "orchestration manifest pointer is missing; bootstrap refused ({})",
-        .listing_error.as_ref().map_or_else(
-            || format!("observed canonical snapshots: {snapshots:?}"),
-            |error| format!("snapshot listing failed: {error}"),
-        )
-    )]
+    #[error("orchestration manifest pointer is missing; bootstrap refused ({reason})")]
     MissingManifestPointer {
-        /// Canonical snapshots returned by storage. An incomplete listing is possible.
-        snapshots: Vec<String>,
-        /// Storage failure when snapshot diagnostics were unavailable.
+        /// Evidence for the refusal.
         #[source]
-        listing_error: Option<arco_core::Error>,
+        reason: MissingPointerReason,
     },
 
     /// A stale fencing token was provided for a lock-protected write.
@@ -268,16 +279,16 @@ mod tests {
     #[test]
     fn missing_pointer_display_distinguishes_listing_failure_from_observed_snapshots() {
         let error = Error::MissingManifestPointer {
-            snapshots: vec!["retained.json".into()],
-            listing_error: None,
+            reason: MissingPointerReason::CanonicalSnapshots(vec!["retained.json".into()]),
         };
         assert_eq!(
             error.to_string(),
             r#"orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: ["retained.json"])"#
         );
         let error = Error::MissingManifestPointer {
-            snapshots: Vec::new(),
-            listing_error: Some(arco_core::Error::storage("LIST unavailable")),
+            reason: MissingPointerReason::SnapshotListingFailed(arco_core::Error::storage(
+                "LIST unavailable",
+            )),
         };
         assert_eq!(
             error.to_string(),

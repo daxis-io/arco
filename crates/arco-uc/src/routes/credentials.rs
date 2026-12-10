@@ -68,6 +68,12 @@ pub(crate) struct TableAuthorization {
     pub(crate) observed: ObservedStorageGovernance,
 }
 
+/// A workspace's permission and storage governance inputs for one admission.
+pub(super) struct TableAccessSnapshot {
+    permissions: Option<Arc<CompiledPermissionSet>>,
+    observed: ObservedStorageGovernance,
+}
+
 /// Governed-path authorization evidence shared by credential and table-read routes.
 #[derive(Debug, Clone)]
 pub(crate) struct AuthorizedCredentialPath {
@@ -178,7 +184,7 @@ pub(crate) async fn post_temporary_table_credentials(
     )
     .await?;
 
-    let table = crate::routes::common::catalog_authority(&state, &ctx)
+    let table = crate::routes::common::catalog_authority_for_read(&state, &ctx)
         .await?
         .get_table_by_id(&table_id)
         .await
@@ -356,37 +362,98 @@ pub(crate) async fn authorize_table_access(
     table_id: &str,
     privilege: Privilege,
 ) -> UnityCatalogResult<TableAuthorization> {
-    let target = CredentialAuthzTarget {
-        object_id: table_id.to_string(),
-        object_type: "TABLE",
-        privilege,
-    };
-    let permissions = resolve_compiled_permissions(state, ctx).await;
-    if let Some(reason_code) =
-        authz_context_denial_reason_for_watermark(permissions.as_deref(), ctx, None)
-    {
-        audit::emit_credentials_deny(state, ctx, table_id, &reason_code);
-        return Err(credential_scope_denied(&reason_code, None));
+    let snapshot = TableAccessSnapshot::load(state, ctx, table_id).await?;
+    let target = snapshot.require_table_grant(state, ctx, table_id, privilege)?;
+    Ok(TableAuthorization {
+        target,
+        observed: snapshot.observed,
+    })
+}
+
+impl TableAccessSnapshot {
+    pub(super) async fn load(
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+        table_id: &str,
+    ) -> UnityCatalogResult<Self> {
+        let permissions = resolve_compiled_permissions(state, ctx).await;
+        if let Some(reason_code) =
+            authz_context_denial_reason_for_watermark(permissions.as_deref(), ctx, None)
+        {
+            audit::emit_credentials_deny(state, ctx, table_id, &reason_code);
+            return Err(credential_scope_denied(&reason_code, None));
+        }
+        let storage = scoped_storage(state, ctx)?;
+        let observed = state
+            .storage_governance_cache
+            .load_observed(&storage)
+            .await
+            .map_err(|err| credential_projection_error(&err))?;
+        Ok(Self {
+            permissions,
+            observed,
+        })
     }
 
-    let storage = scoped_storage(state, ctx)?;
-    let observed = state
-        .storage_governance_cache
-        .load_observed(&storage)
+    pub(super) fn require_table_grant(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+        table_id: &str,
+        privilege: Privilege,
+    ) -> UnityCatalogResult<CredentialAuthzTarget> {
+        let target = CredentialAuthzTarget {
+            object_id: table_id.to_string(),
+            object_type: "TABLE",
+            privilege,
+        };
+        if let Some(reason_code) = credential_authz_denial_reason_for_watermark(
+            self.permissions.as_deref(),
+            ctx,
+            &target,
+            Some(&self.observed.published.ledger_watermark),
+        ) {
+            audit::emit_credentials_deny(state, ctx, table_id, &reason_code);
+            return Err(credential_scope_denied(&reason_code, None));
+        }
+        Ok(target)
+    }
+
+    pub(super) async fn revalidate(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+    ) -> UnityCatalogResult<()> {
+        revalidate_disclosure_authority(
+            state,
+            ctx,
+            &self.observed,
+            self.permissions
+                .as_deref()
+                .and_then(CompiledPermissionSet::tenant_identity_cut),
+        )
         .await
-        .map_err(|err| credential_projection_error(&err))?;
-    let watermark = observed.published.ledger_watermark.clone();
-    if let Some(reason_code) = credential_authz_denial_reason_for_watermark(
-        permissions.as_deref(),
-        ctx,
-        &target,
-        Some(&watermark),
-    ) {
-        audit::emit_credentials_deny(state, ctx, table_id, &reason_code);
-        return Err(credential_scope_denied(&reason_code, None));
     }
 
-    Ok(TableAuthorization { target, observed })
+    pub(super) fn require_write_path(
+        &self,
+        state: &UnityCatalogState,
+        ctx: &UnityCatalogRequestContext,
+        path: &str,
+        target: CredentialAuthzTarget,
+    ) -> UnityCatalogResult<()> {
+        authorize_observed_path_access(
+            state,
+            ctx,
+            path,
+            CredentialOperation::Write,
+            Some(target),
+            &self.observed,
+            DEFAULT_CREDENTIAL_TTL,
+            self.permissions.as_deref(),
+        )?;
+        Ok(())
+    }
 }
 
 /// Applies Arco's governed-path credential authorization without exposing a
@@ -424,13 +491,43 @@ pub(crate) async fn authorize_path_access(
             .await
             .map_err(|err| credential_projection_error(&err))?
     };
-    let published = Arc::clone(&observed.published);
-    let catalog_snapshot_version = published.ledger_watermark.clone();
-    if let Some(reason_code) = authz_context_denial_reason_for_watermark(
-        permissions.as_deref(),
+    let decision = authorize_observed_path_access(
+        state,
         ctx,
-        Some(&catalog_snapshot_version),
-    ) {
+        requested_path,
+        operation,
+        authz_target,
+        &observed,
+        requested_ttl,
+        permissions.as_deref(),
+    )?;
+    let tenant_identity_cut = permissions
+        .as_deref()
+        .and_then(CompiledPermissionSet::tenant_identity_cut)
+        .cloned();
+    Ok(AuthorizedCredentialPath {
+        observed,
+        decision,
+        tenant_identity_cut,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_observed_path_access(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    requested_path: &str,
+    operation: CredentialOperation,
+    authz_target: Option<CredentialAuthzTarget>,
+    observed: &ObservedStorageGovernance,
+    requested_ttl: std::time::Duration,
+    permissions: Option<&CompiledPermissionSet>,
+) -> UnityCatalogResult<CredentialVendingDecision> {
+    let published = &observed.published;
+    let catalog_snapshot_version = published.ledger_watermark.clone();
+    if let Some(reason_code) =
+        authz_context_denial_reason_for_watermark(permissions, ctx, Some(&catalog_snapshot_version))
+    {
         audit::emit_credentials_deny(state, ctx, requested_path, &reason_code);
         return Err(credential_scope_denied(&reason_code, None));
     }
@@ -447,7 +544,7 @@ pub(crate) async fn authorize_path_access(
         None => storage_authz_target(storage_governance, &path_decision, operation)?,
     };
     if let Some(reason_code) = credential_authz_denial_reason_for_watermark(
-        permissions.as_deref(),
+        permissions,
         ctx,
         &authz_target,
         Some(&catalog_snapshot_version),
@@ -495,15 +592,7 @@ pub(crate) async fn authorize_path_access(
         ));
     }
 
-    let tenant_identity_cut = permissions
-        .as_deref()
-        .and_then(CompiledPermissionSet::tenant_identity_cut)
-        .cloned();
-    Ok(AuthorizedCredentialPath {
-        observed,
-        decision,
-        tenant_identity_cut,
-    })
+    Ok(decision)
 }
 
 /// Revalidates the authority observed when the path was authorized.

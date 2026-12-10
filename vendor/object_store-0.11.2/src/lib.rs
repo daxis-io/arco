@@ -525,6 +525,22 @@ pub mod throttle;
 #[cfg(feature = "cloud")]
 mod client;
 
+/// Qualification-only callbacks at the HTTP attempt boundary. No headers,
+/// credentials, query strings, or bodies are exposed.
+#[cfg(feature = "qualification-http-observer")]
+#[derive(Clone, Copy, Debug)]
+pub struct QualificationHttpObserver {
+    /// Validate method, host, and encoded path before dispatch.
+    pub before: fn(&str, &str, &str),
+    /// Observe method, zero-based retry index, and status (None on transport failure).
+    pub after: fn(&str, usize, Option<u16>),
+}
+
+/// Install before creating clients. Disables redirects and lower-level reqwest retries.
+#[cfg(feature = "qualification-http-observer")]
+pub static QUALIFICATION_HTTP_OBSERVER: std::sync::OnceLock<QualificationHttpObserver> =
+    std::sync::OnceLock::new();
+
 #[cfg(feature = "cloud")]
 pub use client::{
     backoff::BackoffConfig, retry::RetryConfig, Certificate, ClientConfigKey, ClientOptions,

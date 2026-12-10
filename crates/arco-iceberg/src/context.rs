@@ -27,6 +27,10 @@ pub struct IcebergRequestContext {
     pub request_id: String,
     /// Optional idempotency key (safe retries).
     pub idempotency_key: Option<String>,
+    /// The verified principal, injected by the hosting server's
+    /// authentication middleware. The standalone header-based context never
+    /// sets it: a header the server did not authenticate is not a principal.
+    pub user_id: Option<String>,
 }
 
 impl IcebergRequestContext {
@@ -61,6 +65,7 @@ impl IcebergRequestContext {
             workspace,
             request_id,
             idempotency_key: header_string(headers, "Idempotency-Key"),
+            user_id: None,
         })
     }
 }

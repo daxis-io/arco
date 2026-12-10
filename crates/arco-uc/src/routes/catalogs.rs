@@ -285,7 +285,7 @@ pub(crate) async fn post_catalogs(
             payload.comment.as_deref(),
             payload.properties,
             storage_root.as_deref(),
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -398,7 +398,7 @@ pub(crate) async fn update_catalog(
                 properties: payload.properties,
                 storage_root,
             },
-            common::writer_options(&ctx),
+            common::writer_options(&state, &ctx),
         )
         .await
         .map_err(common::map_catalog_error)?;
@@ -457,7 +457,7 @@ pub(crate) async fn delete_catalog(
     }
 
     authority
-        .delete_catalog(&name, force, common::writer_options(&ctx))
+        .delete_catalog(&name, force, common::writer_options(&state, &ctx))
         .await
         .map_err(map_delete_catalog_error)?;
     Ok((StatusCode::OK, Json(json!({}))))

@@ -198,9 +198,8 @@ retention lock and the second one's phases will all report `deferred`. The
 defers, and runs in both; the two sweeps only double-count their summary
 fields.
 
-Build the image from the repository `Dockerfile` with
-`--build-arg BIN=arco_control_store_worker` and the storage feature for the
-provider (`--build-arg FEATURES=aws`, `gcp` or `azure`); see
+Run it from the Arco container image by naming the binary as the command
+(`arco_control_store_worker`). The image includes every storage provider; see
 `docs/guide/src/operations/deploying.md`.
 
 Locally, the same binary runs against any bucket `arco_storage::from_bucket`

@@ -10,6 +10,17 @@
   "executionLocationId": "local-dev",
   "partitionKey": "date=d:2026-01-01",
   "heartbeatTimeoutSec": 300,
+  "requiresVisibleOutput": true,
+  "inputs": {
+    "version": 1,
+    "bindings": [
+      {
+        "name": "raw.events",
+        "assetKey": "raw.events",
+        "taskKey": "raw.events"
+      }
+    ]
+  },
   "workerQueue": "default-queue",
   "callbackBaseUrl": "https://callbacks.example",
   "taskToken": "token",

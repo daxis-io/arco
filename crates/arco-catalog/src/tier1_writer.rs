@@ -36,6 +36,7 @@ use crate::manifest::{
     compute_manifest_hash, next_manifest_id, parse_manifest_id,
 };
 use crate::parquet_util::{CatalogCommitEventWitness, decode_catalog_commit_event_witnesses};
+use crate::tier1_events::LedgerPayloadFormat;
 use crate::tier1_state;
 use crate::write_options::CatalogTransactionIdentity;
 
@@ -144,6 +145,16 @@ pub struct Tier1Writer {
 }
 
 impl Tier1Writer {
+    /// The production activation check for one ledger append (ADR-045
+    /// section 14.3). A scope whose marker is invalid, bound to another
+    /// scope, or above this binary's levels refuses the append. Without an
+    /// active marker an event that carries an owner is refused, so update and
+    /// rename events never carry new-format state before the marker.
+    async fn admit_ledger_payload<T: LedgerPayloadFormat + Sync>(&self, payload: &T) -> Result<()> {
+        crate::authz::formats::admit_write_level(&self.storage, payload.required_format_level())
+            .await
+    }
+
     /// Creates a new Tier 1 writer for the given scope.
     ///
     /// The lock path is derived from [`ScopedStorage::lock`].
@@ -616,10 +627,32 @@ impl Tier1Writer {
         }))
     }
 
+    /// The typed format admission for an event intent's stored event
+    /// (ADR-045 section 14.3): the same level check an append applies,
+    /// decoded from the event JSON the intent will publish. An intent this
+    /// binary cannot write is refused and left in place, so a compatible
+    /// writer can still recover it.
+    async fn admit_intent_event(&self, intent: &CatalogTransactionEventIntent) -> Result<()> {
+        let event: CatalogEvent<serde_json::Value> = serde_json::from_str(&intent.event_json)
+            .map_err(|_| CatalogError::InvariantViolation {
+                message: "catalog transaction event intent contains invalid event JSON".to_string(),
+            })?;
+        let level = crate::tier1_events::stored_payload_format_level(
+            &event.event_type,
+            event.event_version,
+            &event.payload,
+        )?;
+        crate::authz::formats::admit_write_level(&self.storage, level).await
+    }
+
+    /// Publishes an event intent's event: the final publication point for
+    /// both a first append and a recovery, so it applies the typed format
+    /// admission before writing.
     async fn ensure_catalog_transaction_event(
         &self,
         intent: &CatalogTransactionEventIntent,
     ) -> Result<()> {
+        self.admit_intent_event(intent).await?;
         let payload = Bytes::from(intent.event_json.clone());
         match self
             .storage
@@ -646,7 +679,7 @@ impl Tier1Writer {
     }
 
     async fn build_catalog_transaction_event_intent<
-        T: CatalogEventPayload + serde::Serialize + Sync,
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
     >(
         &self,
         payload: &T,
@@ -748,7 +781,7 @@ impl Tier1Writer {
     /// Returns an error when the identity or event is invalid, or when the
     /// durable intent and exact event object cannot be published or reconciled.
     pub(crate) async fn append_ledger_event_for_transaction<
-        T: CatalogEventPayload + serde::Serialize + Sync,
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
     >(
         &self,
         _guard: &LockGuard<dyn StorageBackend>,
@@ -763,6 +796,7 @@ impl Tier1Writer {
                     .to_string(),
             });
         }
+        self.admit_ledger_payload(payload).await?;
         let intent_path = Self::catalog_transaction_intent_path(identity)?;
         let candidate = self
             .build_catalog_transaction_event_intent(payload, source, identity)
@@ -1485,6 +1519,9 @@ impl Tier1Writer {
                     }
                 }
             }
+            // Admission before any rewrite of the intent: an intent this
+            // binary cannot write stays exactly as it is.
+            self.admit_intent_event(&stored.value).await?;
             let current = self.load_current_catalog_manifest().await?;
             let Some(intent) = self
                 .reconcile_catalog_transaction_intent_for_current_base(identity, stored, &current)
@@ -1523,7 +1560,9 @@ impl Tier1Writer {
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
-    pub async fn append_ledger_event<T: CatalogEventPayload + serde::Serialize + Sync>(
+    pub async fn append_ledger_event<
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         guard: &LockGuard<dyn StorageBackend>,
         domain: CatalogDomain,
@@ -1543,7 +1582,9 @@ impl Tier1Writer {
     /// # Errors
     ///
     /// Returns an error if serialization or storage fails.
-    pub async fn append_ledger_event_after<T: CatalogEventPayload + serde::Serialize + Sync>(
+    pub async fn append_ledger_event_after<
+        T: CatalogEventPayload + LedgerPayloadFormat + serde::Serialize + Sync,
+    >(
         &self,
         _guard: &LockGuard<dyn StorageBackend>,
         domain: CatalogDomain,
@@ -1551,6 +1592,7 @@ impl Tier1Writer {
         source: &str,
         previous_event_id: Option<EventId>,
     ) -> Result<EventId> {
+        self.admit_ledger_payload(payload).await?;
         let idempotency_key =
             CatalogEvent::<()>::generate_idempotency_key(T::EVENT_TYPE, T::EVENT_VERSION, payload)
                 .map_err(|e| CatalogError::Serialization {
@@ -2500,6 +2542,15 @@ mod tests {
     async fn catalog_transaction_intent_fixture(
         writer: &Tier1Writer,
     ) -> Result<(CatalogTransactionIdentity, CatalogTransactionEventIntent)> {
+        catalog_transaction_intent_fixture_owned_by(writer, None).await
+    }
+
+    /// The fixture's intent, with its created catalog owned by `owner` (as a
+    /// writer-level binary would leave it after the marker).
+    async fn catalog_transaction_intent_fixture_owned_by(
+        writer: &Tier1Writer,
+        owner: Option<&str>,
+    ) -> Result<(CatalogTransactionIdentity, CatalogTransactionEventIntent)> {
         let reviewed_request = CatalogTransactionRequest::CreateCatalog {
             catalog: "reviewed_operation_a".to_string(),
             description: Some("reviewed".to_string()),
@@ -2517,6 +2568,7 @@ mod tests {
                     updated_at: now,
                     properties_json: None,
                     storage_root: None,
+                    owner_principal_id: owner.map(str::to_string),
                 },
             })
             .expect("catalog event payload");
@@ -2765,6 +2817,7 @@ mod tests {
                 updated_at: now,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let later_event = CatalogEvent {
@@ -2887,6 +2940,66 @@ mod tests {
             "deep manifest history must be inspected before acquiring the catalog lock"
         );
 
+        Ok(())
+    }
+
+    /// ADR-045 P2a review round 5 (blocker 3), writer variant: recovering a
+    /// catalog transaction's event intent goes through the same typed format
+    /// admission as an append. Without the scope's marker, this writer holds
+    /// no permit, so an owned intent is not published: recovery and the
+    /// publication point both refuse it, the intent stays byte for byte, and
+    /// nothing is appended. Under a marker this writer meets, the
+    /// publication point publishes it.
+    #[tokio::test]
+    async fn an_owned_event_intent_is_published_only_under_the_marker() -> Result<()> {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "production")?;
+        let tier1 = Tier1Writer::new(storage.clone());
+        tier1.initialize().await?;
+        let (identity, intent) =
+            catalog_transaction_intent_fixture_owned_by(&tier1, Some("alice")).await?;
+        let intent_path = Tier1Writer::catalog_transaction_intent_path(&identity)?;
+        storage
+            .put_raw(
+                &intent_path,
+                Bytes::from(serde_json::to_vec(&intent).expect("intent JSON")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        let before = storage.get_raw(&intent_path).await?;
+
+        assert!(matches!(
+            tier1.recover_catalog_transaction_event(&identity).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        assert!(matches!(
+            tier1.ensure_catalog_transaction_event(&intent).await,
+            Err(CatalogError::UnsupportedAuthorityFormat { .. })
+        ));
+        assert_eq!(
+            storage.get_raw(&intent_path).await?,
+            before,
+            "the intent stays"
+        );
+        assert!(
+            storage.head_raw(&intent.active_event_path).await?.is_none(),
+            "nothing is appended"
+        );
+
+        let mut marker = crate::authz::formats::FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            crate::authz::formats::MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = crate::authz::formats::FormatCapabilities::new(1, 0);
+        crate::authz::formats::publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+        tier1.ensure_catalog_transaction_event(&intent).await?;
+        assert!(storage.head_raw(&intent.active_event_path).await?.is_some());
         Ok(())
     }
 
@@ -3494,6 +3607,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3551,6 +3665,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
         let second = crate::tier1_events::CatalogDdlEvent::NamespaceCreated {
@@ -3563,6 +3678,7 @@ mod tests {
                 updated_at: 2,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 
@@ -3606,6 +3722,7 @@ mod tests {
                 updated_at: 1,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             },
         };
 

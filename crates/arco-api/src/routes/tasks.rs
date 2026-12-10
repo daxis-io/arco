@@ -7,6 +7,9 @@
 //! - `POST /tasks/{task_id}/started` - Worker started execution
 //! - `POST /tasks/{task_id}/heartbeat` - Worker heartbeat (progress updates)
 //! - `POST /tasks/{task_id}/completed` - Worker finished execution
+//! - `POST /tasks/{task_id}/logs` - Worker uploads the active attempt's logs
+//! - `PUT /tasks/{task_id}/output` - Worker uploads the attempt's Parquet output
+//! - `GET /tasks/{task_id}/inputs/{input_name}` - Worker reads a verified upstream input
 //!
 //! ## Authentication
 //!
@@ -16,14 +19,16 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::body::{Body, Bytes};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{MatchedPath, Path, Query, State};
 use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
+use bytes::Buf;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -32,11 +37,19 @@ use crate::error::{ApiError, ApiErrorBody};
 use crate::orchestration_compaction::CompactingLedgerWriter;
 use crate::server::AppState;
 
-use arco_core::{TaskTokenClaims, TaskTokenConfig, decode_task_token};
+use super::orchestration::{MAX_LOG_BYTES, RunLogsResponse, prepare_run_log};
+
+use arco_core::{
+    ScopedStorage, TaskTokenClaims, TaskTokenConfig, WritePrecondition, WriteResult,
+    decode_task_token,
+};
+use arco_flow::metrics::{labels as metrics_labels, names as metrics_names};
 use arco_flow::orchestration::callbacks::{
-    CallbackContext, CallbackError, CallbackResult, ScopedStoragePublicationVerifier,
-    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, handle_heartbeat,
-    handle_task_completed, handle_task_started,
+    AuthorizedTaskOutput, BoundPublication, CallbackContext, CallbackError, CallbackResult,
+    PreparedTaskOutput, ScopedStoragePublicationVerifier, TaskInputError,
+    TaskState as CallbackTaskState, TaskStateLookup, TaskTokenValidator, authorize_task_input_read,
+    authorize_task_output_upload, handle_heartbeat, handle_task_completed, handle_task_started,
+    prepare_task_output, read_task_input, resolve_task_input, store_task_output,
 };
 use arco_flow::orchestration::compactor::{
     FoldState, MicroCompactor, TaskRow, TaskState as FoldTaskState,
@@ -45,10 +58,13 @@ use arco_worker_contract::parse_callback_task_id;
 pub use arco_worker_contract::{
     CallbackErrorResponse, ErrorCategory, HeartbeatRequest, HeartbeatResponse,
     PublicationDescriptor, PublicationOwnerEvidence, TaskCompletedRequest, TaskCompletedResponse,
-    TaskError, TaskMetrics, TaskOutput, TaskOutputVisibilityState, TaskStartedRequest,
-    TaskStartedResponse, WorkerOutcome,
+    TaskError, TaskInputReadQuery, TaskMetrics, TaskOutput, TaskOutputUploadQuery,
+    TaskOutputUploadResponse, TaskOutputVisibilityState, TaskStartedRequest, TaskStartedResponse,
+    WorkerOutcome,
 };
 use ulid::Ulid;
+
+const TASK_LOG_ROUTE: &str = "/tasks/:task_id/logs";
 
 // ============================================================================
 // Callback Wiring
@@ -149,21 +165,24 @@ impl TaskTokenValidator for JwtTaskTokenValidator {
 struct ParquetTaskStateLookup {
     state: Arc<FoldState>,
     run_id_scope: Option<String>,
+    /// Workspace storage to reload the visible projection from; `None` only in
+    /// unit tests over a fixed snapshot.
+    storage: Option<ScopedStorage>,
+    manifest: Option<arco_flow::orchestration::compactor::OrchestrationManifest>,
 }
 
 impl ParquetTaskStateLookup {
-    async fn load(
-        storage: arco_core::ScopedStorage,
-        run_id_scope: Option<String>,
-    ) -> Result<Self, ApiError> {
-        let compactor = MicroCompactor::new(storage);
-        let (_, state) = compactor
+    async fn load(storage: ScopedStorage, run_id_scope: Option<String>) -> Result<Self, ApiError> {
+        let compactor = MicroCompactor::new(storage.clone());
+        let (manifest, state) = compactor
             .load_state()
             .await
             .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
         Ok(Self {
             state: Arc::new(state),
             run_id_scope,
+            storage: Some(storage),
+            manifest: Some(manifest),
         })
     }
 
@@ -201,6 +220,12 @@ impl ParquetTaskStateLookup {
 }
 
 impl TaskStateLookup for ParquetTaskStateLookup {
+    fn supports_fold_capability(&self, capability: &str) -> bool {
+        self.manifest.as_ref().is_some_and(|manifest| {
+            arco_flow::orchestration::compactor::manifest_supports(manifest, capability)
+        })
+    }
+
     fn get_task_state(
         &self,
         task_id: &str,
@@ -256,6 +281,42 @@ impl TaskStateLookup for ParquetTaskStateLookup {
     ) -> Result<Option<PublicationDescriptor>, String> {
         Ok(self.get_task_row(task_id)?.and_then(|row| row.publication))
     }
+
+    /// The later of the task row's and its run row's versions in the
+    /// request's projection: the latest facts this server has observed for the
+    /// task when it records a visibility fact.
+    async fn causal_floor(&self, task_id: &str) -> Result<Option<String>, String> {
+        let Some(row) = self.get_task_row(task_id)? else {
+            return Ok(None);
+        };
+        let run_version = self
+            .state
+            .runs
+            .get(&row.run_id)
+            .map(|run| run.row_version.clone());
+        let task_version = row.row_version;
+        Ok(Some(match run_version {
+            Some(run) => run.max(task_version),
+            None => task_version,
+        }))
+    }
+
+    /// Reloads the visible projection: the request's snapshot predates the
+    /// binding fact this handler has just made durable.
+    async fn current_task_publication(&self, task_id: &str) -> Result<BoundPublication, String> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(BoundPublication::Untracked);
+        };
+        let current = Self::load(storage, self.run_id_scope.clone())
+            .await
+            .map_err(|error| format!("failed to reload orchestration state: {error:?}"))?;
+        Ok(current
+            .get_task_row(task_id)?
+            .and_then(|row| row.publication)
+            .map_or(BoundPublication::Unbound, |bound| {
+                BoundPublication::Bound(Box::new(bound))
+            }))
+    }
 }
 
 fn callback_task_state_from_row(state: &FoldState, row: &TaskRow) -> CallbackTaskState {
@@ -300,6 +361,7 @@ fn callback_error_response(error: CallbackError) -> CallbackErrorResponse {
         received_attempt: error.received_attempt,
         expected_attempt_id: error.expected_attempt_id,
         received_attempt_id: error.received_attempt_id,
+        limit_bytes: error.limit_bytes,
     }
 }
 
@@ -334,6 +396,69 @@ where
     };
 
     Ok(response)
+}
+
+/// Drops a callback result's success payload so its error variants can be rendered.
+fn without_payload<T>(result: CallbackResult<T>) -> CallbackResult<()> {
+    match result {
+        CallbackResult::Ok(_) => CallbackResult::Ok(()),
+        CallbackResult::BadRequest(error) => CallbackResult::BadRequest(error),
+        CallbackResult::Conflict(error) => CallbackResult::Conflict(error),
+        CallbackResult::Gone(error) => CallbackResult::Gone(error),
+        CallbackResult::Unauthorized(error) => CallbackResult::Unauthorized(error),
+        CallbackResult::NotFound(error) => CallbackResult::NotFound(error),
+        CallbackResult::InternalError(message) => CallbackResult::InternalError(message),
+    }
+}
+
+fn upload_capacity_exhausted_response(max_concurrent: usize) -> axum::response::Response {
+    retryable_upload_response(CallbackError::output_upload_capacity_exhausted(
+        max_concurrent,
+    ))
+}
+
+fn retryable_upload_response(error: CallbackError) -> axum::response::Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(callback_error_response(error)),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        HeaderValue::from_static("1"),
+    );
+    response
+}
+
+fn output_too_large_response(limit_bytes: u64) -> axum::response::Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(callback_error_response(CallbackError::output_too_large(
+            limit_bytes,
+        ))),
+    )
+        .into_response()
+}
+
+enum UploadBodyError {
+    TooLarge,
+    Unreadable(String),
+}
+
+/// Buffers an upload body, refusing it as soon as it grows past `limit_bytes`.
+async fn read_upload_body(body: Body, limit_bytes: u64) -> Result<Bytes, UploadBodyError> {
+    use futures::StreamExt as _;
+
+    let mut stream = body.into_data_stream();
+    let mut buffer = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| UploadBodyError::Unreadable(error.to_string()))?;
+        if (buffer.len() as u64).saturating_add(chunk.len() as u64) > limit_bytes {
+            return Err(UploadBodyError::TooLarge);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer.freeze())
 }
 
 fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -374,6 +499,36 @@ pub async fn task_auth_middleware(
     req: Request<Body>,
     next: Next,
 ) -> axum::response::Response {
+    let task_log = req
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str().ends_with(TASK_LOG_ROUTE));
+    let response = authenticate_task_callback(&state, req, next).await;
+    if task_log {
+        let status = response.status().as_u16().to_string();
+        metrics::counter!(
+            metrics_names::ORCH_CALLBACKS_TOTAL,
+            metrics_labels::HANDLER => "upload_task_logs",
+            metrics_labels::RESULT => status.clone(),
+        )
+        .increment(1);
+        if !response.status().is_success() {
+            metrics::counter!(
+                metrics_names::ORCH_CALLBACK_ERRORS_TOTAL,
+                metrics_labels::HANDLER => "upload_task_logs",
+                metrics_labels::RESULT => status,
+            )
+            .increment(1);
+        }
+    }
+    response
+}
+
+async fn authenticate_task_callback(
+    state: &AppState,
+    req: Request<Body>,
+    next: Next,
+) -> axum::response::Response {
     let (mut parts, body) = req.into_parts();
     let headers = &parts.headers;
     let resource = parts.uri.path().to_string();
@@ -383,7 +538,7 @@ pub async fn task_auth_middleware(
 
     let Some(token) = extract_bearer_token(headers) else {
         crate::audit::emit_auth_deny(
-            &state,
+            state,
             &request_id,
             &resource,
             crate::audit::REASON_MISSING_TOKEN,
@@ -398,7 +553,7 @@ pub async fn task_auth_middleware(
         let workspace = header_string(headers, "X-Workspace-Id").unwrap_or_default();
         if tenant.is_empty() || workspace.is_empty() {
             crate::audit::emit_auth_deny(
-                &state,
+                state,
                 &request_id,
                 &resource,
                 crate::audit::REASON_MISSING_TOKEN,
@@ -411,7 +566,7 @@ pub async fn task_auth_middleware(
             Ok(claims) => claims,
             Err(err) => {
                 crate::audit::emit_auth_deny(
-                    &state,
+                    state,
                     &request_id,
                     &resource,
                     crate::audit::REASON_INVALID_TOKEN,
@@ -436,7 +591,7 @@ pub async fn task_auth_middleware(
         idempotency_key,
     };
 
-    crate::audit::emit_auth_allow(&state, &ctx, &resource);
+    crate::audit::emit_auth_allow(state, &ctx, &resource);
 
     parts.extensions.insert(ctx.clone());
     let mut req = Request::from_parts(parts, body);
@@ -704,6 +859,694 @@ pub(crate) async fn task_completed(
     callback_result_response(result)
 }
 
+/// Reads an upload body within `limit_bytes` and validates it as Parquet.
+///
+/// `Err` carries the response to send: 413 over the cap, 400 for an
+/// unreadable or non-Parquet body.
+async fn read_prepared_output(
+    body: Body,
+    limit_bytes: u64,
+) -> Result<PreparedTaskOutput, Result<axum::response::Response, ApiError>> {
+    let bytes = match read_upload_body(body, limit_bytes).await {
+        Ok(bytes) => bytes,
+        Err(UploadBodyError::TooLarge) => return Err(Ok(output_too_large_response(limit_bytes))),
+        Err(UploadBodyError::Unreadable(reason)) => {
+            return Err(callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "body",
+                    &format!("the upload body could not be read: {reason}"),
+                ),
+            )));
+        }
+    };
+    match prepare_task_output(bytes) {
+        CallbackResult::Ok(prepared) => Ok(prepared),
+        rejected => Err(callback_result_response(without_payload(rejected))),
+    }
+}
+
+/// The request scope an upload is checked against.
+struct UploadScope<'a> {
+    ctx: &'a RequestContext,
+    state: &'a AppState,
+    run_id_scope: Option<String>,
+    task_id: &'a str,
+    token: &'a str,
+    query: &'a TaskOutputUploadQuery,
+}
+
+impl UploadScope<'_> {
+    /// Loads current orchestration state and applies the publication rule,
+    /// with `candidate` the stored object's descriptor once it exists.
+    async fn authorize(
+        &self,
+        candidate: Option<&PublicationDescriptor>,
+    ) -> Result<CallbackResult<AuthorizedTaskOutput>, ApiError> {
+        let (callback_ctx, lookup) =
+            build_callback_dependencies(self.ctx, self.state, self.run_id_scope.clone()).await?;
+        Ok(authorize_task_output_upload(
+            callback_ctx.token_validator.as_ref(),
+            self.task_id,
+            self.token,
+            self.query,
+            &lookup,
+            candidate,
+        )
+        .await)
+    }
+}
+
+const LOG_UPLOAD_HEADER_BYTES: usize = size_of::<u32>();
+const LOG_UPLOAD_MAX_BYTES: u64 = (MAX_LOG_BYTES + LOG_UPLOAD_HEADER_BYTES) as u64;
+
+struct TaskLogScope<'a> {
+    storage: &'a ScopedStorage,
+    run_id_scope: Option<String>,
+    task_id: &'a str,
+    token: &'a str,
+    query: &'a TaskOutputUploadQuery,
+    validator: JwtTaskTokenValidator,
+}
+
+impl TaskLogScope<'_> {
+    async fn authorize(&self) -> Result<CallbackResult<TaskRow>, ApiError> {
+        let lookup =
+            ParquetTaskStateLookup::load(self.storage.clone(), self.run_id_scope.clone()).await?;
+        let row = match lookup.get_task_row(self.task_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return Ok(CallbackResult::NotFound(CallbackError::task_not_found(
+                    self.task_id,
+                )));
+            }
+            Err(_) => {
+                return Ok(CallbackResult::BadRequest(
+                    CallbackError::task_id_ambiguous(self.task_id),
+                ));
+            }
+        };
+        let attempt_id = row.attempt_id.as_deref().unwrap_or_default();
+        // The token must still match current state, even if the query matches an old attempt.
+        if let Err(reason) = self
+            .validator
+            .validate_task_token(
+                self.task_id,
+                &row.run_id,
+                row.attempt,
+                attempt_id,
+                self.token,
+            )
+            .await
+        {
+            return Ok(CallbackResult::Unauthorized(CallbackError::invalid_token(
+                &reason,
+            )));
+        }
+        let state = fold_task_state_label(row.state);
+        if row.state.is_terminal() {
+            let mut expired = CallbackError::task_expired();
+            expired.state = Some(state.to_string());
+            return Ok(CallbackResult::Gone(expired));
+        }
+        if self.query.attempt != row.attempt {
+            return Ok(CallbackResult::Conflict(CallbackError::attempt_mismatch(
+                row.attempt,
+                self.query.attempt,
+            )));
+        }
+        if self.query.attempt_id != attempt_id {
+            return Ok(CallbackResult::Conflict(
+                CallbackError::attempt_id_mismatch(attempt_id, &self.query.attempt_id),
+            ));
+        }
+        if row.state == FoldTaskState::RetryWait {
+            return Ok(CallbackResult::Conflict(
+                CallbackError::attempt_already_completed(state, row.attempt),
+            ));
+        }
+        if !matches!(
+            row.state,
+            FoldTaskState::Running | FoldTaskState::Dispatched
+        ) {
+            return Ok(CallbackResult::Conflict(CallbackError::attempt_not_active(
+                state,
+            )));
+        }
+        Ok(CallbackResult::Ok(row))
+    }
+}
+
+fn log_upload_error(code: &str, message: String, limit_bytes: Option<u64>) -> CallbackError {
+    CallbackError {
+        error: code.to_string(),
+        message,
+        state: None,
+        expected_attempt: None,
+        received_attempt: None,
+        expected_attempt_id: None,
+        received_attempt_id: None,
+        limit_bytes,
+    }
+}
+
+async fn read_task_log_body(body: Body) -> Result<Bytes, axum::response::Response> {
+    let (status, error) = match read_upload_body(body, LOG_UPLOAD_MAX_BYTES).await {
+        Ok(bytes) => return Ok(bytes),
+        Err(UploadBodyError::TooLarge) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            log_upload_error(
+                "payload_too_large",
+                format!(
+                    "The body for task logs exceeds {LOG_UPLOAD_MAX_BYTES} bytes (2 MiB plus framing)"
+                ),
+                Some(LOG_UPLOAD_MAX_BYTES),
+            ),
+        ),
+        Err(UploadBodyError::Unreadable(_)) => (
+            StatusCode::BAD_REQUEST,
+            CallbackError::invalid_argument("body", "failed to read task logs"),
+        ),
+    };
+    Err((status, Json(callback_error_response(error))).into_response())
+}
+
+fn split_task_log_body(bytes: &mut Bytes) -> Option<(&str, &str)> {
+    let stdout_len = bytes.try_get_u32().ok()? as usize;
+    let (stdout, stderr) = bytes.split_at_checked(stdout_len)?;
+    Some((
+        std::str::from_utf8(stdout).ok()?,
+        std::str::from_utf8(stderr).ok()?,
+    ))
+}
+
+/// Framed UTF-8 stdout and stderr for one attempt.
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct TaskLogUploadBody(pub Vec<u8>);
+
+/// Stores captured logs for the task token's active attempt. The write is create-only.
+#[utoipa::path(
+    post,
+    path = "/api/v1/tasks/{task_id}/logs",
+    params(
+        ("task_id" = String, Path, description = "Task ID from dispatch"),
+        ("attempt" = u32, Query, minimum = 1, description = "Current one-indexed attempt number"),
+        ("attemptId" = String, Query, description = "Current attempt identifier"),
+    ),
+    request_body(
+        content = inline(TaskLogUploadBody),
+        content_type = "application/octet-stream",
+        description = "Four-byte unsigned big-endian stdout length, followed by UTF-8 stdout and stderr (at most 2 MiB combined)"
+    ),
+    responses(
+        (status = 200, description = "Logs stored", body = RunLogsResponse),
+        (status = 400, description = "Invalid attempt query or log framing", body = CallbackErrorResponse),
+        (status = 401, description = "Invalid, missing or superseded task token", body = CallbackErrorResponse),
+        (status = 404, description = "Task not found in this scope", body = CallbackErrorResponse),
+        (status = 409, description = "Attempt mismatch or not executing, or logs already exist (even if identical)", body = CallbackErrorResponse),
+        (status = 410, description = "Task is terminal", body = CallbackErrorResponse),
+        (status = 413, description = "Log body exceeds 2 MiB plus four framing bytes", body = CallbackErrorResponse),
+        (status = 500, description = "Failed to read orchestration state or store logs", body = ApiErrorBody),
+        (status = 503, description = "Concurrent log upload limit reached; retry after Retry-After seconds", body = CallbackErrorResponse,
+            headers(("Retry-After" = String, description = "Seconds to wait before trying again"))),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn upload_task_logs(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    query: Result<Query<TaskOutputUploadQuery>, QueryRejection>,
+    body: Body,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(scope) => scope,
+        Err(error) => return callback_result_response(CallbackResult::<()>::Unauthorized(*error)),
+    };
+    let Ok(Query(query)) = query else {
+        return callback_result_response(CallbackResult::<()>::BadRequest(
+            CallbackError::invalid_argument("query", "attempt and attemptId are required"),
+        ));
+    };
+    if query.attempt == 0 {
+        return callback_result_response(CallbackResult::<()>::BadRequest(
+            CallbackError::invalid_argument("attempt", "must be >= 1"),
+        ));
+    }
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let scope = TaskLogScope {
+        storage: &storage,
+        run_id_scope,
+        task_id: &task_id,
+        token: &token,
+        query: &query,
+        validator: JwtTaskTokenValidator::new(
+            &state.config.task_token,
+            &ctx.tenant,
+            &ctx.workspace,
+            state.config.debug && state.config.posture.is_dev(),
+        )?,
+    };
+    match scope.authorize().await? {
+        CallbackResult::Ok(_) => {}
+        refused => return callback_result_response(without_payload(refused)),
+    }
+    let Ok(_permit) = state.task_log_upload_permits().try_acquire() else {
+        return Ok(retryable_upload_response(log_upload_error(
+            "log_upload_capacity_exhausted",
+            format!(
+                "The API is already handling {} concurrent task log uploads; retry after the Retry-After interval",
+                state.config.task_log_max_concurrent_uploads()
+            ),
+            None,
+        )));
+    };
+    let mut bytes = match read_task_log_body(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return Ok(response),
+    };
+    let Some((stdout, stderr)) = split_task_log_body(&mut bytes) else {
+        return callback_result_response(CallbackResult::<()>::BadRequest(
+            CallbackError::invalid_argument(
+                "body",
+                "expected a four-byte stdout length followed by UTF-8 stdout and stderr",
+            ),
+        ));
+    };
+    // The attempt can lose authority while a client streams its body.
+    let task = match scope.authorize().await? {
+        CallbackResult::Ok(task) => task,
+        refused => return callback_result_response(without_payload(refused)),
+    };
+    let (response, body) =
+        prepare_run_log(&task.run_id, &task.task_key, task.attempt, stdout, stderr);
+    let result = storage
+        .put_raw(&response.path, body, WritePrecondition::DoesNotExist)
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to store logs: {error}")))?;
+    match result {
+        WriteResult::Success { .. } => callback_result_response(CallbackResult::Ok(response)),
+        WriteResult::PreconditionFailed { .. } => {
+            callback_result_response(CallbackResult::<()>::Conflict(log_upload_error(
+                "logs_already_exist",
+                "Logs already exist for this task attempt".to_string(),
+                None,
+            )))
+        }
+    }
+}
+
+/// Raw bytes of the one Parquet file a task attempt uploads.
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct TaskOutputParquetBody(pub Vec<u8>);
+
+/// Uploads the single Parquet output of the task's current attempt.
+///
+/// Authenticated only by the task token. An upload is allowed when the
+/// completion callback would accept the resulting descriptor for the attempt:
+/// the attempt is dispatched or running, it already succeeded with no
+/// publication bound, or it succeeded with this same publication bound (an
+/// identical re-upload). An attempt awaiting retry or not yet executing is
+/// refused, a deliberate subset. The rule is checked before the body is read, again on
+/// fresh state immediately before the write, and a third time after the write
+/// before the descriptor is returned. Arco chooses the object key from the
+/// attempt scope, writes it create-only through workspace storage, and returns
+/// the unverified version-1 publication descriptor with the storage adapter's
+/// own object version. The worker sends the descriptor in its completion
+/// callback, where the owner verifier checks it unchanged. Each API process
+/// serves a bounded number of uploads at once.
+#[utoipa::path(
+    put,
+    path = "/api/v1/tasks/{task_id}/output",
+    params(
+        ("task_id" = String, Path, description = "Opaque task ID from the dispatch envelope"),
+        ("attempt" = u32, Query, minimum = 1, description = "Current one-indexed attempt number"),
+        ("attemptId" = String, Query, description = "Current attempt identifier"),
+    ),
+    request_body(
+        content = inline(TaskOutputParquetBody),
+        content_type = "application/vnd.apache.parquet",
+        description = "One Parquet file, no larger than ARCO_FLOW_TASK_OUTPUT_MAX_BYTES"
+    ),
+    responses(
+        (status = 201, description = "Output stored for this attempt", body = TaskOutputUploadResponse),
+        (status = 200, description = "Identical output was already stored for this attempt", body = TaskOutputUploadResponse),
+        (status = 400, description = "Missing attempt identity or not a Parquet file", body = CallbackErrorResponse),
+        (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
+        (status = 404, description = "Task not found", body = CallbackErrorResponse),
+        (status = 409, description = "The attempt can no longer publish (mismatch, terminal without a bindable success, awaiting retry, not executing, or publication already bound), or different bytes are already stored for it", body = CallbackErrorResponse),
+        (status = 413, description = "Output exceeds the upload limit", body = CallbackErrorResponse),
+        (status = 500, description = "Internal error", body = ApiErrorBody),
+        (status = 503, description = "Concurrent upload limit reached; retry after Retry-After seconds", body = CallbackErrorResponse),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn upload_task_output(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    query: Result<Query<TaskOutputUploadQuery>, QueryRejection>,
+    body: Body,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            return callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "query",
+                    &format!("attempt and attemptId are required: {rejection}"),
+                ),
+            ));
+        }
+    };
+    tracing::info!(
+        task_id = %task_id,
+        attempt = query.attempt,
+        "Task output upload"
+    );
+
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(run_id_scope) => run_id_scope,
+        Err(error) => {
+            return callback_result_response(CallbackResult::<()>::Unauthorized(*error));
+        }
+    };
+
+    let limit_bytes = state.config.task_output_max_bytes();
+    let declared_length = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared_length.is_some_and(|length| length > limit_bytes) {
+        return Ok(output_too_large_response(limit_bytes));
+    }
+
+    let scope = UploadScope {
+        ctx: &ctx,
+        state: &state,
+        run_id_scope,
+        task_id: &task_id,
+        token: &token,
+        query: &query,
+    };
+
+    // Fence the attempt before reading any bytes: a stale worker never uploads.
+    let authorized = match scope.authorize(None).await? {
+        CallbackResult::Ok(authorized) => authorized,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Bound the memory held by buffered bodies: at most `limit_bytes` per
+    // permit. The permit is released when this request finishes.
+    let Ok(_permit) = state.task_transfer_permits().try_acquire_owned() else {
+        return Ok(upload_capacity_exhausted_response(
+            state.config.task_output_max_concurrent_uploads(),
+        ));
+    };
+
+    let prepared = match read_prepared_output(body, limit_bytes).await {
+        Ok(prepared) => prepared,
+        Err(rejection) => return rejection,
+    };
+
+    // Second check, on freshly loaded state immediately before the write. A
+    // body can stream for a long time; an attempt that lost its publication
+    // authority meanwhile is rejected as the first check would reject it, and
+    // nothing is written.
+    let current = match scope.authorize(None).await? {
+        CallbackResult::Ok(current) => current,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+    if current.object_path != authorized.object_path {
+        return callback_result_response(CallbackResult::<()>::Conflict(
+            CallbackError::attempt_id_mismatch(&current.attempt_id, &authorized.attempt_id),
+        ));
+    }
+
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let response = match store_task_output(&storage, &current, prepared).await {
+        CallbackResult::Ok(response) => response,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // Third check, after the write and metadata read and before the
+    // descriptor leaves the API, with the stored object's descriptor as the
+    // candidate (a succeeded attempt's bound publication may only be replayed
+    // identically). If the attempt lost its publication authority while the
+    // object was being stored, the descriptor is withheld and the caller gets
+    // the same refusal. The stored object is then an orphan: no descriptor for
+    // it was handed out, completion binds a key of this family only for the
+    // attempt that owns it, and that attempt can no longer publish. Orphan
+    // collection of `outputs/` is tracked in issue #532.
+    match scope.authorize(Some(&response.publication)).await? {
+        CallbackResult::Ok(still) if still.object_path == current.object_path => {}
+        CallbackResult::Ok(still) => {
+            return callback_result_response(CallbackResult::<()>::Conflict(
+                CallbackError::attempt_id_mismatch(&still.attempt_id, &current.attempt_id),
+            ));
+        }
+        rejected => return callback_result_response(without_payload(rejected)),
+    }
+
+    let status = if response.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(response)).into_response())
+}
+
+/// Response header carrying the lowercase hex SHA-256 of a served task input,
+/// so a worker can check the bytes it received end to end.
+pub const TASK_INPUT_CHECKSUM_HEADER: &str = "x-arco-input-checksum-sha256";
+
+/// Media type of a served task input and of an uploaded task output.
+const PARQUET_MEDIA_TYPE: &str = "application/vnd.apache.parquet";
+
+struct PermittedInput {
+    bytes: Bytes,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PermittedInput {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct TaskInputRouteError {
+    #[serde(flatten)]
+    callback: CallbackErrorResponse,
+    /// Upstream task state when its output is not visible yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_state: Option<&'static str>,
+}
+
+fn task_input_error_response(error: TaskInputError) -> axum::response::Response {
+    let status =
+        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let (body, upstream_state) = error.into_response_parts();
+    let mut response = (
+        status,
+        Json(TaskInputRouteError {
+            callback: callback_error_response(body),
+            upstream_state,
+        }),
+    )
+        .into_response();
+    let retryable = matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+    );
+    if retryable {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+    }
+    response
+}
+
+/// Raw bytes of one verified upstream Parquet output.
+#[derive(Debug, ToSchema)]
+#[schema(value_type = String, format = Binary)]
+pub struct TaskInputParquetBody(pub Vec<u8>);
+
+/// Reads one upstream input of the task's current attempt.
+///
+/// Authenticated only by the task token and fenced to the current attempt like
+/// the callbacks: the task must exist in the token's tenant and workspace
+/// (404), the token must be for the current attempt (401), and that attempt
+/// must be dispatched or running (409 otherwise). The run's accepted plan
+/// binds `inputName`, the upstream asset's canonical key, to an upstream task
+/// in the same run. Arco serves only owner-verified publications at the
+/// upstream attempt's server-minted upload key,
+/// after checking the stored object's version, size and SHA-256 against the
+/// bound descriptor; the whole object is read and checked before the response
+/// starts, so a storage error or mismatch never yields partial bytes. Each
+/// API process serves a bounded number of reads and uploads at once. The
+/// worker-pull pilot blocks this route with the legacy task callbacks.
+#[utoipa::path(
+    get,
+    path = "/api/v1/tasks/{task_id}/inputs/{input_name}",
+    params(
+        ("task_id" = String, Path, description = "Opaque task ID from the dispatch envelope"),
+        ("input_name" = String, Path, description = "Input name from the dispatch envelope's inputs: the upstream asset's canonical key"),
+        ("attempt" = u32, Query, description = "Current one-indexed attempt number"),
+        ("attemptId" = String, Query, description = "Current attempt identifier"),
+    ),
+    responses(
+        (status = 200, description = "The upstream's verified Parquet output; the x-arco-input-checksum-sha256 header carries its SHA-256", body = inline(TaskInputParquetBody), content_type = "application/vnd.apache.parquet"),
+        (status = 400, description = "Missing attempt identity", body = CallbackErrorResponse),
+        (status = 401, description = "Invalid or missing task token", body = CallbackErrorResponse),
+        (status = 404, description = "Task not found, or no input of this name is bound to it", body = CallbackErrorResponse),
+        (status = 409, description = "Attempt conflict, or input_not_visible with upstreamState and Retry-After", body = inline(TaskInputRouteError)),
+        (status = 413, description = "The upstream output exceeds the input read limit", body = CallbackErrorResponse),
+        (status = 422, description = "Input not in this run, not published, or not at the server-minted upload key", body = CallbackErrorResponse),
+        (status = 500, description = "input_integrity_mismatch: the verified publication did not match storage; non-retryable", body = CallbackErrorResponse),
+        (status = 503, description = "input_capacity_exhausted or input_storage_unavailable; retry after Retry-After", body = CallbackErrorResponse),
+    ),
+    tag = "Worker Callbacks",
+    security(("taskAuth" = []))
+)]
+pub(crate) async fn read_task_input_route(
+    ctx: RequestContext,
+    State(state): State<Arc<AppState>>,
+    claims: Option<Extension<TaskTokenClaims>>,
+    headers: HeaderMap,
+    Path((task_id, input_name)): Path<(String, String)>,
+    query: Result<Query<TaskInputReadQuery>, QueryRejection>,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return callback_result_response(CallbackResult::<()>::Unauthorized(
+            CallbackError::invalid_token("missing bearer token"),
+        ));
+    };
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            return callback_result_response(CallbackResult::<()>::BadRequest(
+                CallbackError::invalid_argument(
+                    "query",
+                    &format!("attempt and attemptId are required: {rejection}"),
+                ),
+            ));
+        }
+    };
+    tracing::info!(
+        task_id = %task_id,
+        input_name = %input_name,
+        attempt = query.attempt,
+        "Task input read"
+    );
+
+    let run_id_scope = match scoped_run_id_from_claims(claims.as_ref(), &task_id) {
+        Ok(run_id_scope) => run_id_scope,
+        Err(error) => {
+            return callback_result_response(CallbackResult::<()>::Unauthorized(*error));
+        }
+    };
+
+    let (callback_ctx, lookup) = match build_callback_dependencies(&ctx, &state, run_id_scope).await
+    {
+        Ok(dependencies) => dependencies,
+        Err(error) if error.status().is_server_error() => {
+            tracing::warn!("failed to load task input context");
+            let refusal = TaskInputError::StorageUnavailable;
+            refusal.record_refusal();
+            return Ok(task_input_error_response(refusal));
+        }
+        Err(error) => return Err(error),
+    };
+    let authorized = match authorize_task_input_read(
+        callback_ctx.token_validator.as_ref(),
+        &task_id,
+        &token,
+        &query,
+        &lookup,
+    )
+    .await
+    {
+        CallbackResult::Ok(authorized) => authorized,
+        rejected => return callback_result_response(without_payload(rejected)),
+    };
+
+    // The binding and the upstream's verified descriptor come from the same
+    // state the attempt was authorized on. A verified publication is
+    // immutable, and the read below re-checks the object against it, so no
+    // second state load is needed: a read leaves nothing behind for an
+    // attempt that is superseded meanwhile.
+    let storage = ctx.scoped_storage(state.storage_backend()?)?;
+    let resolved = match resolve_task_input(
+        &storage,
+        &lookup.state,
+        &authorized,
+        &input_name,
+        state.config.task_input_max_bytes(),
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(task_input_error_response(error)),
+    };
+
+    let Ok(permit) = state.task_transfer_permits().try_acquire_owned() else {
+        let refusal =
+            TaskInputError::CapacityExhausted(CallbackError::input_read_capacity_exhausted(
+                state.config.task_output_max_concurrent_uploads(),
+            ));
+        refusal.record_refusal();
+        return Ok(task_input_error_response(refusal));
+    };
+
+    let bytes = match read_task_input(&storage, &resolved).await {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(task_input_error_response(error)),
+    };
+
+    // Keep the permit while the HTTP transport still owns the buffered bytes.
+    let body = Body::from(Bytes::from_owner(PermittedInput {
+        bytes,
+        _permit: permit,
+    }));
+    let mut response = (StatusCode::OK, body).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static(PARQUET_MEDIA_TYPE),
+    );
+    response_headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(checksum) = HeaderValue::from_str(&resolved.publication.checksum_sha256) {
+        response_headers.insert(
+            HeaderName::from_static(TASK_INPUT_CHECKSUM_HEADER),
+            checksum,
+        );
+    }
+    Ok(response)
+}
+
 /// Owner-verified publication descriptor for one completed task attempt.
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -773,12 +1616,11 @@ pub(crate) async fn inspect_publication(
         .map_err(ApiError::bad_request)?
         .ok_or_else(|| ApiError::not_found("task not found"))?;
 
-    if let Some(Extension(claims)) = claims {
-        if claims.attempt != Some(row.attempt)
-            || claims.attempt_id.as_deref() != row.attempt_id.as_deref()
-        {
-            return Err(ApiError::unauthorized("task attempt scope mismatch"));
-        }
+    if let Some(Extension(claims)) = claims
+        && (claims.attempt != Some(row.attempt)
+            || claims.attempt_id.as_deref() != row.attempt_id.as_deref())
+    {
+        return Err(ApiError::unauthorized("task attempt scope mismatch"));
     }
     Ok(Json(publication_inspection_from_row(row)?))
 }
@@ -794,6 +1636,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/tasks/:task_id/heartbeat", post(task_heartbeat))
         .route("/tasks/:task_id/completed", post(task_completed))
         .route("/tasks/:task_id/publication", get(inspect_publication))
+        .route("/tasks/:task_id/output", put(upload_task_output))
+        .route(
+            "/tasks/:task_id/inputs/:input_name",
+            get(read_task_input_route),
+        )
+        .route(TASK_LOG_ROUTE, post(upload_task_logs))
 }
 
 #[cfg(test)]
@@ -825,6 +1673,10 @@ mod tests {
 
     fn task_row(run_id: &str, task_key: &str) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state: FoldTaskState::Running,
@@ -866,7 +1718,29 @@ mod tests {
         ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: None,
+            storage: None,
+            manifest: None,
         }
+    }
+
+    #[test]
+    fn heartbeat_capability_requires_the_selected_manifest_barrier() {
+        use arco_flow::orchestration::compactor::{
+            LEASE_EXPIRY_V1, MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES,
+            MANIFEST_SCHEMA_VERSION_LEGACY, OrchestrationManifest,
+        };
+        let mut lookup = lookup_with_rows(vec![]);
+        assert!(!lookup.supports_fold_capability(LEASE_EXPIRY_V1));
+        let mut manifest = OrchestrationManifest::new("revision");
+        manifest
+            .fold_capabilities
+            .insert(LEASE_EXPIRY_V1.to_string());
+        lookup.manifest = Some(manifest.clone());
+        assert!(!lookup.supports_fold_capability(LEASE_EXPIRY_V1));
+        manifest.schema_version = MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES;
+        manifest.fold_capability_base_schema_version = Some(MANIFEST_SCHEMA_VERSION_LEGACY);
+        lookup.manifest = Some(manifest);
+        assert!(lookup.supports_fold_capability(LEASE_EXPIRY_V1));
     }
 
     #[test]
@@ -1175,6 +2049,8 @@ mod tests {
         let unscoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state.clone()),
             run_id_scope: None,
+            storage: None,
+            manifest: None,
         };
         let ambiguous = unscoped_lookup
             .get_task_state("extract")
@@ -1185,6 +2061,8 @@ mod tests {
         let scoped_lookup = ParquetTaskStateLookup {
             state: Arc::new(state),
             run_id_scope: Some("run-b".to_string()),
+            storage: None,
+            manifest: None,
         };
         let task = scoped_lookup
             .get_task_state("extract")
@@ -1537,6 +2415,7 @@ mod tests {
     fn test_run_row(run_id: &str, state: FoldRunState) -> RunRow {
         let terminal = state.is_terminal();
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: format!("plan-{run_id}"),
             state,
@@ -1559,6 +2438,10 @@ mod tests {
     fn test_task_row(run_id: &str, task_key: &str, state: FoldTaskState, attempt: u32) -> TaskRow {
         let terminal = state.is_terminal();
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: run_id.to_string(),
             task_key: task_key.to_string(),
             state,

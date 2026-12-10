@@ -10,3 +10,4 @@ pub mod ledger;
 pub mod projections;
 pub mod publish;
 pub mod replay;
+pub mod slot_intent;

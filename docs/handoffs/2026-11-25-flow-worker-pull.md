@@ -27,6 +27,12 @@ The existing fenced orchestration manifest pointer selects every pull transition
 
 Call operator-authenticated `POST /run` on the pull router for one control invocation. The push service keeps its own `POST /run` contract. The pull response reports `observedRevision`, how many dispatches or releases advanced, whether immediate work remains, and the earliest lease or retry deadline. Schedule recurring invocations outside the HTTP or worker process. Use a fixed cadence that can observe new work before an old deadline hint. Storage, lock, or uncertain publication errors return a retryable response.
 
+### Packaged worker
+
+Run `arco_flow_worker pull-once <request-id>` for one managed Delta pilot task. Set `ARCO_FLOW_API_URL` to the Arco HTTP origin, `ARCO_FLOW_TENANT_ID` and `ARCO_FLOW_WORKSPACE_ID` to the pilot scope, and `ARCO_FLOW_WORKER_ID` and `ARCO_FLOW_WORKER_PULL_SESSION_TOKEN` to the configured worker session ID and credential. The pilot's callback base URL is that origin followed by `/worker-pull`.
+
+The worker builds a small sample Parquet file in the managed fixture's `id` and `amount` schema and sends it through the claim-aware stage and commit endpoints. Catalog's commit selects the receipt and Flow releases the permit. A successful invocation prints `published` with the receipt or returns Flow's claim status. Reuse the request ID after an uncertain reply. A `completed` replay returns Flow's selected outcome.
+
 The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
 
 ## Managed Delta root lifecycle
@@ -64,3 +70,5 @@ python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
   /path/to/arco-api /path/to/worker_pull_delta_fixture /path/to/new/lifecycle-proof \
   --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
 ```
+
+Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. For the hosted run, use the same options with `--hosted-run <run-id>` and pass the approved Ohio conformance prefix's scoped STS credential document on standard input.

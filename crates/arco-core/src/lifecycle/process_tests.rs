@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::{DEADLINE_EXIT_CODE, Lifecycle, LifecycleConfig};
+use super::{DEADLINE_EXIT_CODE, Lifecycle, LifecycleConfig, WatchdogPhase};
 
 const CHILD_ENV: &str = "ARCO_LIFECYCLE_EXIT_CHILD";
 const ACKS_ENV: &str = "ARCO_LIFECYCLE_EXIT_ACKS";
@@ -92,12 +92,6 @@ async fn wait_for_shutdown_then_ack(lifecycle: &Lifecycle) {
     ack("first-signal");
 }
 
-async fn wait_for_forced_claim(lifecycle: &Lifecycle) {
-    while !lifecycle.forced_exit_claimed() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 #[allow(clippy::too_many_lines, reason = "one arm per scenario")]
 async fn child(scenario: &str) {
     match scenario {
@@ -111,7 +105,7 @@ async fn child(scenario: &str) {
             let critical = lifecycle.enter_critical().expect("admitted");
             ack("ready");
             wait_for_shutdown_then_ack(&lifecycle).await;
-            wait_for_forced_claim(&lifecycle).await;
+            lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
             ack("deadline-passed");
             drop(critical);
             ack("released");
@@ -154,7 +148,7 @@ async fn child(scenario: &str) {
             let _stuck = lifecycle.enter_critical().expect("admitted");
             ack("ready");
             wait_for_shutdown_then_ack(&lifecycle).await;
-            wait_for_forced_claim(&lifecycle).await;
+            lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
             ack("in-grace");
             std::future::pending::<()>().await;
             exit.finish(Ok::<(), String>(()))
@@ -170,12 +164,10 @@ async fn child(scenario: &str) {
             let critical = lifecycle.enter_critical().expect("admitted");
             ack("ready");
             wait_for_shutdown_then_ack(&lifecycle).await;
-            wait_for_forced_claim(&lifecycle).await;
+            lifecycle.wait_for_watchdog(WatchdogPhase::Grace).await;
             drop(critical);
             assert_eq!(lifecycle.critical_sections(), 0);
-            while !lifecycle.lingering() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            lifecycle.wait_for_watchdog(WatchdogPhase::Linger).await;
             ack("lingering");
             std::future::pending::<()>().await;
             exit.finish(Ok::<(), String>(()))

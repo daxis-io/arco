@@ -97,7 +97,7 @@ pub const AUDIT_EVENT_VERSION: u32 = 1;
 /// Decision information supplied by the trusted authorization caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionAuditFields {
-    /// Tenant and authority root for the decision.
+    /// Tenant and authority root for this decision.
     pub scope: DecisionAuditScope,
     /// Client request ID, used only for correlation.
     pub request_id: String,
@@ -135,6 +135,39 @@ pub enum DecisionAuditKind {
     WouldAllow,
     /// The operation was replayed.
     Replayed,
+    /// Result linked to a privileged attempt.
+    Outcome {
+        /// Server-issued identifier of the attempt.
+        attempt_id: String,
+        /// Result of the operation.
+        result: DecisionAuditOutcome,
+    },
+}
+
+/// Proven outcome of a privileged attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionAuditOutcome {
+    /// The effect committed.
+    Committed,
+    /// The operation conflicted.
+    Conflict,
+    /// The operation failed without committing.
+    Failed,
+}
+
+/// Looks up durable effects for an acknowledged attempt during recovery.
+#[async_trait::async_trait]
+pub trait DurableEffectResolver: Send + Sync {
+    /// Returns a proven outcome, or `None` when it is still unknown.
+    /// A failed result is recorded only after the minimum attempt age has elapsed.
+    ///
+    /// # Errors
+    /// Returns an error when authoritative evidence cannot be read.
+    async fn resolve(
+        &self,
+        attempt: &DecisionAuditRecord,
+    ) -> crate::Result<Option<DecisionAuditOutcome>>;
 }
 
 /// Decision audit priority and durability class.
@@ -170,15 +203,47 @@ pub struct DecisionAuditHealth {
     pub dropped_c: u64,
     /// Dropped class D records in this process.
     pub dropped_d: u64,
+    /// Mutation denials lost during this process lifetime.
+    pub dropped_b_denies: u64,
+    /// Whether a mutation denial was lost.
+    pub decision_audit_degraded: bool,
 }
 
 /// A decision with a server-generated identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DecisionAuditRecord {
     id: String,
     timestamp: DateTime<Utc>,
     kind: DecisionAuditKind,
     fields: DecisionAuditFields,
+}
+
+#[derive(Deserialize)]
+struct PersistedDecisionAuditRecord {
+    id: String,
+    timestamp: DateTime<Utc>,
+    kind: DecisionAuditKind,
+    fields: DecisionAuditFields,
+}
+
+impl From<PersistedDecisionAuditRecord> for DecisionAuditRecord {
+    fn from(record: PersistedDecisionAuditRecord) -> Self {
+        Self {
+            id: record.id,
+            timestamp: record.timestamp,
+            kind: record.kind,
+            fields: record.fields,
+        }
+    }
+}
+
+fn decode_audit_batch(bytes: &[u8]) -> Result<Vec<DecisionAuditRecord>, serde_json::Error> {
+    serde_json::from_slice::<Vec<PersistedDecisionAuditRecord>>(bytes)
+        .map(|records| records.into_iter().map(DecisionAuditRecord::from).collect())
+}
+
+fn decode_audit_record(bytes: &[u8]) -> Result<DecisionAuditRecord, serde_json::Error> {
+    serde_json::from_slice::<PersistedDecisionAuditRecord>(bytes).map(DecisionAuditRecord::from)
 }
 
 impl DecisionAuditRecord {
@@ -213,17 +278,57 @@ impl DecisionAuditRecord {
     pub fn id(&self) -> &str {
         &self.id
     }
+
+    /// Returns the record kind.
+    #[must_use]
+    pub const fn kind(&self) -> &DecisionAuditKind {
+        &self.kind
+    }
+
+    /// Returns the decision context.
+    #[must_use]
+    pub const fn fields(&self) -> &DecisionAuditFields {
+        &self.fields
+    }
+}
+
+fn is_malformed_outcome(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::Serialization { .. } => true,
+        crate::Error::Storage { message, .. } => matches!(
+            message.as_str(),
+            "audit outcome does not match attempt" | "invalid audit outcome link"
+        ),
+        _ => false,
+    }
 }
 
 /// Object-store backed decision audit sink.
+#[derive(Clone)]
 pub struct DurableAuditSink {
     storage: std::sync::Arc<dyn StorageBackend>,
-    queue: std::sync::Mutex<std::collections::VecDeque<(DecisionAuditClass, DecisionAuditRecord)>>,
+    queue: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<(DecisionAuditClass, DecisionAuditRecord)>>,
+    >,
     queue_capacity: usize,
-    dropped_c: std::sync::atomic::AtomicU64,
-    dropped_d: std::sync::atomic::AtomicU64,
+    best_effort_scheduled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    best_effort_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    best_effort_flush_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    dropped_c: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    dropped_d: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    dropped_b_denies: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    collisions: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    class_b_enabled: bool,
+    acknowledgement_deadline: std::time::Duration,
+    class_b_queue: std::sync::Arc<std::sync::Mutex<ClassBQueue>>,
     retention_days: u32,
-    malformed: std::sync::atomic::AtomicU64,
+    malformed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Default)]
+struct ClassBQueue {
+    records: Vec<(DecisionAuditRecord, tokio::sync::oneshot::Sender<bool>)>,
+    scheduled: bool,
 }
 
 struct PendingBestEffort<'a> {
@@ -254,13 +359,35 @@ impl DurableAuditSink {
     ) -> Self {
         Self {
             storage,
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             queue_capacity,
-            dropped_c: std::sync::atomic::AtomicU64::new(0),
-            dropped_d: std::sync::atomic::AtomicU64::new(0),
+            best_effort_scheduled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            best_effort_closed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            best_effort_flush_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            dropped_c: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dropped_d: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            dropped_b_denies: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            collisions: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            class_b_enabled: false,
+            acknowledgement_deadline: std::time::Duration::from_secs(5),
+            class_b_queue: std::sync::Arc::new(std::sync::Mutex::new(ClassBQueue::default())),
             retention_days: 400,
-            malformed: std::sync::atomic::AtomicU64::new(0),
+            malformed: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Enables enforced mutation decision auditing for release 2.
+    #[must_use]
+    pub fn enable_class_b_for_release2(mut self) -> Self {
+        self.class_b_enabled = true;
+        self
+    }
+
+    /// Sets the maximum time allowed to acknowledge an audit batch.
+    #[must_use]
+    pub fn with_acknowledgement_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.acknowledgement_deadline = deadline;
+        self
     }
 
     fn scoped_storage(&self, scope: &DecisionAuditScope) -> crate::Result<crate::ScopedStorage> {
@@ -305,6 +432,10 @@ impl DurableAuditSink {
         self.expire_at(scope, Utc::now()).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "retention checks both paged record and attempt partitions"
+    )]
     async fn expire_at(
         &self,
         scope: &DecisionAuditScope,
@@ -339,9 +470,7 @@ impl DurableAuditSink {
                     {
                         if prefix.ends_with("records/") {
                             let bytes = storage.get(&object.path).await?;
-                            let Ok(batch) =
-                                serde_json::from_slice::<Vec<DecisionAuditRecord>>(&bytes)
-                            else {
+                            let Ok(batch) = decode_audit_batch(&bytes) else {
                                 self.malformed
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 continue;
@@ -367,6 +496,63 @@ impl DurableAuditSink {
                 }
             }
         }
+        // Remove a resolved attempt only while its matching outcome remains durable.
+        let prefix = "decision-audit/v1/attempts/";
+        let mut cursor = None;
+        loop {
+            let page = storage.list_page(prefix, cursor.as_deref(), 128).await?;
+            for object in page.objects {
+                if object
+                    .last_modified
+                    .is_none_or(|modified| modified >= cutoff)
+                {
+                    continue;
+                }
+                let bytes = storage.get(&object.path).await?;
+                let Ok(batch) = decode_audit_batch(&bytes) else {
+                    self.malformed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                };
+                let [attempt] = batch.as_slice() else {
+                    self.malformed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                };
+                if attempt.kind != DecisionAuditKind::Attempt
+                    || attempt.fields.scope != *scope
+                    || object.path != format!("{prefix}{}.json", attempt.id)
+                {
+                    self.malformed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                let outcome_path = format!("decision-audit/v1/outcomes/{}.json", attempt.id);
+                let Some(meta) = storage.head(&outcome_path).await? else {
+                    continue;
+                };
+                if meta.last_modified.is_none_or(|modified| modified >= cutoff) {
+                    continue;
+                }
+                match self.attempt_outcome(attempt).await {
+                    Ok(Some(_)) => {
+                        storage.delete(&object.path).await?;
+                        storage.delete(&outcome_path).await?;
+                        deleted += 2;
+                    }
+                    Ok(None) => {}
+                    Err(error) if is_malformed_outcome(&error) => {
+                        self.malformed
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            cursor = page.next_start_after;
+            if cursor.is_none() {
+                break;
+            }
+        }
         Ok(deleted)
     }
 
@@ -380,6 +566,32 @@ impl DurableAuditSink {
         )
     }
 
+    /// Returns the number of mutation denials lost by this process.
+    #[must_use]
+    pub fn lost_mutation_denies(&self) -> u64 {
+        self.dropped_b_denies
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns whether a mutation denial was lost by this process.
+    #[must_use]
+    pub fn decision_audit_degraded(&self) -> bool {
+        self.lost_mutation_denies() > 0
+            || self.collisions.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    fn count_denial_loss(&self) {
+        self.dropped_b_denies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        metrics::counter!("arco_decision_audit_dropped_total", "class" => "b").increment(1);
+    }
+
+    fn count_collision(&self) {
+        self.collisions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        metrics::counter!("arco_decision_audit_collisions_total").increment(1);
+    }
+
     fn count_drop(&self, class: DecisionAuditClass) {
         use std::sync::atomic::Ordering;
         match class {
@@ -390,6 +602,12 @@ impl DurableAuditSink {
             }
         }
         .fetch_add(1, Ordering::Relaxed);
+        let class = match class {
+            DecisionAuditClass::C => "c",
+            DecisionAuditClass::D => "d",
+            _ => unreachable!(),
+        };
+        metrics::counter!("arco_decision_audit_dropped_total", "class" => class).increment(1);
     }
 
     /// Submits a record according to its class; class B is not enabled in release 1.
@@ -402,7 +620,7 @@ impl DurableAuditSink {
         record: &DecisionAuditRecord,
     ) -> crate::Result<DecisionAuditSubmission> {
         use DecisionAuditClass::{A, B, C, D};
-        use DecisionAuditKind::{Allow, Attempt, Replayed, WouldAllow, WouldDeny};
+        use DecisionAuditKind::{Allow, Attempt, Deny, Replayed, WouldAllow, WouldDeny};
         self.scoped_storage(&record.fields.scope)?;
         match (class, &record.kind) {
             (A, Attempt) => {
@@ -411,16 +629,27 @@ impl DurableAuditSink {
                     .map_err(|_| crate::Error::AuditUnavailable)?;
                 Ok(DecisionAuditSubmission::Accepted)
             }
-            (B, _) => Err(crate::Error::storage("class B decision audit is disabled")),
+            (B, _) if !self.class_b_enabled => {
+                Err(crate::Error::storage("class B decision audit is disabled"))
+            }
+            (B, Allow | Deny) => self.submit_class_b(record).await,
             (C, Allow) | (D, WouldAllow | WouldDeny | Replayed) => {
                 let mut queue = self
                     .queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self
+                    .best_effort_closed
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.count_drop(class);
+                    return Ok(DecisionAuditSubmission::Dropped);
+                }
                 if queue.len() >= self.queue_capacity {
                     if class == C {
                         if let Some(index) = queue.iter().position(|(queued, _)| *queued == D) {
                             queue.remove(index);
+                            metrics::gauge!("arco_decision_audit_queue_depth").decrement(1.0);
                             self.count_drop(D);
                         } else {
                             self.count_drop(C);
@@ -432,7 +661,30 @@ impl DurableAuditSink {
                     }
                 }
                 queue.push_back((class, record.clone()));
+                metrics::gauge!("arco_decision_audit_queue_depth").increment(1.0);
+                let schedule = !self
+                    .best_effort_scheduled
+                    .swap(true, std::sync::atomic::Ordering::AcqRel);
                 drop(queue);
+                if schedule {
+                    let sink = self.clone();
+                    tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        loop {
+                            sink.flush_best_effort().await;
+                            let queue = sink
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if queue.is_empty() {
+                                sink.best_effort_scheduled
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                return;
+                            }
+                            drop(queue);
+                        }
+                    });
+                }
                 Ok(DecisionAuditSubmission::Queued)
             }
             _ => Err(crate::Error::InvalidInput(
@@ -441,14 +693,122 @@ impl DurableAuditSink {
         }
     }
 
+    async fn submit_class_b(
+        &self,
+        record: &DecisionAuditRecord,
+    ) -> crate::Result<DecisionAuditSubmission> {
+        let deny = record.kind == DecisionAuditKind::Deny;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let schedule = {
+            let mut queue = self
+                .class_b_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queue.records.len() >= self.queue_capacity {
+                if deny {
+                    self.count_denial_loss();
+                    return Ok(DecisionAuditSubmission::Dropped);
+                }
+                return Err(crate::Error::AuditUnavailable);
+            }
+            queue.records.push((record.clone(), sender));
+            let schedule = !queue.scheduled;
+            queue.scheduled = true;
+            schedule
+        };
+        if schedule {
+            let sink = self.clone();
+            tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                sink.flush_class_b().await;
+            });
+        }
+        match tokio::time::timeout(self.acknowledgement_deadline, receiver).await {
+            Ok(Ok(true)) => Ok(DecisionAuditSubmission::Accepted),
+            Ok(Ok(false)) if deny => Ok(DecisionAuditSubmission::Dropped),
+            _ if deny => {
+                self.count_denial_loss();
+                Ok(DecisionAuditSubmission::Dropped)
+            }
+            _ => Err(crate::Error::AuditUnavailable),
+        }
+    }
+
+    async fn flush_class_b(&self) {
+        struct ScheduledGuard<'a>(&'a DurableAuditSink);
+        impl Drop for ScheduledGuard<'_> {
+            fn drop(&mut self) {
+                let mut queue = self
+                    .0
+                    .class_b_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.scheduled = false;
+                queue.records.clear();
+            }
+        }
+        let guard = ScheduledGuard(self);
+        loop {
+            let records = {
+                let mut queue = self
+                    .class_b_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if queue.records.is_empty() {
+                    queue.scheduled = false;
+                    std::mem::forget(guard);
+                    return;
+                }
+                let Some((first, _)) = queue.records.first() else {
+                    unreachable!("queue checked above")
+                };
+                let scope = first.fields.scope.clone();
+                let mut selected = Vec::new();
+                let mut rest = Vec::new();
+                for item in std::mem::take(&mut queue.records) {
+                    if item.0.fields.scope == scope {
+                        selected.push(item);
+                    } else {
+                        rest.push(item);
+                    }
+                }
+                queue.records = rest;
+                selected
+            };
+            let batch: Vec<_> = records.iter().map(|(record, _)| record.clone()).collect();
+            let accepted = matches!(
+                tokio::time::timeout(
+                    self.acknowledgement_deadline,
+                    self.write_batch(&ulid::Ulid::new().to_string(), &batch)
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            for (record, sender) in records {
+                if !accepted && record.kind == DecisionAuditKind::Deny && !sender.is_closed() {
+                    self.count_denial_loss();
+                }
+                let _ = sender.send(accepted);
+            }
+            if !accepted {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+
     /// Attempts delivery of queued best-effort records, counting each failed delivery.
     pub async fn flush_best_effort(&self) {
+        let _flush = self.best_effort_flush_lock.lock().await;
         let records = {
             let mut queue = self
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *queue)
+            let records = std::mem::take(&mut *queue);
+            drop(queue);
+            metrics::gauge!("arco_decision_audit_queue_depth")
+                .decrement(f64::from(u32::try_from(records.len()).unwrap_or(u32::MAX)));
+            records
         };
         if records.is_empty() {
             return;
@@ -481,13 +841,25 @@ impl DurableAuditSink {
         }
     }
 
+    /// Stops accepting best-effort records and waits for in-flight and queued delivery.
+    pub async fn shutdown_and_drain(&self) {
+        {
+            let _queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.best_effort_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.flush_best_effort().await;
+    }
+
     /// Records a decision, acknowledging only a successful conditional put.
     ///
     /// # Errors
     /// Returns an error if the put is not acknowledged.
     async fn record(&self, record: &DecisionAuditRecord) -> crate::Result<()> {
-        self.write_batch(&record.id, std::slice::from_ref(record))
-            .await
+        self.deliver_accepted(record).await
     }
 
     async fn write_batch(&self, id: &str, records: &[DecisionAuditRecord]) -> crate::Result<()> {
@@ -498,9 +870,14 @@ impl DurableAuditSink {
             .cloned()
             .map(DecisionAuditRecord::sanitized)
             .collect();
-        let bytes = serde_json::to_vec(&records).map_err(|e| crate::Error::Serialization {
-            message: e.to_string(),
-        })?;
+        for record in &records {
+            record.fields.scope.authority_scope()?;
+        }
+        let bytes = bytes::Bytes::from(serde_json::to_vec(&records).map_err(|e| {
+            crate::Error::Serialization {
+                message: e.to_string(),
+            }
+        })?);
         let first = records
             .first()
             .ok_or_else(|| crate::Error::InvalidInput("empty audit batch".into()))?;
@@ -517,17 +894,26 @@ impl DurableAuditSink {
         };
         let path = format!("decision-audit/v1/{category}/{id}.json");
         let storage = self.scoped_storage(&first.fields.scope)?;
-        match storage
-            .put(
+        match tokio::time::timeout(
+            self.acknowledgement_deadline,
+            storage.put(
                 &path,
-                bytes.into(),
+                bytes.clone(),
                 crate::storage::WritePrecondition::DoesNotExist,
-            )
-            .await?
+            ),
+        )
+        .await
+        .map_err(|_| crate::Error::AuditUnavailable)??
         {
             crate::storage::WriteResult::Success { .. } => Ok(()),
+            crate::storage::WriteResult::PreconditionFailed { .. }
+                if storage.get(&path).await? == bytes =>
+            {
+                Ok(())
+            }
             crate::storage::WriteResult::PreconditionFailed { .. } => {
-                Err(crate::Error::storage("audit record already exists"))
+                self.count_collision();
+                Err(crate::Error::AuditRecordCollision)
             }
         }
     }
@@ -536,12 +922,13 @@ impl DurableAuditSink {
     ///
     /// # Errors
     /// Returns an error if delivery cannot be verified.
-    pub async fn deliver_accepted(&self, record: &DecisionAuditRecord) -> crate::Result<()> {
+    pub(crate) async fn deliver_accepted(&self, record: &DecisionAuditRecord) -> crate::Result<()> {
         record
             .id
             .parse::<ulid::Ulid>()
             .map_err(|_| crate::Error::InvalidInput("invalid audit record ID".into()))?;
         let sanitized = record.clone().sanitized();
+        sanitized.fields.scope.authority_scope()?;
         let bytes = bytes::Bytes::from(
             serde_json::to_vec(std::slice::from_ref(&sanitized)).map_err(|e| {
                 crate::Error::Serialization {
@@ -556,13 +943,16 @@ impl DurableAuditSink {
         };
         let path = format!("decision-audit/v1/{category}/{}.json", record.id);
         let storage = self.scoped_storage(&record.fields.scope)?;
-        match storage
-            .put(
+        match tokio::time::timeout(
+            self.acknowledgement_deadline,
+            storage.put(
                 &path,
                 bytes.clone(),
                 crate::storage::WritePrecondition::DoesNotExist,
-            )
-            .await?
+            ),
+        )
+        .await
+        .map_err(|_| crate::Error::AuditUnavailable)??
         {
             crate::storage::WriteResult::Success { .. } => Ok(()),
             crate::storage::WriteResult::PreconditionFailed { .. }
@@ -571,43 +961,63 @@ impl DurableAuditSink {
                 Ok(())
             }
             crate::storage::WriteResult::PreconditionFailed { .. } => {
-                Err(crate::Error::storage("audit record ID collision"))
+                self.count_collision();
+                Err(crate::Error::AuditRecordCollision)
             }
         }
     }
 
-    /// Reads stored decision records.
+    /// Reads stored decision records for one authority scope.
     ///
     /// # Errors
     /// Returns an error if a stored record cannot be read or decoded.
     pub async fn read_records(
         &self,
-        scope: &DecisionAuditScope,
+        scope: &crate::AuthorityScope,
     ) -> crate::Result<Vec<DecisionAuditRecord>> {
-        let storage = self.scoped_storage(scope)?;
+        let expected = DecisionAuditScope::new(scope);
+        let storage = self.scoped_storage(&expected)?;
         let mut records = std::collections::BTreeMap::new();
-        for prefix in ["decision-audit/v1/attempts/", "decision-audit/v1/records/"] {
+        for prefix in [
+            "decision-audit/v1/attempts/",
+            "decision-audit/v1/records/",
+            "decision-audit/v1/outcomes/",
+        ] {
             let mut cursor = None;
             loop {
                 let page = storage.list_page(prefix, cursor.as_deref(), 128).await?;
                 for object in page.objects {
                     let bytes = storage.get(&object.path).await?;
-                    let Ok(batch) = serde_json::from_slice::<Vec<DecisionAuditRecord>>(&bytes)
-                    else {
+                    let batch = if prefix.ends_with("outcomes/") {
+                        decode_audit_record(&bytes)
+                            .ok()
+                            .filter(|record| match &record.kind {
+                                DecisionAuditKind::Outcome { attempt_id, .. } => {
+                                    object.path == format!("{prefix}{attempt_id}.json")
+                                }
+                                _ => false,
+                            })
+                            .map(|record| vec![record])
+                    } else {
+                        decode_audit_batch(&bytes).ok()
+                    };
+                    let Some(batch) = batch else {
                         self.malformed
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     };
                     for record in batch {
-                        if record.fields.scope != *scope {
+                        if record.id.parse::<ulid::Ulid>().is_err()
+                            || record.fields.scope != expected
+                        {
                             self.malformed
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
-                        if let Some(previous) = records.insert(record.id.clone(), record.clone()) {
-                            if previous != record {
-                                return Err(crate::Error::storage("conflicting audit record IDs"));
-                            }
+                        if let Some(previous) = records.insert(record.id.clone(), record.clone())
+                            && previous != record
+                        {
+                            return Err(crate::Error::storage("conflicting audit record IDs"));
                         }
                     }
                 }
@@ -618,6 +1028,136 @@ impl DurableAuditSink {
             }
         }
         Ok(records.into_values().collect())
+    }
+
+    /// Returns the proven result of an attempt, or `None` for unknown.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid attempt or an unreadable outcome.
+    pub async fn attempt_outcome(
+        &self,
+        attempt: &DecisionAuditRecord,
+    ) -> crate::Result<Option<DecisionAuditOutcome>> {
+        if attempt.kind != DecisionAuditKind::Attempt || attempt.id.parse::<ulid::Ulid>().is_err() {
+            return Err(crate::Error::InvalidInput("invalid audit attempt".into()));
+        }
+        let path = format!("decision-audit/v1/outcomes/{}.json", attempt.id);
+        let storage = self.scoped_storage(&attempt.fields.scope)?;
+        let bytes = match storage.get(&path).await {
+            Ok(bytes) => bytes,
+            Err(crate::Error::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let outcome: DecisionAuditRecord =
+            decode_audit_record(&bytes).map_err(|error| crate::Error::Serialization {
+                message: error.to_string(),
+            })?;
+        if outcome.id.parse::<ulid::Ulid>().is_err()
+            || outcome.fields != attempt.clone().sanitized().fields
+        {
+            return Err(crate::Error::storage(
+                "audit outcome does not match attempt",
+            ));
+        }
+        match outcome.kind {
+            DecisionAuditKind::Outcome { attempt_id, result } if attempt_id == attempt.id => {
+                Ok(Some(result))
+            }
+            _ => Err(crate::Error::storage("invalid audit outcome link")),
+        }
+    }
+
+    /// Records a proven outcome, linked to its durable attempt.
+    ///
+    /// Returns `false` if a matching outcome was already present.
+    ///
+    /// # Errors
+    /// Returns an error if the attempt is missing, the outcome conflicts, or the write is not acknowledged.
+    pub async fn record_outcome(
+        &self,
+        attempt: &DecisionAuditRecord,
+        result: DecisionAuditOutcome,
+    ) -> crate::Result<bool> {
+        if attempt.kind != DecisionAuditKind::Attempt || attempt.id.parse::<ulid::Ulid>().is_err() {
+            return Err(crate::Error::InvalidInput("invalid audit attempt".into()));
+        }
+        let attempt_path = format!("decision-audit/v1/attempts/{}.json", attempt.id);
+        let storage = self.scoped_storage(&attempt.fields.scope)?;
+        let stored = storage.get(&attempt_path).await?;
+        let expected = serde_json::to_vec(std::slice::from_ref(&attempt.clone().sanitized()))
+            .map_err(|error| crate::Error::Serialization {
+                message: error.to_string(),
+            })?;
+        if stored.as_ref() != expected {
+            return Err(crate::Error::storage(
+                "audit attempt does not match durable record",
+            ));
+        }
+        let outcome = DecisionAuditRecord::new(
+            DecisionAuditKind::Outcome {
+                attempt_id: attempt.id.clone(),
+                result,
+            },
+            attempt.fields.clone(),
+        );
+        let bytes = serde_json::to_vec(&outcome).map_err(|error| crate::Error::Serialization {
+            message: error.to_string(),
+        })?;
+        let path = format!("decision-audit/v1/outcomes/{}.json", attempt.id);
+        match storage
+            .put(
+                &path,
+                bytes.into(),
+                crate::storage::WritePrecondition::DoesNotExist,
+            )
+            .await?
+        {
+            crate::storage::WriteResult::Success { .. } => Ok(true),
+            crate::storage::WriteResult::PreconditionFailed { .. } => {
+                if self.attempt_outcome(attempt).await? == Some(result) {
+                    Ok(false)
+                } else {
+                    Err(crate::Error::storage("conflicting audit outcome"))
+                }
+            }
+        }
+    }
+
+    /// Reconciles attempts with authoritative durable effects.
+    ///
+    /// # Errors
+    /// Returns an error when records, durable evidence, or outcome writes cannot be read or verified.
+    pub async fn sweep_outcomes(
+        &self,
+        scope: &crate::AuthorityScope,
+        resolver: &dyn DurableEffectResolver,
+    ) -> crate::Result<usize> {
+        let mut recovered = 0;
+        for attempt in self
+            .read_records(scope)
+            .await?
+            .into_iter()
+            .filter(|record| record.kind == DecisionAuditKind::Attempt)
+        {
+            let outcome = match self.attempt_outcome(&attempt).await {
+                Ok(outcome) => outcome,
+                Err(error) if is_malformed_outcome(&error) => {
+                    self.malformed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if outcome.is_none()
+                && let Some(result) = resolver.resolve(&attempt).await?
+                && (result != DecisionAuditOutcome::Failed
+                    || Utc::now().signed_duration_since(attempt.timestamp)
+                        >= chrono::Duration::minutes(5))
+            {
+                recovered += usize::from(self.record_outcome(&attempt, result).await?);
+            }
+        }
+        Ok(recovered)
     }
 
     /// Writes and reads a unique probe object.
@@ -647,11 +1187,17 @@ impl DurableAuditSink {
         if storage.get(&path).await? != bytes {
             return Err(crate::Error::storage("audit probe read-back mismatch"));
         }
+        storage.delete(&path).await?;
         let (dropped_c, dropped_d) = self.drop_counts();
+        let dropped_b_denies = self
+            .dropped_b_denies
+            .load(std::sync::atomic::Ordering::Relaxed);
         Ok(DecisionAuditHealth {
             latency: started.elapsed(),
             dropped_c,
             dropped_d,
+            dropped_b_denies,
+            decision_audit_degraded: self.decision_audit_degraded(),
         })
     }
 }
@@ -820,20 +1366,20 @@ impl AuditEvent {
             }
         }
 
-        if let Some(ref trace_id) = self.trace_id {
-            if let Some(pattern) = detect_secret_pattern(trace_id) {
-                detections.push(("trace_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref trace_id) = self.trace_id
+            && let Some(pattern) = detect_secret_pattern(trace_id)
+        {
+            detections.push(("trace_id".to_string(), pattern.to_string()));
         }
-        if let Some(ref tenant_id) = self.tenant_id {
-            if let Some(pattern) = detect_secret_pattern(tenant_id) {
-                detections.push(("tenant_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref tenant_id) = self.tenant_id
+            && let Some(pattern) = detect_secret_pattern(tenant_id)
+        {
+            detections.push(("tenant_id".to_string(), pattern.to_string()));
         }
-        if let Some(ref workspace_id) = self.workspace_id {
-            if let Some(pattern) = detect_secret_pattern(workspace_id) {
-                detections.push(("workspace_id".to_string(), pattern.to_string()));
-            }
+        if let Some(ref workspace_id) = self.workspace_id
+            && let Some(pattern) = detect_secret_pattern(workspace_id)
+        {
+            detections.push(("workspace_id".to_string(), pattern.to_string()));
         }
 
         detections
@@ -1317,7 +1863,7 @@ impl TestAuditSink {
     /// Returns the number of captured events.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.lock().map(|guard| guard.len()).unwrap_or(0)
+        self.events.lock().map_or(0, |guard| guard.len())
     }
 
     /// Returns true if no events have been captured.
@@ -1752,7 +2298,11 @@ mod durable_tests {
     use std::sync::Arc;
 
     use super::{DecisionAuditFields, DecisionAuditKind, DecisionAuditRecord, DurableAuditSink};
-    use crate::storage::MemoryBackend;
+    use crate::storage::{MemoryBackend, StorageBackend, WritePrecondition};
+
+    fn test_scope() -> crate::AuthorityScope {
+        crate::AuthorityScope::workspace("tenant", "workspace").unwrap()
+    }
 
     fn scope() -> super::DecisionAuditScope {
         super::DecisionAuditScope::new(
@@ -1760,10 +2310,10 @@ mod durable_tests {
         )
     }
 
-    struct LostAcknowledgement(MemoryBackend, bool);
+    struct LostAcknowledgement(MemoryBackend, bool, std::sync::atomic::AtomicUsize);
 
     #[async_trait::async_trait]
-    impl crate::storage::StorageBackend for LostAcknowledgement {
+    impl StorageBackend for LostAcknowledgement {
         async fn get(&self, path: &str) -> crate::Result<bytes::Bytes> {
             self.0.get(path).await
         }
@@ -1778,8 +2328,9 @@ mod durable_tests {
             &self,
             path: &str,
             data: bytes::Bytes,
-            precondition: crate::storage::WritePrecondition,
+            precondition: WritePrecondition,
         ) -> crate::Result<crate::storage::WriteResult> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.1 {
                 std::future::pending::<()>().await;
             }
@@ -1818,12 +2369,17 @@ mod durable_tests {
 
     #[tokio::test]
     async fn lost_put_acknowledgement_does_not_authorize_effect() {
-        let sink =
-            DurableAuditSink::new(Arc::new(LostAcknowledgement(MemoryBackend::new(), false)));
+        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Attempt,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "request".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -1835,17 +2391,34 @@ mod durable_tests {
                 operation: "write".into(),
             },
         );
-        let effect = sink
+        let effects = MemoryBackend::new();
+        if sink
             .submit(super::DecisionAuditClass::A, &record)
             .await
-            .is_ok();
-        assert!(!effect);
+            .is_ok()
+        {
+            effects
+                .put(
+                    "effect",
+                    bytes::Bytes::from_static(b"committed"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(effects.list("").await.unwrap().is_empty());
         assert_eq!(
-            sink.read_records(&scope())
+            sink.read_records(&test_scope())
                 .await
                 .expect("orphaned object")
                 .len(),
             1
+        );
+        assert_eq!(
+            sink.submit(super::DecisionAuditClass::A, &record)
+                .await
+                .unwrap(),
+            super::DecisionAuditSubmission::Accepted
         );
     }
 
@@ -1854,8 +2427,11 @@ mod durable_tests {
         let storage = Arc::new(MemoryBackend::new());
         let sink = DurableAuditSink::new(storage);
         sink.probe(&scope()).await.expect("probe must round trip");
-        let unavailable =
-            DurableAuditSink::new(Arc::new(LostAcknowledgement(MemoryBackend::new(), false)));
+        let unavailable = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         assert!(unavailable.probe(&scope()).await.is_err());
     }
 
@@ -1865,7 +2441,9 @@ mod durable_tests {
         let storage = Arc::new(MemoryBackend::new());
         let sink = DurableAuditSink::new(storage.clone());
         let fields = DecisionAuditFields {
-            scope: scope(),
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
             request_id: "client-request".into(),
             principal: "alice".into(),
             securable: "table:orders".into(),
@@ -1893,7 +2471,7 @@ mod durable_tests {
             .await
             .expect("adopt same record");
         let records = restarted
-            .read_records(&scope())
+            .read_records(&test_scope())
             .await
             .expect("read records");
         assert_eq!(records, vec![record]);
@@ -1904,7 +2482,9 @@ mod durable_tests {
         use super::{DecisionAuditClass, DecisionAuditSubmission};
         let sink = DurableAuditSink::with_queue_capacity(Arc::new(MemoryBackend::new()), 1);
         let fields = DecisionAuditFields {
-            scope: scope(),
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
             request_id: "request".into(),
             principal: "alice".into(),
             securable: "table:orders".into(),
@@ -1931,7 +2511,7 @@ mod durable_tests {
         );
         assert_eq!(sink.drop_counts(), (0, 2));
         sink.flush_best_effort().await;
-        assert_eq!(sink.read_records(&scope()).await.unwrap(), vec![read]);
+        assert_eq!(sink.read_records(&test_scope()).await.unwrap(), vec![read]);
     }
 
     #[tokio::test]
@@ -1941,7 +2521,9 @@ mod durable_tests {
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Allow,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "request".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -1954,16 +2536,21 @@ mod durable_tests {
             },
         );
         assert!(sink.submit(DecisionAuditClass::B, &record).await.is_err());
-        assert!(sink.read_records(&scope()).await.unwrap().is_empty());
+        assert!(sink.read_records(&test_scope()).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn best_effort_batch_failure_counts_every_record() {
         use super::DecisionAuditClass;
-        let sink =
-            DurableAuditSink::new(Arc::new(LostAcknowledgement(MemoryBackend::new(), false)));
+        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let fields = DecisionAuditFields {
-            scope: scope(),
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
             request_id: "request".into(),
             principal: "alice".into(),
             securable: "table:orders".into(),
@@ -2000,7 +2587,6 @@ mod durable_tests {
 
     #[tokio::test]
     async fn retention_defaults_to_400_days_and_preserves_unrecognized_objects() {
-        use crate::storage::{StorageBackend, WritePrecondition};
         let storage = Arc::new(MemoryBackend::new());
         let sink = DurableAuditSink::new(storage.clone());
         sink.probe(&scope()).await.unwrap();
@@ -2023,7 +2609,7 @@ mod durable_tests {
             sink.expire_at(&scope(), chrono::Utc::now() + chrono::Duration::days(401))
                 .await
                 .unwrap(),
-            1
+            0
         );
         assert!(
             storage
@@ -2056,7 +2642,20 @@ mod durable_tests {
         sink.expire_at(&scope(), chrono::Utc::now() + chrono::Duration::days(401))
             .await
             .unwrap();
-        assert_eq!(sink.read_records(&scope()).await.unwrap(), vec![record]);
+        assert_eq!(
+            sink.read_records(&test_scope()).await.unwrap(),
+            vec![record.clone()]
+        );
+        sink.record_outcome(&record, super::DecisionAuditOutcome::Committed)
+            .await
+            .unwrap();
+        assert_eq!(
+            sink.expire_at(&scope(), chrono::Utc::now() + chrono::Duration::days(401))
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(sink.read_records(&test_scope()).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2072,12 +2671,17 @@ mod durable_tests {
             )
             .await
             .unwrap();
-        assert!(sink.read_records(&scope()).await.unwrap().is_empty());
+        assert!(sink.read_records(&test_scope()).await.unwrap().is_empty());
         assert_eq!(sink.malformed_count(), 0);
         let other = super::DecisionAuditScope::new(
             &crate::AuthorityScope::workspace("other", "workspace").unwrap(),
         );
-        assert!(sink.read_records(&other).await.unwrap().is_empty());
+        assert!(
+            sink.read_records(&other.authority_scope().unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(sink.malformed_count(), 1);
     }
 
@@ -2088,7 +2692,9 @@ mod durable_tests {
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Attempt,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "Bearer secret".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -2114,12 +2720,17 @@ mod durable_tests {
 
     #[tokio::test]
     async fn previously_accepted_record_adopts_matching_ambiguous_put() {
-        let sink =
-            DurableAuditSink::new(Arc::new(LostAcknowledgement(MemoryBackend::new(), false)));
+        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Allow,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "request".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -2135,18 +2746,23 @@ mod durable_tests {
         sink.deliver_accepted(&record)
             .await
             .expect("adopt exact bytes");
-        assert_eq!(sink.read_records(&scope()).await.unwrap(), vec![record]);
+        assert_eq!(
+            sink.read_records(&test_scope()).await.unwrap(),
+            vec![record]
+        );
     }
 
-    #[tokio::test]
-    async fn queued_decisions_are_not_accepted_after_process_loss() {
+    #[test]
+    fn queued_decisions_are_not_accepted_after_process_loss() {
         use super::{DecisionAuditClass, DecisionAuditSubmission};
         let storage = Arc::new(MemoryBackend::new());
         let sink = DurableAuditSink::new(storage.clone());
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Allow,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "request".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -2158,15 +2774,25 @@ mod durable_tests {
                 operation: "read".into(),
             },
         );
-        assert_eq!(
-            sink.submit(DecisionAuditClass::C, &record).await.unwrap(),
-            DecisionAuditSubmission::Queued
-        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(
+                sink.submit(DecisionAuditClass::C, &record).await.unwrap(),
+                DecisionAuditSubmission::Queued
+            );
+        });
+        drop(runtime);
         drop(sink);
+        let restarted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         assert!(
-            DurableAuditSink::new(storage)
-                .read_records(&scope())
-                .await
+            restarted
+                .block_on(DurableAuditSink::new(storage).read_records(&test_scope()))
                 .unwrap()
                 .is_empty()
         );
@@ -2175,11 +2801,17 @@ mod durable_tests {
     #[tokio::test]
     async fn cancelled_flush_counts_the_lost_decision() {
         use super::DecisionAuditClass;
-        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(MemoryBackend::new(), true)));
+        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            true,
+            std::sync::atomic::AtomicUsize::new(0),
+        )));
         let record = DecisionAuditRecord::new(
             DecisionAuditKind::Allow,
             DecisionAuditFields {
-                scope: scope(),
+                scope: super::DecisionAuditScope::new(
+                    &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+                ),
                 request_id: "request".into(),
                 principal: "alice".into(),
                 securable: "table:orders".into(),
@@ -2196,5 +2828,571 @@ mod durable_tests {
         assert!(futures::poll!(flush.as_mut()).is_pending());
         drop(flush);
         assert_eq!(sink.drop_counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn class_b_group_commit_acknowledges_one_batch() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone()).enable_class_b_for_release2();
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MODIFY".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "write".into(),
+        };
+        let a = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields.clone());
+        let b = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields);
+        let (left, right) = tokio::join!(
+            sink.submit(DecisionAuditClass::B, &a),
+            sink.submit(DecisionAuditClass::B, &b)
+        );
+        assert_eq!(left.unwrap(), DecisionAuditSubmission::Accepted);
+        assert_eq!(right.unwrap(), DecisionAuditSubmission::Accepted);
+        assert_eq!(
+            storage
+                .list("tenant=tenant/workspace=workspace/decision-audit/v1/records/")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(sink.read_records(&test_scope()).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn redelivery_in_separate_batches_deduplicates_by_record_id() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone()).enable_class_b_for_release2();
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: super::DecisionAuditScope::new(&test_scope()),
+                request_id: "request".into(),
+                principal: "alice".into(),
+                securable: "table:orders".into(),
+                privilege: "MODIFY".into(),
+                reason: "grant".into(),
+                allow_via: None,
+                watermark: "42".into(),
+                identity_cut: None,
+                operation: "write".into(),
+            },
+        );
+        assert_eq!(
+            sink.submit(DecisionAuditClass::B, &record).await.unwrap(),
+            DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(
+            sink.submit(DecisionAuditClass::B, &record).await.unwrap(),
+            DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(
+            storage
+                .list("tenant=tenant/workspace=workspace/decision-audit/v1/records/")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            sink.read_records(&test_scope()).await.unwrap(),
+            vec![record]
+        );
+    }
+
+    #[test]
+    fn class_b_crash_before_acknowledgement_has_no_effect() {
+        use super::DecisionAuditClass;
+        let backend = Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            true,
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let sink = DurableAuditSink::new(backend.clone()).enable_class_b_for_release2();
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: super::DecisionAuditScope::new(&test_scope()),
+                request_id: "request".into(),
+                principal: "alice".into(),
+                securable: "table:orders".into(),
+                privilege: "MODIFY".into(),
+                reason: "grant".into(),
+                allow_via: None,
+                watermark: "42".into(),
+                identity_cut: None,
+                operation: "write".into(),
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut submission = Box::pin(sink.submit(DecisionAuditClass::B, &record));
+            assert!(futures::poll!(submission.as_mut()).is_pending());
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(submission.as_mut()).is_pending());
+            assert_eq!(
+                backend.2.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the stalled put must actually start"
+            );
+        });
+        drop(runtime);
+        let restarted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(restarted.block_on(backend.list("")).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn class_b_batches_do_not_cross_authority_scopes() {
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone()).enable_class_b_for_release2();
+        let fields = DecisionAuditFields {
+            scope: scope(),
+            request_id: "r".into(),
+            principal: "p".into(),
+            securable: "s".into(),
+            privilege: "v".into(),
+            reason: "reason".into(),
+            allow_via: None,
+            watermark: "w".into(),
+            identity_cut: None,
+            operation: "op".into(),
+        };
+        let one = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields.clone());
+        let mut other = fields;
+        other.scope = super::DecisionAuditScope::new(
+            &crate::AuthorityScope::workspace("other", "workspace").unwrap(),
+        );
+        let two = DecisionAuditRecord::new(DecisionAuditKind::Allow, other);
+        let (one_result, two_result) = tokio::join!(
+            sink.submit(super::DecisionAuditClass::B, &one),
+            sink.submit(super::DecisionAuditClass::B, &two)
+        );
+        assert_eq!(
+            one_result.unwrap(),
+            super::DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(
+            two_result.unwrap(),
+            super::DecisionAuditSubmission::Accepted
+        );
+        assert_eq!(sink.read_records(&test_scope()).await.unwrap(), vec![one]);
+        assert_eq!(
+            sink.read_records(&crate::AuthorityScope::workspace("other", "workspace").unwrap())
+                .await
+                .unwrap(),
+            vec![two]
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queue_and_rejects_new_best_effort() {
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage);
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: scope(),
+                request_id: "r".into(),
+                principal: "p".into(),
+                securable: "s".into(),
+                privilege: "v".into(),
+                reason: "reason".into(),
+                allow_via: None,
+                watermark: "w".into(),
+                identity_cut: None,
+                operation: "op".into(),
+            },
+        );
+        sink.submit(super::DecisionAuditClass::C, &record)
+            .await
+            .unwrap();
+        sink.shutdown_and_drain().await;
+        assert_eq!(
+            sink.read_records(&test_scope()).await.unwrap(),
+            vec![record.clone()]
+        );
+        assert_eq!(
+            sink.submit(super::DecisionAuditClass::C, &record)
+                .await
+                .unwrap(),
+            super::DecisionAuditSubmission::Dropped
+        );
+        assert_eq!(sink.drop_counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn class_b_stalled_put_times_out_without_accepting() {
+        let backend = Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            true,
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let sink = DurableAuditSink::new(backend.clone())
+            .enable_class_b_for_release2()
+            .with_acknowledgement_deadline(std::time::Duration::from_millis(10));
+        let record = DecisionAuditRecord::new(
+            DecisionAuditKind::Allow,
+            DecisionAuditFields {
+                scope: scope(),
+                request_id: "r".into(),
+                principal: "p".into(),
+                securable: "s".into(),
+                privilege: "v".into(),
+                reason: "reason".into(),
+                allow_via: None,
+                watermark: "w".into(),
+                identity_cut: None,
+                operation: "op".into(),
+            },
+        );
+        assert!(matches!(
+            sink.submit(super::DecisionAuditClass::B, &record).await,
+            Err(crate::Error::AuditUnavailable)
+        ));
+        assert_eq!(backend.2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn class_b_lost_ack_fails_allow_but_returns_and_counts_deny() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let sink = DurableAuditSink::new(Arc::new(LostAcknowledgement(
+            MemoryBackend::new(),
+            false,
+            std::sync::atomic::AtomicUsize::new(0),
+        )))
+        .enable_class_b_for_release2();
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MODIFY".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "write".into(),
+        };
+        let allow = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields.clone());
+        let deny = DecisionAuditRecord::new(DecisionAuditKind::Deny, fields);
+        let (allowed, denied) = tokio::join!(
+            sink.submit(DecisionAuditClass::B, &allow),
+            sink.submit(DecisionAuditClass::B, &deny)
+        );
+        let effects = MemoryBackend::new();
+        if allowed.is_ok() {
+            effects
+                .put(
+                    "effect",
+                    bytes::Bytes::from_static(b"committed"),
+                    WritePrecondition::DoesNotExist,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(allowed.is_err());
+        assert!(effects.list("").await.unwrap().is_empty());
+        assert_eq!(denied.unwrap(), DecisionAuditSubmission::Dropped);
+        assert!(sink.decision_audit_degraded());
+        assert_eq!(sink.lost_mutation_denies(), 1);
+    }
+
+    #[tokio::test]
+    async fn class_b_overload_does_not_admit_allows_and_counts_denies() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let sink = DurableAuditSink::with_queue_capacity(Arc::new(MemoryBackend::new()), 0)
+            .enable_class_b_for_release2();
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MODIFY".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "write".into(),
+        };
+        let allow = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields.clone());
+        let deny = DecisionAuditRecord::new(DecisionAuditKind::Deny, fields);
+        assert!(sink.submit(DecisionAuditClass::B, &allow).await.is_err());
+        assert_eq!(
+            sink.submit(DecisionAuditClass::B, &deny).await.unwrap(),
+            DecisionAuditSubmission::Dropped
+        );
+        assert_eq!(sink.lost_mutation_denies(), 1);
+        assert!(sink.read_records(&test_scope()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_group_worker_preserves_deny_and_degrades_health() {
+        use super::{DecisionAuditClass, DecisionAuditSubmission};
+        let sink =
+            DurableAuditSink::new(Arc::new(MemoryBackend::new())).enable_class_b_for_release2();
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MODIFY".into(),
+            reason: "deny".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "write".into(),
+        };
+        let record = DecisionAuditRecord::new(DecisionAuditKind::Deny, fields);
+        let mut submission = Box::pin(sink.submit(DecisionAuditClass::B, &record));
+        assert!(futures::poll!(submission.as_mut()).is_pending());
+        sink.class_b_queue.lock().unwrap().records.clear();
+        assert_eq!(submission.await.unwrap(), DecisionAuditSubmission::Dropped);
+        assert_eq!(sink.lost_mutation_denies(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_attempt_reads_unknown_until_effect_sweep_recovers_outcome() {
+        use super::{DecisionAuditClass, DecisionAuditOutcome, DurableEffectResolver};
+        struct Resolver(Arc<MemoryBackend>);
+        #[async_trait::async_trait]
+        impl DurableEffectResolver for Resolver {
+            async fn resolve(
+                &self,
+                attempt: &DecisionAuditRecord,
+            ) -> crate::Result<Option<DecisionAuditOutcome>> {
+                match self.0.get(&format!("test-effects/{}", attempt.id())).await {
+                    Ok(_) => Ok(Some(DecisionAuditOutcome::Committed)),
+                    Err(crate::Error::NotFound(_)) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone());
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MANAGE".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "grant".into(),
+        };
+        let attempt = DecisionAuditRecord::new(DecisionAuditKind::Attempt, fields);
+        sink.submit(DecisionAuditClass::A, &attempt).await.unwrap();
+        assert_eq!(sink.attempt_outcome(&attempt).await.unwrap(), None);
+        let resolver = Resolver(storage.clone());
+        let scope = crate::AuthorityScope::workspace("tenant", "workspace").unwrap();
+        assert_eq!(sink.sweep_outcomes(&scope, &resolver).await.unwrap(), 0);
+        storage
+            .put(
+                &format!("test-effects/{}", attempt.id()),
+                bytes::Bytes::from_static(b"committed"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sink.sweep_outcomes(&scope, &resolver).await.unwrap(), 1);
+        let restarted = DurableAuditSink::new(storage);
+        assert_eq!(
+            restarted.attempt_outcome(&attempt).await.unwrap(),
+            Some(DecisionAuditOutcome::Committed)
+        );
+        let records = restarted.read_records(&test_scope()).await.unwrap();
+        assert!(records.iter().any(|record| matches!(record.kind(), DecisionAuditKind::Outcome { attempt_id, result: DecisionAuditOutcome::Committed } if attempt_id == attempt.id())));
+        assert_eq!(
+            restarted.sweep_outcomes(&scope, &resolver).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_sweep_waits_for_minimum_attempt_age() {
+        struct Failed;
+        #[async_trait::async_trait]
+        impl super::DurableEffectResolver for Failed {
+            async fn resolve(
+                &self,
+                _: &DecisionAuditRecord,
+            ) -> crate::Result<Option<super::DecisionAuditOutcome>> {
+                Ok(Some(super::DecisionAuditOutcome::Failed))
+            }
+        }
+        let sink = DurableAuditSink::new(Arc::new(MemoryBackend::new()));
+        let fields = DecisionAuditFields {
+            scope: scope(),
+            request_id: "r".into(),
+            principal: "p".into(),
+            securable: "s".into(),
+            privilege: "v".into(),
+            reason: "reason".into(),
+            allow_via: None,
+            watermark: "w".into(),
+            identity_cut: None,
+            operation: "op".into(),
+        };
+        let fresh = DecisionAuditRecord::new(DecisionAuditKind::Attempt, fields.clone());
+        let mut old = DecisionAuditRecord::new(DecisionAuditKind::Attempt, fields);
+        old.timestamp -= chrono::Duration::minutes(6);
+        sink.submit(super::DecisionAuditClass::A, &fresh)
+            .await
+            .unwrap();
+        sink.submit(super::DecisionAuditClass::A, &old)
+            .await
+            .unwrap();
+        assert_eq!(
+            sink.sweep_outcomes(&test_scope(), &Failed).await.unwrap(),
+            1
+        );
+        assert_eq!(sink.attempt_outcome(&fresh).await.unwrap(), None);
+        assert_eq!(
+            sink.attempt_outcome(&old).await.unwrap(),
+            Some(super::DecisionAuditOutcome::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_outcome_cannot_be_used_as_attempt_evidence() {
+        use super::{DecisionAuditClass, DecisionAuditOutcome};
+        let storage = Arc::new(MemoryBackend::new());
+        let sink = DurableAuditSink::new(storage.clone());
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MANAGE".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "grant".into(),
+        };
+        let attempt = DecisionAuditRecord::new(DecisionAuditKind::Attempt, fields);
+        sink.submit(DecisionAuditClass::A, &attempt).await.unwrap();
+        sink.record_outcome(&attempt, DecisionAuditOutcome::Committed)
+            .await
+            .unwrap();
+        let path = format!(
+            "tenant=tenant/workspace=workspace/decision-audit/v1/outcomes/{}.json",
+            attempt.id()
+        );
+        let mut outcome: serde_json::Value =
+            serde_json::from_slice(&storage.get(&path).await.unwrap()).unwrap();
+        outcome["fields"]["principal"] = serde_json::json!("mallory");
+        storage
+            .put(
+                &path,
+                serde_json::to_vec(&outcome).unwrap().into(),
+                WritePrecondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(sink.attempt_outcome(&attempt).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_and_sweeps_are_bound_to_the_exact_authority_root() {
+        use super::{
+            DecisionAuditClass, DecisionAuditOutcome, DecisionAuditScope, DurableEffectResolver,
+        };
+        struct Resolver;
+        #[async_trait::async_trait]
+        impl DurableEffectResolver for Resolver {
+            async fn resolve(
+                &self,
+                _: &DecisionAuditRecord,
+            ) -> crate::Result<Option<DecisionAuditOutcome>> {
+                Ok(Some(DecisionAuditOutcome::Committed))
+            }
+        }
+        let sink = DurableAuditSink::new(Arc::new(MemoryBackend::new()));
+        let scope_a = test_scope();
+        let scope_b = crate::AuthorityScope::workspace("other-tenant", "workspace").unwrap();
+        let fields = DecisionAuditFields {
+            scope: DecisionAuditScope::new(&scope_a),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "MANAGE".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "grant".into(),
+        };
+        let a = DecisionAuditRecord::new(DecisionAuditKind::Attempt, fields.clone());
+        let b = DecisionAuditRecord::new(
+            DecisionAuditKind::Attempt,
+            DecisionAuditFields {
+                scope: DecisionAuditScope::new(&scope_b),
+                ..fields
+            },
+        );
+        sink.submit(DecisionAuditClass::A, &a).await.unwrap();
+        sink.submit(DecisionAuditClass::A, &b).await.unwrap();
+        assert_eq!(sink.read_records(&scope_a).await.unwrap(), vec![a.clone()]);
+        assert_eq!(sink.sweep_outcomes(&scope_a, &Resolver).await.unwrap(), 1);
+        assert_eq!(sink.attempt_outcome(&b).await.unwrap(), None);
+        assert_eq!(sink.read_records(&scope_b).await.unwrap(), vec![b]);
+    }
+
+    #[tokio::test]
+    async fn best_effort_queue_is_flushed_without_a_caller_driving_it() {
+        use super::DecisionAuditClass;
+        let sink = DurableAuditSink::new(Arc::new(MemoryBackend::new()));
+        let fields = DecisionAuditFields {
+            scope: super::DecisionAuditScope::new(
+                &crate::AuthorityScope::workspace("tenant", "workspace").unwrap(),
+            ),
+            request_id: "request".into(),
+            principal: "alice".into(),
+            securable: "table:orders".into(),
+            privilege: "SELECT".into(),
+            reason: "grant".into(),
+            allow_via: None,
+            watermark: "42".into(),
+            identity_cut: None,
+            operation: "read".into(),
+        };
+        let record = DecisionAuditRecord::new(DecisionAuditKind::Allow, fields);
+        sink.submit(DecisionAuditClass::C, &record).await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            if !sink.read_records(&test_scope()).await.unwrap().is_empty() {
+                return;
+            }
+        }
+        panic!("best-effort worker did not flush");
     }
 }

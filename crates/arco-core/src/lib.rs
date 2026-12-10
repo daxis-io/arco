@@ -55,6 +55,7 @@ pub mod partition;
 pub mod publish;
 /// Shared repair backlog tracking helpers for automated repair loops.
 pub mod repair_backlog;
+pub mod replay_binding;
 pub mod root_storage;
 pub mod scoped_storage;
 pub mod storage;
@@ -90,7 +91,8 @@ pub mod prelude {
     pub use crate::identity_storage::IdentityStorage;
     pub use crate::lock::{DistributedLock, LockGuard, LockInfo};
     pub use crate::orchestration_compaction::{
-        OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
+        OrchestrationCompactRequest, OrchestrationCompactionResponse,
+        OrchestrationRestoreCutRequest, OrchestrationSalvageRebuildRequest,
     };
     pub use crate::partition::{PartitionId, PartitionKey, PartitionKeyParseError, ScalarValue};
     pub use crate::publish::{FencingToken, PermitIssuer, PublishPermit, Publisher};
@@ -140,9 +142,11 @@ pub use internal_oidc::{
 pub use lock::{DistributedLock, LockGuard, LockInfo};
 pub use observability::{LogFormat, Redacted, init_logging};
 pub use orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
+    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRestoreCutRequest,
+    OrchestrationSalvageRebuildRequest,
 };
 pub use partition::{PartitionId, PartitionKey, PartitionKeyParseError, ScalarValue};
+pub use replay_binding::{BoundRoot, BoundScope, ReplayBinding, ReplayBindingMismatch};
 pub use root_storage::RootStorage;
 pub use scoped_storage::{ScopedListPage, ScopedStorage};
 pub use storage::{

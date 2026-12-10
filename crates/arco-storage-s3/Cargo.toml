@@ -33,13 +33,23 @@ tokio = { workspace = true, optional = true }
 ulid = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 tokio = { workspace = true }
 ulid = { workspace = true }
 
 [features]
+moraine-staging = ["qualification", "object_store/qualification-http-observer"]
 qualification = ["dep:arco-catalog", "arco-catalog/test-utils", "dep:serde_json", "dep:serde", "dep:sha2", "dep:futures", "dep:http", "dep:chrono", "dep:tokio", "dep:ulid"]
 
 [[bin]]
 name = "arco-state-store-qualification"
 path = "src/bin/qualification.rs"
 required-features = ["qualification"]
+
+[[example]]
+name = "moraine_one_put"
+required-features = ["qualification"]
+
+[[example]]
+name = "moraine_one_put_staging"
+required-features = ["moraine-staging"]

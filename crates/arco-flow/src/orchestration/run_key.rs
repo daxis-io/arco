@@ -64,6 +64,26 @@ impl FingerprintPolicy {
         self.cutoff
             .is_none_or(|cutoff| existing_created_at < cutoff)
     }
+
+    /// Whether a request with `requested_fingerprint` matches an existing
+    /// reservation, the same check [`reserve_run_key`] applies when the key is
+    /// already reserved.
+    #[must_use]
+    pub fn matches_existing(
+        &self,
+        existing: &RunKeyReservation,
+        requested_fingerprint: Option<&str>,
+    ) -> bool {
+        match (
+            existing.request_fingerprint.as_deref(),
+            requested_fingerprint,
+        ) {
+            (Some(existing), Some(requested)) => existing == requested,
+            (None, None) => true,
+            (None, Some(_)) => self.allows_missing(existing.created_at),
+            (Some(_), None) => false,
+        }
+    }
 }
 
 /// Reservation blob stored for `run_key` idempotency.
@@ -198,15 +218,8 @@ pub async fn reserve_run_key(
             match existing {
                 Some(existing) => {
                     // Validate fingerprint consistency with optional cutoff for legacy reservations.
-                    let fingerprints_match = match (
-                        &existing.request_fingerprint,
-                        &reservation.request_fingerprint,
-                    ) {
-                        (Some(a), Some(b)) => a == b,
-                        (None, None) => true,
-                        (None, Some(_)) => fingerprint_policy.allows_missing(existing.created_at),
-                        (Some(_), None) => false,
-                    };
+                    let fingerprints_match = fingerprint_policy
+                        .matches_existing(&existing, reservation.request_fingerprint.as_deref());
 
                     if fingerprints_match {
                         tracing::info!(

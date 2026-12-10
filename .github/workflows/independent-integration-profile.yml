@@ -9,6 +9,12 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'proto/**'
+      - 'python/arco/**'
+      - 'scripts/flow_local_driver.py'
+      - 'scripts/flow_dogfood_stack.py'
+      - 'scripts/flow_dogfood/**'
+      - 'scripts/tests/test_flow_local_driver.py'
+      - 'scripts/tests/test_flow_dogfood_stack.py'
   push:
     branches: [main]
     tags: ['v*']
@@ -19,6 +25,12 @@ on:
       - 'rust-toolchain.toml'
       - 'crates/**'
       - 'proto/**'
+      - 'python/arco/**'
+      - 'scripts/flow_local_driver.py'
+      - 'scripts/flow_dogfood_stack.py'
+      - 'scripts/flow_dogfood/**'
+      - 'scripts/tests/test_flow_local_driver.py'
+      - 'scripts/tests/test_flow_dogfood_stack.py'
   workflow_dispatch:
 
 permissions:
@@ -43,13 +55,15 @@ jobs:
           printf 'RUSTUP_HOME=%s\n' "$arco_rustup_home" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
           components: rustfmt, clippy, llvm-tools-preview
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.11'
       - name: Install local emulator dependencies
         run: python -m pip install 'moto[server]==5.2.3' 'boto3==1.43.110'
+      - name: Install the Python SDK with its Parquet extra
+        run: python -m pip install './python/arco[parquet]'
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Verify fixture evidence guards
@@ -72,6 +86,7 @@ jobs:
           set -o pipefail
           cargo build --locked -p arco-api -p arco-flow \
             --bin arco-api --bin arco_flow_dispatcher --bin arco_flow_sweeper \
+            --bin arco_flow_automation_reconciler --bin arco_flow_compactor \
             --example pilot_flow_process_seed 2>&1 | tee receipts/build.log
           cargo metadata --locked --no-deps --format-version 1 > receipts/metadata.json
       - name: Exercise independent catalog, execution, publication and repair
@@ -79,6 +94,16 @@ jobs:
           target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
           python crates/arco-flow/tests/independent_process_proof.py \
             "$target_dir/debug" "$RUNNER_TEMP/arco-independent-proof"
+      - name: Exercise the Python SDK worker publication path
+        run: |
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          python crates/arco-flow/tests/sdk_worker_process_proof.py \
+            "$target_dir/debug" "$RUNNER_TEMP/arco-sdk-worker-proof"
+      - name: Run a DAG on the local dogfood stack with its resident driver
+        run: |
+          target_dir="$(python -c "import json; print(json.load(open('receipts/metadata.json'))['target_directory'])")"
+          python crates/arco-flow/tests/local_dogfood_proof.py \
+            "$target_dir/debug" "$RUNNER_TEMP/arco-local-dogfood-proof"
       - name: Retain sanitized receipts and process logs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -88,6 +113,11 @@ jobs:
             receipts/
             ${{ runner.temp }}/arco-independent-proof/receipt.json
             ${{ runner.temp }}/arco-independent-proof/*.log
+            ${{ runner.temp }}/arco-sdk-worker-proof/receipt.json
+            ${{ runner.temp }}/arco-sdk-worker-proof/*.log
+            ${{ runner.temp }}/arco-local-dogfood-proof/receipt.json
+            ${{ runner.temp }}/arco-local-dogfood-proof/launcher.log
+            ${{ runner.temp }}/arco-local-dogfood-proof/stack/logs/*.log
           if-no-files-found: error
           retention-days: 30
       - name: Record final capacity

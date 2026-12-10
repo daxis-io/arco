@@ -546,3 +546,54 @@ fn test_run_requested_with_manual_source() {
             .starts_with("runreq:manual:user123:req_abc123:")
     );
 }
+
+#[test]
+fn operator_cancel_and_reconciler_terminal_follow_fold_order() {
+    use arco_flow::orchestration::compactor::FoldState;
+    let event = |data| OrchestrationEvent::new("tenant", "workspace", data);
+    let created = event(OrchestrationEventData::BackfillCreated {
+        backfill_id: "bf".into(),
+        client_request_id: "bf".into(),
+        asset_selection: vec!["a.x".into()],
+        code_version: None,
+        partition_selector: PartitionSelector::Explicit {
+            partition_keys: vec!["k=s:v".into()],
+        },
+        total_partitions: 1,
+        chunk_size: 1,
+        max_concurrent_runs: 1,
+        parent_backfill_id: None,
+    });
+    let change = |to_state, changed_by| {
+        event(OrchestrationEventData::BackfillStateChanged {
+            backfill_id: "bf".into(),
+            from_state: BackfillState::Running,
+            to_state,
+            state_version: 2,
+            changed_by,
+        })
+    };
+    let cancel = change(BackfillState::Cancelled, Some("operator".into()));
+    let complete = change(BackfillState::Succeeded, None);
+    for (first, second, winner) in [
+        (&cancel, &complete, BackfillState::Cancelled),
+        (&complete, &cancel, BackfillState::Succeeded),
+    ] {
+        let mut state = FoldState::new();
+        for next in [&created, first, second, second] {
+            state.fold_event(next);
+        }
+        let row = state.backfills.get("bf").unwrap();
+        assert_eq!((row.state, row.state_version), (winner, 2));
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key(&format!("backfill_state_applied:{}", first.event_id))
+        );
+        assert!(
+            state
+                .idempotency_keys
+                .contains_key(&format!("backfill_state_rejected:{}", second.event_id))
+        );
+    }
+}

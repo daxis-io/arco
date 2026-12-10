@@ -73,65 +73,37 @@ it from the Actions tab if that happens.
    patched dependency resolves; otherwise record fresh evidence before changing
    the review date.
 
-## Current quick-xml exception
+## Retired quick-xml exception
 
-RUSTSEC-2026-0194 and RUSTSEC-2026-0195 affect quick-xml before 0.41.0.
-Production storage paths resolve quick-xml 0.41.0, the release RustSec lists as
-patched for both: the vendored object_store 0.11.2 requires it, so the XML that
-S3, R2, Azure, GCS and HTTP storage endpoints return reaches only that parser.
-Its per-element namespace cap bounds RUSTSEC-2026-0195. Its duplicate-attribute
-check is much cheaper than before, but it is not resistant to attribute names
-crafted to collide, so a hostile or compromised provider can still make one
-start tag cost quadratic CPU. That residual RUSTSEC-2026-0194 risk stays open
-on #327. Storage endpoints and credentials are operator-configured; API callers
-cannot submit raw XML to these parsers.
+RUSTSEC-2026-0194 and RUSTSEC-2026-0195 affect quick-xml before 0.41.0. Their
+exceptions are gone, along with the test-only `[bans]` chain in `deny.toml`
+and the `TEST_ONLY` entry in `.github/scripts/check_locked_bans.py`. The older
+copies came only from the iceberg 0.8.0 REST client in
+`arco-integration-tests`, through reqsign 0.16.5 (quick-xml 0.37.5) and opendal
+0.55.0 (quick-xml 0.38.4). That client moved to iceberg 0.11, which depends on
+neither, so the lock now holds quick-xml 0.41.0 only, the release RustSec lists
+as patched for both.
 
-The frozen lock still contains quick-xml 0.37.5 through reqsign 0.16.5 and
-quick-xml 0.38.4 through opendal 0.55.0. Both come only from the iceberg 0.8.0
-REST client, which `arco-integration-tests` runs against an in-process catalog
-on a loopback listener. cargo-deny matches advisories against every locked
-package, including test-only ones, so both exceptions stay active for those
-copies. Two checks in the PR CI `Cargo Deny` job keep them test-only:
-
-- The `[bans]` wrapper chain in `deny.toml` makes `cargo deny check bans` fail
-  when a crate outside the chain depends directly on quick-xml <0.41, opendal,
-  reqsign, iceberg or iceberg-catalog-rest. cargo-deny 0.18.9, the version CI
-  installs, can leave out a dependency switched on through a weak dependency
-  feature. It does not see reqsign's quick-xml edge and reports that wrapper
-  as unused.
-- `.github/scripts/check_locked_bans.py` applies the same chain to every edge
-  in Cargo.lock, which records each dependency however it was switched on. It
-  also fails when any workspace member other than `arco-integration-tests`
-  reaches quick-xml <0.41.
-
-The 2026-11-24 grant ran through 2026-12-24. Fresh evidence from 2026-11-29
-supports a 60-day renewal from 2026-11-29 through 2027-01-28, granted while
-the production copy was still reachable; it falls due after the year-end
-holidays rather than during them. The remaining reachability is test-only.
+Production storage paths reach that parser through the vendored object_store
+0.11.2, which parses the XML that S3, R2, Azure, GCS and HTTP storage endpoints
+return. Its per-element namespace cap bounds RUSTSEC-2026-0195. Its
+duplicate-attribute check is much cheaper than before, but it is not resistant
+to attribute names crafted to collide, so a hostile or compromised provider
+can still make one start tag cost quadratic CPU. That residual RUSTSEC-2026-0194
+risk stays open on #327. Storage endpoints and credentials are
+operator-configured; API callers cannot submit raw XML to these parsers.
 [Tracking issue #327](https://github.com/daxis-io/arco/issues/327)
 
-Both lockfile-only probes were re-run on 2026-11-29, after the object_store
-requirement moved to 0.41.0.
+To confirm that no quick-xml below 0.41 has come back, list every locked copy
+with `grep -A1 'name = "quick-xml"' Cargo.lock`. Do not rely on cargo-deny
+0.18.9, which does not see every copy.
 
-```text
-cargo update -p quick-xml@0.37.5 --precise 0.41.0 --dry-run
-  blocked by quick-xml ^0.37 in reqsign 0.16.5 through iceberg 0.8.0
-cargo update -p quick-xml@0.38.4 --precise 0.41.0 --dry-run
-  blocked by quick-xml ^0.38 in opendal 0.55.0 through iceberg 0.8.0
-```
-
-The probes exit 101 without changing the lockfile. The crates.io index has no
-newer release inside the locked ranges: reqsign 0.16.5, opendal 0.55.0 and
-iceberg 0.8.0 are the latest of their lines, and every reqsign 0.16 release that
-iceberg 0.8.0 accepts requires `^0.37`. The next Iceberg client line, 0.9,
-requires Rust 1.92, above the workspace's 1.88 toolchain.
-
-At review time, try upgrading each locked quick-xml line to 0.41 or later and
-inspect the constraint Cargo reports. Retire this exception, the `[bans]`
-chain and the `TEST_ONLY` entry in `check_locked_bans.py` when the Iceberg
-client resolves a patched quick-xml line or leaves the workspace. Confirm that
-no quick-xml <0.41 remains with `cargo tree -i` or the lock checker, not with
-cargo-deny 0.18.9, which does not see every copy.
+While the exception was active, the lockfile-only probes of 2026-11-29
+(`cargo update -p quick-xml@0.37.5 --precise 0.41.0 --dry-run`, and the same
+for 0.38.4) were blocked by quick-xml `^0.37` in reqsign 0.16.5 and `^0.38` in
+opendal 0.55.0, both through iceberg 0.8.0, the latest releases of their lines.
+The next Iceberg client line, 0.9, required Rust 1.92, above the workspace's
+toolchain at the time of those probes.
 
 ## Current Chrono maintenance exceptions
 

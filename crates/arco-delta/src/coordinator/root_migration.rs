@@ -592,6 +592,7 @@ impl DeltaCommitCoordinator {
         let resolution = plan.resolution();
         if resolution == Some(InflightResolution::Abandon) {
             state.core.inflight = None;
+            state.inflight_request_fingerprint = None;
             state
                 .canonical_log_sha256
                 .truncate(committed_count(plan.latest_version));

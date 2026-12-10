@@ -384,32 +384,59 @@ try:
     request(CONTROL + '/callback-ack-mode', {'mode': 'normal'})
     request(API + '/api/v1/tasks/' + corrupt_envelope['taskId'] + '/publication',
             token=corrupt_envelope['taskToken'], expected=409)
+    # The stored object no longer matches the immutable claim, so owner verification
+    # rejects it definitively. New runs bind the verified-output dependency release
+    # (dependency_release.verified_output.v1), under which that rejection fails the task
+    # and the run (orchestration product contract, "Dependency release").
+    corrupt_detail = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + corrupt_run['runId'], token=token)
+    assert corrupt_detail['state'] == 'FAILED', corrupt_detail
+    [corrupt_task] = corrupt_detail['tasks']
+    assert corrupt_task['state'] == 'FAILED', corrupt_task
+    assert corrupt_task['outputVisibilityState'] == 'FAILED', corrupt_task
+    assert corrupt_task['errorMessage'].startswith('output verification failed'), corrupt_task
     computes_before_replay = request(CONTROL + '/state')['computeCount']
     output_value = corrupt_envelope['payload']['asset']['execution']['payload']['parameters']['value']['value']
-    callback_path = ROOT / 'queue' / ('callback-' + hashlib.sha256(corrupt_envelope['taskId'].encode()).hexdigest() + '.json')
-    saved_descriptor = json.loads(callback_path.read_text())['payload']['output']['publication']
+    # Repairing the object does not reverse the definitive verdict. Replaying the
+    # exact completion whose acknowledgment was discarded is refused as terminal,
+    # nothing is recomputed, and the repaired object is never served for that attempt.
     seed('repair-output', corrupt_run['runId'], str(output_value))
-    request(CONTROL + '/replay', {'taskId': corrupt_envelope['taskId']})
+    refused_replay = request(CONTROL + '/replay', {'taskId': corrupt_envelope['taskId']})
+    assert refused_replay == {'replayed': False, 'status': 409, 'error': 'task_already_terminal'}, refused_replay
     assert request(CONTROL + '/state')['computeCount'] == computes_before_replay
-    repaired_publication = request(API + '/api/v1/tasks/' + corrupt_envelope['taskId'] + '/publication',
-                                   token=corrupt_envelope['taskToken'])
-    assert repaired_publication['publication']['ownerEvidence'] is not None
-    final_descriptor = dict(repaired_publication['publication'])
-    final_descriptor.pop('ownerEvidence')
-    assert final_descriptor == saved_descriptor
-    changed_replay = request(CONTROL + '/replay', {
-        'taskId': corrupt_envelope['taskId'], 'changeImmutableField': 'objectPath'})
-    assert changed_replay == {'replayed': False, 'status': 409}
-    unchanged_publication = request(API + '/api/v1/tasks/' + corrupt_envelope['taskId'] + '/publication',
-                                    token=corrupt_envelope['taskToken'])['publication']
-    assert unchanged_publication.pop('ownerEvidence') is not None
-    assert unchanged_publication == saved_descriptor
-    assert request(CONTROL + '/state')['computeCount'] == computes_before_replay
-    receipt['cases']['publicationCorruptionRepairAndClientAckDiscardReplay'] = 'passed'
+    assert request(CONTROL + '/state')['pending'] == 0
+    request(API + '/api/v1/tasks/' + corrupt_envelope['taskId'] + '/publication',
+            token=corrupt_envelope['taskToken'], expected=409)
+    receipt['cases']['publicationCorruptionFailsClosedAndClientAckDiscardReplay'] = 'passed'
     receipt['failureModel'] = {'publicationReplay': {
         'clientBoundaryAcknowledgmentDiscarded': True, 'wireLoss': False,
     }}
+    # Recovery is rerun-from-failure: it plans the failed task again, the worker
+    # computes once more, and the new attempt's output is owner-verified.
     request(CONTROL + '/publication-mode', {'mode': 'normal'})
+    rerun = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + corrupt_run['runId'] + '/rerun',
+                    {'mode': 'fromFailure'}, token, 201)
+    rerun_envelope = dispatch_task_for(rerun['runId'])
+    assert request(CONTROL + '/state')['computeCount'] == computes_before_replay + 1
+    recovered = request(API + f'/api/v1/workspaces/{WORKSPACE}/runs/' + rerun['runId'], token=token)
+    assert recovered['state'] == 'SUCCEEDED', recovered
+    rerun_callback = ROOT / 'queue' / ('callback-' + hashlib.sha256(rerun_envelope['taskId'].encode()).hexdigest() + '.json')
+    saved_descriptor = json.loads(rerun_callback.read_text())['payload']['output']['publication']
+    rerun_publication = request(API + '/api/v1/tasks/' + rerun_envelope['taskId'] + '/publication',
+                                token=rerun_envelope['taskToken'])['publication']
+    assert rerun_publication.pop('ownerEvidence') is not None
+    assert rerun_publication == saved_descriptor
+    # Replaying the recovered attempt's exact completion re-verifies the bound claim
+    # without recomputing; a replay that changes an immutable field is refused.
+    assert request(CONTROL + '/replay', {'taskId': rerun_envelope['taskId']}) == {'replayed': True}
+    changed_replay = request(CONTROL + '/replay', {
+        'taskId': rerun_envelope['taskId'], 'changeImmutableField': 'objectPath'})
+    assert changed_replay == {'replayed': False, 'status': 409, 'error': 'invalid_argument'}, changed_replay
+    unchanged_publication = request(API + '/api/v1/tasks/' + rerun_envelope['taskId'] + '/publication',
+                                    token=rerun_envelope['taskToken'])['publication']
+    assert unchanged_publication.pop('ownerEvidence') is not None
+    assert unchanged_publication == saved_descriptor
+    assert request(CONTROL + '/state')['computeCount'] == computes_before_replay + 1
+    receipt['cases']['publicationCorruptionRerunRecoversAndReplayKeepsClaim'] = 'passed'
     seed('capacity-run')
     (ROOT / 'queue/mode').write_text('full')
     full = request(DISPATCHER + '/run', {}, expected=500)

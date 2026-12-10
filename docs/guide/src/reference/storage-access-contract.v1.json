@@ -271,7 +271,7 @@
       "root": "workspace",
       "prefix": "ledger/orchestration/",
       "key_template": "ledger/orchestration/{date}/{event_id}.json",
-      "description": "every orchestration append creates its event and reads it back on a conflict; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
+      "description": "every orchestration append creates its event and reads it back on a conflict; exact restore can create byte-identical witnessed events before its fenced install; no component lists these events: the sweeper tells an idle workspace from a lagging one by reading the orchestration compaction lock instead",
       "conditions": {
         "create": [
           "if-absent"
@@ -322,7 +322,8 @@
         {
           "component": "flow-compactor",
           "operations": [
-            "read"
+            "read",
+            "create"
           ],
           "when": []
         }
@@ -342,6 +343,13 @@
           "item": "fn append",
           "shows": [
             "read",
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/compactor/service/replay.rs",
+          "item": "fn put_immutable",
+          "shows": [
             "create"
           ]
         }
@@ -950,7 +958,7 @@
         },
         {
           "file": "crates/arco-flow/src/orchestration/flow_service.rs",
-          "item": "fn append_events_and_compact",
+          "item": "fn append_checked_events_and_compact",
           "shows": [
             "caller"
           ]
@@ -1517,6 +1525,65 @@
       ]
     },
     {
+      "id": "format-capability-marker",
+      "root": "workspace",
+      "prefix": "manifests/format-capability-marker.json",
+      "key_template": "manifests/format-capability-marker.json",
+      "description": "the ADR-045 activation check reads the scope's format-capability marker on every catalog read and write path; a marker it cannot read fails closed with FORMAT_MARKER_UNREADABLE and is never treated as absent; the compactor reads it before it publishes a snapshot with owned rows",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        },
+        {
+          "component": "compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": "only the offline cutover tooling publishes the ADR-045 format-capability marker; no deployed binary writes it",
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "const FORMAT_MARKER_PATH",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/authz/formats.rs",
+          "item": "fn load_format_marker",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/catalog_authority.rs",
+          "item": "fn require_format_writes",
+          "shows": [
+            "caller"
+          ]
+        },
+        {
+          "file": "crates/arco-catalog/src/tier1_compactor.rs",
+          "item": "fn sync_compact_catalog",
+          "shows": [
+            "caller"
+          ]
+        }
+      ]
+    },
+    {
       "id": "catalog-root-manifest",
       "root": "workspace",
       "prefix": "manifests/root.manifest.json",
@@ -1604,7 +1671,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1613,7 +1683,10 @@
             "create",
             "overwrite"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1769,7 +1842,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "compactor",
@@ -1777,7 +1853,10 @@
             "read",
             "create"
           ],
-          "when": []
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
         },
         {
           "component": "anti-entropy",
@@ -1840,6 +1919,16 @@
             "create",
             "list"
           ],
+          "when": [],
+          "except": [
+            "manifests/format-capability-marker.json"
+          ]
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
           "when": []
         },
         {
@@ -1891,6 +1980,13 @@
         {
           "file": "crates/arco-flow/src/orchestration/accepted_plan.rs",
           "item": "fn load_accepted_run_plan",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_backfill_manifest",
           "shows": [
             "read"
           ]
@@ -1968,6 +2064,13 @@
             "overwrite"
           ],
           "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
         }
       ],
       "unreached_writer": null,
@@ -1991,6 +2094,13 @@
         {
           "file": "crates/arco-api/src/routes/orchestration.rs",
           "item": "fn load_latest_manifest",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_deployed_manifest",
           "shows": [
             "read"
           ]
@@ -2408,7 +2518,7 @@
       "root": "workspace",
       "prefix": "outputs/",
       "key_template": "outputs/{run_id}/{task_key}/attempt-{attempt}-{attempt_id}/part-00000.parquet",
-      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload",
+      "description": "the task output upload route writes one attempt's Parquet output create-only at a key it derives from the task token's attempt scope, and reads an existing object back to answer an identical re-upload; the task input read route reads a verified output back, checked against its descriptor, for a downstream task in the same run. The sweeper reads the winning attempt's output to retry a pending verification",
       "conditions": {
         "create": [
           "if-absent"
@@ -2421,6 +2531,13 @@
           "operations": [
             "read",
             "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-sweeper",
+          "operations": [
+            "read"
           ],
           "when": []
         }
@@ -2447,6 +2564,20 @@
           "item": "fn stored_output_matches",
           "shows": [
             "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/callbacks/input_read.rs",
+          "item": "fn read",
+          "shows": [
+            "read"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/sweeper_service.rs",
+          "item": "fn retry_pending_publications",
+          "shows": [
+            "caller"
           ]
         }
       ]
@@ -2573,7 +2704,7 @@
       "root": "workspace",
       "prefix": "accepted_plans/",
       "key_template": "accepted_plans/{plan_id}.json",
-      "description": "trigger and rerun freeze the plan create-only and compare a conflicting plan; dispatch and sweep load it",
+      "description": "manual and automation runs freeze plans create-only; dispatch and sweep load them",
       "conditions": {
         "create": [
           "if-absent"
@@ -2583,6 +2714,14 @@
       "access": [
         {
           "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
           "operations": [
             "read",
             "create"
@@ -2632,11 +2771,102 @@
       ]
     },
     {
+      "id": "orchestration-backfill-manifests",
+      "root": "workspace",
+      "prefix": "backfill_planning/",
+      "key_template": "backfill_planning/{backfill_id}.json",
+      "description": "backfill admission pins the manifest defining range partitions; the reconciler reads the reference",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "api",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        },
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn backfill_manifest_path",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn pin_backfill_manifest",
+          "shows": [
+            "create"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn load_backfill_manifest",
+          "shows": [
+            "read"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-automation-rejections",
+      "root": "workspace",
+      "prefix": "automation_rejections/",
+      "key_template": "automation_rejections/{request_digest}.json",
+      "description": "automation reserves a stable event identity for each rejected request or legacy backfill",
+      "conditions": {
+        "create": [
+          "if-absent"
+        ],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-automation-reconciler",
+          "operations": [
+            "read",
+            "create"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/orchestration/interim_manifest_planning.rs",
+          "item": "fn freeze_rejection_with_kind",
+          "shows": [
+            "key",
+            "read",
+            "create"
+          ]
+        }
+      ]
+    },
+    {
       "id": "orchestration-task-logs",
       "root": "workspace",
       "prefix": "logs/",
       "key_template": "logs/{run_id}/{task_key}/attempt-{attempt}.log",
-      "description": "task log upload stores each attempt's log create-only; log reads page through a run's logs by listing",
+      "description": "only the active attempt's task-token callback stores logs, create-only; log reads page through a run's logs by listing",
       "conditions": {
         "create": [
           "if-absent"
@@ -2659,9 +2889,15 @@
       "code": [
         {
           "file": "crates/arco-api/src/routes/orchestration.rs",
-          "item": "fn upload_run_logs",
+          "item": "fn prepare_run_log",
           "shows": [
-            "key",
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-api/src/routes/tasks.rs",
+          "item": "fn upload_task_logs",
+          "shows": [
             "create"
           ]
         },
@@ -2975,6 +3211,44 @@
           "shows": [
             "create",
             "overwrite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orchestration-retained-cuts",
+      "root": "workspace",
+      "prefix": "state/orchestration/recovery-cuts/",
+      "key_template": "state/orchestration/recovery-cuts/{sealed-cut}.json",
+      "description": "an operator uploads a previously exported sealed cut in an independent recovery domain; the compactor only reads it after the request pins its trusted digest",
+      "conditions": {
+        "create": [],
+        "overwrite": []
+      },
+      "access": [
+        {
+          "component": "flow-compactor",
+          "operations": [
+            "read"
+          ],
+          "when": []
+        }
+      ],
+      "unreached_writer": null,
+      "shared_prefix_group": null,
+      "code": [
+        {
+          "file": "crates/arco-flow/src/bin/arco_flow_compactor.rs",
+          "item": "const RETAINED_CUT_PREFIX",
+          "shows": [
+            "key"
+          ]
+        },
+        {
+          "file": "crates/arco-flow/src/bin/arco_flow_compactor.rs",
+          "item": "fn restore_handler",
+          "shows": [
+            "read"
           ]
         }
       ]
@@ -3362,7 +3636,7 @@
         },
         {
           "file": "crates/arco-uc/src/routes/common.rs",
-          "item": "fn catalog_authority",
+          "item": "fn catalog_authority_unchecked",
           "shows": [
             "caller"
           ]
@@ -4082,7 +4356,7 @@
         },
         {
           "file": "crates/arco-iceberg/src/transactions.rs",
-          "item": "fn compare_and_swap",
+          "item": "fn put_cas",
           "shows": [
             "overwrite"
           ]
@@ -4532,6 +4806,27 @@
         "orchestration-deploy-manifests"
       ],
       "reason": "catalog domain pointers, immutable domain manifest snapshots and orchestration deploy manifests sit directly under manifests/ and differ only in their file names, so a grant scoped to the prefix gives every writer of one of them the same operations on the others"
+    }
+  ],
+  "write_exclusions": [
+    {
+      "family": "format-capability-marker",
+      "root": "workspace",
+      "key": "manifests/format-capability-marker.json",
+      "denied_operations": [
+        "create",
+        "overwrite",
+        "delete"
+      ],
+      "excluded_from": [
+        "api:catalog-domain-pointers",
+        "compactor:catalog-domain-pointers",
+        "api:catalog-manifest-snapshots",
+        "compactor:catalog-manifest-snapshots",
+        "api:orchestration-deploy-manifests"
+      ],
+      "only_writer": "the offline bootstrap and cutover tooling",
+      "reason": "the ADR-045 format-capability marker decides which formats every binary may write in the scope; a runtime component that could replace or delete it could switch formats without the drain attestation"
     }
   ]
 }

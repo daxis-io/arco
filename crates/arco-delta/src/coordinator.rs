@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use arco_catalog::authz::formats::NewFormatPermit;
 use arco_core::storage::{StorageBackend as _, WritePrecondition, WriteResult};
 use arco_core::{DeltaPaths, ScopedStorage};
 use bytes::Bytes;
@@ -44,6 +45,14 @@ struct StoredCoordinatorState {
     canonical_log_sha256: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_append_batch: Option<OwnerAppendBatch>,
+    /// The exact request fingerprint of the current in-flight commit, when
+    /// its request came from a client that holds its staged object (the
+    /// native route) and the coordinator held the scope's new-format permit.
+    /// Recovery copies it into the receipt only when it equals the
+    /// fingerprint of the in-flight's own fields, so a stale value never
+    /// applies to another commit. Older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inflight_request_fingerprint: Option<String>,
 }
 
 /// Coordinator configuration.
@@ -58,7 +67,7 @@ pub struct DeltaCommitCoordinatorConfig {
 impl Default for DeltaCommitCoordinatorConfig {
     fn default() -> Self {
         Self {
-            inflight_ttl: Duration::from_secs(300),
+            inflight_ttl: Duration::from_mins(5),
             max_cas_retries: 16,
         }
     }
@@ -71,6 +80,8 @@ pub struct DeltaCommitCoordinator {
     log_storage: ScopedStorage,
     paths: DeltaPaths,
     config: DeltaCommitCoordinatorConfig,
+    new_format_permit: Option<NewFormatPermit>,
+    server_managed_staging: bool,
 }
 
 impl std::fmt::Debug for DeltaCommitCoordinator {
@@ -99,6 +110,8 @@ impl DeltaCommitCoordinator {
             storage,
             paths,
             config: DeltaCommitCoordinatorConfig::default(),
+            new_format_permit: None,
+            server_managed_staging: false,
         }
     }
 
@@ -115,6 +128,37 @@ impl DeltaCommitCoordinator {
     pub fn with_config(mut self, config: DeltaCommitCoordinatorConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Marks this coordinator's fresh commits as server-staged: the server,
+    /// not the client, writes the staged object, and an identical retry
+    /// re-stages the same bytes at a new object version. Such commits record
+    /// no exact request fingerprint (it includes the staged object version),
+    /// so a retry replays through the payload hash. A native in-flight commit
+    /// this coordinator recovers still records its own fingerprint.
+    #[must_use]
+    pub const fn with_server_managed_staging(mut self) -> Self {
+        self.server_managed_staging = true;
+        self
+    }
+
+    /// Whether this coordinator's fresh commits record the exact request
+    /// fingerprint: with the scope's permit, for client-staged requests.
+    const fn records_exact_fingerprints(&self) -> bool {
+        self.new_format_permit.is_some() && !self.server_managed_staging
+    }
+
+    /// Enables exact request fingerprints on commit receipts in this catalog scope.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a permit issued for a different scope.
+    pub fn with_new_format_permit(mut self, permit: &NewFormatPermit) -> Result<Self> {
+        permit
+            .require_covers(self.storage.scope())
+            .map_err(|error| DeltaError::bad_request(error.to_string()))?;
+        self.new_format_permit = Some(permit.clone());
+        Ok(self)
     }
 
     /// Returns the committed log digests from zero through exactly `version`.
@@ -383,6 +427,21 @@ impl DeltaCommitCoordinator {
         })
     }
 
+    /// Validates `req` without any I/O: the idempotency key format and the
+    /// staged path prefix of this table.
+    ///
+    /// Callers that record durable state before committing (such as a replay
+    /// index reservation) validate first, so a malformed request never leaves
+    /// that state behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bad request error for an invalid key or staged path.
+    pub fn validate_commit_request(&self, req: &CommitDeltaRequest) -> Result<()> {
+        validate_uuidv7(&req.idempotency_key)?;
+        self.validate_staged_path(&req.staged_path)
+    }
+
     /// Returns a committed response for `req` when an idempotency marker already exists.
     ///
     /// # Errors
@@ -440,25 +499,23 @@ impl DeltaCommitCoordinator {
         req: &CommitDeltaRequest,
         record: &DeltaCommitIdempotencyRecord,
     ) -> Result<()> {
-        let legacy_hash = legacy_request_hash(req)?;
-        if record.request_hash != legacy_hash {
-            let payload = self
-                .read_staged_payload(&req.staged_path, &req.staged_version)
-                .await?;
-            if record.request_hash
-                != request_hash(
+        let fingerprint = request_fingerprint(req)?;
+        // A present fingerprint is authoritative. Only a legacy payload hash needs the stage.
+        let payload_hash =
+            if record.request_fingerprint.is_none() && record.request_hash != fingerprint {
+                let payload = self
+                    .read_staged_payload(&req.staged_path, &req.staged_version)
+                    .await?;
+                Some(request_hash(
                     &req.idempotency_key,
                     req.read_version,
                     &req.staged_path,
                     &payload,
-                )?
-            {
-                return Err(DeltaError::conflict(
-                    "Idempotency-Key already used with different request body".to_string(),
-                ));
-            }
-        }
-        Ok(())
+                )?)
+            } else {
+                None
+            };
+        record.require_matching_request(&fingerprint, payload_hash.as_deref())
     }
 
     fn require_record_root(
@@ -469,25 +526,6 @@ impl DeltaCommitCoordinator {
             return Err(DeltaError::conflict(ROOT_MISMATCH));
         }
         Ok(())
-    }
-
-    async fn replay_committed_with_hashes(
-        &self,
-        idempotency_key: &str,
-        request_hashes: &[String],
-    ) -> Result<Option<CommitDeltaResponse>> {
-        let Some(record) = self.read_idempotency_record(idempotency_key).await? else {
-            return Ok(None);
-        };
-
-        Self::require_record_root(&self.paths, &record)?;
-        if request_hashes.contains(&record.request_hash) {
-            return Ok(Some(response_from_idempotency_record(record)));
-        }
-
-        Err(DeltaError::conflict(
-            "Idempotency-Key already used with different request body".to_string(),
-        ))
     }
 
     async fn read_validated_staged_payload(&self, req: &CommitDeltaRequest) -> Result<Bytes> {
@@ -558,29 +596,29 @@ impl DeltaCommitCoordinator {
             &req.staged_path,
             &payload,
         )?;
-        let legacy_hash = legacy_request_hash(&req)?;
+        let fingerprint = request_fingerprint(&req)?;
 
-        if let Some(response) = self
-            .replay_committed_with_hashes(
-                &req.idempotency_key,
-                &[request_hash.clone(), legacy_hash],
-            )
-            .await?
-        {
-            self.finalize_replayed_commit(&req.idempotency_key, response.version)
+        if let Some(record) = self.read_idempotency_record(&req.idempotency_key).await? {
+            Self::require_record_root(&self.paths, &record)?;
+            record.require_matching_request(&fingerprint, Some(&request_hash))?;
+            self.finalize_replayed_commit(&req.idempotency_key, record.version)
                 .await?;
-            return Ok(response);
+            return Ok(response_from_idempotency_record(record));
         }
 
-        if let Some(recovered) = self.recover_inflight(now).await? {
-            if recovered.commit_id == req.idempotency_key {
-                if recovered.request_hash != request_hash {
-                    return Err(DeltaError::conflict(
-                        "Idempotency-Key already used with different request body".to_string(),
-                    ));
-                }
-                return Ok(recovered.response);
+        if let Some(recovered) = self.recover_inflight(now).await?
+            && recovered.commit_id == req.idempotency_key
+        {
+            let matches = recovered.request_fingerprint.as_ref().map_or_else(
+                || recovered.request_hash == request_hash,
+                |stored| stored == &fingerprint,
+            );
+            if !matches {
+                return Err(DeltaError::conflict(
+                    "Idempotency-Key already used with different request body",
+                ));
             }
+            return Ok(recovered.response);
         }
         let reserved = self
             .reserve_or_resume_inflight(&req, &payload, now, None)
@@ -594,8 +632,15 @@ impl DeltaCommitCoordinator {
             delta_log_path: delta_log_path.clone(),
         };
 
-        self.write_idempotency_record(&req.idempotency_key, &request_hash, &response, now)
-            .await?;
+        self.write_idempotency_record(
+            &req.idempotency_key,
+            &request_hash,
+            self.records_exact_fingerprints()
+                .then_some(fingerprint.as_str()),
+            &response,
+            now,
+        )
+        .await?;
 
         self.finalize_inflight(&req.idempotency_key, reserved.version)
             .await?;
@@ -832,22 +877,39 @@ impl DeltaCommitCoordinator {
                     delta_log_path: delta_log_path.clone(),
                 };
 
-                if let Some(batch) = &state.owner_append_batch {
+                let recovered_fingerprint = if let Some(batch) = &state.owner_append_batch {
                     self.write_owner_receipts(batch, &payload, &response, now)
                         .await?;
+                    None
                 } else {
+                    // The in-flight's own exact fingerprint, when its reservation
+                    // recorded one for this very commit (a client-staged
+                    // request). A server-staged or older reservation recorded
+                    // none, and its receipt replays through the payload hash.
+                    let fingerprint = request_fingerprint(&CommitDeltaRequest {
+                        read_version,
+                        staged_path: inflight.staged_path.clone(),
+                        staged_version: inflight.staged_version.clone(),
+                        idempotency_key: inflight.commit_id.clone(),
+                    })?;
+                    let recorded = (state.inflight_request_fingerprint.as_deref()
+                        == Some(fingerprint.as_str()))
+                    .then_some(fingerprint);
                     self.write_idempotency_record(
                         &inflight.commit_id,
                         &recovered_request_hash,
+                        recorded.as_deref(),
                         &response,
                         now,
                     )
                     .await?;
-                }
+                    recorded
+                };
 
                 let mut updated = state.clone();
                 updated.core.latest_version = inflight.version.max(state.core.latest_version);
                 updated.core.inflight = None;
+                updated.inflight_request_fingerprint = None;
                 updated.owner_append_batch = None;
 
                 let put = self.store_state(&updated, Some(current_version)).await?;
@@ -856,6 +918,7 @@ impl DeltaCommitCoordinator {
                         return Ok(Some(RecoveredInflight {
                             commit_id: inflight.commit_id,
                             request_hash: recovered_request_hash,
+                            request_fingerprint: recovered_fingerprint,
                             response,
                         }));
                     }
@@ -900,13 +963,13 @@ impl DeltaCommitCoordinator {
                             ));
                         }
 
-                        if let Some(inflight_read_version) = inflight.read_version {
-                            if inflight_read_version != req.read_version {
-                                return Err(DeltaError::conflict(
-                                    "Idempotency-Key already used with different request body"
-                                        .to_string(),
-                                ));
-                            }
+                        if let Some(inflight_read_version) = inflight.read_version
+                            && inflight_read_version != req.read_version
+                        {
+                            return Err(DeltaError::conflict(
+                                "Idempotency-Key already used with different request body"
+                                    .to_string(),
+                            ));
                         }
 
                         if state.core.latest_version != req.read_version {
@@ -958,6 +1021,15 @@ impl DeltaCommitCoordinator {
             let mut updated = state;
             updated.core.inflight = Some(inflight);
             updated.owner_append_batch = owner_append_batch.cloned();
+            // A client-staged request's exact fingerprint rides with its
+            // reservation, so whichever coordinator recovers the commit can
+            // write it into the receipt (ADR-045 section 7.2).
+            updated.inflight_request_fingerprint =
+                if owner_append_batch.is_none() && self.records_exact_fingerprints() {
+                    Some(request_fingerprint(req)?)
+                } else {
+                    None
+                };
             if new_version <= MAX_PINNED_DELTA_VERSION
                 && usize::try_from(new_version).ok() == Some(updated.canonical_log_sha256.len())
                 && self.is_canonical_root()
@@ -1016,17 +1088,18 @@ impl DeltaCommitCoordinator {
                 return Ok(());
             }
 
-            if let Some(inflight) = &state.core.inflight {
-                if inflight.commit_id != commit_id {
-                    return Err(DeltaError::conflict(
-                        "coordinator inflight changed during finalize; retry".to_string(),
-                    ));
-                }
+            if let Some(inflight) = &state.core.inflight
+                && inflight.commit_id != commit_id
+            {
+                return Err(DeltaError::conflict(
+                    "coordinator inflight changed during finalize; retry".to_string(),
+                ));
             }
 
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(state.core.latest_version);
             updated.core.inflight = None;
+            updated.inflight_request_fingerprint = None;
             updated.owner_append_batch = None;
 
             let put = self.store_state(&updated, Some(&version)).await?;
@@ -1081,6 +1154,7 @@ impl DeltaCommitCoordinator {
             let mut updated = state.clone();
             updated.core.latest_version = committed_version.max(inflight.version);
             updated.core.inflight = None;
+            updated.inflight_request_fingerprint = None;
 
             let put = self.store_state(&updated, Some(&version)).await?;
             match put {
@@ -1115,10 +1189,21 @@ impl DeltaCommitCoordinator {
         &self,
         key: &str,
         request_hash: &str,
+        request_fingerprint: Option<&str>,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let record = DeltaCommitIdempotencyRecord::new(key, request_hash, response, now);
+        // The fingerprint is new-format state: recorded only with the scope's
+        // permit (ADR-045 section 14.3).
+        let record = DeltaCommitIdempotencyRecord::new(
+            key,
+            request_hash,
+            request_fingerprint
+                .filter(|_| self.new_format_permit.is_some())
+                .map(str::to_string),
+            response,
+            now,
+        );
         self.put_idempotency_record(&record).await?;
         Ok(())
     }
@@ -1163,6 +1248,7 @@ struct ReservedCommit {
 struct RecoveredInflight {
     commit_id: String,
     request_hash: String,
+    request_fingerprint: Option<String>,
     response: CommitDeltaResponse,
 }
 
@@ -1176,12 +1262,40 @@ struct DeltaCommitIdempotencyRecord {
     committed_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_log_sha256: Option<String>,
+    /// Durable evidence of the request this receipt answers, verifiable
+    /// without the staged payload: the canonical hash of its idempotency
+    /// key, read version, staged path and staged object version
+    /// ([`request_fingerprint`]). A retry whose staged object was deleted or
+    /// recreated still proves it is the committed request. Legacy receipts
+    /// can instead match the exact hash in `request_hash` or, if they recorded
+    /// a payload hash, require the staged payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_fingerprint: Option<String>,
 }
 
 impl DeltaCommitIdempotencyRecord {
+    fn require_matching_request(
+        &self,
+        fingerprint: &str,
+        payload_hash: Option<&str>,
+    ) -> Result<()> {
+        let matches = self.request_fingerprint.as_deref().map_or_else(
+            || self.request_hash == fingerprint || payload_hash == Some(self.request_hash.as_str()),
+            |stored| stored == fingerprint,
+        );
+        if matches {
+            Ok(())
+        } else {
+            Err(DeltaError::conflict(
+                "Idempotency-Key already used with different request body",
+            ))
+        }
+    }
+
     fn new(
         key: &str,
         request_hash: &str,
+        request_fingerprint: Option<String>,
         response: &CommitDeltaResponse,
         now: DateTime<Utc>,
     ) -> Self {
@@ -1193,6 +1307,7 @@ impl DeltaCommitIdempotencyRecord {
             delta_log_path: response.delta_log_path.clone(),
             committed_at_ms: now.timestamp_millis(),
             owner_log_sha256: None,
+            request_fingerprint,
         }
     }
 }
@@ -1216,7 +1331,11 @@ fn request_hash(
     canonical_hash_value(&value)
 }
 
-fn legacy_request_hash(req: &CommitDeltaRequest) -> Result<String> {
+/// The request fingerprint a receipt records: the canonical hash of the
+/// request's idempotency key, read version, staged path and staged object
+/// version. Receipts that used this hash before the fingerprint field was
+/// introduced can also be verified without the staged payload.
+fn request_fingerprint(req: &CommitDeltaRequest) -> Result<String> {
     let value = serde_json::to_value(req).map_err(|e| {
         DeltaError::serialization(format!("failed to serialize commit request: {e}"))
     })?;

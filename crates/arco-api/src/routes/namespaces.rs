@@ -105,7 +105,7 @@ pub(crate) async fn create_namespace(
         "Creating namespace"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -163,7 +163,7 @@ pub(crate) async fn list_namespaces(
         "Listing namespaces"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (namespaces, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -231,7 +231,7 @@ pub(crate) async fn get_namespace(
         "Getting namespace"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let ns = reader
         .get_native_namespace(&name)
@@ -282,7 +282,7 @@ pub(crate) async fn delete_namespace(
         "Deleting namespace"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

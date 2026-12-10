@@ -53,6 +53,15 @@ while holding it, rejects terminal runs unless cancellation was already
 requested, appends the cancel event, and requires the resulting projection to be
 visible before reporting a requested outcome.
 
+A run bound to `dependency_release.verified_output.v1` whose tasks have all
+finished, and that is held open only by owner verification of a required
+output, has stopped executing. `cancel_run` refuses it with
+`StateServiceError::AwaitingPublication` and appends nothing; the API maps it to
+`409` with code `run_awaiting_publication`. A caller that cancels many runs,
+such as a backfill cancel, can skip it as it skips `TerminalRun`.
+`FoldState::run_awaits_publication` reports the same condition from a loaded
+projection.
+
 ## Attempt Identity
 
 Task callbacks are scoped by task key, tenant, workspace, run id, attempt, and
@@ -74,6 +83,42 @@ Arco stores the object under a key bound to the attempt and returns the
 descriptor to send in the completion callback. A worker with no output to
 publish should report the attempt as failed. The
 [Publication Contract](./publication-contract-030.md) describes the route.
+
+## Worker Inputs
+
+The dispatch envelope's optional `inputs` lists the upstream inputs the run's
+accepted plan binds to the task, one per planned dependency on an asset task
+in the same run. A worker reads each with
+`GET /api/v1/tasks/{taskId}/inputs/{name}` and the task token. Arco serves the
+upstream task's owner-verified publication only, re-checked against its
+descriptor. Until it is verified the route answers 409 `input_not_visible`,
+which is retryable. Runs whose downstream tasks start only after their
+upstream outputs are verified rarely see it; runs that start a task as soon as
+its upstream succeeds can, in the short window before verification is
+recorded. The [Publication Contract](./publication-contract-030.md) describes
+the route.
+
+## Worker Logs
+
+Before completing, the worker can send one create-only log upload to
+`POST /api/v1/tasks/{taskId}/logs?attempt=<n>&attemptId=<id>` using its task
+bearer token. The API checks the current attempt before reading the body and
+again before writing it. A superseded token gets 401 and a terminal task with
+a current token gets 410, as with heartbeat.
+
+Send `application/octet-stream` containing a four-byte unsigned big-endian
+stdout length, then UTF-8 stdout followed by UTF-8 stderr. The combined
+streams may contain up to 2 MiB (2,097,156 bytes including the header).
+Larger requests get 413. A second upload for the same attempt returns 409,
+even if its bytes are identical. The Python worker preserves the tails of
+oversized streams and marks truncation. Log delivery is best-effort and does
+not change the task outcome. The existing authenticated
+`GET /api/v1/workspaces/{workspaceId}/runs/{runId}/logs` reads the stored logs.
+
+The former user-authenticated `POST /api/v1/workspaces/{workspaceId}/runs/{runId}/logs`
+returns `410 Gone` for every attempt, including terminal attempts. Workers must
+use the task-token callback above before completion. Previously stored logs
+remain readable through the same GET endpoint.
 
 ## Boundaries
 

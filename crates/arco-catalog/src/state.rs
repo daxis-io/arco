@@ -25,6 +25,22 @@ pub struct CatalogState {
 }
 
 impl CatalogState {
+    /// Whether any row carries an owner: new-format state (ADR-045 section
+    /// 4.1) that a snapshot writes only after the scope's marker.
+    pub(crate) fn has_owned_rows(&self) -> bool {
+        self.catalogs
+            .iter()
+            .any(|row| row.owner_principal_id.is_some())
+            || self
+                .namespaces
+                .iter()
+                .any(|row| row.owner_principal_id.is_some())
+            || self
+                .tables
+                .iter()
+                .any(|row| row.owner_principal_id.is_some())
+    }
+
     /// Returns an empty catalog state.
     #[must_use]
     pub fn empty() -> Self {

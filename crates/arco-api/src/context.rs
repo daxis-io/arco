@@ -62,6 +62,40 @@ impl RequestContext {
     }
 }
 
+impl RequestContext {
+    /// The verified caller of a catalog write (ADR-045 section 1.1), when the
+    /// request has a principal.
+    ///
+    /// The principal is the authenticated subject: the verified token's
+    /// principal claim, or the debug header in dev posture. The scope is the
+    /// request's tenant and workspace on the workspace compatibility pilot.
+    /// The caller decides no allow or deny: it makes writes record the
+    /// principal as actor and owner and bind replayable records.
+    #[must_use]
+    pub fn catalog_caller(&self) -> Option<arco_catalog::authz::enforce::CatalogCaller> {
+        arco_catalog::authz::ownership::workspace_request_caller(
+            &self.tenant,
+            &self.workspace,
+            self.user_id.as_deref(),
+            &self.request_id,
+        )
+    }
+}
+
+/// Catalog write options carrying the request's caller and the server's
+/// decision sink (ADR-045 phase P2). They change no allow or deny decision.
+pub(crate) fn catalog_write_options(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> arco_catalog::WriteOptions {
+    let options =
+        arco_catalog::WriteOptions::default().with_decision_sink(state.catalog_decision_sink());
+    match ctx.catalog_caller() {
+        Some(caller) => options.with_caller(caller),
+        None => options,
+    }
+}
+
 pub(crate) fn request_context_from_headers(
     headers: &HeaderMap,
     state: &AppState,

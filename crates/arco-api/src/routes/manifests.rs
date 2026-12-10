@@ -613,37 +613,37 @@ pub(crate) async fn deploy_manifest(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
 
-    if let Some(key) = idempotency_key.as_deref() {
-        if let Some(existing) = load_idempotency_record(&storage, key).await? {
-            if existing.fingerprint == fingerprint {
-                upsert_schedule_definitions(
-                    state.as_ref(),
-                    storage.clone(),
-                    &ctx.tenant,
-                    &workspace_id,
-                    &existing.manifest_id,
-                    &existing.code_version_id,
-                    &request.schedules,
-                )
-                .await?;
+    if let Some(key) = idempotency_key.as_deref()
+        && let Some(existing) = load_idempotency_record(&storage, key).await?
+    {
+        if existing.fingerprint == fingerprint {
+            upsert_schedule_definitions(
+                state.as_ref(),
+                storage.clone(),
+                &ctx.tenant,
+                &workspace_id,
+                &existing.manifest_id,
+                &existing.code_version_id,
+                &request.schedules,
+            )
+            .await?;
 
-                return Ok((
-                    axum::http::StatusCode::OK,
-                    Json(DeployManifestResponse {
-                        manifest_id: existing.manifest_id,
-                        workspace_id: existing.workspace_id,
-                        code_version_id: existing.code_version_id,
-                        fingerprint: existing.fingerprint,
-                        asset_count: existing.asset_count,
-                        deployed_at: existing.deployed_at,
-                    }),
-                ));
-            }
-
-            return Err(ApiError::conflict(
-                "idempotency key already used for a different manifest",
+            return Ok((
+                axum::http::StatusCode::OK,
+                Json(DeployManifestResponse {
+                    manifest_id: existing.manifest_id,
+                    workspace_id: existing.workspace_id,
+                    code_version_id: existing.code_version_id,
+                    fingerprint: existing.fingerprint,
+                    asset_count: existing.asset_count,
+                    deployed_at: existing.deployed_at,
+                }),
             ));
         }
+
+        return Err(ApiError::conflict(
+            "idempotency key already used for a different manifest",
+        ));
     }
 
     // Generate IDs
@@ -865,13 +865,16 @@ pub(crate) async fn list_manifests(
     let mut manifests = Vec::new();
     for entry in entries {
         let path = entry.path.as_str();
-        // Skip non-JSON files and potential index files
+        // Skip non-JSON files, potential index files, and the ADR-045
+        // format-capability marker, which shares the prefix but is no
+        // deploy manifest.
         let is_json = std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         if !is_json
             || path.ends_with("_index.json")
             || path.starts_with(MANIFEST_IDEMPOTENCY_PREFIX)
+            || path == arco_catalog::authz::formats::FORMAT_MARKER_PATH
         {
             continue;
         }
@@ -913,7 +916,7 @@ pub(crate) async fn list_manifests(
     }
 
     // Sort by deployed_at descending
-    manifests.sort_by(|a, b| b.deployed_at.cmp(&a.deployed_at));
+    manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.deployed_at));
 
     Ok(Json(ListManifestsResponse { manifests }))
 }

@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 
 use arco_catalog::idempotency::{
     CatalogOperation, IdempotencyCheck, IdempotencyStore, IdempotencyStoreImpl,
-    calculate_retry_after, canonical_request_hash, check_idempotency,
+    calculate_retry_after, canonical_request_hash, check_idempotency_bound,
 };
 use arco_catalog::manifest::SnapshotInfo;
 use arco_catalog::{CatalogAuthorityKind, CatalogReader};
@@ -41,13 +41,14 @@ use crate::routes::catalog_authority;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
 use crate::server::AppState;
 
-fn authority_write_options(ctx: &RequestContext) -> arco_catalog::WriteOptions {
-    let options = arco_catalog::WriteOptions::default()
+fn authority_write_options(state: &AppState, ctx: &RequestContext) -> arco_catalog::WriteOptions {
+    let options = crate::context::catalog_write_options(state, ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
-    ctx.idempotency_key
-        .as_deref()
-        .map_or(options.clone(), |key| options.with_idempotency_key(key))
+    let Some(key) = ctx.idempotency_key.as_deref() else {
+        return options;
+    };
+    options.with_idempotency_key(key)
 }
 
 fn uses_control_v1(state: &AppState, ctx: &RequestContext) -> bool {
@@ -359,6 +360,10 @@ pub(crate) async fn create_catalog(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let catalog = catalog_authority::resolve(&state, &ctx)
@@ -368,7 +373,7 @@ pub(crate) async fn create_catalog(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -389,14 +394,22 @@ pub(crate) async fn create_catalog(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
-    let idempotency_check = check_idempotency(
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::CreateCatalog.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::CreateCatalog,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -413,7 +426,7 @@ pub(crate) async fn create_catalog(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let catalog = reader
                 .get_catalog(&entity_name)
                 .await
@@ -448,7 +461,7 @@ pub(crate) async fn create_catalog(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -472,18 +485,17 @@ pub(crate) async fn create_catalog(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }
@@ -535,7 +547,7 @@ pub(crate) async fn list_catalogs(
         "Listing catalogs"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (catalogs, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -600,7 +612,7 @@ pub(crate) async fn get_catalog(
         "Getting catalog"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let catalog = reader
         .get_catalog(&name)
@@ -657,6 +669,10 @@ pub(crate) async fn create_schema(
 
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     if uses_control_v1(&state, &ctx) {
         let schema_record = catalog_authority::resolve(&state, &ctx)
@@ -667,7 +683,7 @@ pub(crate) async fn create_schema(
                 req.description.as_deref(),
                 None,
                 None,
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -690,14 +706,22 @@ pub(crate) async fn create_schema(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
-    let idempotency_check = check_idempotency(
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::CreateSchema.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::CreateSchema,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -714,7 +738,7 @@ pub(crate) async fn create_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let schema = reader
                 .list_schemas(&catalog)
                 .await
@@ -752,7 +776,7 @@ pub(crate) async fn create_schema(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -783,18 +807,17 @@ pub(crate) async fn create_schema(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }
@@ -851,7 +874,7 @@ pub(crate) async fn list_schemas(
         "Listing schemas"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (schemas, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -931,6 +954,10 @@ pub(crate) async fn register_table_in_schema(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let requested_format = normalize_requested_format(req.format.as_deref())?;
+    // The production activation check (ADR-045 section 14.3) runs before any
+    // durable effect, including the idempotency claim below: a scope this
+    // binary cannot write is refused without leaving a claim behind.
+    catalog_authority::require_format_writes(&state, &ctx).await?;
 
     // #358 sibling-route closure: a client-supplied location must satisfy
     // storage governance when a governance projection exists for this scope
@@ -976,7 +1003,7 @@ pub(crate) async fn register_table_in_schema(
                     properties: None,
                     columns,
                 },
-                authority_write_options(&ctx),
+                authority_write_options(&state, &ctx),
             )
             .await
             .map_err(ApiError::from)?;
@@ -1006,14 +1033,22 @@ pub(crate) async fn register_table_in_schema(
     let request_hash = canonical_request_hash(&request_json)
         .map_err(|e| ApiError::internal(format!("Failed to compute request hash: {e}")))?;
 
-    let storage_arc = Arc::new(storage.clone());
-    let idempotency_store = IdempotencyStoreImpl::new(storage_arc);
-    let idempotency_check = check_idempotency(
+    let idempotency_store = IdempotencyStoreImpl::scoped(storage.clone());
+    let replay_bindings = arco_catalog::authz::ownership::request_replay_bindings(
+        &storage,
+        ctx.catalog_caller().as_ref(),
+        CatalogOperation::RegisterTableInSchema.as_str(),
+        &request_hash,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let idempotency_check = check_idempotency_bound(
         &idempotency_store,
         ctx.idempotency_key.as_deref(),
         CatalogOperation::RegisterTableInSchema,
         &request_hash,
         state.config.idempotency_stale_timeout(),
+        replay_bindings,
     )
     .await
     .map_err(ApiError::from)?;
@@ -1030,7 +1065,7 @@ pub(crate) async fn register_table_in_schema(
             entity_id,
             entity_name,
         } => {
-            let reader = catalog_authority::resolve_read(&state, &ctx)?;
+            let reader = catalog_authority::resolve_read(&state, &ctx).await?;
             let table = reader
                 .get_table(&catalog, &schema, &entity_name)
                 .await
@@ -1069,7 +1104,7 @@ pub(crate) async fn register_table_in_schema(
 
     let authority = catalog_authority::resolve(&state, &ctx).await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -1119,18 +1154,17 @@ pub(crate) async fn register_table_in_schema(
                 }
             }
             Err(e) => {
-                if let Some(status) = e.http_status_code() {
-                    if (400..500).contains(&status) {
-                        let finalized = marker.clone().finalize_failed(status, e.to_string());
-                        if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await
-                        {
-                            tracing::warn!(
-                                idempotency_key = %marker.idempotency_key,
-                                operation = ?marker.operation,
-                                error = %fin_err,
-                                "Failed to finalize idempotency marker as failed"
-                            );
-                        }
+                if let Some(status) = e.http_status_code()
+                    && (400..500).contains(&status)
+                {
+                    let finalized = marker.clone().finalize_failed(status, e.to_string());
+                    if let Err(fin_err) = idempotency_store.finalize(&finalized, version).await {
+                        tracing::warn!(
+                            idempotency_key = %marker.idempotency_key,
+                            operation = ?marker.operation,
+                            error = %fin_err,
+                            "Failed to finalize idempotency marker as failed"
+                        );
                     }
                 }
             }
@@ -1192,7 +1226,7 @@ pub(crate) async fn list_tables_in_schema(
         "Listing tables in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (page_tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -1267,7 +1301,7 @@ pub(crate) async fn get_table_in_schema(
         "Getting table in schema"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_table(&catalog, &schema, &name)

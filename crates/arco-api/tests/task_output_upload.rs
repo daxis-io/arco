@@ -1,4 +1,4 @@
-//! `PUT /api/v1/tasks/{taskId}/output` route tests.
+//! Task output and log upload route tests.
 //!
 //! The server runs with production-style authentication (no debug mode): a
 //! user JWT deploys and triggers, and every worker request carries a task
@@ -80,6 +80,7 @@ fn config(task_output_max_bytes: u64, task_output_max_concurrent_uploads: usize)
         task_token: task_token_config(),
         task_output_max_bytes,
         task_output_max_concurrent_uploads,
+        task_log_max_concurrent_uploads: 1,
         ..Config::default()
     }
 }
@@ -694,6 +695,7 @@ async fn identical_reupload_is_idempotent_and_different_bytes_conflict() -> Resu
 struct OutputReadFailures {
     inner: MemoryBackend,
     fail_output_reads: AtomicBool,
+    fail_log_writes: AtomicBool,
 }
 
 impl OutputReadFailures {
@@ -735,6 +737,9 @@ impl StorageBackend for OutputReadFailures {
         data: Bytes,
         precondition: WritePrecondition,
     ) -> arco_core::Result<WriteResult> {
+        if self.fail_log_writes.load(Ordering::SeqCst) && path.contains("/logs/") {
+            return Err(arco_core::Error::storage("injected task log write failure"));
+        }
         self.inner.put(path, data, precondition).await
     }
 
@@ -1760,5 +1765,363 @@ async fn external_paths_outside_the_reserved_keys_are_accepted_as_before() -> Re
         assert_eq!(status, StatusCode::OK, "{external}: {inspected}");
         assert_eq!(inspected["publication"]["objectPath"], external);
     }
+    Ok(())
+}
+
+impl Harness {
+    fn log_uri(&self, attempt: u32, attempt_id: &str) -> String {
+        format!(
+            "/api/v1/tasks/{}/logs?attempt={attempt}&attemptId={attempt_id}",
+            self.task_id
+        )
+    }
+
+    async fn log_upload(
+        &self,
+        token: Option<&str>,
+        attempt: u32,
+        body: Body,
+    ) -> Result<(StatusCode, Value)> {
+        send(
+            &self.router,
+            Method::POST,
+            &self.log_uri(attempt, &self.attempt_id),
+            token,
+            body,
+            Some("application/octet-stream"),
+        )
+        .await
+    }
+}
+
+const LOG_BODY: &[u8] = b"\0\0\0\x05hello world";
+const LOG_CONTENT_LIMIT: usize = 2 * 1024 * 1024;
+
+#[tokio::test]
+async fn retired_user_log_upload_checks_scope_without_polling_the_body() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let user = user_jwt();
+    for (workspace, bearer, expected) in [
+        (WORKSPACE, None, StatusCode::UNAUTHORIZED),
+        ("foreign", Some(user.as_str()), StatusCode::NOT_FOUND),
+        (WORKSPACE, Some(user.as_str()), StatusCode::GONE),
+    ] {
+        let (body, polled) = watched_body();
+        let (status, rejected) = send(
+            &harness.router,
+            Method::POST,
+            &format!(
+                "/api/v1/workspaces/{workspace}/runs/{}/logs",
+                harness.run_id
+            ),
+            bearer,
+            body,
+            Some("application/json"),
+        )
+        .await?;
+        assert_eq!(status, expected, "{rejected}");
+        assert!(!polled.load(Ordering::SeqCst), "body polled for {expected}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_logs_reject_out_of_scope_or_inactive_attempts_before_polling() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let token = harness.token();
+    let foreign_workspace = harness.scoped_token_for(
+        TENANT,
+        "foreign",
+        &harness.task_id,
+        harness.attempt,
+        &harness.attempt_id,
+    );
+    let foreign_tenant = harness.scoped_token_for(
+        "foreign",
+        WORKSPACE,
+        &harness.task_id,
+        harness.attempt,
+        &harness.attempt_id,
+    );
+    for (bearer, attempt, expected) in [
+        (None, harness.attempt, StatusCode::UNAUTHORIZED),
+        (
+            Some(foreign_workspace.as_str()),
+            harness.attempt,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Some(foreign_tenant.as_str()),
+            harness.attempt,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Some(token.as_str()),
+            harness.attempt + 1,
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (body, polled) = watched_body();
+        let (status, rejected) = harness.log_upload(bearer, attempt, body).await?;
+        assert_eq!(status, expected, "{rejected}");
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+    Transition::Supersession.apply(&harness, &token).await?;
+    let (body, polled) = watched_body();
+    let (status, rejected) = harness
+        .log_upload(Some(&token), harness.attempt, body)
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{rejected}");
+    assert_eq!(rejected["error"], "invalid_token");
+    assert!(!polled.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_logs_are_create_only_and_readable_until_and_after_completion() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let token = harness.token();
+    let user = user_jwt();
+    let log_url = format!(
+        "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
+        harness.run_id
+    );
+    let (status, rejected) = send(
+        &harness.router,
+        Method::POST,
+        &log_url,
+        Some(&user),
+        Body::from(
+            json!({"taskKey": harness.task_key, "attempt": harness.attempt, "stdout": "user"})
+                .to_string(),
+        ),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("/api/v1/tasks/{task_id}/logs"))
+    );
+
+    let (status, uploaded) = harness
+        .log_upload(Some(&token), harness.attempt, Body::from(LOG_BODY))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{uploaded}");
+    assert_eq!(
+        uploaded["path"],
+        format!(
+            "logs/{}/{}/attempt-{}.log",
+            harness.run_id, harness.task_key, harness.attempt
+        )
+    );
+    let (status, duplicate) = harness
+        .log_upload(Some(&token), harness.attempt, Body::from(LOG_BODY))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+    assert_eq!(duplicate["error"], "logs_already_exist");
+    harness.complete(&token, "SUCCEEDED", false).await?;
+    let (body, polled) = watched_body();
+    let (status, rejected) = harness
+        .log_upload(Some(&token), harness.attempt, body)
+        .await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    assert_eq!(rejected["error"], "task_expired");
+    assert_eq!(rejected["state"], "SUCCEEDED");
+    assert!(!polled.load(Ordering::SeqCst));
+
+    let (status, content) = send(
+        &harness.router,
+        Method::GET,
+        &log_url,
+        Some(&user),
+        Body::empty(),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content
+            .as_str()
+            .unwrap_or_default()
+            .contains("=== stdout ===\nhello\n=== stderr ===\n world\n")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_user_log_upload_does_not_fill_a_terminal_attempt_without_logs() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    harness
+        .complete(&harness.token(), "SUCCEEDED", false)
+        .await?;
+    let user = user_jwt();
+    let log_url = format!(
+        "/api/v1/workspaces/{WORKSPACE}/runs/{}/logs",
+        harness.run_id
+    );
+    let (status, rejected) = send(
+        &harness.router,
+        Method::POST,
+        &log_url,
+        Some(&user),
+        Body::from(
+            json!({"taskKey": harness.task_key, "attempt": harness.attempt, "stdout": "user"})
+                .to_string(),
+        ),
+        Some("application/json"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    let (status, _) = send(
+        &harness.router,
+        Method::GET,
+        &log_url,
+        Some(&user),
+        Body::empty(),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_logs_enforce_streamed_cap_and_validate_framing() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let token = harness.token();
+    // No Content-Length. The first two chunks reach the cap and the third exceeds it.
+    let chunks = [
+        Ok::<_, std::io::Error>(Bytes::from_static(&[0; 4])),
+        Ok(Bytes::from(vec![b'x'; LOG_CONTENT_LIMIT])),
+        Ok(Bytes::from_static(b"!")),
+    ];
+    let (status, too_large) = harness
+        .log_upload(
+            Some(&token),
+            harness.attempt,
+            Body::from_stream(futures::stream::iter(chunks)),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{too_large}");
+    assert_eq!(too_large["limitBytes"], LOG_CONTENT_LIMIT + 4);
+    assert!(
+        too_large["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("task logs")
+    );
+
+    for malformed in [b"short".as_slice(), b"\0\0\0\x01\xff"] {
+        let (status, invalid) = harness
+            .log_upload(Some(&token), harness.attempt, Body::from(malformed))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(invalid["error"], "invalid_argument");
+    }
+    let mut at_limit = vec![b'x'; LOG_CONTENT_LIMIT + 4];
+    at_limit.get_mut(..4).context("four-byte header")?.fill(0);
+    assert_eq!(
+        harness
+            .log_upload(Some(&token), harness.attempt, Body::from(at_limit))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_logs_have_separate_permits_and_recheck_after_streaming() -> Result<()> {
+    let harness = Harness::with_limits(Arc::new(MemoryBackend::new()), DEFAULT_CAP, 1).await?;
+    let token = harness.token();
+    let bytes = Bytes::from_static(LOG_BODY);
+    let (body, polled, paused) = PausedBody::new(&bytes);
+    let request = Request::post(harness.log_uri(harness.attempt, &harness.attempt_id))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/octet-stream")
+        .body(body)?;
+    let pending = tokio::spawn(harness.router.clone().oneshot(request));
+    tokio::time::timeout(Duration::from_secs(10), polled).await??;
+
+    let (body, polled) = watched_body();
+    let (status, busy) = harness
+        .log_upload(Some(&token), harness.attempt, body)
+        .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{busy}");
+    assert_eq!(busy["error"], "log_upload_capacity_exhausted");
+    assert!(
+        busy["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("task log uploads")
+    );
+    assert!(!polled.load(Ordering::SeqCst));
+    let (status, _) = harness
+        .upload(
+            &token,
+            harness.attempt,
+            &harness.attempt_id,
+            parquet_bytes(&[1]),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    harness.complete(&token, "FAILED", false).await?;
+    paused.release();
+    let (status, rejected) = response_json(pending.await??).await?;
+    assert_eq!(status, StatusCode::GONE, "{rejected}");
+    assert_eq!(rejected["state"], "FAILED");
+    assert!(
+        harness
+            .storage
+            .head_raw(&format!(
+                "logs/{}/{}/attempt-{}.log",
+                harness.run_id, harness.task_key, harness.attempt
+            ))
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_logs_fail_closed_when_storage_fails() -> Result<()> {
+    let backend = Arc::new(OutputReadFailures::default());
+    let harness = Harness::new(backend.clone(), DEFAULT_CAP).await?;
+    let token = harness.token();
+    backend.fail_log_writes.store(true, Ordering::SeqCst);
+    let (status, error) = harness
+        .log_upload(Some(&token), harness.attempt, Body::from(LOG_BODY))
+        .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    assert!(error.get("path").is_none());
+    backend.fail_log_writes.store(false, Ordering::SeqCst);
+    let (status, stored) = harness
+        .log_upload(Some(&token), harness.attempt, Body::from(LOG_BODY))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_log_auth_refusals_have_a_log_callback_metric() -> Result<()> {
+    let harness = Harness::new(Arc::new(MemoryBackend::new()), DEFAULT_CAP).await?;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (status, _) = harness
+        .log_upload(None, harness.attempt, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.lines().any(|line| {
+            line.starts_with("arco_orch_callback_errors_total{")
+                && line.contains(r#"handler="upload_task_logs""#)
+                && line.contains(r#"result="401""#)
+        }),
+        "{metrics}"
+    );
     Ok(())
 }

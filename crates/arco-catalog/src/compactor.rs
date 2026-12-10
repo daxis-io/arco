@@ -289,10 +289,9 @@ impl Compactor {
             // Late arrival detection: object was modified after last compaction.
             if let (Some(last_compaction_at), Some(last_modified)) =
                 (last_compaction_at, meta.last_modified)
+                && last_modified > last_compaction_at
             {
-                if last_modified > last_compaction_at {
-                    late_events.push(path.to_string());
-                }
+                late_events.push(path.to_string());
             }
         }
 

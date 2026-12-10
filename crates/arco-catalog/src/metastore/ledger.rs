@@ -515,19 +515,13 @@ impl MetastoreLedger {
             Ok(settlement) => match settlement.blocked {
                 None => Ok(settlement.watermark),
                 Some(blocked) => {
-                    metrics::record_metastore_ledger_rejection(
-                        "latest_watermark",
-                        blocked.reason.as_str(),
-                    );
+                    record_read_rejection(blocked.reason.as_str());
                     self.log_blocked("latest_watermark", &blocked);
                     Err(watermark_pending())
                 }
             },
             Err(error) => {
-                metrics::record_metastore_ledger_rejection(
-                    "latest_watermark",
-                    settle_failure_reason(&error),
-                );
+                record_read_rejection(settle_failure_reason(&error));
                 tracing::warn!(
                     internal_error = %error,
                     tenant = self.storage.tenant_id(),
@@ -829,6 +823,21 @@ fn watermark_pending() -> CatalogError {
     }
 }
 
+/// Records a refused `latest_watermark` read.
+///
+/// Every reason must be one that [`metrics::register_metrics`] creates at
+/// zero, or a replica's first refusal with it is invisible to the alert rules'
+/// `increase()`. Debug builds, and so every test that reaches a refusal,
+/// check that here.
+fn record_read_rejection(reason: &'static str) {
+    debug_assert!(
+        metrics::METASTORE_LEDGER_READ_REJECTION_REASONS.contains(&reason),
+        "latest_watermark refusal reason {reason} has no zero series; add it to \
+         METASTORE_LEDGER_READ_REJECTION_REASONS"
+    );
+    metrics::record_metastore_ledger_rejection("latest_watermark", reason);
+}
+
 /// Rejection label for a read whose settlement of the head failed.
 fn settle_failure_reason(error: &CatalogError) -> &'static str {
     match error {
@@ -973,5 +982,46 @@ mod tests {
         for (error, reason) in cases {
             assert_eq!(settle_failure_reason(&error), reason, "{error:?}");
         }
+    }
+
+    /// Registration creates a zero series for every reason a read can be
+    /// refused with, so the ledger alert rules see a replica's first refusal.
+    #[test]
+    fn every_read_refusal_reason_is_created_at_registration() {
+        let created = metrics::METASTORE_LEDGER_READ_REJECTION_REASONS;
+        let blocked = [
+            MetastoreLedgerBlockReason::InFlight,
+            MetastoreLedgerBlockReason::AgeUnknown,
+            MetastoreLedgerBlockReason::SlotMismatch,
+            MetastoreLedgerBlockReason::SettleSpanExceeded,
+        ];
+        for reason in blocked {
+            // Exhaustive, so adding a block reason breaks this match and sends
+            // whoever adds it here; the match alone does not put the new
+            // reason into `blocked`. `record_read_rejection` checks every
+            // recorded reason against the list in debug builds.
+            match reason {
+                MetastoreLedgerBlockReason::InFlight
+                | MetastoreLedgerBlockReason::AgeUnknown
+                | MetastoreLedgerBlockReason::SlotMismatch
+                | MetastoreLedgerBlockReason::SettleSpanExceeded => {}
+            }
+            assert!(created.contains(&reason.as_str()), "{reason:?}");
+        }
+        let failures = [
+            CatalogError::Storage {
+                message: String::new(),
+            },
+            CatalogError::CasFailed {
+                message: String::new(),
+            },
+            CatalogError::InvariantViolation {
+                message: String::new(),
+            },
+        ];
+        for error in &failures {
+            assert!(created.contains(&settle_failure_reason(error)), "{error:?}");
+        }
+        assert_eq!(created.len(), blocked.len() + failures.len());
     }
 }

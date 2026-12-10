@@ -205,7 +205,25 @@ pub const REPAIR_REPEAT_FINDINGS_TOTAL: &str = "arco_catalog_repair_repeat_findi
 /// conflicts with the settled ledger); append reasons are
 /// `sequence_reserved`, `event_conflict`, `append_aborted`,
 /// `watermark_pending` and `storage_error`.
+///
+/// [`register_metrics`] creates every `latest_watermark` series at zero.
 pub const METASTORE_LEDGER_REJECTIONS: &str = "arco_metastore_ledger_rejections_total";
+
+/// Every `reason` of a refused `latest_watermark` read: the
+/// `MetastoreLedgerBlockReason` labels, then the settlement failures.
+///
+/// The alert rules take `increase()` over these series, which cannot see the
+/// increment that creates a series, so [`register_metrics`] creates each one
+/// at zero and a replica's first refusal is visible.
+pub(crate) const METASTORE_LEDGER_READ_REJECTION_REASONS: [&str; 7] = [
+    "in_flight",
+    "age_unknown",
+    "slot_mismatch",
+    "settle_span_exceeded",
+    "storage_error",
+    "settle_race",
+    "integrity_error",
+];
 
 /// Metastore ledger head settlement steps (labels: action, trigger).
 ///
@@ -221,9 +239,12 @@ pub const AUTHZ_PERMISSION_VIEW_UNAVAILABLE: &str = "arco_authz_permission_view_
 // Metric Registration
 // ============================================================================
 
-/// Registers all catalog metric descriptions.
+/// Registers all catalog metric descriptions, and creates every
+/// `latest_watermark` series of [`METASTORE_LEDGER_REJECTIONS`] at zero so
+/// that alert rules see a replica's first refusal.
 ///
-/// Call this once at application startup after initializing the metrics recorder.
+/// Call this once at application startup after initializing the metrics
+/// recorder. A later call keeps the counts already recorded.
 #[allow(
     clippy::too_many_lines,
     reason = "keeping registration in one function makes the complete metric inventory auditable"
@@ -375,6 +396,9 @@ pub fn register_metrics() {
         AUTHZ_PERMISSION_VIEW_UNAVAILABLE,
         "Total compiled permission views that could not be resolved by surface and reason"
     );
+    for reason in METASTORE_LEDGER_READ_REJECTION_REASONS {
+        metastore_ledger_rejections("latest_watermark", reason).increment(0);
+    }
 }
 
 // ============================================================================
@@ -646,12 +670,17 @@ pub fn record_outbox_trimmed(domain: &str, consumer: &str, records: u64) {
 
 /// Records one metastore ledger head refusal.
 pub fn record_metastore_ledger_rejection(operation: &'static str, reason: &'static str) {
+    metastore_ledger_rejections(operation, reason).increment(1);
+}
+
+/// The refusal series for one operation and reason, shared by registration
+/// and recording so that both name the same series.
+fn metastore_ledger_rejections(operation: &'static str, reason: &'static str) -> metrics::Counter {
     counter!(
         METASTORE_LEDGER_REJECTIONS,
         "operation" => operation,
         "reason" => reason
     )
-    .increment(1);
 }
 
 /// Records one metastore ledger head settlement step.
@@ -972,6 +1001,44 @@ mod tests {
                 &rendered,
                 "arco_metastore_ledger_repairs_total{action=\"aborted\",trigger=\"reader\"}"
             ),
+            "{rendered}"
+        );
+    }
+
+    /// Registration creates every `latest_watermark` refusal series at zero.
+    /// The ledger alert rules take `increase()` over these series, which
+    /// cannot see the increment that creates a series, so without the zero a
+    /// replica's first refusal would not page. A later registration keeps a
+    /// recorded refusal, and append refusals get a series only when recorded.
+    #[test]
+    fn registration_creates_every_head_read_refusal_series_at_zero() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            super::register_metrics();
+            super::record_metastore_ledger_rejection("latest_watermark", "slot_mismatch");
+            super::register_metrics();
+        });
+        let rendered = recorder.handle().render();
+        for (reason, count) in [
+            ("in_flight", 0.0),
+            ("age_unknown", 0.0),
+            ("slot_mismatch", 1.0),
+            ("settle_span_exceeded", 0.0),
+            ("storage_error", 0.0),
+            ("settle_race", 0.0),
+            ("integrity_error", 0.0),
+        ] {
+            let series = format!(
+                "arco_metastore_ledger_rejections_total{{operation=\"latest_watermark\",reason=\"{reason}\"}}"
+            );
+            assert_eq!(Some(count), sample(&rendered, &series), "{rendered}");
+        }
+        assert_eq!(
+            7,
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("arco_metastore_ledger_rejections_total{"))
+                .count(),
             "{rendered}"
         );
     }

@@ -226,88 +226,6 @@ groups:
             latency returns to normal.
           runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
 
-      - alert: ArcoControlPlaneRepairAutomationFailures
-        expr: |
-          sum by (domain, mode, scope) (
-            increase(arco_catalog_repair_automation_runs_total{status=~"check_failed|repair_failed|recheck_failed"}[15m])
-          ) > 0
-          or
-          sum by (domain, mode, scope) (
-            increase(arco_flow_orch_repair_automation_runs_total{status=~"check_failed|repair_failed|recheck_failed"}[15m])
-          ) > 0
-        for: 5m
-        labels:
-          severity: critical
-          service: arco-control-plane
-        annotations:
-          summary: "Control-plane repair automation failed (domain={{ $labels.domain }}, mode={{ $labels.mode }}, scope={{ $labels.scope }})"
-          description: |
-            The automated control-plane repair executor reported a failed check, repair, or recheck
-            in the last 15 minutes for domain={{ $labels.domain }}, mode={{ $labels.mode }},
-            scope={{ $labels.scope }}. Manual dry-run and enforce repair may be required before the
-            backlog can drain.
-          runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
-
-      - alert: ArcoControlPlaneRepairBacklogAgeHigh
-        expr: |
-          max by (domain, mode, scope) (arco_catalog_repair_backlog_age_seconds) > 900
-          or
-          max by (domain, mode, scope) (arco_flow_orch_repair_backlog_age_seconds) > 900
-        for: 10m
-        labels:
-          severity: warning
-          service: arco-control-plane
-        annotations:
-          summary: "Control-plane repair backlog age exceeded 15 minutes (domain={{ $labels.domain }}, mode={{ $labels.mode }}, scope={{ $labels.scope }})"
-          description: |
-            Repairable reconciliation work has remained in the automated repair backlog for more
-            than 15 minutes for domain={{ $labels.domain }}, mode={{ $labels.mode }},
-            scope={{ $labels.scope }}. Readers stay pointer-first, but cleanup is not converging
-            fast enough.
-          runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
-
-      - alert: ArcoControlPlaneRepairBacklogCountHigh
-        expr: |
-          sum by (domain, mode, scope) (arco_catalog_repair_backlog_count) > 0
-          or
-          sum by (domain, mode, scope) (arco_flow_orch_repair_backlog_count) > 0
-        for: 15m
-        labels:
-          severity: warning
-          service: arco-control-plane
-        annotations:
-          summary: "Control-plane repair backlog is non-zero (domain={{ $labels.domain }}, mode={{ $labels.mode }}, scope={{ $labels.scope }})"
-          description: |
-            Repairable reconciliation work has remained in the automated repair backlog for at
-            least 15 minutes for domain={{ $labels.domain }}, mode={{ $labels.mode }},
-            scope={{ $labels.scope }}. Production cutover is not converged until the cleanup
-            backlog returns to zero.
-          runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
-
-      - alert: ArcoControlPlaneRepairCompletionLatencyHigh
-        expr: |
-          histogram_quantile(
-            0.95,
-            sum(rate(arco_catalog_repair_completion_latency_seconds_bucket[15m])) by (le, domain, mode, scope)
-          ) > 120
-          or
-          histogram_quantile(
-            0.95,
-            sum(rate(arco_flow_orch_repair_completion_latency_seconds_bucket[15m])) by (le, domain, mode, scope)
-          ) > 120
-        for: 15m
-        labels:
-          severity: warning
-          service: arco-control-plane
-        annotations:
-          summary: "Control-plane repair completion p95 exceeded 120 seconds (domain={{ $labels.domain }}, mode={{ $labels.mode }}, scope={{ $labels.scope }})"
-          description: |
-            Automated reconciliation cleanup is taking longer than two minutes at p95 over the
-            last 15 minutes for domain={{ $labels.domain }}, mode={{ $labels.mode }},
-            scope={{ $labels.scope }}. Treat this as production SLO degradation until cleanup
-            latency returns to normal.
-          runbook_url: "https://docs.arco.dev/runbooks/control-plane-repair-and-dark-launch"
-
       - alert: ArcoFlowStaleFenceRejects
         expr: |
           sum by (reason) (increase(arco_flow_orch_compactor_stale_fencing_rejects_total[5m])) > 0
@@ -628,6 +546,148 @@ groups:
             refused at 32; layout maintenance is falling behind.
             Current segments: {{ $value | printf "%.0f" }}
           runbook_url: "https://docs.arco.dev/runbooks/state-store-replay-budget"
+
+  # Metastore ledger head alerts.
+  #
+  # Metric names are owned by crates/arco-catalog/src/metrics.rs
+  # (METASTORE_LEDGER_REJECTIONS, AUTHZ_PERMISSION_VIEW_UNAVAILABLE). The
+  # metastore ledger records a latest_watermark refusal when a read cannot
+  # settle an unsettled head (crates/arco-catalog/src/metastore/ledger.rs:
+  # settle_for_reader), and the Unity Catalog routes record a permission view
+  # they could not resolve (crates/arco-uc/src/routes/common.rs:
+  # resolve_compiled_permissions).
+  # Every Unity Catalog and native Delta authorization, storage-governance
+  # publication and credential vending decision reads the head and denies
+  # closed when the read fails. Neither metric carries a tenant or workspace
+  # label; the API logs beside them do (docs/runbooks/metastore-ledger-head.md).
+  # Each rule sums across workspaces and API replicas.
+  #
+  # Coverage gap: a head read that fails before settlement starts (a
+  # watermark marker that cannot be read or parsed, or a latest watermark
+  # that names a missing event) records no ledger refusal. Only
+  # ArcoAuthzPermissionViewUnavailable sees it, on Unity Catalog routes, at
+  # warning severity, and only while the denials continue for 15 minutes at
+  # most about 4 minutes apart: a rarely read workspace with such a failure,
+  # even one that never clears, such as an unparseable watermark marker,
+  # raises no alert. Native Delta writes, managed Delta table creation and
+  # the native managed-root routes deny closed without counting it, so a
+  # deployment without the Unity Catalog facade has no alert for it.
+  - name: arco.metastore
+    rules:
+      # Metastore Ledger Head Blocked Alert
+      # slot_mismatch, age_unknown, settle_span_exceeded and integrity_error do
+      # not clear on their own: settlement never overwrites a mismatched slot,
+      # a backend that reports no modification time never settles an absent
+      # slot, the 1024-slot settlement cap holds until a writer appends, and a
+      # marker that does not parse or a watermark conflict stays until it is
+      # repaired (a concurrent change during settlement counts as settle_race
+      # instead). One refusal therefore pages. Head reads are request-driven,
+      # so a wedged workspace that is read rarely refuses rarely: the
+      # 90-minute range keeps the page firing while refusals recur less than
+      # about 90 minutes apart, such as an hourly job, and the page resolves
+      # about 90 minutes after the last one. increase() cannot see the
+      # increment that creates a series, so the API creates every
+      # latest_watermark series at zero when it starts
+      # (arco_catalog::metrics::register_metrics), and a replica's first
+      # refusal pages. A refusal that no scrape records, before Prometheus
+      # first scrapes a replica or after it last scrapes one (shutdown, crash,
+      # scale-in), is missed; the page then fires on the next recorded
+      # refusal. Each API replica must be its own scrape target with a unique
+      # instance label: a series that alternates between replicas has its
+      # drops read as resets and its rises as increases, so once any replica
+      # has refused, the page fires with no new refusal and does not resolve.
+      - alert: ArcoMetastoreLedgerHeadBlocked
+        expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"slot_mismatch|age_unknown|settle_span_exceeded|integrity_error"}[90m])
+          ) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: arco-api
+        annotations:
+          summary: "Metastore ledger head blocked (reason={{ $labels.reason }})"
+          description: |
+            At least one read of a metastore ledger head was refused with
+            reason {{ $labels.reason }} in the last 90 minutes. This reason does not
+            clear on its own: Unity Catalog and native Delta authorization,
+            storage-governance publication and credential vending keep denying
+            closed in the affected workspace. The warn-level API logs
+            "metastore ledger head is blocked" and "metastore ledger head could
+            not be settled" name the tenant and workspace. Escalate; do not
+            edit ledger objects.
+            Refused reads in the last 90 minutes (all workspaces and replicas): {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+      # Metastore Ledger Head Settlement Stalled Alert
+      # in_flight, settle_race and storage_error clear on their own when they
+      # are occasional: a read settles an in-flight slot once it has been idle
+      # past its 60 s or 300 s abandonment bound, and the next read settles
+      # again after a race or a storage error. The rule warns when they last
+      # 15 minutes, three times the longer bound. increase() over 5 minutes
+      # needs a sample before and after a refusal, so refusals must come at
+      # most the window less one scrape interval apart (about 4 minutes at a
+      # 1-minute scrape); a longer gap restarts the hold, and sparser refusals
+      # never warn. in_flight is also normal at a low rate whenever a read
+      # overlaps an append, so appends that keep overlapping reads, in any
+      # workspace, can hold it without a stuck slot.
+      - alert: ArcoMetastoreLedgerHeadSettlementStalled
+        expr: |
+          sum by (reason) (
+            increase(arco_metastore_ledger_rejections_total{operation="latest_watermark",reason=~"in_flight|settle_race|storage_error"}[5m])
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: arco-api
+        annotations:
+          summary: "Metastore ledger head settlement stalled (reason={{ $labels.reason }})"
+          description: |
+            Reads of a metastore ledger head have been refused with reason
+            {{ $labels.reason }} for 15 minutes, at most about 4 minutes apart,
+            summed across workspaces and replicas. Occasional refusals with this
+            reason clear on their own; a run this long means a head is not
+            settling or, for in_flight only, that appends keep overlapping
+            reads. Find the workspace in the warn-level log "metastore ledger
+            head could not be settled" or, for in_flight, in the denial log
+            "compiled permission view unavailable; denying closed". Follow the
+            runbook row for {{ $labels.reason }}.
+            Refused reads in the last 5 minutes: {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#blocked-states-that-need-escalation"
+
+      # Compiled Permission View Unavailable Alert
+      # A Unity Catalog request whose compiled permission view cannot be
+      # resolved is denied closed, mostly with 403 permissions_unavailable,
+      # which ArcoApiErrorRateHigh does not count. This rule also sees head
+      # reads that fail before settlement starts, which record no ledger
+      # refusal (see the coverage gap above). Every blocked or in-flight head
+      # shows here as invariant_violation too, so this rule firing alone does
+      # not place the failure outside settlement. In-flight appends deny views
+      # too, so it holds for 15 minutes with the same continuity as the
+      # in_flight rule. These series are created at a replica's first denial,
+      # which increase() cannot see, so that denial does not start the hold.
+      - alert: ArcoAuthzPermissionViewUnavailable
+        expr: |
+          sum by (surface, reason) (
+            increase(arco_authz_permission_view_unavailable_total[5m])
+          ) > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: arco-api
+        annotations:
+          summary: "Compiled permission views unavailable (surface={{ $labels.surface }}, reason={{ $labels.reason }})"
+          description: |
+            Requests on the {{ $labels.surface }} surface have been denied closed
+            for 15 minutes, at most about 4 minutes apart, because their compiled
+            permission view could not be resolved (reason {{ $labels.reason }}),
+            summed across workspaces and replicas. The API logs "compiled
+            permission view unavailable; denying closed" with the tenant and
+            workspace. Search that workspace's logs for "metastore ledger head is
+            blocked" or "metastore ledger head could not be settled" before
+            concluding that the view failed outside head settlement.
+            Denied requests in the last 5 minutes: {{ $value | printf "%.0f" }}
+          runbook_url: "https://docs.arco.dev/runbooks/metastore-ledger-head#alerts"
 
   - name: arco.orchestration
     rules:

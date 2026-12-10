@@ -17,6 +17,14 @@ Expose metrics from:
 - `arco-api`: `GET /metrics`
 - `arco-compactor`: `GET /metrics`
 
+Scrape each replica as its own target, so that its series carry a unique
+`instance` label. The alert rules take `increase()` over counters, which reads
+the drops of a series that alternates between replicas as counter resets and
+its rises as increases: once any replica has refused,
+`ArcoMetastoreLedgerHeadBlocked` then pages without a new refusal and does not
+resolve. The static targets in `otel-collector.yaml` suit one
+replica per service; with more, list each replica or use service discovery.
+
 ## OpenTelemetry Collector export
 
 The collector scrapes the Prometheus endpoints above and forwards metrics with
@@ -40,8 +48,12 @@ OTLP_EXPORT_ENDPOINT=otel-backend.example:4317 \
 ## Alert rule drills
 
 ```bash
+promtool check rules --lint-fatal monitoring/alerts.yaml
 promtool test rules monitoring/tests/*.test.yaml
 ```
+
+Without `--lint-fatal`, `promtool check rules` reports duplicate rules but
+still exits 0.
 
 ## Notes
 

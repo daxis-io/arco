@@ -2145,10 +2145,12 @@ async fn backfill_record_is_visible(
     record: &BackfillIdempotencyRecord,
 ) -> Result<bool, ApiError> {
     let compactor = MicroCompactor::new(storage.clone());
-    let (_manifest, fold_state) = compactor.load_state().await.map_err(|e| {
-        ApiError::internal(format!(
-            "failed to verify backfill idempotency visibility: {e}"
-        ))
+    let (_manifest, fold_state) = compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!(
+                "failed to verify backfill idempotency visibility: {error}"
+            ))
+        })
     })?;
     Ok(fold_state
         .backfills
@@ -2600,10 +2602,11 @@ async fn load_orchestration_state(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = MicroCompactor::new(storage);
-    let (_, fold_state) = compactor
-        .load_state()
-        .await
-        .map_err(|e| ApiError::internal(format!("failed to load orchestration state: {e}")))?;
+    let (_, fold_state) = compactor.load_state().await.map_err(|error| {
+        crate::orchestration_compaction::map_flow_state_load_error(error, |error| {
+            ApiError::internal(format!("failed to load orchestration state: {error}"))
+        })
+    })?;
     Ok(fold_state)
 }
 
@@ -4228,17 +4231,21 @@ async fn reconcile_reserved_plan(
         // Validate the reservation's immutable bytes and exact event IDs even after publication.
         recover_reserved_plan(state, ctx, storage, reservation).await?;
     }
-    if let Ok(folded) = load_orchestration_state(ctx, state).await
-        && let Some(run) = folded.runs.get(&reservation.run_id)
-    {
-        let tasks: Vec<_> = folded
-            .tasks
-            .values()
-            .filter(|task| task.run_id == reservation.run_id)
-            .collect();
-        if !tasks.is_empty() {
-            return Ok(map_run_row_state(run, &tasks));
+    match load_orchestration_state(ctx, state).await {
+        Ok(folded) => {
+            if let Some(run) = folded.runs.get(&reservation.run_id) {
+                let tasks: Vec<_> = folded
+                    .tasks
+                    .values()
+                    .filter(|task| task.run_id == reservation.run_id)
+                    .collect();
+                if !tasks.is_empty() {
+                    return Ok(map_run_row_state(run, &tasks));
+                }
+            }
         }
+        Err(error) if error.status() == StatusCode::CONFLICT => return Err(error),
+        Err(_) => {}
     }
     if !pilot {
         recover_reserved_plan(state, ctx, storage, reservation).await?;
@@ -5086,6 +5093,7 @@ pub(crate) async fn manual_evaluate_sensor(
                     }
                 })
         }
+        Err(err) if err.status() == StatusCode::CONFLICT => return Err(err),
         Err(err) => {
             tracing::warn!(
                 sensor_id = %sensor_id,
@@ -6296,6 +6304,7 @@ pub(crate) async fn list_sensor_evals(
 
 fn backfill_manifest_load_error(error: FlowError) -> ApiError {
     match error {
+        error @ FlowError::MissingManifestPointer { .. } => ApiError::conflict(error.to_string()),
         FlowError::Configuration { message } | FlowError::Serialization { message } => {
             ApiError::bad_request(format!("cannot use deployed manifest: {message}"))
         }
@@ -10947,6 +10956,32 @@ mod tests {
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
         Ok((status, serde_json::from_slice(&body)?))
+    }
+
+    #[tokio::test]
+    async fn rerun_reports_a_missing_manifest_pointer_as_conflict() -> Result<()> {
+        let config = crate::config::Config {
+            debug: true,
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::with_memory_storage(config));
+        let ctx = RequestContext {
+            tenant: "tenant".to_string(),
+            workspace: "workspace".to_string(),
+            user_id: Some("user@example.com".to_string()),
+            groups: vec![],
+            request_id: "req_missing_pointer".to_string(),
+            idempotency_key: None,
+        };
+
+        let (status, body) = rerun_from_failure(&state, &ctx, "run-missing", None).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(
+            body["message"],
+            "orchestration manifest pointer is missing; bootstrap refused (observed canonical snapshots: [])"
+        );
+        Ok(())
     }
 
     // G0-PROPOSED-UPSTREAM-PARTITION: a rerun never freezes a key its asset's

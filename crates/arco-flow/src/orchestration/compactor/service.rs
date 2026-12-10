@@ -3828,23 +3828,23 @@ mod tests {
     #[derive(Debug)]
     struct SnapshotRaceBackend {
         inner: MemoryBackend,
-        manifest_suffix: String,
+        write_suffix: String,
         race_barrier: Barrier,
         race_hits: AtomicUsize,
     }
 
     impl SnapshotRaceBackend {
-        fn new(manifest_suffix: impl Into<String>) -> Self {
+        fn new(write_suffix: impl Into<String>) -> Self {
             Self {
                 inner: MemoryBackend::new(),
-                manifest_suffix: manifest_suffix.into(),
+                write_suffix: write_suffix.into(),
                 race_barrier: Barrier::new(2),
                 race_hits: AtomicUsize::new(0),
             }
         }
 
         fn should_race(&self, path: &str, precondition: &WritePrecondition) -> bool {
-            path.ends_with(self.manifest_suffix.as_str())
+            path.ends_with(self.write_suffix.as_str())
                 && matches!(precondition, WritePrecondition::DoesNotExist)
         }
     }
@@ -4007,6 +4007,25 @@ mod tests {
         assert_eq!(manifest.l0_count, 1);
         assert_eq!(manifest.l0_deltas.len(), 1);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provision_reservation_race_names_the_occupied_reservation() -> Result<()> {
+        let backend = Arc::new(SnapshotRaceBackend::new(
+            "state/orchestration/bootstrap-reservation.v1",
+        ));
+        let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
+        let (left, right) = tokio::join!(
+            MicroCompactor::provision_workspace(&storage),
+            MicroCompactor::provision_workspace(&storage)
+        );
+        let ((Ok(()), Err(refusal)) | (Err(refusal), Ok(()))) = (left, right) else {
+            panic!("exactly one provisioner must win");
+        };
+        assert!(matches!(refusal, Error::MissingManifestPointer {
+            reason: crate::error::MissingPointerReason::RetainedKeys { keys, total: 1 }
+        } if keys == vec!["state/orchestration/bootstrap-reservation.v1"]));
         Ok(())
     }
 

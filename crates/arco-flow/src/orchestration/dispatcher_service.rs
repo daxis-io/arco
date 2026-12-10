@@ -181,6 +181,7 @@ struct ErrorResponse {
 
 #[derive(Debug)]
 struct ApiError {
+    status: StatusCode,
     message: String,
     summary: Option<RunSummary>,
 }
@@ -188,6 +189,7 @@ struct ApiError {
 impl ApiError {
     fn from_summary(summary: RunSummary) -> Self {
         Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "dispatcher run completed with errors".to_string(),
             summary: Some(summary),
         }
@@ -196,8 +198,14 @@ impl ApiError {
 
 impl From<Error> for ApiError {
     fn from(error: Error) -> Self {
+        let message = error.missing_manifest_pointer_message();
         Self {
-            message: error.to_string(),
+            status: if message.is_some() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            message: message.unwrap_or_else(|| error.to_string()),
             summary: None,
         }
     }
@@ -205,7 +213,7 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        let status = self.status;
         if let Some(summary) = self.summary {
             return (status, Json(summary)).into_response();
         }

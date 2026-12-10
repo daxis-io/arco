@@ -32,17 +32,19 @@ impl MicroCompactor {
                 "workspace already has an orchestration pointer",
             ));
         }
-        let snapshots = canonical_snapshots(storage).await?;
+        let retained = storage.list("state/orchestration/").await?;
+        let snapshots = canonical_snapshot_keys(&retained);
         if !snapshots.is_empty() {
             return Err(Error::MissingManifestPointer {
                 reason: MissingPointerReason::CanonicalSnapshots(snapshots),
             });
         }
         let legacy = arco_core::FlowPaths::orchestration_manifest_path();
-        if storage.head_raw(legacy).await?.is_some() {
+        if retained.iter().any(|path| path.as_str() == legacy)
+            || storage.head_raw(legacy).await?.is_some()
+        {
             return Err(retained_keys(vec![legacy.into()]));
         }
-        let retained = storage.list("state/orchestration/").await?;
         if !retained.is_empty() {
             return Err(retained_keys(
                 retained.into_iter().map(|p| p.to_string()).collect(),
@@ -96,26 +98,24 @@ pub(super) async fn reserve(storage: &ScopedStorage) -> Result<bool> {
 }
 
 pub(super) async fn missing_pointer(storage: &ScopedStorage) -> Error {
-    let reason = match canonical_snapshots(storage).await {
-        Ok(snapshots) => MissingPointerReason::CanonicalSnapshots(snapshots),
+    let reason = match storage.list(MANIFESTS).await {
+        Ok(paths) => MissingPointerReason::CanonicalSnapshots(canonical_snapshot_keys(&paths)),
         Err(error) => MissingPointerReason::SnapshotListingFailed(error),
     };
     Error::MissingManifestPointer { reason }
 }
 
-async fn canonical_snapshots(storage: &ScopedStorage) -> arco_core::Result<Vec<String>> {
-    let mut snapshots: Vec<_> = storage
-        .list(MANIFESTS)
-        .await?
-        .into_iter()
+fn canonical_snapshot_keys(paths: &[arco_core::scoped_storage::ScopedPath]) -> Vec<String> {
+    let mut snapshots: Vec<_> = paths
+        .iter()
         .filter(|path| {
             path.as_str()
                 .strip_prefix(MANIFESTS)
                 .and_then(|name| name.strip_suffix(".json"))
                 .is_some_and(|id| parse_manifest_id(id).is_ok())
         })
-        .map(|path| path.to_string())
+        .map(ToString::to_string)
         .collect();
     snapshots.sort();
-    Ok(snapshots)
+    snapshots
 }

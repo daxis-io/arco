@@ -35,8 +35,7 @@ use crate::commit::{CommitError, CommitService};
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::governance::{
-    TableLocationGovernance, validate_client_supplied_location,
-    validate_location_bearing_table_properties,
+    validate_client_supplied_location, validate_location_bearing_table_properties,
 };
 use crate::idempotency::canonical_request_hash;
 use crate::paths::resolve_metadata_path;
@@ -132,7 +131,7 @@ async fn list_tables(
 
     authz::require_catalog(&ctx, Privilege::UseCatalog)?;
     authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let (tables, next) = if authority::is_control_v1(&state, &ctx) {
         list_control_tables_page(
@@ -264,9 +263,7 @@ async fn create_table(
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -326,6 +323,7 @@ async fn create_table(
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let metadata = TableMetadata {
+        extra: serde_json::Map::new(),
         format_version: 2,
         table_uuid: crate::types::TableUuid::new(table_uuid),
         location: table_location.clone(),
@@ -496,7 +494,7 @@ async fn load_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let (table, authorization) = authz::require_table(
         &ctx,
@@ -532,15 +530,14 @@ async fn load_table(
     if let Some(if_none_match) = headers
         .get("If-None-Match")
         .and_then(|value| value.to_str().ok())
+        && etag_matches(if_none_match, &pointer_etag)
     {
-        if etag_matches(if_none_match, &pointer_etag) {
-            return Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .body(axum::body::Body::empty())
-                .map_err(|e| IcebergError::Internal {
-                    message: format!("Failed to build response: {e}"),
-                });
-        }
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(axum::body::Body::empty())
+            .map_err(|e| IcebergError::Internal {
+                message: format!("Failed to build response: {e}"),
+            });
     }
 
     let pointer_bytes =
@@ -561,7 +558,7 @@ async fn load_table(
             message: err.to_string(),
         })?;
 
-    let tx_store = TransactionStoreImpl::new(Arc::new(storage.clone()));
+    let tx_store = TransactionStoreImpl::scoped(Arc::new(storage.clone()));
     let effective = resolve_effective_metadata_location(&pointer, &tx_store).await?;
 
     let metadata_path =
@@ -668,7 +665,7 @@ async fn head_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let (table, _) = authz::require_table(
         &ctx,
@@ -781,7 +778,7 @@ async fn commit_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let (table, _) = authz::require_table(
         &ctx,
@@ -803,11 +800,10 @@ async fn commit_table(
 
     let source = UpdateSource::IcebergRest {
         client_info,
-        principal: ctx.principal.clone(),
+        principal: ctx.user_id.clone(),
     };
 
-    let governance = TableLocationGovernance::new(storage.clone(), ctx.workspace.clone());
-    let commit_service = CommitService::new(Arc::new(storage), governance);
+    let commit_service = CommitService::new(Arc::new(storage));
 
     let result = commit_service
         .commit_table(
@@ -947,7 +943,7 @@ async fn drop_table(
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
     let (table, _) = authz::require_table(
         &ctx,
         &catalog,
@@ -959,9 +955,7 @@ async fn drop_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -1036,7 +1030,7 @@ async fn get_credentials(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let (table, authorization) = authz::require_table(
         &ctx,
@@ -1110,7 +1104,7 @@ async fn report_metrics(
     let namespace_ident = parse_namespace(&path.namespace, &separator)?;
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let privilege = if req.report_type == "scan-report" {
         Privilege::Select
@@ -1172,7 +1166,7 @@ async fn register_table(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
 
     authz::require_namespace(&ctx, &namespace_name, Privilege::CreateTable)?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
     let existing = catalog
         .get_native_table(&namespace_name, &req.name)
         .await
@@ -1228,9 +1222,7 @@ async fn register_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -1626,6 +1618,7 @@ mod tests {
             .expect("put pointer");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(
                 uuid::Uuid::parse_str(&table.id).expect("uuid"),
@@ -2683,6 +2676,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),
@@ -2758,6 +2752,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/imported".to_string(),
@@ -2902,6 +2897,7 @@ mod tests {
 
         let original_uuid = uuid::Uuid::new_v4();
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(original_uuid),
             location: "warehouse/immutable_test".to_string(),
@@ -3234,6 +3230,7 @@ mod tests {
             .expect("create namespace");
 
         let metadata = TableMetadata {
+            extra: serde_json::Map::new(),
             format_version: 2,
             table_uuid: crate::types::TableUuid::new(uuid::Uuid::new_v4()),
             location: "warehouse/imported".to_string(),

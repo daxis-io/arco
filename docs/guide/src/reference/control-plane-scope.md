@@ -45,9 +45,9 @@ public Git SHA; repository tests and ignored credentialed tests do not qualify.
 | Synthetic S3 catalog-DDL pilot | Yes | No | No | No | No | No |
 
 As of 2026-09-23 the `arco_state_store_*` alert series have real emitters and
-a scheduled `arco-control-store-worker` Cloud Run job (projection drain,
-layout maintenance, GC) is defined in Terraform, but no deployed environment
-binds a `control/v1` root, so nothing above is monitored or maintained in
+the `arco_control_store_worker` binary runs as a scheduled job (projection
+drain, layout maintenance, GC) in the operator's deployment, but no deployed
+environment binds a `control/v1` root, so nothing above is monitored or maintained in
 production and the cron cadence does not meet the 10 s p99 lag objective.
 
 ## Product-surface scorecard

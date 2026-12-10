@@ -54,11 +54,8 @@ impl CredentialProvider for MockGcsCredentialProvider {
 #[test]
 fn test_ttl_clamping() {
     assert_eq!(clamp_ttl(Duration::from_secs(30)), MIN_CREDENTIAL_TTL);
-    assert_eq!(clamp_ttl(Duration::from_secs(7200)), MAX_CREDENTIAL_TTL);
-    assert_eq!(
-        clamp_ttl(Duration::from_secs(1800)),
-        Duration::from_secs(1800)
-    );
+    assert_eq!(clamp_ttl(Duration::from_hours(2)), MAX_CREDENTIAL_TTL);
+    assert_eq!(clamp_ttl(Duration::from_mins(30)), Duration::from_mins(30));
 }
 
 #[cfg(feature = "gcp")]
@@ -71,8 +68,8 @@ fn test_default_config() {
 #[cfg(feature = "gcp")]
 #[test]
 fn test_config_builder() {
-    let config = GcsCredentialConfig::default().with_ttl(Duration::from_secs(600));
-    assert_eq!(config.ttl, Duration::from_secs(600));
+    let config = GcsCredentialConfig::default().with_ttl(Duration::from_mins(10));
+    assert_eq!(config.ttl, Duration::from_mins(10));
 }
 
 #[tokio::test]

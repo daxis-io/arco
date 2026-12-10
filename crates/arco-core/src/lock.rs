@@ -209,10 +209,10 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
     ) -> Result<LockGuard<S>> {
         // Reject caller payloads before retry clones or JSON escaping allocate.
         // The encoded check below still enforces the complete record ceiling.
-        if self.bounded_records {
-            if let Some(operation) = &operation {
-                check_lock_record_size(true, operation.len().max(1))?;
-            }
+        if self.bounded_records
+            && let Some(operation) = &operation
+        {
+            check_lock_record_size(true, operation.len().max(1))?;
         }
         let mut attempts = 0;
         let mut backoff = BACKOFF_BASE;
@@ -227,7 +227,7 @@ impl<S: StorageBackend + ?Sized> DistributedLock<S> {
                     attempts += 1;
                     if attempts >= max_retries {
                         return Err(Error::PreconditionFailed {
-                            message: format!("lock held by {holder} after {max_retries} retries",),
+                            message: format!("lock held by {holder} after {max_retries} retries"),
                         });
                     }
 
@@ -586,46 +586,46 @@ impl<S: StorageBackend + ?Sized> LockGuard<S> {
         }
 
         // Read current lock to verify ownership
-        if let Some(info) = self.read_lock().await? {
-            if info.holder_id == self.holder_id {
-                // Create an expired lock record (releases the lock)
-                // Preserve sequence_number so next acquisition can increment it
-                let expired_info = LockInfo {
-                    holder_id: self.holder_id.clone(),
-                    expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
-                    acquired_at: info.acquired_at,
-                    sequence_number: info.sequence_number,
-                    operation: None,
-                };
+        if let Some(info) = self.read_lock().await?
+            && info.holder_id == self.holder_id
+        {
+            // Create an expired lock record (releases the lock)
+            // Preserve sequence_number so next acquisition can increment it
+            let expired_info = LockInfo {
+                holder_id: self.holder_id.clone(),
+                expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
+                acquired_at: info.acquired_at,
+                sequence_number: info.sequence_number,
+                operation: None,
+            };
 
-                let expired_bytes =
-                    Bytes::from(serde_json::to_vec(&expired_info).map_err(|e| {
-                        Error::Internal {
-                            message: format!("serialize expired lock: {e}"),
-                        }
-                    })?);
+            let expired_bytes =
+                Bytes::from(
+                    serde_json::to_vec(&expired_info).map_err(|e| Error::Internal {
+                        message: format!("serialize expired lock: {e}"),
+                    })?,
+                );
 
-                check_lock_record_size(self.bounded_records, expired_bytes.len())?;
-                // CAS write with our version - if another holder took over,
-                // this fails and we leave their lock intact.
-                //
-                // On Success: Leave the expired record in place - next acquire
-                // will overwrite it. Deleting here would race: new holder could
-                // acquire between our CAS and delete.
-                //
-                // On PreconditionFailed: Another holder took over - don't touch
-                // their lock. This is expected in takeover scenarios.
-                let result = self
-                    .storage
-                    .put(
-                        &self.lock_path,
-                        expired_bytes,
-                        WritePrecondition::MatchesVersion(self.version.clone()),
-                    )
-                    .await?;
-                if let Some(observer) = observer {
-                    observer(LockResponseMetadata::Write(&result))?;
-                }
+            check_lock_record_size(self.bounded_records, expired_bytes.len())?;
+            // CAS write with our version - if another holder took over,
+            // this fails and we leave their lock intact.
+            //
+            // On Success: Leave the expired record in place - next acquire
+            // will overwrite it. Deleting here would race: new holder could
+            // acquire between our CAS and delete.
+            //
+            // On PreconditionFailed: Another holder took over - don't touch
+            // their lock. This is expected in takeover scenarios.
+            let result = self
+                .storage
+                .put(
+                    &self.lock_path,
+                    expired_bytes,
+                    WritePrecondition::MatchesVersion(self.version.clone()),
+                )
+                .await?;
+            if let Some(observer) = observer {
+                observer(LockResponseMetadata::Write(&result))?;
             }
         }
 
@@ -763,31 +763,27 @@ impl<S: StorageBackend + ?Sized> Drop for LockGuard<S> {
             handle.spawn(async move {
                 // Write expired record via CAS - same approach as do_release().
                 // Avoids race where delete could remove a new holder's lock.
-                if let Ok(Some(meta)) = storage.head(&path).await {
-                    if meta.version == version {
-                        if let Ok(data) = storage.get(&path).await {
-                            if let Ok(info) = serde_json::from_slice::<LockInfo>(&data) {
-                                if info.holder_id == holder {
-                                    let expired = LockInfo {
-                                        holder_id: holder,
-                                        expires_at: crate::wall_clock()
-                                            - chrono::Duration::seconds(1),
-                                        acquired_at: info.acquired_at,
-                                        sequence_number: info.sequence_number,
-                                        operation: None,
-                                    };
-                                    if let Ok(bytes) = serde_json::to_vec(&expired) {
-                                        let _ = storage
-                                            .put(
-                                                &path,
-                                                Bytes::from(bytes),
-                                                WritePrecondition::MatchesVersion(version),
-                                            )
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
+                if let Ok(Some(meta)) = storage.head(&path).await
+                    && meta.version == version
+                    && let Ok(data) = storage.get(&path).await
+                    && let Ok(info) = serde_json::from_slice::<LockInfo>(&data)
+                    && info.holder_id == holder
+                {
+                    let expired = LockInfo {
+                        holder_id: holder,
+                        expires_at: crate::wall_clock() - chrono::Duration::seconds(1),
+                        acquired_at: info.acquired_at,
+                        sequence_number: info.sequence_number,
+                        operation: None,
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&expired) {
+                        let _ = storage
+                            .put(
+                                &path,
+                                Bytes::from(bytes),
+                                WritePrecondition::MatchesVersion(version),
+                            )
+                            .await;
                     }
                 }
             });
@@ -1260,7 +1256,7 @@ mod tests {
 
         let stale_lock = DistributedLock::new(backend.clone(), "test.lock");
         let stale_guard = stale_lock
-            .acquire(Duration::from_secs(300), 1)
+            .acquire(Duration::from_mins(5), 1)
             .await
             .expect("stale acquire");
         assert_eq!(stale_guard.fencing_token().sequence(), 4);
@@ -1307,7 +1303,7 @@ mod tests {
         let backend = Arc::new(PauseAfterGetBackend::default());
         let initial_lock = DistributedLock::new(backend.clone(), "test.lock");
         let initial_guard = initial_lock
-            .acquire(Duration::from_secs(300), 1)
+            .acquire(Duration::from_mins(5), 1)
             .await
             .expect("initial acquire");
 
@@ -1326,7 +1322,7 @@ mod tests {
             .await
             .expect("head")
             .expect("lock metadata");
-        let concurrent = LockInfo::new("concurrent-owner", Duration::from_secs(300), 99);
+        let concurrent = LockInfo::new("concurrent-owner", Duration::from_mins(5), 99);
         let concurrent_bytes = Bytes::from(serde_json::to_vec(&concurrent).expect("serialize"));
         let write = backend
             .inner

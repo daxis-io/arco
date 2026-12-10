@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hmac
+import inspect
 import io
 import json
 import os
 import socket
 import sys
 import threading
+import time
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -25,14 +28,25 @@ from urllib.parse import urlsplit, urlunsplit
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
+import httpx
 import structlog
 from rich.console import Console
 
+from arco_flow._internal.introspection import extract_dependencies
 from arco_flow.cli.config import ArcoFlowConfig, get_config
-from arco_flow.client import ApiError, ArcoFlowApiClient
+from arco_flow.client import ApiError, ApiResponse, ArcoFlowApiClient
 from arco_flow.context import AssetContext
 from arco_flow.manifest.discovery import AssetDiscovery, AssetDiscoveryError
-from arco_flow.types import AssetOut, PartitionKey
+from arco_flow.types import AssetIn, AssetOut, PartitionKey
+from arco_flow.worker.inputs import InputScope, TaskInputError, TaskInputs, read_input
+from arco_flow.worker.output import (
+    TaskOutputError,
+    TaskOutputUploadError,
+    is_tabular,
+    missing_output_error,
+    serialize_parquet,
+    unwrap_output,
+)
 
 console = Console()
 err_console = Console(stderr=True)
@@ -115,6 +129,7 @@ def _capture_task_output(stdout: TextIO, stderr: TextIO) -> Iterator[None]:
     with stdout_proxy.capture(stdout), stderr_proxy.capture(stderr):
         yield
 
+
 # Heartbeat timing. The control plane force-fails a RUNNING task after
 # `heartbeat_timeout_sec` (300s at the planner default) plus a 30s grace
 # (`RUNNING_TASK_STALENESS_GRACE` in
@@ -140,6 +155,13 @@ HEARTBEAT_MAX_INTERVAL_SECONDS = 60.0
 # this floor, and an envelope carrying one is treated as malformed here rather
 # than being silently reinterpreted.
 MIN_HEARTBEAT_TIMEOUT_SECONDS = 30
+
+# Output uploads that find the API at its concurrent-upload limit (503) or a
+# proxy rate limit (429) are retried this many times in total, waiting for the
+# response's Retry-After (at most UPLOAD_BUSY_MAX_DELAY_SECONDS) in between.
+UPLOAD_BUSY_STATUSES = frozenset({429, 503})
+UPLOAD_BUSY_ATTEMPTS = 5
+UPLOAD_BUSY_MAX_DELAY_SECONDS = 10.0
 
 # Bounded memory for dispatch deduplication (issue #328).
 RECENT_DISPATCH_LIMIT = 1024
@@ -396,6 +418,10 @@ class WorkerDispatchEnvelope:
     token_expires_at: str
     traceparent: str | None
     payload: Any
+    requires_visible_output: bool | None = None
+    """Whether success must carry a verified publication; None when unknown."""
+    inputs: TaskInputs | None = None
+    """Inputs the run's accepted plan binds to the task; None when unknown."""
 
     @property
     def callback_task_id(self) -> str:
@@ -420,6 +446,14 @@ class WorkerDispatchEnvelope:
         token_expires_at = _get_field(payload, "token_expires_at", "tokenExpiresAt")
         traceparent = _get_field(payload, "traceparent", "traceparent")
         worker_payload = _get_field(payload, "payload", "payload")
+        requires_visible_output = _get_field(
+            payload, "requires_visible_output", "requiresVisibleOutput"
+        )
+        if requires_visible_output is not None and not isinstance(requires_visible_output, bool):
+            msg = "dispatch payload requiresVisibleOutput must be a boolean"
+            raise ValueError(msg)
+        raw_inputs = payload.get("inputs")
+        inputs = None if raw_inputs is None else TaskInputs.from_dict(raw_inputs)
 
         required = {
             "tenant_id": tenant_id,
@@ -464,6 +498,8 @@ class WorkerDispatchEnvelope:
             token_expires_at=str(token_expires_at),
             traceparent=str(traceparent) if traceparent else None,
             payload=worker_payload,
+            requires_visible_output=requires_visible_output,
+            inputs=inputs,
         )
 
 
@@ -631,10 +667,20 @@ class DispatchWorker:
         try:
             with _capture_task_output(stdout_buffer, stderr_buffer):
                 result = self._execute_asset(payload)
-            if isinstance(result, AssetOut):
-                output_payload = {
-                    "rowCount": result.row_count,
-                }
+            output_payload = self._task_output(payload, result, task_token)
+        except TaskOutputError as exc:
+            # Deterministic contract violation: a new attempt cannot fix it.
+            outcome = "FAILED"
+            error_payload = {"category": "USER_CODE", "message": str(exc), "retryable": False}
+            err_console.print(f"[red]✗[/red] {exc}")
+        except (TaskOutputUploadError, TaskInputError) as exc:
+            outcome = "FAILED"
+            error_payload = {
+                "category": exc.category,
+                "message": str(exc),
+                "retryable": exc.retryable,
+            }
+            err_console.print(f"[red]✗[/red] {exc}")
         except Exception as exc:  # noqa: BLE001
             outcome = "FAILED"
             error_payload = {
@@ -643,7 +689,30 @@ class DispatchWorker:
                 "stackTrace": traceback.format_exc(),
             }
         finally:
-            heartbeat.stop()
+            try:
+                self._client.upload_task_logs(
+                    task_id=payload.callback_task_id,
+                    attempt=payload.attempt,
+                    attempt_id=payload.attempt_id,
+                    stdout=stdout_buffer.getvalue(),
+                    stderr=stderr_buffer.getvalue(),
+                    task_token=task_token,
+                    callback_base_url=payload.callback_base_url,
+                )
+            except Exception as err:
+                logger.warning(
+                    "worker_log_upload_failed",
+                    tenant_id=payload.tenant_id,
+                    workspace_id=payload.workspace_id,
+                    run_id=payload.run_id,
+                    task_key=payload.task_key,
+                    attempt=payload.attempt,
+                    error=str(err),
+                )
+                err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
+            finally:
+                heartbeat.stop()
+
             completed_at = _now_iso()
             self._client.task_completed(
                 task_id=payload.callback_task_id,
@@ -662,31 +731,145 @@ class DispatchWorker:
             # Only now — after the terminal report reached the control plane —
             # is it safe to duplicate-ack redeliveries of this dispatch_id.
             self._record_dispatch_completed(payload.dispatch_id)
+        return DispatchOutcome.EXECUTED
 
-            try:
-                self._client.upload_logs(
-                    workspace_id=self.config.workspace_id,
+    def _task_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        result: object,
+        task_token: str,
+    ) -> dict[str, Any] | None:
+        """Build the completion output, publishing tabular data through Arco.
+
+        A pyarrow Table or RecordBatch (directly or via ``ctx.output``) is
+        written as one Parquet file, uploaded through the attempt-bound output
+        route, and reported with the descriptor Arco returns. When the envelope
+        says the task requires a verified output, anything else fails the
+        attempt with an actionable error instead of leaving the run RUNNING.
+        When the envelope says the task requires no verified output, nothing
+        is uploaded and no descriptor is sent, even for a table. An envelope
+        that does not say (an older control plane) publishes a table when it
+        can and otherwise completes without one.
+
+        Raises:
+            TaskOutputError: A required output is missing or cannot be encoded.
+            TaskOutputUploadError: Arco rejected a required output upload.
+        """
+        data = unwrap_output(result)
+        required = payload.requires_visible_output is True
+        legacy_output = {"rowCount": result.row_count} if isinstance(result, AssetOut) else None
+        if payload.requires_visible_output is False:
+            if is_tabular(data):
+                logger.info(
+                    "task_output_not_published",
                     run_id=payload.run_id,
                     task_key=payload.task_key,
                     attempt=payload.attempt,
-                    stdout=stdout_buffer.getvalue(),
-                    stderr=stderr_buffer.getvalue(),
+                    reason="asset declares no verified output",
+                )
+                console.print(
+                    f"[blue]i[/blue] The table returned by asset {payload.task_key} is not "
+                    "published because the asset declares no verified output"
+                )
+            return legacy_output
+        if not is_tabular(data):
+            if required:
+                raise missing_output_error(payload.task_key, data)
+            return legacy_output
+
+        try:
+            serialized = serialize_parquet(data, asset_key=payload.task_key)
+            publication = self._upload_output(payload, serialized.data, task_token)
+        except (TaskOutputError, TaskOutputUploadError) as err:
+            if required:
+                raise
+            # The control plane does not require this output; keep the
+            # computation-only completion an older control plane expects.
+            logger.warning(
+                "task_output_not_published",
+                run_id=payload.run_id,
+                task_key=payload.task_key,
+                attempt=payload.attempt,
+                error=str(err),
+            )
+            err_console.print(f"[yellow]![/yellow] Task output was not published: {err}")
+            return legacy_output
+
+        return {
+            "rowCount": serialized.row_count,
+            "byteSize": len(serialized.data),
+            "publication": publication,
+        }
+
+    def _upload_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        data: bytes,
+        task_token: str,
+    ) -> dict[str, Any]:
+        """Upload one Parquet file and return Arco's publication descriptor.
+
+        An API at its concurrent-upload limit answers 503 (or a proxy 429)
+        with ``Retry-After``; the upload is retried a bounded number of times
+        before the attempt fails.
+        """
+        try:
+            response = self._send_output(payload, data, task_token)
+        except ApiError as err:
+            body = err.body or {}
+            limit = body.get("limitBytes")
+            code = body.get("error")
+            raise TaskOutputUploadError.from_status(
+                payload.task_key,
+                err.status_code,
+                str(err),
+                output_bytes=len(data),
+                limit_bytes=limit
+                if isinstance(limit, int) and not isinstance(limit, bool)
+                else None,
+                error_code=code if isinstance(code, str) else None,
+            ) from err
+        except httpx.HTTPError as err:
+            msg = f"Output upload for asset {payload.task_key} did not reach Arco: {err}"
+            raise TaskOutputUploadError(msg, category="INFRASTRUCTURE", retryable=True) from err
+
+        publication = response.payload.get("publication")
+        if not isinstance(publication, dict):
+            msg = f"Arco's output upload response for asset {payload.task_key} has no publication"
+            raise TaskOutputUploadError(msg, category="INFRASTRUCTURE", retryable=True)
+        return cast("dict[str, Any]", publication)
+
+    def _send_output(
+        self,
+        payload: WorkerDispatchEnvelope,
+        data: bytes,
+        task_token: str,
+    ) -> ApiResponse:
+        for upload_attempt in range(1, UPLOAD_BUSY_ATTEMPTS + 1):
+            try:
+                return self._client.upload_task_output(
+                    task_id=payload.callback_task_id,
+                    task_key=payload.task_key,
+                    attempt=payload.attempt,
+                    attempt_id=payload.attempt_id,
+                    data=data,
                     task_token=task_token,
                     callback_base_url=payload.callback_base_url,
                 )
             except ApiError as err:
-                logger.warning(
-                    "worker_log_upload_failed",
-                    tenant_id=payload.tenant_id,
-                    workspace_id=payload.workspace_id,
-                    run_id=payload.run_id,
-                    task_key=payload.task_key,
-                    attempt=payload.attempt,
-                    error=str(err),
+                if (
+                    err.status_code not in UPLOAD_BUSY_STATUSES
+                    or upload_attempt == UPLOAD_BUSY_ATTEMPTS
+                ):
+                    raise
+                delay = min(err.retry_after or 1.0, UPLOAD_BUSY_MAX_DELAY_SECONDS)
+                err_console.print(
+                    f"[yellow]![/yellow] Output upload for {payload.task_key} is busy "
+                    f"({err.status_code}); retrying in {delay:g}s"
                 )
-                err_console.print(f"[yellow]![/yellow] Log upload failed: {err}")
-
-        return DispatchOutcome.EXECUTED
+                time.sleep(delay)
+        msg = "unreachable: the upload loop returns or raises"
+        raise AssertionError(msg)
 
     def _start_heartbeat(
         self,
@@ -727,13 +910,6 @@ class DispatchWorker:
             msg = f"asset not found: {payload.task_key}"
             raise RuntimeError(msg)
 
-        import inspect  # noqa: PLC0415
-
-        signature = inspect.signature(asset_func)
-        if len(signature.parameters) > 1:
-            msg = "assets with dependencies are not supported by the minimal worker"
-            raise RuntimeError(msg)
-
         ctx = AssetContext(
             partition_key=self._resolve_partition_key(payload),
             run_id=payload.run_id,
@@ -742,11 +918,70 @@ class DispatchWorker:
             workspace_id=self.config.workspace_id,
         )
 
-        result = asset_func(ctx)
+        arguments = self._asset_arguments(payload, asset_func, ctx)
+        result = asset_func(*arguments.args, **arguments.kwargs)
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
 
         return result
+
+    def _asset_arguments(
+        self,
+        payload: WorkerDispatchEnvelope,
+        asset_func: Callable[..., object],
+        ctx: AssetContext,
+    ) -> inspect.BoundArguments:
+        """Bind one lazy input per ``AssetIn[...]`` parameter of the asset.
+
+        Each input reads its upstream's verified output through Arco only when
+        the asset calls ``read()``. A parameter after ``ctx`` that is not an
+        ``AssetIn[...]`` and has no default cannot be supplied.
+
+        Raises:
+            TaskOutputError: A required parameter is not an ``AssetIn[...]``.
+        """
+        signature = inspect.signature(asset_func)
+        upstream_by_parameter = {
+            dependency.parameter_name: str(dependency.upstream_key)
+            for dependency in extract_dependencies(asset_func)
+        }
+        parameters = list(signature.parameters.values())
+        unsupplied = [
+            parameter.name
+            for parameter in parameters[1:]
+            if parameter.name not in upstream_by_parameter
+            and parameter.default is inspect.Parameter.empty
+            and parameter.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        if unsupplied:
+            msg = (
+                f"Asset {payload.task_key} has parameters the worker cannot supply: "
+                f"{', '.join(unsupplied)}. Declare each upstream input as "
+                "AssetIn['namespace.name'], or give the parameter a default."
+            )
+            raise TaskOutputError(msg)
+
+        scope = InputScope(
+            asset_key=payload.task_key,
+            task_id=payload.callback_task_id,
+            attempt=payload.attempt,
+            attempt_id=payload.attempt_id,
+            task_token=_select_task_token(payload.task_token),
+            callback_base_url=payload.callback_base_url,
+            inputs=payload.inputs,
+        )
+        inputs = {
+            parameter: AssetIn.__class_getitem__(upstream).bind(
+                functools.partial(read_input, self._client, scope, upstream)
+            )
+            for parameter, upstream in upstream_by_parameter.items()
+        }
+        arguments = signature.bind_partial()
+        arguments.arguments[parameters[0].name] = ctx
+        arguments.arguments.update(inputs)
+        arguments.apply_defaults()
+        return arguments
 
     def _resolve_partition_key(self, payload: WorkerDispatchEnvelope) -> PartitionKey:
         """Build the execution partition scope from the dispatch envelope.

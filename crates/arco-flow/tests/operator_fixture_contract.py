@@ -138,15 +138,50 @@ class FixtureContract(unittest.TestCase):
                 'headers': {'Authorization': 'Bearer task-token'},
                 'payload': {'output': {'publication': {'objectPath': 'outputs/run-1/result.parquet'}}},
             }))
+            pending = fixture.PENDING / 'transport-task.json'
+            pending.write_text(json.dumps({'taskId': 'transport-task', 'body': json.dumps({'taskId': 'task-1'})}))
             body = json.dumps({'taskId': 'task-1', 'changeImmutableField': 'objectPath'}).encode()
             handler = object.__new__(fixture.Handler)
             handler.path = '/replay'
             handler.headers = {'Content-Length': str(len(body))}
             handler.rfile = io.BytesIO(body)
             handler.respond = MagicMock()
-            with patch.object(fixture, 'urlopen', side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, None)):
+            refusal = io.BytesIO(json.dumps({'error': 'invalid_argument'}).encode())
+            with patch.object(fixture, 'urlopen',
+                              side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, refusal)):
                 handler.do_POST()
-            handler.respond.assert_called_once_with(200, {'replayed': False, 'status': 409})
+            handler.respond.assert_called_once_with(
+                200, {'replayed': False, 'status': 409, 'error': 'invalid_argument'})
+            # A refused changed claim leaves the queue message for the attempt's own replay.
+            self.assertTrue(pending.exists())
+
+    def test_replay_reports_a_terminal_attempt_and_acknowledges_its_queue_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            os.environ['ARCO_FLOW_FIXTURE_ROOT'] = directory
+            spec = importlib.util.spec_from_file_location('fixture', Path(__file__).with_name('pilot_flow_http_fixture.py'))
+            fixture = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fixture)
+            fixture.callback_record_path('task-1').write_text(json.dumps({
+                'url': 'http://127.0.0.1:5187/api/v1/tasks/task-1/completed',
+                'headers': {}, 'payload': {'attempt': 1},
+            }))
+            pending = fixture.PENDING / 'transport-task.json'
+            pending.write_text(json.dumps({'taskId': 'transport-task', 'body': json.dumps({'taskId': 'task-1'})}))
+            body = json.dumps({'taskId': 'task-1'}).encode()
+            handler = object.__new__(fixture.Handler)
+            handler.path = '/replay'
+            handler.headers = {'Content-Length': str(len(body))}
+            handler.rfile = io.BytesIO(body)
+            handler.respond = MagicMock()
+            refusal = io.BytesIO(json.dumps({'error': 'task_already_terminal', 'state': 'FAILED'}).encode())
+            with patch.object(fixture, 'urlopen',
+                              side_effect=HTTPError('http://127.0.0.1', 409, 'conflict', {}, refusal)):
+                handler.do_POST()
+            # The refusal is reported, never raised: raising would drop the connection.
+            handler.respond.assert_called_once_with(
+                200, {'replayed': False, 'status': 409, 'error': 'task_already_terminal'})
+            self.assertFalse(pending.exists())
+            self.assertTrue((fixture.DONE / pending.name).exists())
 
     def test_optimized_python_refuses_before_starting_processes_or_creating_receipts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -163,8 +198,8 @@ class FixtureContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'receipt'
             env = dict(os.environ,
-                       ARCO_TEST_R2_ACCOUNT_ID='76d83deea87d32b454071fc35e125818',
-                       ARCO_TEST_R2_BUCKET='arco-030-qualification-20261010',
+                       ARCO_TEST_R2_ACCOUNT_ID='0123456789abcdef0123456789abcdef',
+                       ARCO_TEST_R2_BUCKET='example-r2-qualification-bucket',
                        AWS_ACCESS_KEY_ID='test-key', AWS_SECRET_ACCESS_KEY='test-secret',
                        AWS_PROFILE='ambient-profile')
             result = subprocess.run(
@@ -177,10 +212,10 @@ class FixtureContract(unittest.TestCase):
             self.assertFalse(root.exists())
 
     def test_r2_configuration_validator_accepts_only_the_exact_fixture_profile(self):
-        account = '76d83deea87d32b454071fc35e125818'
+        account = '0123456789abcdef0123456789abcdef'
         base = {
             'ARCO_TEST_R2_ACCOUNT_ID': account,
-            'ARCO_TEST_R2_BUCKET': 'arco-030-qualification-20261010',
+            'ARCO_TEST_R2_BUCKET': 'example-r2-qualification-bucket',
             'AWS_ACCESS_KEY_ID': 'test-key', 'AWS_SECRET_ACCESS_KEY': 'test-secret',
             'AWS_ENDPOINT': f'https://{account}.r2.cloudflarestorage.com',
             'AWS_REGION': 'auto', 'AWS_EC2_METADATA_DISABLED': 'true',
@@ -197,10 +232,10 @@ class FixtureContract(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_r2_configuration_validator_rejects_empty_ambient_and_invalid_exact_values(self):
-        account = '76d83deea87d32b454071fc35e125818'
+        account = '0123456789abcdef0123456789abcdef'
         base = {
             'ARCO_TEST_R2_ACCOUNT_ID': account,
-            'ARCO_TEST_R2_BUCKET': 'arco-030-qualification-20261010',
+            'ARCO_TEST_R2_BUCKET': 'example-r2-qualification-bucket',
             'AWS_ACCESS_KEY_ID': 'test-key', 'AWS_SECRET_ACCESS_KEY': 'test-secret',
             'AWS_ENDPOINT': f'https://{account}.r2.cloudflarestorage.com',
             'AWS_REGION': 'auto', 'AWS_EC2_METADATA_DISABLED': 'true',

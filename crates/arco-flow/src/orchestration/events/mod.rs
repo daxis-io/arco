@@ -38,7 +38,7 @@ pub use backfill_events::{BackfillState, ChunkState, PartitionSelector};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use ulid::{Generator, Ulid};
 
@@ -62,6 +62,10 @@ pub struct OrchestrationEvent {
     /// Schema version for forward compatibility.
     pub event_version: u32,
 
+    /// Server-authored heartbeat fold version; absent on historical events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_heartbeat_version: Option<u32>,
+
     /// When the event was created.
     pub timestamp: DateTime<Utc>,
 
@@ -84,6 +88,16 @@ pub struct OrchestrationEvent {
     /// Causation identifier (the event that caused this one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<String>,
+
+    /// Server-authored fold capabilities this event's semantics depend on.
+    ///
+    /// Only server code sets this field; events built from client-supplied
+    /// protobuf envelopes never carry it, and no event written before the
+    /// field existed can contain it. A compactor that lacks any listed
+    /// capability refuses to fold the event (see
+    /// [`crate::orchestration::fold_capabilities`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fold_capabilities: BTreeSet<String>,
 
     /// Event payload.
     pub data: OrchestrationEventData,
@@ -140,6 +154,7 @@ impl OrchestrationEvent {
             event_id,
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -147,6 +162,7 @@ impl OrchestrationEvent {
             idempotency_key,
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }
@@ -170,6 +186,7 @@ impl OrchestrationEvent {
             event_id,
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp,
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -177,6 +194,7 @@ impl OrchestrationEvent {
             idempotency_key: idempotency_key.into(),
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }
@@ -204,6 +222,7 @@ impl OrchestrationEvent {
             event_id: event_id.into(),
             event_type,
             event_version: 1,
+            server_heartbeat_version: None,
             timestamp: Utc::now(),
             source: format!("arco-flow/{tenant}/{workspace}"),
             tenant_id: tenant,
@@ -211,6 +230,7 @@ impl OrchestrationEvent {
             idempotency_key,
             correlation_id,
             causation_id: None,
+            fold_capabilities: BTreeSet::new(),
             data,
         }
     }
@@ -327,6 +347,24 @@ pub enum OrchestrationEventData {
         /// Optional status message.
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+
+    /// Proposal to expire an unchanged running attempt's lease.
+    TaskLeaseExpired {
+        /// Run identifier.
+        run_id: String,
+        /// Task name within the run.
+        task_key: String,
+        /// Observed attempt number.
+        attempt: u32,
+        /// Observed attempt identifier.
+        attempt_id: String,
+        /// Version of the observed task row.
+        observed_row_version: String,
+        /// Last observed heartbeat, for diagnostics.
+        observed_last_heartbeat_at: Option<DateTime<Utc>>,
+        /// Observed heartbeat timeout, in seconds.
+        heartbeat_timeout_sec: u32,
     },
 
     /// Task has finished executing.
@@ -637,6 +675,21 @@ pub enum OrchestrationEventData {
         code_version: Option<String>,
     },
 
+    /// A deterministic automation request rejection, retained in the event ledger.
+    RunRequestRejected {
+        /// Idempotent request key.
+        run_key: String,
+        /// Stable machine-readable rejection reason.
+        reason: String,
+        /// Human-readable explanation.
+        message: String,
+        /// Manifest checksum used for the decision, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_sha256: Option<String>,
+        /// Planner version used for the decision.
+        planner_version: u32,
+    },
+
     // ========================================================================
     // Backfill Events (Layer 2)
     // ========================================================================
@@ -657,11 +710,27 @@ pub enum OrchestrationEventData {
         total_partitions: u32,
         /// Number of partitions per chunk.
         chunk_size: u32,
-        /// Maximum concurrent chunk runs.
+        /// Maximum concurrent partition runs for new chunks.
         max_concurrent_runs: u32,
         /// Parent backfill ID (for retry-failed).
         #[serde(skip_serializing_if = "Option::is_none")]
         parent_backfill_id: Option<String>,
+    },
+
+    /// A legacy backfill cannot be planned safely by this release.
+    BackfillLegacyRejected {
+        /// Backfill identifier.
+        backfill_id: String,
+        /// Stable legacy shape reason.
+        reason: String,
+    },
+
+    /// A backfill cannot be planned because its accepted inputs are invalid.
+    BackfillPlanningFailed {
+        /// Backfill identifier.
+        backfill_id: String,
+        /// Stable planning failure reason.
+        reason: String,
     },
 
     /// A backfill chunk has been planned.
@@ -674,7 +743,7 @@ pub enum OrchestrationEventData {
         chunk_index: u32,
         /// Partition keys in this chunk.
         partition_keys: Vec<String>,
-        /// Run key for this chunk.
+        /// Legacy run key or versioned prefix for partition run keys.
         run_key: String,
         /// Request fingerprint for conflict detection.
         request_fingerprint: String,
@@ -713,6 +782,7 @@ impl OrchestrationEventData {
             Self::RunCancelRequested { .. } => "RunCancelRequested",
             Self::TaskStarted { .. } => "TaskStarted",
             Self::TaskHeartbeat { .. } => "TaskHeartbeat",
+            Self::TaskLeaseExpired { .. } => "TaskLeaseExpired",
             Self::TaskFinished { .. } => "TaskFinished",
             Self::TaskCompletionRecorded { .. } => "TaskCompletionRecorded",
             Self::TaskOutputVisibilityChanged { .. } => "TaskOutputVisibilityChanged",
@@ -725,7 +795,10 @@ impl OrchestrationEventData {
             Self::ScheduleTicked { .. } => "ScheduleTicked",
             Self::SensorEvaluated { .. } => "SensorEvaluated",
             Self::RunRequested { .. } => "RunRequested",
+            Self::RunRequestRejected { .. } => "RunRequestRejected",
             Self::BackfillCreated { .. } => "BackfillCreated",
+            Self::BackfillLegacyRejected { .. } => "BackfillLegacyRejected",
+            Self::BackfillPlanningFailed { .. } => "BackfillPlanningFailed",
             Self::BackfillChunkPlanned { .. } => "BackfillChunkPlanned",
             Self::BackfillStateChanged { .. } => "BackfillStateChanged",
             Self::Unknown => "Unknown",
@@ -764,6 +837,16 @@ impl OrchestrationEventData {
                 *attempt,
                 attempt_id,
                 heartbeat_at.as_ref(),
+            ),
+            Self::TaskLeaseExpired {
+                run_id,
+                task_key,
+                attempt,
+                attempt_id,
+                observed_row_version,
+                ..
+            } => format!(
+                "lease_expired:{run_id}:{task_key}:{attempt}:{attempt_id}:{observed_row_version}"
             ),
             Self::TaskFinished {
                 run_id,
@@ -832,10 +915,20 @@ impl OrchestrationEventData {
                 ..
             } => Self::run_requested_idempotency_key(run_key, request_fingerprint),
 
+            Self::RunRequestRejected { run_key, .. } => format!("run_request_rejected:{run_key}"),
+
             Self::BackfillCreated {
                 client_request_id, ..
             } => {
                 format!("backfill_create:{client_request_id}")
+            }
+
+            Self::BackfillLegacyRejected { backfill_id, .. } => {
+                format!("backfill_legacy_rejected:{backfill_id}")
+            }
+
+            Self::BackfillPlanningFailed { backfill_id, .. } => {
+                format!("backfill_planning_failed:{backfill_id}")
             }
 
             Self::BackfillChunkPlanned {
@@ -941,6 +1034,7 @@ impl OrchestrationEventData {
             | Self::RunCancelRequested { run_id, .. }
             | Self::TaskStarted { run_id, .. }
             | Self::TaskHeartbeat { run_id, .. }
+            | Self::TaskLeaseExpired { run_id, .. }
             | Self::TaskFinished { run_id, .. }
             | Self::TaskCompletionRecorded { run_id, .. }
             | Self::TaskOutputVisibilityChanged { run_id, .. }
@@ -956,7 +1050,10 @@ impl OrchestrationEventData {
             | Self::ScheduleTicked { .. }
             | Self::SensorEvaluated { .. }
             | Self::RunRequested { .. }
+            | Self::RunRequestRejected { .. }
             | Self::BackfillCreated { .. }
+            | Self::BackfillLegacyRejected { .. }
+            | Self::BackfillPlanningFailed { .. }
             | Self::BackfillChunkPlanned { .. }
             | Self::BackfillStateChanged { .. }
             | Self::Unknown => None,

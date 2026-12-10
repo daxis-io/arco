@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -82,44 +83,6 @@ fn ci_runs_deterministic_user_acceptance_uat_after_merge() {
 }
 
 #[test]
-fn cloud_run_api_provenance_env_is_wired_for_live_uat() {
-    let variables = fs::read_to_string(repo_root().join("infra/terraform/variables.tf"))
-        .expect("read Terraform variables");
-    let cloud_run = fs::read_to_string(repo_root().join("infra/terraform/cloud_run.tf"))
-        .expect("read Cloud Run Terraform");
-    let deploy =
-        fs::read_to_string(repo_root().join("scripts/deploy.sh")).expect("read deploy script");
-    let terraform_validate =
-        fs::read_to_string(repo_root().join(".github/workflows/terraform-plan-validate.yml"))
-            .expect("read Terraform validation workflow");
-
-    assert!(
-        variables.contains("variable \"api_git_sha\""),
-        "Terraform should accept an explicit API git SHA for /version provenance"
-    );
-    assert!(
-        cloud_run.contains("name  = \"ARCO_GIT_SHA\"")
-            && cloud_run.contains("value = var.api_git_sha"),
-        "API Cloud Run service should expose ARCO_GIT_SHA to /version"
-    );
-    assert!(
-        cloud_run.contains("name  = \"ARCO_API_IMAGE\"")
-            && cloud_run.contains("value = var.api_image"),
-        "API Cloud Run service should expose ARCO_API_IMAGE to /version"
-    );
-    assert!(
-        deploy.contains("TF_VAR_api_git_sha"),
-        "deploy.sh should pass git SHA provenance into Terraform"
-    );
-    assert!(
-        terraform_validate.contains("-var=\"api_git_sha=abc123\"")
-            && terraform_validate.contains("ARCO_GIT_SHA")
-            && terraform_validate.contains("ARCO_API_IMAGE"),
-        "Terraform plan validation should assert API provenance env wiring"
-    );
-}
-
-#[test]
 fn ci_runs_proto_contract_checks() {
     let harness = ToolHarness::new().expect("create fake tool harness");
 
@@ -143,6 +106,47 @@ fn ci_runs_proto_contract_checks() {
         }),
         "xtask ci should run the frozen baseline breaking check; log:\n{log}"
     );
+}
+
+#[test]
+fn local_ci_clippy_matches_workflow_clippy() {
+    let workflow_clippy = workflow_clippy_commands();
+    let harness = ToolHarness::new().expect("create fake tool harness");
+
+    let output = harness.run_xtask(["ci"]);
+
+    assert!(
+        output.status.success(),
+        "xtask ci should succeed with fake toolchain:\n{}",
+        command_output_text(&output)
+    );
+    let log = harness.read_log().expect("read fake tool log");
+    let local_clippy: Vec<String> = log
+        .lines()
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        local_clippy, workflow_clippy,
+        "xtask ci should run exactly the clippy commands the CI workflow runs, so lints in \
+         test targets fail locally before they fail in CI"
+    );
+}
+
+#[test]
+fn contributor_docs_show_workflow_clippy_command() {
+    let workflow_clippy = workflow_clippy_commands();
+
+    for doc in ["CONTRIBUTING.md", ".github/pull_request_template.md"] {
+        let text = fs::read_to_string(repo_root().join(doc))
+            .unwrap_or_else(|err| panic!("read {doc}: {err}"));
+        for command in &workflow_clippy {
+            assert!(
+                text.contains(command.as_str()),
+                "{doc} should show the CI clippy command `{command}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -214,26 +218,297 @@ fn python_ci_uses_locked_uv_resolution() {
     }
 }
 
-#[test]
-fn scheduled_security_audit_publishes_one_non_mutating_failure_signal() {
-    let security_audit =
-        fs::read_to_string(repo_root().join(".github/workflows/security-audit.yml"))
-            .expect("read security audit workflow");
+/// Scheduled Security Audit jobs that each run exactly one check.
+const SECURITY_AUDIT_CHECK_JOBS: [&str; 4] = [
+    "cargo-deny-advisories",
+    "advisory-exceptions",
+    "cargo-deny-policy",
+    "python-audit",
+];
 
-    for required in [
-        "name: Security Audit Status",
-        "if: ${{ always() }}",
-        "GITHUB_STEP_SUMMARY",
-        "::error title=Security Audit failed::",
+#[test]
+fn scheduled_security_audit_runs_each_check_in_its_own_job() {
+    let audit = workflow_yaml("security-audit.yml");
+
+    for (id, command) in [
+        ("cargo-deny-advisories", "cargo deny check advisories"),
+        (
+            "advisory-exceptions",
+            "python3 .github/scripts/check_advisory_exceptions.py --check-expiry",
+        ),
+        (
+            "cargo-deny-policy",
+            "cargo deny check bans licenses sources",
+        ),
+        ("python-audit", "pip-audit"),
     ] {
+        let check = workflow_job(&audit, id);
         assert!(
-            security_audit.contains(required),
-            "security audit should retain failure-alert lifecycle fragment: {required}"
+            job_needs(check).is_empty(),
+            "check job `{id}` must not depend on another job: a failing dependency would skip it"
+        );
+        assert!(
+            step_running(check, command).is_some(),
+            "check job `{id}` should run `{command}`"
+        );
+    }
+
+    let status = workflow_job(&audit, "audit-status");
+    assert_eq!(yaml_str(status, "name"), "Security Audit Status");
+    assert_eq!(yaml_str(status, "if"), "${{ always() }}");
+    assert_eq!(
+        job_permissions(status),
+        permission_set(&[("contents", "read")]),
+        "the consolidated status must stay read-only"
+    );
+    let status_needs = job_needs(status);
+    let summary = step_running(status, "GITHUB_STEP_SUMMARY")
+        .expect("the status job should publish a job summary");
+    let summary_results = step_env(summary, "AUDIT_RESULTS");
+    for id in SECURITY_AUDIT_CHECK_JOBS {
+        assert!(
+            status_needs.contains(&id),
+            "Security Audit Status should report `{id}`"
+        );
+        assert!(
+            summary_results.contains(&format!("{id}=${{{{ needs.{id}.result }}}}")),
+            "Security Audit Status should name the `{id}` result:\n{summary_results}"
         );
     }
     assert!(
-        !security_audit.contains("issues: write"),
-        "security audit status must remain non-mutating"
+        step_run(summary).contains("::error title=Security Audit failed::"),
+        "Security Audit Status should fail with one attributed error"
+    );
+}
+
+#[test]
+fn scheduled_security_audit_confines_issue_writes_to_the_alert_job() {
+    let audit = workflow_yaml("security-audit.yml");
+
+    assert_eq!(
+        job_permissions(&audit),
+        permission_set(&[("contents", "read")]),
+        "the workflow-level token must stay read-only"
+    );
+    let jobs = audit
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("security audit should define jobs");
+    for (id, job) in jobs {
+        let id = id.as_str().expect("job ids are strings");
+        if id != "audit-alert" {
+            assert!(
+                !grants_write(job.get("permissions")),
+                "only audit-alert may hold a write permission; `{id}` has {:?}",
+                job.get("permissions")
+            );
+        }
+    }
+
+    let alert = workflow_job(&audit, "audit-alert");
+    assert_eq!(yaml_str(alert, "name"), "Security Audit Alert");
+    assert_eq!(
+        job_permissions(alert),
+        permission_set(&[("contents", "read"), ("issues", "write")]),
+        "the alert job should hold exactly contents: read and issues: write"
+    );
+    let condition = yaml_str(alert, "if");
+    for guard in [
+        "!cancelled()",
+        "github.ref == 'refs/heads/main'",
+        "github.event_name == 'schedule'",
+        "github.event_name == 'workflow_dispatch'",
+    ] {
+        assert!(
+            condition.contains(guard),
+            "the alert job should be guarded by `{guard}`: {condition}"
+        );
+    }
+    assert!(
+        condition.starts_with("${{ ") && condition.ends_with(" }}"),
+        "guards must use the ${{{{ ... }}}} form; a bare leading `!` is a YAML tag: {condition}"
+    );
+    let alert_needs = job_needs(alert);
+    for id in SECURITY_AUDIT_CHECK_JOBS {
+        assert!(
+            alert_needs.contains(&id),
+            "Security Audit Alert should see the `{id}` result"
+        );
+    }
+    let concurrency = alert
+        .get("concurrency")
+        .expect("the alert job should serialize issue updates");
+    assert!(
+        concurrency
+            .get("group")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|group| !group.is_empty()),
+        "the alert concurrency group should be named"
+    );
+    assert_eq!(
+        concurrency
+            .get("cancel-in-progress")
+            .and_then(serde_yaml::Value::as_bool),
+        Some(false),
+        "a newer run must not cancel an issue update in flight"
+    );
+
+    let checkout = job_steps(alert)
+        .iter()
+        .find(|step| {
+            step.get("uses")
+                .and_then(serde_yaml::Value::as_str)
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .expect("the alert job checks out its script");
+    assert_eq!(
+        checkout
+            .get("with")
+            .and_then(|with| with.get("persist-credentials"))
+            .and_then(serde_yaml::Value::as_bool),
+        Some(false),
+        "the alert job must not persist the issues-scoped token in .git"
+    );
+
+    let alert_step = step_running(alert, "python3 .github/scripts/security_audit_alert.py")
+        .expect("the alert job should run the alert script");
+    assert!(
+        !step_run(alert_step).contains("${{"),
+        "the alert script line must interpolate nothing"
+    );
+    let mut allowed = vec![
+        "github.token".to_string(),
+        "github.repository".to_string(),
+        "github.run_id".to_string(),
+        "inputs.exercise_alert".to_string(),
+        "vars.SECURITY_AUDIT_ASSIGNEE".to_string(),
+        "needs.advisory-exceptions.outputs.upcoming_lapses".to_string(),
+    ];
+    allowed.extend(
+        SECURITY_AUDIT_CHECK_JOBS
+            .iter()
+            .map(|id| format!("needs.{id}.result")),
+    );
+    let env = alert_step
+        .get("env")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("the alert step passes its inputs through env");
+    for (name, value) in env {
+        let value = value.as_str().unwrap_or_default();
+        for expression in workflow_expressions(value) {
+            assert!(
+                allowed.iter().any(|allowed| allowed == expression),
+                "alert env {name:?} interpolates `{expression}`; only job results, the run \
+                 identity and validated exception output may reach the issue"
+            );
+        }
+    }
+    let results = step_env(alert_step, "AUDIT_RESULTS");
+    for id in SECURITY_AUDIT_CHECK_JOBS {
+        assert!(
+            results.contains(&format!("{id}=${{{{ needs.{id}.result }}}}")),
+            "the alert should receive the `{id}` result:\n{results}"
+        );
+    }
+}
+
+#[test]
+fn scheduled_security_audit_alerts_before_an_exception_lapses() {
+    let audit = workflow_yaml("security-audit.yml");
+
+    let exceptions = workflow_job(&audit, "advisory-exceptions");
+    let lifecycle = step_running(
+        exceptions,
+        "check_advisory_exceptions.py --check-expiry --warn-within-days 14",
+    )
+    .expect("the nightly lifecycle check should warn 14 days ahead and fail on lapse");
+    let step_id = yaml_str(lifecycle, "id");
+    assert_eq!(
+        exceptions
+            .get("outputs")
+            .and_then(|outputs| outputs.get("upcoming_lapses"))
+            .and_then(serde_yaml::Value::as_str),
+        Some(format!("${{{{ steps.{step_id}.outputs.upcoming_lapses }}}}").as_str()),
+        "advisory-exceptions should export the exceptions inside the warning window"
+    );
+
+    let alert = workflow_job(&audit, "audit-alert");
+    let alert_step = step_running(alert, "python3 .github/scripts/security_audit_alert.py")
+        .expect("the alert job should run the alert script");
+    assert_eq!(
+        step_env(alert_step, "UPCOMING_LAPSES"),
+        "${{ needs.advisory-exceptions.outputs.upcoming_lapses }}",
+        "the alert should open the issue while an exception is inside the warning window"
+    );
+}
+
+#[test]
+fn scheduled_security_audit_can_exercise_the_alert_path() {
+    let audit = workflow_yaml("security-audit.yml");
+
+    let input = audit
+        .get("on")
+        .and_then(|on| on.get("workflow_dispatch"))
+        .and_then(|dispatch| dispatch.get("inputs"))
+        .and_then(|inputs| inputs.get("exercise_alert"))
+        .expect("workflow_dispatch should offer exercise_alert");
+    assert_eq!(yaml_str(input, "type"), "boolean");
+    assert_eq!(
+        input.get("default").and_then(serde_yaml::Value::as_bool),
+        Some(false),
+        "a dispatch should not exercise the alert unless asked"
+    );
+
+    let alert = workflow_job(&audit, "audit-alert");
+    let alert_step = step_running(alert, "python3 .github/scripts/security_audit_alert.py")
+        .expect("the alert job should run the alert script");
+    assert_eq!(
+        step_env(alert_step, "EXERCISE_ALERT"),
+        "${{ inputs.exercise_alert }}"
+    );
+}
+
+#[test]
+fn release_tag_discipline_rejects_lapsed_advisory_exceptions() {
+    let ci = workflow_yaml("ci.yml");
+
+    let discipline = workflow_job(&ci, "release-tag-discipline");
+    assert_eq!(
+        yaml_str(discipline, "name"),
+        "Release Tag Discipline",
+        "release-sbom.yml waits for this job by name"
+    );
+    let step = step_running(
+        discipline,
+        "python3 .github/scripts/check_advisory_exceptions.py --check-expiry",
+    )
+    .expect("a release tag must not ship an advisory exception past its review-by date");
+    assert_eq!(yaml_str(step, "if"), "${{ !cancelled() }}");
+}
+
+#[test]
+fn pull_request_ci_warns_before_advisory_exceptions_lapse() {
+    let ci = workflow_yaml("ci.yml");
+
+    let deny = workflow_job(&ci, "deny-advisories");
+    let step = step_running(
+        deny,
+        "python3 .github/scripts/check_advisory_exceptions.py --warn-within-days 14",
+    )
+    .expect("PR CI should warn 14 days before an exception lapses");
+    assert_eq!(
+        yaml_str(step, "if"),
+        "${{ !cancelled() }}",
+        "a failing advisories step must not hide the exception check"
+    );
+    let run = step_run(step);
+    assert!(
+        !run.contains("--check-expiry"),
+        "PR CI warns about review dates and never fails on them"
+    );
+    assert!(
+        run.contains("--pattern 'test_*.py'"),
+        "PR CI should run every security script's unit tests"
     );
 }
 
@@ -404,7 +679,7 @@ fi
 set -eu
 printf '%s\n' "rustc $*" >> "{log}"
 if [ "$#" -ge 1 ] && [ "$1" = "--version" ]; then
-  printf 'rustc 1.88.0 (fake 2025-01-01)\n'
+  printf 'rustc 1.95.0 (fake 2025-01-01)\n'
 fi
 "#,
                 log = log_path.display()
@@ -491,6 +766,34 @@ fn command_output_text(output: &std::process::Output) -> String {
     )
 }
 
+/// Every `cargo clippy` command line that a step of the CI workflow runs, in
+/// workflow order.
+fn workflow_clippy_commands() -> Vec<String> {
+    let ci =
+        fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("read CI workflow");
+    let ci: serde_yaml::Value = serde_yaml::from_str(&ci).expect("parse CI workflow");
+    let jobs = ci
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("CI workflow should define jobs");
+
+    let commands: Vec<String> = jobs
+        .values()
+        .filter_map(|job| job.get("steps").and_then(serde_yaml::Value::as_sequence))
+        .flatten()
+        .filter_map(|step| step.get("run").and_then(serde_yaml::Value::as_str))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with("cargo clippy"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !commands.is_empty(),
+        "CI workflow should run cargo clippy; no step runs it"
+    );
+    commands
+}
+
 fn yaml_str<'a>(value: &'a serde_yaml::Value, key: &str) -> &'a str {
     value
         .get(key)
@@ -502,6 +805,97 @@ fn map_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> &'a str {
     map.get(serde_yaml::Value::from(key))
         .and_then(serde_yaml::Value::as_str)
         .unwrap_or_else(|| panic!("missing string key `{key}`"))
+}
+
+fn workflow_yaml(name: &str) -> serde_yaml::Value {
+    let path = repo_root().join(".github/workflows").join(name);
+    let text = fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {name}: {err}"));
+    serde_yaml::from_str(&text).unwrap_or_else(|err| panic!("parse {name}: {err}"))
+}
+
+fn workflow_job<'a>(workflow: &'a serde_yaml::Value, id: &str) -> &'a serde_yaml::Value {
+    workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get(id))
+        .unwrap_or_else(|| panic!("workflow should define job `{id}`"))
+}
+
+fn job_needs(job: &serde_yaml::Value) -> Vec<&str> {
+    match job.get("needs") {
+        Some(serde_yaml::Value::String(one)) => vec![one.as_str()],
+        Some(serde_yaml::Value::Sequence(many)) => {
+            many.iter().filter_map(serde_yaml::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn job_steps(job: &serde_yaml::Value) -> &[serde_yaml::Value] {
+    job.get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn step_run(step: &serde_yaml::Value) -> &str {
+    step.get("run")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_default()
+}
+
+fn step_running<'a>(job: &'a serde_yaml::Value, command: &str) -> Option<&'a serde_yaml::Value> {
+    job_steps(job)
+        .iter()
+        .find(|step| step_run(step).contains(command))
+}
+
+fn step_env<'a>(step: &'a serde_yaml::Value, name: &str) -> &'a str {
+    step.get("env")
+        .and_then(|env| env.get(name))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_else(|| panic!("step should set env `{name}`"))
+}
+
+fn job_permissions(job: &serde_yaml::Value) -> Option<BTreeMap<String, String>> {
+    job.get("permissions")?
+        .as_mapping()?
+        .iter()
+        .map(|(scope, access)| Some((scope.as_str()?.to_string(), access.as_str()?.to_string())))
+        .collect()
+}
+
+fn permission_set(entries: &[(&str, &str)]) -> Option<BTreeMap<String, String>> {
+    Some(
+        entries
+            .iter()
+            .map(|(scope, access)| ((*scope).to_string(), (*access).to_string()))
+            .collect(),
+    )
+}
+
+fn grants_write(permissions: Option<&serde_yaml::Value>) -> bool {
+    match permissions {
+        Some(serde_yaml::Value::String(all)) => all.contains("write"),
+        Some(serde_yaml::Value::Mapping(scopes)) => scopes
+            .values()
+            .any(|access| access.as_str() != Some("read") && access.as_str() != Some("none")),
+        _ => false,
+    }
+}
+
+/// The trimmed inner text of every `${{ ... }}` expression in `value`.
+fn workflow_expressions(value: &str) -> Vec<&str> {
+    let mut expressions = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${{") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            expressions.push(after.trim());
+            break;
+        };
+        expressions.push(after[..end].trim());
+        rest = &after[end + 2..];
+    }
+    expressions
 }
 
 #[cfg(unix)]

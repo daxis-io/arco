@@ -163,11 +163,10 @@ impl BackpressureState {
         let base_secs = 5;
 
         // Scale up based on how far over the hard threshold we are
-        let overage_ratio = if hard_threshold > 0 {
-            lag.saturating_sub(hard_threshold) / hard_threshold
-        } else {
-            0
-        };
+        let overage_ratio = lag
+            .saturating_sub(hard_threshold)
+            .checked_div(hard_threshold)
+            .unwrap_or(0);
 
         // Cap at 60 seconds
         let total_secs = (base_secs + overage_ratio).min(60);

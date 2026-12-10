@@ -48,7 +48,7 @@ pub(super) async fn require_table(
     name: &str,
     privilege: Privilege,
 ) -> IcebergResult<(Table, ObjectAuthorization)> {
-    ctx.principal.as_ref().ok_or_else(denied)?;
+    ctx.user_id.as_ref().ok_or_else(denied)?;
     ctx.permissions
         .as_deref()
         .filter(|view| view.fresh)
@@ -73,7 +73,7 @@ pub(super) fn require(
     privilege: Privilege,
 ) -> IcebergResult<ObjectAuthorization> {
     let principal = ctx
-        .principal
+        .user_id
         .as_deref()
         .filter(|principal| !principal.is_empty())
         .ok_or_else(denied)?;

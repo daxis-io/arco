@@ -37,6 +37,56 @@ types, but should not redefine dispatch or callback payloads locally.
   unpartitioned.
 - The orchestration-owned `heartbeatTimeoutSec` is the task's liveness budget; workers
   accept `heartbeat_timeout_sec` while old envelopes use the worker's documented fallback.
+- The orchestration-owned `requiresVisibleOutput` says whether the attempt's success stays
+  `RUNNING` in public run state until an owner-verified publication is recorded. When it is
+  `true`, a successful attempt must send a publication descriptor, or report `FAILED`.
+  Workers accept `requires_visible_output`. Envelopes from older control planes omit the
+  field, and workers must not guess it.
+- `PUT /api/v1/tasks/{taskId}/output?attempt=<n>&attemptId=<id>` accepts one Parquet object,
+  up to the API's `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` cap (default 4 MiB). Larger bodies get
+  `413` with `limitBytes` in the error body. Each API process bounds concurrent uploads and
+  answers excess ones with `503` and `Retry-After`. It is authenticated only by the task token
+  and allowed when the completion callback would accept the resulting descriptor for the
+  attempt: it is dispatched or running, it already succeeded with no publication bound (late
+  publication), or it succeeded with that same publication bound (an identical re-upload, which returns the
+  same immutable claim without owner evidence).
+  An attempt in `RETRY_WAIT` or with no executing attempt is refused, a documented subset.
+  The rule is checked before the body is read, immediately before the write, and after the
+  write; when the last check fails the descriptor is withheld. A completion descriptor whose
+  path resolves, as the object-store adapter resolves it, into the reserved
+  `outputs/{run}/{task}/attempt-*/part-*.parquet` shape must be exactly the attempt's own key
+  (400 for a non-canonical spelling, 409 for another key); other paths are unchanged. Arco chooses the key,
+  `outputs/{runId}/{taskKey}/attempt-{attempt}-{attemptId}/part-00000.parquet` under the
+  workspace root, writes it create-only through its own storage adapter, and returns
+  `TaskOutputUploadResponse { created, publication }`. The worker sends `publication`
+  unchanged in its completion callback, so a worker never needs storage credentials.
+  Re-uploading identical bytes for the same attempt returns the same descriptor with
+  `created: false`; different bytes conflict with `409`. Verification of the descriptor is
+  unchanged.
+- The orchestration-owned `inputs` lists the upstream inputs the run's accepted, frozen plan
+  binds to the task: `{"version": 1, "bindings": [{"name", "assetKey", "taskKey"}]}`, one
+  binding per planned dependency on an asset task in the same run, sorted by name. In
+  version 1 `name` is the upstream asset's canonical key (`namespace.name`). Runs with an
+  accepted plan carry the field even when it binds nothing; envelopes from older control
+  planes and legacy runs omit it. Workers preserve unknown versions as opaque
+  and reject only reads that need the unsupported bindings.
+- `GET /api/v1/tasks/{taskId}/inputs/{name}?attempt=<n>&attemptId=<id>` returns one bound
+  input: the upstream task's owner-verified Parquet publication, with its SHA-256 in
+  `x-arco-input-checksum-sha256`. It is authenticated only by the task token and fenced like
+  the callbacks: 404 outside the token's tenant and workspace, 401 for a superseded attempt,
+  409 for a stale `attempt`/`attemptId` or an attempt that is not dispatched or running.
+  Arco re-checks the object's version, size and checksum against the bound descriptor and
+  sends nothing unless all of it matched. Temporary storage errors return retryable
+  503 `input_storage_unavailable`, and identity mismatches return non-retryable
+  500 `input_integrity_mismatch`. Neither discloses backend diagnostics.
+  An upstream output that is not owner-verified yet is 409 `input_not_visible` with
+  `Retry-After` and `upstreamState` (retryable). A publication outside the server-minted
+  key for its attempt is 422 `input_not_servable`. An upstream that publishes no output is 422
+  `input_not_published`; an upstream the task declares but the run did not select is 422
+  `input_not_in_run`, since inputs outside the run are not served yet; any other name is 404
+  `input_not_found`. A publication over the API's `ARCO_FLOW_TASK_INPUT_MAX_BYTES` cap
+  (default 4 MiB) is 413 with `limitBytes`. Reads share the upload route's per-process
+  permits (503 with `Retry-After` when exhausted). The worker-pull pilot blocks this route.
 - Heartbeat cancellation is cooperative. The embedded synchronous Python worker stops publishing
   success after cancellation is observed, but it cannot preempt an asset function that has not
   returned.
@@ -61,8 +111,8 @@ let envelope = WorkerDispatchEnvelope {
     execution_location_id: None,
     partition_key: Some("date=d:2026-01-01".to_string()),
     heartbeat_timeout_sec: Some(300),
-    partition_key: None,
-    heartbeat_timeout_sec: Some(300),
+    requires_visible_output: Some(true),
+    inputs: None,
     worker_queue: "default-queue".to_string(),
     callback_base_url: "https://api.arco.dev".to_string(),
     task_token: "<task-scoped-jwt>".to_string(),

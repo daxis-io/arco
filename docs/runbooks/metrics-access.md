@@ -11,18 +11,19 @@ It focuses on how `/metrics` is exposed (or intentionally not exposed) in differ
 
 ## Decision Summary
 
-- API `/metrics` is intentionally unavailable in `Posture::Public` (HTTP 404) to prevent exposing attacker-amplifiable, high-cardinality metrics surfaces on a public endpoint.
-- API `/metrics` remains available (unauthenticated) in `Posture::Dev` and `Posture::Private` where the service is not publicly reachable.
+- API `/metrics` is intentionally unavailable on the API listener in `Posture::Public` (HTTP 404) to prevent exposing attacker-amplifiable, high-cardinality metrics surfaces on a public endpoint.
+- API `/metrics` remains available in `Posture::Dev` and `Posture::Private` where the service is not publicly reachable. It is gated by `ARCO_METRICS_SECRET` when that is set.
+- Every service binary can serve `/metrics`, `/health` and `/ready` on a separate internal operations listener (`ARCO_METRICS_ADDR`, off by default). In `Posture::Public` this is the scrape path for API metrics. See [Internal operations listener](#internal-operations-listener-arco_metrics_addr).
 - Compactor `/metrics` is mounted with an optional auth gate in code, and is protected via infrastructure controls:
   - Internal-only ingress
-  - Cloud Run IAM (restrict which principals can invoke the service)
+  - Invoker access control on the hosting platform (restrict which principals can invoke the service)
 
 Implementation references:
 
 - API `/metrics` gating: `crates/arco-api/src/server.rs`
 - API metrics exporter and `/metrics` handler: `crates/arco-api/src/metrics.rs`
 - Compactor `/metrics` route: `crates/arco-compactor/src/main.rs`
-- Cloud Run ingress and deployment wiring: `infra/terraform/cloud_run.tf`
+- Deployment requirements: `docs/guide/src/operations/deploying.md`
 
 ## API: `/metrics` Behavior By Posture
 
@@ -37,7 +38,7 @@ Source: `crates/arco-api/src/server.rs` (handler and router wiring).
 Notes:
 
 - The API currently exports Prometheus-formatted metrics via the `metrics_exporter_prometheus` recorder (`crates/arco-api/src/metrics.rs`).
-- In `Posture::Public`, the API does not provide an alternate authenticated metrics endpoint; it is simply not available via HTTP.
+- In `Posture::Public`, the API listener never serves `/metrics`. Enable the internal operations listener to scrape a public API.
 
 ## Compactor: `/metrics` Access Model
 
@@ -47,8 +48,8 @@ The compactor supports two layers of `/metrics` protection:
 
 ### Layer 1: Infrastructure Controls (Primary)
 
-- On GCP Cloud Run, the compactor service is configured with internal-only ingress (`infra/terraform/cloud_run.tf`).
-- Cloud Run IAM is used to restrict who can invoke the service (for example, scheduled triggers use OIDC tokens; see `infra/terraform/cloud_run.tf`).
+- Deploy the compactor with internal-only ingress, so only trusted networks can reach it.
+- Use the hosting platform's invoker access control to restrict who can invoke the service (for example, scheduled triggers present OIDC tokens).
 
 ### Layer 2: Code-Level Secret Gate (Defense-in-Depth)
 
@@ -109,12 +110,12 @@ curl -H "X-Metrics-Secret: your-shared-secret" http://compactor:8081/metrics
 
 Operational implication:
 
-- For Cloud Run deployments: rely primarily on infrastructure controls (internal ingress + IAM)
-- For non-Cloud-Run or defense-in-depth: set `ARCO_METRICS_SECRET` and configure collectors accordingly
+- Where the platform provides internal-only ingress and invoker access control: rely primarily on those infrastructure controls
+- Where it does not, or for defense-in-depth: set `ARCO_METRICS_SECRET` and configure collectors accordingly
 
-## Residual Risk: Non-Cloud-Run Deployments
+## Residual Risk: Deployments Without Ingress Controls
 
-If the compactor is deployed outside Cloud Run (or without equivalent controls), `/metrics` may become reachable without authentication.
+If the compactor is deployed without internal-only ingress and invoker access control (or equivalent controls), `/metrics` may become reachable without authentication.
 
 Residual risks include:
 
@@ -122,18 +123,54 @@ Residual risks include:
 - Increased attack surface for resource exhaustion (scrape amplification)
 - Information disclosure via metric names/labels
 
-Required mitigations in non-Cloud-Run environments:
+Required mitigations in those environments:
 
 - Ensure the compactor listener is only reachable from a trusted network segment.
 - Prefer an internal load balancer / ingress that enforces authentication and rate limits.
 - If untrusted scrapes are possible, enforce an explicit scrape rate limit at the ingress/LB (treat `/metrics` as a DoS surface).
 - Do not expose `/metrics` directly on a public interface.
 
+## Internal operations listener (`ARCO_METRICS_ADDR`)
+
+Source: `crates/arco-core/src/lifecycle.rs` (settings), with the per-service routers in `crates/arco-api/src/server.rs`, `crates/arco-compactor/src/main.rs` and `crates/arco-flow/src/service.rs`.
+
+Setting `ARCO_METRICS_ADDR` to an `IP:PORT` literal starts a second listener on that address in `arco-api`, `arco-compactor serve`, every Flow service binary and `arco_flow_worker`. It serves:
+
+| Route | Behavior |
+|---|---|
+| `GET /metrics` | Prometheus text, in every posture. When `ARCO_METRICS_SECRET` is set, every service requires it (`X-Metrics-Secret: <secret>` or `Authorization: Bearer <secret>`). `arco-api` and the Flow binaries answer 401 without the secret; `arco-compactor` keeps its existing 403. |
+| `GET /health` | Liveness, always 200. |
+| `GET /ready` | The service's readiness check, or `503 shutting down` once a shutdown signal has arrived. |
+
+The listener is off by default. Startup fails if the address is invalid or cannot be bound. Port 0 binds an ephemeral port, logged as `ops_addr` in the startup line.
+
+Network requirement: bind it to an internal interface only. Use loopback for a sidecar collector, or a pod or private network address that no ingress, load balancer or public port mapping exposes. Do not publish this port the way the API port is published. Treat it like the compactor's `/metrics`, a scrape-amplifiable surface. Setting `ARCO_METRICS_SECRET` adds a code-level gate as defense in depth.
+
+The listener keeps accepting until the process exits. While the service drains, `/ready` returns 503 and `/metrics` stays scrapeable, so the drain itself is observable. The process exits when the drain completes, or at the drain deadline (`ARCO_SHUTDOWN_TIMEOUT_SECONDS` after the signal) after logging what was still in flight.
+
+Example (public API, collector in the same private network):
+
+```bash
+export ARCO_API_PUBLIC=true
+export ARCO_METRICS_ADDR=10.0.0.12:9464        # private interface, not exposed by the ingress
+export ARCO_METRICS_SECRET="your-shared-secret"  # optional defense in depth
+```
+
+```yaml
+scrape_configs:
+  - job_name: arco-api
+    static_configs:
+      - targets: ['10.0.0.12:9464']
+    authorization:
+      type: Bearer
+      credentials: 'your-shared-secret'
+```
+
 ## Operational Guidance: Public Deployments
 
 ### What changes in Public posture
 
-- API `/metrics` returns 404 in `Posture::Public` and cannot be scraped, even from internal networks.
+- API `/metrics` returns 404 on the API listener in `Posture::Public`. Scrape the internal operations listener (`ARCO_METRICS_ADDR`) instead.
 - Compactor `/metrics` is intended to remain private (internal-only) and can still be scraped internally if the network path exists.
 
 ### Recommended collection strategy
@@ -142,17 +179,18 @@ For deployments that must run the API in `Posture::Public`, treat metrics collec
 
 Collector reference:
 
-- Baseline collector config: `infra/monitoring/otel-collector.yaml`
+- Baseline collector config: `monitoring/otel-collector.yaml`
 
 Important reality check:
 
-- The checked-in `infra/monitoring/otel-collector.yaml` configures both a Prometheus receiver and an OTLP receiver; the metrics pipeline accepts either.
+- The checked-in `monitoring/otel-collector.yaml` configures both a Prometheus receiver and an OTLP receiver; the metrics pipeline accepts either.
 - The API currently exports Prometheus metrics only (`crates/arco-api/src/metrics.rs`) and does not provide an OTLP metrics exporter.
 
 As a result, collecting API metrics in `Posture::Public` requires one of the following operational approaches:
 
-1. Preferred (future-facing): Add OTLP metric export from services and configure the collector to receive OTLP.
-2. Alternative (private-only): Keep API in `Posture::Private` (not internet-facing) so an internal collector can scrape `/metrics`.
+1. Preferred today: enable the internal operations listener (`ARCO_METRICS_ADDR`) on a private interface and scrape it from a trusted network. See above.
+2. Future-facing: add OTLP metric export from services and configure the collector to receive OTLP.
+3. Alternative (private-only): keep the API in `Posture::Private` (not internet-facing) so an internal collector can scrape `/metrics` on the API listener.
 
 ### OTLP push pipeline (operator steps)
 
@@ -160,7 +198,7 @@ This is the intended model for public deployments:
 
 1. Run an OpenTelemetry Collector reachable only from trusted networks.
 2. Configure services to export metrics via OTLP to that collector.
-3. Export from the collector to the destination backend (for example, Google Cloud Monitoring).
+3. Export from the collector to the destination backend (any OTLP-compatible backend).
 
 A minimal collector adjustment (example only) looks like:
 
@@ -175,22 +213,24 @@ service:
   pipelines:
     metrics:
       receivers: [otlp]
-      exporters: [googlecloud]
+      exporters: [otlp]
 ```
 
-Use `infra/monitoring/otel-collector.yaml` as the baseline and extend it with an OTLP receiver and an OTLP-based metrics pipeline appropriate for your environment.
+Use `monitoring/otel-collector.yaml` as the baseline and extend it with an OTLP receiver and an OTLP-based metrics pipeline appropriate for your environment.
 
 ### Internal scraping for compactor
 
 Even in public API deployments, you can typically keep scraping compactor metrics internally if:
 
-- The compactor remains internal-only (`infra/terraform/cloud_run.tf`), and
-- Only trusted principals can invoke it (Cloud Run IAM), and
+- The compactor remains internal-only, and
+- Only trusted principals can invoke it (the platform's invoker access control), and
 - Your collector runs in the same private network context.
 
 ## Troubleshooting
 
 - API in Public posture returns 404 for `/metrics`:
-  - This is expected. Do not treat it as an outage; use a public-safe metrics strategy instead.
+  - This is expected on the API listener. Do not treat it as an outage. Scrape `ARCO_METRICS_ADDR` instead.
+- Internal operations listener unreachable:
+  - Check that `ARCO_METRICS_ADDR` names an address the collector can route to. A loopback address is reachable only from the same host or pod. The startup log line `internal operations listener enabled` confirms the bind.
 - Compactor metrics unexpectedly reachable from the internet:
-  - Treat as a security incident. Verify ingress settings and IAM restrictions in `infra/terraform/cloud_run.tf` and any external load balancers.
+  - Treat as a security incident. Verify the deployment's ingress settings, invoker access control and any external load balancers.

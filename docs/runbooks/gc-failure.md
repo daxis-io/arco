@@ -29,13 +29,11 @@ This runbook covers troubleshooting and recovery for garbage collection (GC) fai
 - Retention policy too conservative
 
 **Diagnosis**:
-```bash
-# Check GC logs for recent runs
-gcloud logging read 'jsonPayload.metric="arco_gc_run_completed"' --limit=10
-
-# Check for GC errors
-gcloud logging read 'jsonPayload.metric="arco_gc_errors_total"' --limit=10
-```
+- In the log backend that collects the compactor's structured (JSON) logs,
+  search for recent records whose `metric` field is `arco_gc_run_completed`.
+- Search the same logs for `arco_gc_errors_total` records.
+- The Prometheus series of the same names (see Quick Reference) answer both
+  questions from metrics.
 
 **Resolution**:
 1. Verify compactor is deployed and healthy
@@ -51,17 +49,15 @@ gcloud logging read 'jsonPayload.metric="arco_gc_errors_total"' --limit=10
 - Permission denied reading manifests
 - Corrupted manifest JSON
 
-**Diagnosis**:
-```bash
-# Check manifest accessibility
-gsutil cat gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/manifests/root.manifest.json
-
-# Check storage permissions
-gcloud storage buckets get-iam-policy gs://BUCKET
-```
+**Diagnosis** (object keys are relative to the workspace root
+`tenant=TENANT/workspace=WORKSPACE/` in the catalog bucket; use your storage
+provider's tools to read and list them):
+- Confirm the GC identity can read `manifests/root.manifest.json`.
+- Review the bucket access policy that applies to the GC identity.
 
 **Resolution**:
-1. Verify service account has `roles/storage.objectUser`
+1. Verify the GC identity can read, write and delete objects under the
+   workspace root
 2. Validate manifest JSON is well-formed
 3. If manifest is corrupted, restore from backup or recreate
 
@@ -73,15 +69,10 @@ gcloud storage buckets get-iam-policy gs://BUCKET
 - Ledger files have restricted permissions
 - Watermark not advancing (compactor issue)
 
-**Diagnosis**:
-```bash
-# Check ledger directory
-gsutil ls gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/ledger/executions/
-
-# Check watermark in manifest
-gsutil cat gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/manifests/executions.manifest.json \
-  | jq '.watermarkEventId, .lastCompactionAt'
-```
+**Diagnosis** (keys relative to the workspace root, as above):
+- List `ledger/executions/`.
+- Read `manifests/executions.manifest.json` and check the watermark with
+  `jq '.watermarkEventId, .lastCompactionAt'`.
 
 **Resolution**:
 1. If watermark is stuck, investigate compactor health
@@ -95,20 +86,15 @@ gsutil cat gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/manifests/executions.ma
 - Snapshot files locked by active readers
 - Delete permission denied
 
-**Diagnosis**:
-```bash
-# List snapshot versions
-gsutil ls gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/snapshots/catalog/
-
-# Check the current pointer target, then inspect that immutable manifest
-gsutil cat gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/manifests/catalog.pointer.json \
-  | jq '.manifestPath'
-```
+**Diagnosis** (keys relative to the workspace root, as above):
+- List the snapshot versions under `snapshots/catalog/`.
+- Read `manifests/catalog.pointer.json`, find the current target with
+  `jq '.manifestPath'`, then inspect that immutable manifest.
 
 **Resolution**:
 1. Verify GC service account has delete permissions
 2. Wait for active readers to complete (delay_hours setting)
-3. If snapshot is corrupted, it may not be deletable - contact cloud support
+3. If snapshot is corrupted, it may not be deletable - contact your storage provider's support
 
 ## Manual GC Operations
 
@@ -157,11 +143,9 @@ let result = collector.collect().await?;
 If GC accidentally deletes needed data:
 
 1. **Stop GC immediately** - Scale down compactor
-2. **Check GCS versioning** - If enabled, objects can be restored:
-   ```bash
-   gsutil ls -a gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/snapshots/
-   gsutil cp gs://BUCKET/path/to/file#generation ./recovered_file
-   ```
+2. **Check object versioning** - If the bucket retains noncurrent object
+   versions, list the versions under the workspace's `snapshots/` prefix and
+   restore the needed version with your storage provider's tools
 3. **Restore from manifest backup** - Commits directory has audit trail
 4. **Re-compact if needed** - Ledger events may need re-processing
 
@@ -197,9 +181,9 @@ If storage is growing too fast:
   annotations:
     summary: "GC encountered errors"
 
-# Alert: Storage growth
+# Alert: Storage growth (arco_storage_bytes_total is refreshed by GC runs)
 - alert: ArcoStorageGrowth
-  expr: rate(gcs_bucket_size_bytes{bucket="arco-catalog"}[24h]) > 1e9
+  expr: sum(delta(arco_storage_bytes_total[24h])) > 1e9
   for: 1h
   labels:
     severity: warning

@@ -24,14 +24,16 @@ pub struct IcebergRequestContext {
     pub tenant: String,
     /// Workspace identifier.
     pub workspace: String,
-    /// Principal established by the embedding server's authentication middleware.
-    pub principal: Option<String>,
     /// Compiled grants from the authority for this request's tenant and workspace.
     pub permissions: Option<Arc<CompiledPermissionSet>>,
     /// Request ID for tracing/correlation.
     pub request_id: String,
     /// Optional idempotency key (safe retries).
     pub idempotency_key: Option<String>,
+    /// The verified principal, injected by the hosting server's
+    /// authentication middleware. The standalone header-based context never
+    /// sets it: a header the server did not authenticate is not a principal.
+    pub user_id: Option<String>,
 }
 
 impl IcebergRequestContext {
@@ -64,10 +66,10 @@ impl IcebergRequestContext {
         Ok(Self {
             tenant,
             workspace,
-            principal: None,
             permissions: None,
             request_id,
             idempotency_key: header_string(headers, "Idempotency-Key"),
+            user_id: None,
         })
     }
 }
@@ -145,7 +147,6 @@ mod tests {
         let ctx = IcebergRequestContext::from_headers(&headers).expect("context");
         assert_eq!(ctx.tenant, "acme");
         assert_eq!(ctx.workspace, "prod");
-        assert!(ctx.principal.is_none());
         assert!(ctx.permissions.is_none());
         assert!(ctx.request_id.len() >= 26);
     }

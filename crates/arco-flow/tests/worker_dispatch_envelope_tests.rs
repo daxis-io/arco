@@ -20,6 +20,8 @@ fn sample_envelope() -> WorkerDispatchEnvelope {
         execution_location_id: Some("local-dev".to_string()),
         partition_key: Some("date=d:2026-01-01".to_string()),
         heartbeat_timeout_sec: Some(300),
+        requires_visible_output: Some(true),
+        inputs: None,
         worker_queue: "default-queue".to_string(),
         callback_base_url: "https://api.arco.dev".to_string(),
         task_token: "jwt-token".to_string(),
@@ -59,6 +61,7 @@ fn worker_dispatch_envelope_round_trips_json() {
     assert_eq!(parsed.execution_location_id.as_deref(), Some("local-dev"));
     assert_eq!(parsed.partition_key.as_deref(), Some("date=d:2026-01-01"));
     assert_eq!(parsed.heartbeat_timeout_sec, Some(300));
+    assert_eq!(parsed.requires_visible_output, Some(true));
     assert_eq!(parsed.worker_queue, "default-queue");
     assert_eq!(parsed.callback_base_url, "https://api.arco.dev");
     assert_eq!(parsed.task_token, "jwt-token");
@@ -84,6 +87,7 @@ fn worker_dispatch_envelope_writes_canonical_camel_case_json() {
     assert_eq!(value["executionLocationId"], "local-dev");
     assert_eq!(value["partitionKey"], "date=d:2026-01-01");
     assert_eq!(value["heartbeatTimeoutSec"], 300);
+    assert_eq!(value["requiresVisibleOutput"], true);
     assert!(value.get("callbackTaskId").is_none());
     assert!(value.get("task_id").is_none());
     assert!(value.get("callback_base_url").is_none());
@@ -142,6 +146,7 @@ fn worker_dispatch_envelope_accepts_legacy_json_without_partition_scope() {
 
     assert_eq!(parsed.partition_key, None);
     assert_eq!(parsed.heartbeat_timeout_sec, None);
+    assert_eq!(parsed.requires_visible_output, None);
 }
 
 #[test]
@@ -159,11 +164,13 @@ fn worker_dispatch_envelope_omits_partition_scope_when_absent() {
     let mut envelope = sample_envelope();
     envelope.partition_key = None;
     envelope.heartbeat_timeout_sec = None;
+    envelope.requires_visible_output = None;
 
     let value = serde_json::to_value(&envelope).expect("serialize envelope");
 
     assert!(value.get("partitionKey").is_none());
     assert!(value.get("heartbeatTimeoutSec").is_none());
+    assert!(value.get("requiresVisibleOutput").is_none());
 }
 
 #[test]

@@ -10,11 +10,11 @@ use super::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer};
 use crate::error::{Error, Result};
 
 /// HTTP sender that acknowledges only durable operator ingress responses.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct OperatorHttpEnqueuer {
     client: reqwest::Client,
-    ingress_url: String,
-    token: String,
+    ingress_url: arco_core::Redacted<String>,
+    token: arco_core::Redacted<String>,
 }
 
 #[derive(Serialize)]
@@ -49,8 +49,8 @@ impl OperatorHttpEnqueuer {
             .map_err(|error| Error::configuration(format!("HTTP client: {error}")))?;
         Ok(Self {
             client,
-            ingress_url,
-            token,
+            ingress_url: ingress_url.into(),
+            token: token.into(),
         })
     }
 }
@@ -84,13 +84,16 @@ impl HttpTaskEnqueuer for OperatorHttpEnqueuer {
         };
         let response = self
             .client
-            .post(&self.ingress_url)
-            .bearer_auth(&self.token)
+            .post(self.ingress_url.expose_str())
+            .bearer_auth(self.token.expose_str())
             .json(&task)
             .send()
             .await
             .map_err(|error| {
-                Error::dispatch(format!("HTTP ingress acceptance uncertain: {error}"))
+                Error::dispatch(format!(
+                    "HTTP ingress acceptance uncertain: {}",
+                    error.without_url()
+                ))
             })?;
         match response.status().as_u16() {
             202 => Ok(EnqueueResult::Enqueued {
@@ -110,9 +113,25 @@ impl HttpTaskEnqueuer for OperatorHttpEnqueuer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use axum::{Json, Router};
+
+    #[test]
+    fn ingress_debug_redacts_url_userinfo() {
+        let password = "ingress-url-password-sentinel";
+        let token = "ingress-token-sentinel";
+        let ingress = OperatorHttpEnqueuer::new(
+            format!("https://user:{password}@worker.example"),
+            token.into(),
+        )
+        .expect("valid ingress config");
+        let debug = format!("{ingress:?}");
+        for (field, secret) in [("ingress_url", password), ("token", token)] {
+            assert!(!debug.contains(secret), "{field} leaked from ingress Debug");
+        }
+    }
 
     #[tokio::test]
     async fn operator_ingress_acknowledges_only_known_acceptance_statuses() {

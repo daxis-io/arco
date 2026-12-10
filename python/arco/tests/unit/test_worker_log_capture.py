@@ -22,7 +22,7 @@ class _RecordingClient:
     def task_completed(self, **kwargs: Any) -> None:
         _ = kwargs
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         with self._lock:
             self.log_calls.append(kwargs)
 
@@ -117,15 +117,15 @@ def test_concurrent_dispatches_upload_only_task_local_output() -> None:
 
     assert not errors
     assert all(not thread.is_alive() for thread in threads)
-    logs_by_task = {call["task_key"]: call for call in client.log_calls}
-    assert set(logs_by_task) == {"task-a", "task-b"}
-    assert "only-task-a-before" in logs_by_task["task-a"]["stdout"]
-    assert "only-task-a-after" in logs_by_task["task-a"]["stdout"]
-    assert "only-task-b" not in logs_by_task["task-a"]["stdout"]
-    assert "only-task-b-before" in logs_by_task["task-b"]["stdout"]
-    assert "only-task-b-after" in logs_by_task["task-b"]["stdout"]
-    assert "only-task-a" not in logs_by_task["task-b"]["stdout"]
-    assert logs_by_task["task-a"]["task_token"] == _envelope("task-a").task_token
-    assert logs_by_task["task-b"]["task_token"] == _envelope("task-b").task_token
-    assert logs_by_task["task-a"]["callback_base_url"] == "https://callbacks.example"
-    assert logs_by_task["task-b"]["callback_base_url"] == "https://callbacks.example"
+    logs_by_task = {call["task_id"]: call for call in client.log_calls}
+    assert set(logs_by_task) == {"task-task-a", "task-task-b"}
+    assert "only-task-a-before" in logs_by_task["task-task-a"]["stdout"]
+    assert "only-task-a-after" in logs_by_task["task-task-a"]["stdout"]
+    assert "only-task-b" not in logs_by_task["task-task-a"]["stdout"]
+    assert "only-task-b-before" in logs_by_task["task-task-b"]["stdout"]
+    assert "only-task-b-after" in logs_by_task["task-task-b"]["stdout"]
+    assert "only-task-a" not in logs_by_task["task-task-b"]["stdout"]
+    assert logs_by_task["task-task-a"]["task_token"] == _envelope("task-a").task_token
+    assert logs_by_task["task-task-b"]["task_token"] == _envelope("task-b").task_token
+    assert logs_by_task["task-task-a"]["callback_base_url"] == "https://callbacks.example"
+    assert logs_by_task["task-task-b"]["callback_base_url"] == "https://callbacks.example"

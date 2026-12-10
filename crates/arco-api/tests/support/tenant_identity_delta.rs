@@ -9,14 +9,16 @@ use arco_catalog::state_store::identity_probe::{IdentityMutation, PrincipalIdent
 use arco_catalog::{CatalogError, Result};
 use arco_core::IdentityStorage;
 use arco_core::storage::{MemoryBackend, StorageBackend};
+use arco_delta::DeltaCommitCoordinator;
 use arco_uc::{CompiledPermissionSource, MetastorePermissionSource};
 use axum::http::StatusCode;
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{
     JWT_ISSUER, READER, STORAGE_ROOT, ServerBuilder, TENANT, WORKSPACE, commit_delta,
-    delta_orders_commit, extension_path, managed_delta_fixture, post_json, production_rs256_config,
-    table_read_rs256_jwt,
+    delta_orders_commit, event_streams::seed_activity_table, extension_path, managed_delta_fixture,
+    post_json, production_rs256_config, table_read_rs256_jwt,
 };
 
 struct TenantIdentityPermissions {
@@ -155,6 +157,80 @@ async fn tenant_principal_disablement_fences_in_flight_and_pinned_delta_reads() 
     );
     let (status, denied) = post_json(&router, &read, &jwt, request).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(ledger.latest_watermark().await.unwrap(), grant_cut);
+}
+
+#[tokio::test]
+async fn tenant_principal_disablement_fences_an_admitted_event_batch() {
+    const RECORDER: &str = "event_recorder";
+    const BATCH: &str = "/api/v1/event-streams/query-activity/events/batch";
+    let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let fixture = seed_activity_table(backend.clone(), STORAGE_ROOT, WORKSPACE, RECORDER).await;
+    let identity = Arc::new(
+        PrincipalIdentityStore::new(IdentityStorage::new(backend.clone(), TENANT).unwrap())
+            .unwrap(),
+    );
+    let (recorder, cut) = identity
+        .commit(
+            IdentityMutation::Onboard {
+                name: "Event recorder".into(),
+                kind: PrincipalKind::ServicePrincipal,
+                issuer: JWT_ISSUER.into(),
+                subject: RECORDER.into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let permissions = Arc::new(TenantIdentityPermissions {
+        identity: identity.clone(),
+        workspace: MetastorePermissionSource::new(backend.clone()),
+        disable_after: Mutex::new(None),
+    });
+    let mut config = production_rs256_config(STORAGE_ROOT);
+    config.unity_catalog.activity_tables =
+        serde_json::from_value(json!({(format!("{TENANT}/{WORKSPACE}")): fixture.table_id}))
+            .unwrap();
+    let router = ServerBuilder::new()
+        .config(config)
+        .storage_backend(backend)
+        .build()
+        .test_router_with_catalog_permissions(permissions.clone());
+    let recorder_jwt = table_read_rs256_jwt(TENANT, WORKSPACE, RECORDER);
+    let event = || {
+        json!({
+            "schemaVersion": 1, "sourceEventId": Uuid::now_v7(),
+            "occurredAtMs": 1_800_000_000_000_i64,
+            "fields": {
+                "stage": "admission", "outcome": "admitted", "surface_id": "example",
+                "release_id": null, "operation_id": "record_event"
+            }
+        })
+    };
+    let batch = || json!({"events": [event(), event()]});
+    let (status, committed) = post_json(&router, BATCH, &recorder_jwt, batch()).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    for member in committed["results"].as_array().unwrap() {
+        assert_eq!(member["commitVersion"], 1, "{member}");
+    }
+
+    let ledger = MetastoreLedger::new(fixture.storage.clone()).unwrap();
+    let grant_cut = ledger.latest_watermark().await.unwrap();
+    // Disable just after the second member's preparation check returns the old cut.
+    *permissions.disable_after.lock().unwrap() = Some((4, recorder.principal_id));
+    let (status, denied) = post_json(&router, BATCH, &recorder_jwt, batch()).await;
+    assert_ne!(identity.current_token().await.unwrap(), cut);
+    assert_eq!(status, StatusCode::OK, "{denied}");
+    let results = denied["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for member in results {
+        assert_eq!(member["status"], 403, "{member}");
+        assert!(member.get("commitVersion").is_none(), "{member}");
+    }
+
+    let coordinator =
+        DeltaCommitCoordinator::new(fixture.storage, Uuid::parse_str(&fixture.table_id).unwrap());
+    assert_eq!(coordinator.finalized_version().await.unwrap(), 1);
     assert_eq!(ledger.latest_watermark().await.unwrap(), grant_cut);
 }
 

@@ -2,8 +2,10 @@
 //!
 //! This service receives Cloud Tasks timer callbacks and appends `TimerFired`
 //! facts to the orchestration ledger.
+//!
+//! Drains on `SIGTERM`/`SIGINT`, serves `/ready`, and can expose `/metrics`
+//! on the internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -23,6 +25,7 @@ use arco_flow::orchestration::LedgerWriter;
 use arco_flow::orchestration::compactor::fold::TimerType as FoldTimerType;
 use arco_flow::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TimerType};
 use arco_flow::orchestration::flow_service::append_events_and_compact;
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 #[derive(Clone)]
@@ -30,7 +33,7 @@ struct AppState {
     tenant_id: String,
     workspace_id: String,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<arco_core::Redacted<String>>,
 }
 
 #[derive(Clone)]
@@ -138,7 +141,10 @@ async fn timer_fired_handler(
 
     append_events_and_compact(
         &state.ledger,
-        state.orch_compactor_url.as_deref(),
+        state
+            .orch_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
         vec![event],
     )
     .await?;
@@ -260,12 +266,19 @@ async fn internal_auth_middleware(
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start() }).await)
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+fn start() -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
     let port = resolve_port()?;
-    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL");
+    let orch_compactor_url = optional_env("ARCO_FLOW_COMPACTOR_URL").map(arco_core::Redacted::new);
     let internal_auth = build_internal_auth()?;
 
     let backend = from_bucket(&bucket)?;
@@ -293,14 +306,12 @@ async fn main() -> Result<()> {
         .route("/internal/timers/fired", timer_route)
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    Ok(FlowService {
+        name: "arco-flow-timer-ingest",
+        port,
+        app,
+        metrics: None,
+    })
 }
 
 #[cfg(test)]

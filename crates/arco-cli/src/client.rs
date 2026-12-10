@@ -10,8 +10,8 @@ use crate::Config;
 /// API client for Arco orchestration endpoints.
 pub struct ApiClient {
     client: Client,
-    base_url: String,
-    token: Option<String>,
+    base_url: arco_core::Redacted<String>,
+    token: Option<arco_core::Redacted<String>>,
 }
 
 impl ApiClient {
@@ -43,17 +43,28 @@ impl ApiClient {
         workspace_id: &str,
         request: TriggerRunRequest,
     ) -> Result<TriggerRunResponse> {
-        let url = format!("{}/api/v1/workspaces/{workspace_id}/runs", self.base_url);
+        let url = format!(
+            "{}/api/v1/workspaces/{workspace_id}/runs",
+            self.base_url.expose_str()
+        );
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -69,18 +80,26 @@ impl ApiClient {
     pub async fn get_run(&self, workspace_id: &str, run_id: &str) -> Result<RunResponse> {
         let url = format!(
             "{}/api/v1/workspaces/{workspace_id}/runs/{run_id}",
-            self.base_url
+            self.base_url.expose_str()
         );
 
         let mut req = self.client.get(&url);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -101,18 +120,26 @@ impl ApiClient {
     ) -> Result<RerunRunResponse> {
         let url = format!(
             "{}/api/v1/workspaces/{workspace_id}/runs/{run_id}/rerun",
-            self.base_url
+            self.base_url.expose_str()
         );
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -130,20 +157,31 @@ impl ApiClient {
         workspace_id: &str,
         limit: Option<u32>,
     ) -> Result<ListRunsResponse> {
-        let mut url = format!("{}/api/v1/workspaces/{workspace_id}/runs", self.base_url);
+        let mut url = format!(
+            "{}/api/v1/workspaces/{workspace_id}/runs",
+            self.base_url.expose_str()
+        );
         if let Some(limit) = limit {
             url = format!("{url}?limit={limit}");
         }
 
         let mut req = self.client.get(&url);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -163,18 +201,26 @@ impl ApiClient {
     ) -> Result<RunKeyBackfillResponse> {
         let url = format!(
             "{}/api/v1/workspaces/{workspace_id}/runs/run-key/backfill",
-            self.base_url
+            self.base_url.expose_str()
         );
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -194,18 +240,26 @@ impl ApiClient {
     ) -> Result<DeployManifestResponse> {
         let url = format!(
             "{}/api/v1/workspaces/{workspace_id}/manifests",
-            self.base_url
+            self.base_url.expose_str()
         );
 
         let mut req = self.client.post(&url).json(&request);
         if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
+            req = req.bearer_auth(token.expose_str());
         }
 
-        let response = req.send().await.context("Failed to send request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to send request")?;
 
         if response.status().is_success() {
-            response.json().await.context("Failed to parse response")
+            response
+                .json()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Failed to parse response")
         } else {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();

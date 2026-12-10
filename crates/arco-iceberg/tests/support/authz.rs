@@ -84,7 +84,7 @@ fn context(req: &Request) -> IcebergRequestContext {
     IcebergRequestContext {
         tenant: header("X-Tenant-Id").expect("fixture tenant"),
         workspace: header("X-Workspace-Id").expect("fixture workspace"),
-        principal: Some(PRINCIPAL.to_string()),
+        user_id: Some(PRINCIPAL.to_string()),
         permissions: None,
         request_id: header("X-Request-Id").unwrap_or_else(|| ulid::Ulid::new().to_string()),
         idempotency_key: header("Idempotency-Key"),

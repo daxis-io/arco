@@ -24,10 +24,8 @@ unmaintained = "workspace"
 # tracking issue, granted date, and review-by date. CI enforces the shape and
 # the scheduled audit enforces expiry; see docs/runbooks/advisory-exceptions.md.
 ignore = [
-    { id = "RUSTSEC-2026-0194", reason = "quadratic duplicate-attribute check in quick-xml <0.41. XML responses from operator-configured authenticated storage endpoints, including R2, reach the parser. A hostile provider remains a denial-of-service risk. Fresh lockfile probes are blocked by quick-xml ^0.37 in object_store 0.11.2 and ^0.38 in opendal 0.55.0. Remove when both accept >=0.41. tracking #327, granted 2026-11-24, review-by 2026-12-24" },
-    { id = "RUSTSEC-2026-0195", reason = "unbounded namespace allocation in quick-xml <0.41. XML responses from operator-configured authenticated storage endpoints reach the parser. A hostile provider remains a denial-of-service risk. Fresh lockfile probes are blocked by quick-xml ^0.37 in object_store 0.11.2 and ^0.38 in opendal 0.55.0. Remove when both accept >=0.41. tracking #327, granted 2026-11-24, review-by 2026-12-24" },
-    { id = "RUSTSEC-2026-0543", reason = "Chrono maintenance notice with no patched version. Arco directly uses Chrono for RFC 3339 parsing, timestamp serialization and scheduling. Remove when the workspace uses a maintained time dependency or RustSec recognizes a maintained Chrono release. tracking #465, granted 2026-11-24, review-by 2026-12-24" },
-    { id = "RUSTSEC-2026-0555", reason = "Chrono TZ maintenance notice with no patched version. Arco directly uses Chrono TZ to validate time zone inputs and evaluate schedules with IANA data. Remove when those paths use a maintained time zone dependency or RustSec recognizes a maintained Chrono TZ release. tracking #465, granted 2026-11-24, review-by 2026-12-24" },
+    { id = "RUSTSEC-2026-0543", reason = "Chrono maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). 15 workspace crates declare chrono directly for RFC 3339 parsing, timestamp serialization and scheduling, with 1,015 chrono references in 213 Rust files. Remove when the workspace uses a maintained time dependency or RustSec recognizes a maintained Chrono release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
+    { id = "RUSTSEC-2026-0555", reason = "Chrono TZ maintenance notice with no patched version; re-checked against RustSec on 2026-11-29 (unmaintained, patched none). Only arco-api, which validates user-supplied schedule time zones, and arco-flow, which evaluates schedules with IANA data, declare chrono-tz directly. Remove when those paths use a maintained time zone dependency or RustSec recognizes a maintained Chrono TZ release. tracking #465, granted 2026-11-29, review-by 2027-02-26" },
 ]
 
 [licenses]
@@ -45,11 +43,11 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.93
-exceptions = [
-    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
-    # Existing Iceberg credential dependency; keep CC0 scoped to the reviewed release.
-    { allow = ["CC0-1.0"], crate = "tiny-keccak@2.0.2" },
-]
+# tiny-keccak 2.0.2 (CC0-1.0) is still locked, but only wasm32 builds reach it,
+# through ahash -> const-random -> const-random-macro. None of the targets
+# above does. Restore `{ allow = ["CC0-1.0"], crate = "tiny-keccak@2.0.2" }` if
+# a wasm32 target is added.
+exceptions = []
 
 # Workspace crates are private (not published) - exempt from license checks
 [licenses.private]

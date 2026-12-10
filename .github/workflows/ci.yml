@@ -46,6 +46,11 @@ jobs:
           fetch-depth: 0
       - name: Validate changelog + release notes for release tag
         run: bash tools/check-release-tag-discipline.sh --tag "${GITHUB_REF_NAME}"
+      # Release SBOM publishes only after this job succeeds, so a tag cannot
+      # ship an advisory suppression that is past its review-by date.
+      - name: Release carries no lapsed advisory exceptions
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry
 
   gates:
     name: Gates
@@ -54,7 +59,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install cargo-deny
         uses: taiki-e/install-action@d9be7d8cda89035c9c843f78bd44d4f72d8403d4 # v2
@@ -82,7 +87,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -97,7 +102,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -108,7 +113,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
           components: clippy
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install protoc
@@ -130,7 +135,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           cache-targets: "false"
@@ -179,7 +184,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           cache-targets: "false"
@@ -256,7 +261,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -274,7 +279,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           cache-targets: "false"
@@ -294,13 +299,18 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install cargo-deny
         uses: taiki-e/install-action@d9be7d8cda89035c9c843f78bd44d4f72d8403d4 # v2
         with:
           tool: cargo-deny@0.18.9
       - run: cargo deny check bans licenses sources
+      - name: Bans hold on every locked dependency edge
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_check_locked_bans.py'
+          python3 .github/scripts/check_locked_bans.py
 
   deny-advisories:
     name: Cargo Deny (Advisories)
@@ -309,7 +319,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install cargo-deny
         uses: taiki-e/install-action@d9be7d8cda89035c9c843f78bd44d4f72d8403d4 # v2
@@ -318,10 +328,14 @@ jobs:
       - name: cargo-deny advisories
         # SECURITY: No continue-on-error - PRs with known vulnerabilities must not merge
         run: cargo deny check advisories
+      # Runs even when the advisories step fails, so a malformed exception is
+      # still named. Review dates only warn here (from 14 days ahead and after
+      # a lapse); Release Tag Discipline and the scheduled audit fail on them.
       - name: Advisory exceptions are tracked
+        if: ${{ !cancelled() }}
         run: |
-          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_check_advisory_exceptions.py'
-          python3 .github/scripts/check_advisory_exceptions.py
+          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
+          python3 .github/scripts/check_advisory_exceptions.py --warn-within-days 14
 
   proto-check:
     name: Proto Compatibility
@@ -330,7 +344,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
 
       - name: Setup Buf
         uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1
@@ -363,64 +377,6 @@ jobs:
             --against 'https://github.com/${{ github.repository }}.git#branch=main,subdir=proto'
 
   # ==========================================================================
-  # Gate 5: IAM Smoke Tests (deployed environment)
-  # ==========================================================================
-  iam-smoke:
-    name: IAM Smoke Tests
-    runs-on: ubuntu-latest
-    # Only run on main branch pushes, not PRs (requires deployed infrastructure)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    environment: dev
-    needs: [check, test]
-    permissions:
-      contents: read
-      id-token: write  # Required for OIDC authentication
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
-        with:
-          toolchain: 1.88
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Check IAM smoke prerequisites
-        id: iam_smoke_prereq
-        run: |
-          if [ -z "${{ secrets.GCP_SA_KEY_API }}" ] || [ -z "${{ vars.ARCO_BUCKET_DEV }}" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Authenticate to GCP (API SA)
-        if: steps.iam_smoke_prereq.outputs.skip != 'true'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v2
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY_API }}
-
-      - name: Run API IAM smoke tests
-        if: steps.iam_smoke_prereq.outputs.skip != 'true'
-        env:
-          ARCO_TEST_BUCKET: ${{ vars.ARCO_BUCKET_DEV }}
-        run: |
-          cargo test --package arco-integration-tests \
-            --features iam-smoke \
-            -- --ignored --test-threads=1
-
-      # Evidence-integrity (#366): this skip must be loud. A green job with
-      # this step means the Gate 5 sole-writer IAM invariant was NOT exercised.
-      - name: Skip IAM smoke tests (missing config)
-        if: steps.iam_smoke_prereq.outputs.skip == 'true'
-        run: |
-          echo "::warning::IAM smoke tests SKIPPED (missing secrets.GCP_SA_KEY_API or vars.ARCO_BUCKET_DEV) — sole-writer IAM invariant NOT verified this run"
-          {
-            echo "## IAM smoke tests: SKIPPED (unconfigured)"
-            echo ""
-            echo "sole-writer IAM invariant NOT verified this run — missing \`secrets.GCP_SA_KEY_API\` or \`vars.ARCO_BUCKET_DEV\`."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  # ==========================================================================
   # Compile-Negative Tests (Gate 5 trait separation)
   # ==========================================================================
   compile-negative:
@@ -430,7 +386,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
         with:
-          toolchain: 1.88
+          toolchain: 1.95.0
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Run UI/compile-fail tests
         run: cargo test -p arco-core --test ui

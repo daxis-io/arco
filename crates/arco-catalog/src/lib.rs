@@ -82,6 +82,7 @@ pub mod authz;
 pub mod catalog_authority;
 pub mod compactor;
 pub mod credential_vending;
+pub mod delta_replay_index;
 pub mod error;
 pub mod event_writer;
 pub mod gc;
@@ -131,8 +132,9 @@ pub use error::{CatalogError, Result};
 pub use event_writer::EventWriter;
 pub use idempotency::{
     CatalogIdempotencyMarker, CatalogOperation, ClaimResult, DEFAULT_STALE_TIMEOUT, FinalizeResult,
-    IdempotencyCheck, IdempotencyStatus, IdempotencyStoreImpl, ObjectVersion, TakeoverResult,
-    canonical_request_hash, check_idempotency, validate_uuidv7,
+    IdempotencyCheck, IdempotencyStatus, IdempotencyStoreImpl, ObjectVersion, ReplayBindings,
+    TakeoverResult, canonical_request_hash, check_idempotency, check_idempotency_bound,
+    validate_uuidv7,
 };
 pub use lock::{DistributedLock, LockGuard, LockInfo};
 pub use manifest::{

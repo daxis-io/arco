@@ -25,6 +25,7 @@ use arco_iceberg::types::{
     PartitionSpec, Schema, SchemaField, SortOrder, TableMetadata, TableUuid,
 };
 use bytes::Bytes;
+use iceberg::io::MemoryStorageFactory;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
 use iceberg_catalog_rest::{
     REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE, RestCatalogBuilder,
@@ -76,6 +77,7 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
         .expect("put pointer");
 
     let metadata = TableMetadata {
+        extra: serde_json::Map::new(),
         format_version: 2,
         table_uuid: TableUuid::new(table_uuid),
         location,
@@ -84,9 +86,11 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
         last_column_id: 1,
         current_schema_id: 0,
         schemas: vec![Schema {
+            extra: serde_json::Map::new(),
             schema_id: 0,
             schema_type: "struct".to_string(),
             fields: vec![SchemaField {
+                extra: serde_json::Map::new(),
                 id: 1,
                 name: "id".to_string(),
                 required: false,
@@ -100,6 +104,7 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
         properties: HashMap::new(),
         default_spec_id: 0,
         partition_specs: vec![PartitionSpec {
+            extra: serde_json::Map::new(),
             spec_id: 0,
             fields: vec![],
         }],
@@ -107,6 +112,7 @@ async fn seed_iceberg_table(state: &IcebergState, namespace: &str, table: &str) 
         refs: HashMap::new(),
         default_sort_order_id: 0,
         sort_orders: vec![SortOrder {
+            extra: serde_json::Map::new(),
             order_id: 0,
             fields: vec![],
         }],
@@ -148,7 +154,7 @@ fn fixture_context(table_id: &str) -> IcebergRequestContext {
     IcebergRequestContext {
         tenant: "acme".to_string(),
         workspace: "analytics".to_string(),
-        principal: Some(PRINCIPAL.to_string()),
+        user_id: Some(PRINCIPAL.to_string()),
         permissions: Some(Arc::new(CompiledPermissionSet::new(
             "fixture", "fixture", true, rows,
         ))),
@@ -193,7 +199,10 @@ async fn test_rest_catalog_roundtrip() {
             "memory://localhost".to_string(),
         ),
     ]);
+    // Since iceberg 0.9 the REST client builds a FileIO for every loaded table
+    // and needs a storage factory; the seeded table lives in memory storage.
     let catalog = RestCatalogBuilder::default()
+        .with_storage_factory(Arc::new(MemoryStorageFactory))
         .load("arco", props)
         .await
         .expect("load REST catalog");

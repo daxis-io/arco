@@ -62,6 +62,40 @@ impl RequestContext {
     }
 }
 
+impl RequestContext {
+    /// The verified caller of a catalog write (ADR-045 section 1.1), when the
+    /// request has a principal.
+    ///
+    /// The principal is the authenticated subject: the verified token's
+    /// principal claim, or the debug header in dev posture. The scope is the
+    /// request's tenant and workspace on the workspace compatibility pilot.
+    /// The caller decides no allow or deny: it makes writes record the
+    /// principal as actor and owner and bind replayable records.
+    #[must_use]
+    pub fn catalog_caller(&self) -> Option<arco_catalog::authz::enforce::CatalogCaller> {
+        arco_catalog::authz::ownership::workspace_request_caller(
+            &self.tenant,
+            &self.workspace,
+            self.user_id.as_deref(),
+            &self.request_id,
+        )
+    }
+}
+
+/// Catalog write options carrying the request's caller and the server's
+/// decision sink (ADR-045 phase P2). They change no allow or deny decision.
+pub(crate) fn catalog_write_options(
+    state: &AppState,
+    ctx: &RequestContext,
+) -> arco_catalog::WriteOptions {
+    let options =
+        arco_catalog::WriteOptions::default().with_decision_sink(state.catalog_decision_sink());
+    match ctx.catalog_caller() {
+        Some(caller) => options.with_caller(caller),
+        None => options,
+    }
+}
+
 pub(crate) fn request_context_from_headers(
     headers: &HeaderMap,
     state: &AppState,
@@ -87,6 +121,12 @@ pub(crate) fn request_context_from_headers(
         extract_from_jwt(headers, state, &request_id)?
     };
 
+    if state
+        .worker_pull_pilot()
+        .is_some_and(|pilot| !pilot.matches(&tenant, &workspace))
+    {
+        return Err(ApiError::not_found("workspace not found").with_request_id(request_id));
+    }
     let tenant = normalize_scope_id(&tenant, "tenant_id", &request_id)?;
     let workspace = normalize_scope_id(&workspace, "workspace_id", &request_id)?;
 
@@ -208,8 +248,12 @@ fn jwt_decoding_key(
     request_id: &str,
 ) -> Result<(DecodingKey, Algorithm), ApiError> {
     match (
-        jwt.hs256_secret.as_deref(),
-        jwt.rs256_public_key_pem.as_deref(),
+        jwt.hs256_secret
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
+        jwt.rs256_public_key_pem
+            .as_ref()
+            .map(arco_core::Redacted::expose_str),
     ) {
         (Some(secret), None) => Ok((
             DecodingKey::from_secret(secret.as_bytes()),
@@ -338,7 +382,7 @@ fn require_audience_claim(
     Ok(())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = header_string(headers, "Authorization")?;
     let token = raw.strip_prefix("Bearer ")?;
     Some(token.to_string())

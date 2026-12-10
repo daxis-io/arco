@@ -61,12 +61,14 @@ Required env:
 - `ARCO_STORAGE_BUCKET`
 - Optional `ARCO_ORCH_DELTA_TOMBSTONES` (default off): enables L0 delta tombstone emission and, with it, orchestration retention. See "Delta tombstone rollout" below — this flag must not be turned on until every process that compacts the workspace understands tombstones, and turning it on does not repair pre-existing history.
 - Optional `ARCO_ORCH_TERMINAL_RUN_RETENTION_DAYS` (default `90`; `0` disables): terminal runs (succeeded/failed/cancelled) older than this many days are expired from the orchestration projection via delta tombstones during compaction. Set it consistently on every process that performs orchestration compaction (this service and `arco-api`). Retention only runs when `ARCO_ORCH_DELTA_TOMBSTONES` is enabled, because an expiry that cannot be recorded as a tombstone would resurrect from the delta chain on the next load.
-- Optional internal OIDC for `/compact`, `/rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
+- Required internal OIDC for `/compact`, `/export`, `/restore`, `/legacy/salvage-rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
 
 HTTP:
 - `GET /health`
 - `POST /compact`
-- `POST /rebuild`
+- `POST /export`
+- `POST /restore`
+- `POST /legacy/salvage-rebuild`
 - `POST /internal/reconcile`
 
 ### `arco_flow_dispatcher`
@@ -113,13 +115,96 @@ Required env:
 - `ARCO_FLOW_TASK_TOKEN_AUDIENCE`
 - `ARCO_FLOW_TASK_TOKEN_TTL_SECS`
 - `ARCO_FLOW_TASK_TIMEOUT_SECS` (default `1800`; token TTL must be >= timeout + 300s callback grace)
-- `ARCO_GCP_PROJECT_ID`
-- `ARCO_GCP_LOCATION`
-- `ARCO_FLOW_QUEUE` (default `arco-flow-dispatch`)
+- Cloud Tasks mode: `ARCO_GCP_PROJECT_ID`, `ARCO_GCP_LOCATION`, and optional
+  `ARCO_FLOW_QUEUE` (default `arco-flow-dispatch`)
+- HTTP mode: `ARCO_FLOW_WORKER_TRANSPORT=http`, `ARCO_FLOW_HTTP_INGRESS_URL`,
+  `ARCO_FLOW_HTTP_INGRESS_TOKEN` (no GCP settings)
 
 HTTP:
 - `GET /health`
 - `POST /run`
+
+Storage access:
+- Reads `state/orchestration/`, `manifests/` and `accepted_plans/` under the
+  workspace root and creates orchestration events under
+  `ledger/orchestration/`. Without `ARCO_FLOW_COMPACTOR_URL` it also writes
+  `state/orchestration/` itself.
+- Reads, acquires and releases the orchestration compaction lock record,
+  `locks/orchestration.compaction.lock.json`. The record sits at the root of
+  the storage bucket, outside every tenant and workspace prefix, and every
+  workspace in the bucket shares it.
+- Reads metadata and byte ranges under the workspace’s `outputs/` prefix to
+  verify pending task uploads. An unavailable owner read leaves the claim
+  pending for the next activation. A successful `/run` returns HTTP 200 and
+  counts these deferrals in `publication_verification_unavailable`. A failure
+  to append or compact a verdict still fails the sweep.
+- Never lists. To tell an idle workspace from a lagging one, the sweeper reads
+  the lock record by exact key: the projection is current when the lock is
+  free and its `sequenceNumber` equals the `epoch` of the workspace's visible
+  manifest pointer. The sweeper needs read access to the lock object and no
+  list permission.
+- If that read fails or finds no record, or the lock was taken after the
+  workspace's last publish, the sweeper keeps its compaction-lag guard: while
+  compaction looks more than five minutes stale it skips dispatch repairs. Where
+  the ledger listing that 0.3.0 sweepers used instead was denied, they always
+  did this. Because the record is shared, acquisitions for other workspaces in
+  the bucket, cancels that append nothing (an unknown, terminal or already
+  cancelled run) and appends whose compaction fails all have this effect until
+  the workspace publishes again.
+- Where that listing was allowed, a bucket with more than one orchestration
+  workspace loses idle-workspace recovery. The listing proved an idle
+  workspace current from its own events; the shared record keeps it stale
+  whenever another workspace took the lock after its last publish, so its due
+  retries and stuck tasks wait for its next publish. This lasts until the lock
+  is scoped to each workspace.
+- Once the sweeper can read the lock object, it re-drives due retries and stuck
+  READY or DISPATCHED tasks in idle workspaces. It still force-fails a stale
+  RUNNING task only while compaction is current by wall clock, so expect
+  `heartbeat_timeout_anti_entropy` failures where a denied listing used to
+  block that repair.
+- Never delete `locks/orchestration.compaction.lock.json`, even when it shows
+  as expired. Releasing the lock leaves an expired record on purpose, and its
+  `sequenceNumber` is the fencing sequence every orchestration writer and the
+  compactor rely on. A deleted record restarts at sequence 1 while every
+  workspace keeps its published epoch, so each workspace stays stale until the
+  shared sequence climbs back to that workspace's own epoch, which can take as
+  many lock acquisitions as the bucket saw before the deletion. At exactly its
+  epoch a workspace can be reported current before its next publish, and
+  workspaces with lower epochs reach that point first. To clear a stuck
+  holder, wait for its 30-second lease to expire, or expire the record in
+  place with `DistributedLock::force_break`, which keeps the sequence.
+
+Lock record recovery, after `locks/orchestration.compaction.lock.json` was
+deleted or corrupted:
+1. Read `epoch` from `state/orchestration/manifest.pointer.json` in every
+   workspace of the bucket, and take the highest.
+2. Prepare a complete, expired lock record whose `sequenceNumber` is one more
+   than that epoch. If the record you are replacing shows a `sequenceNumber`
+   above that epoch, use one more than the record's instead: the sequence
+   must never go down. Do not use the highest epoch itself, which lets the
+   workspace that published it be reported current before its next publish.
+   For a highest epoch of 41:
+
+   ```json
+   {"holderId":"operator-recovery","acquiredAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T00:00:00Z","sequenceNumber":42}
+   ```
+
+   All four fields are required. A record without `holderId`, `acquiredAt` or
+   `expiresAt` does not parse, and every acquisition then fails at once, which
+   stops every orchestration append and fenced compaction in the bucket until
+   the record is rewritten. Any `acquiredAt` and `expiresAt` in the past will
+   do.
+3. Write the record conditionally. When no record exists, create it only if
+   it is still absent. When a record exists, replace it only once its
+   `expiresAt` is in the past: if it is held, wait for the lease to end and
+   read it again, then compare-and-swap on the version of that read. Nobody
+   can acquire a record that does not parse or fence a compaction on it, so
+   replace such a record by compare-and-swap on the version you read. Never
+   replace a held record: that ends a live holder's lease while it appends and
+   fences off its compaction, so its batch is never published. If the
+   conditional write fails, read the record again and repeat steps 2 and 3.
+4. Each workspace then reports stale until it next publishes; after that its
+   lock sequence and published epoch move together again.
 
 ## Cross-Service Contracts
 
@@ -192,9 +277,9 @@ appending tombstone-free deltas to it.
 `deletions` references and the base-snapshot marker are fields it drops. A
 manifest that declares the channel but lacks those artifacts is therefore
 self-contradictory, and compaction fails closed with an error naming the strip
-and demanding a rebuild. Recover by rebuilding the projections from the ledger
-(`POST /rebuild` on `arco_flow_compactor`) into a clean projection state — do
-not attempt to fold the stripped manifest forward.
+and demanding a rebuild. Restore the last intact selected cut into a clean destination. If only bare
+ledger paths survive, the legacy salvage procedure can produce a different
+projection. See the [recovery runbook](disaster-recovery-coordinator-orchestration.md).
 
 ### Pre-feature history requires a rebuild
 

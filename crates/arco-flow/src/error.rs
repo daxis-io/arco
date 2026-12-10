@@ -105,6 +105,28 @@ pub enum Error {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    /// A deterministic automation input cannot be planned.
+    #[error("{message}")]
+    AutomationRejected {
+        /// Stable rejection reason.
+        reason: &'static str,
+        /// Human-readable explanation.
+        message: String,
+    },
+
+    /// An automation planning proof is inconsistent.
+    #[error("{message}")]
+    AutomationIntegrity {
+        /// Stable integrity reason.
+        reason: &'static str,
+        /// Human-readable explanation.
+        message: String,
+    },
+
+    /// A partition key failed validation.
+    #[error("{0}")]
+    PartitionKey(#[from] crate::orchestration::interim_manifest_planning::PartitionKeyError),
+
     /// A serialization error occurred.
     #[error("serialization error: {message}")]
     Serialization {

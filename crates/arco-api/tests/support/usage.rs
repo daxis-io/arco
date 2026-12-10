@@ -90,7 +90,7 @@ async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
             })
         )
     );
-    for slot in 1..=16 {
+    for slot in 1..16 {
         let (hour, surface) = if slot == 3 {
             (HOUR + 3_600_000, "other")
         } else {
@@ -104,6 +104,32 @@ async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
         assert_eq!(status, StatusCode::OK, "{receipt}");
         assert_eq!(receipt["commit_version"], slot);
     }
+    let events = (16..=17)
+        .map(|slot| {
+            json!({
+                "schemaVersion":1,"sourceEventId":Uuid::now_v7(),"occurredAtMs":HOUR+slot,
+                "fields":{
+                    "stage":"execution","outcome":"succeeded","surface_id":"revenue",
+                    "release_id":"rel_revenue","operation_id":format!("req_batch_{slot}"),
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    let (status, batch) = post_json(
+        &router,
+        &format!("{NATIVE_STREAM}/batch"),
+        &recorder,
+        json!({"events":events}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let receipts = batch["results"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(
+        receipts
+            .iter()
+            .all(|receipt| receipt["commitVersion"] == 16)
+    );
 
     let request = verified_rollup(&router, &activity, &config, HOUR, 2, "revenue", 2).await;
     let (status, first) = post_json(&router, USAGE, &publisher, request.clone()).await;
@@ -186,7 +212,7 @@ async fn exercise_usage(backend: Arc<dyn StorageBackend>, root: &str) -> Value {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["published_version"], 3);
     assert_eq!(page["receipt"], replacement);
-    assert_eq!(page["rows"][0]["executed"], 15);
+    assert_eq!(page["rows"][0]["executed"], 16);
     let older = read_json(
         &router,
         &format!("{USAGE}?hour_start_ms={HOUR}&published_version=1"),
@@ -365,7 +391,12 @@ async fn materialize_pinned_hour(
         .clone()
         .map(|row| row["commitVersion"].as_i64().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(versions, (1..=16).rev().collect::<Vec<_>>());
+    assert_eq!(
+        versions,
+        std::iter::once(16)
+            .chain((1..=16).rev())
+            .collect::<Vec<_>>()
+    );
     let executions = events
         .filter(|row| {
             let event = &row["event"];
@@ -375,7 +406,7 @@ async fn materialize_pinned_hour(
         })
         .map(|row| row["event"]["fields"]["operation_id"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(executions.len(), 15);
+    assert_eq!(executions.len(), 16);
     usage_parquet_fixture(
         hour,
         16,
@@ -577,7 +608,7 @@ async fn verify_usage_run(
     let (code, body) = post_json(
         router,
         &format!("{callback}/started"),
-        &worker,
+        worker.expose_str(),
         json!({"attempt":1,"attemptId":attempt_id,"workerId":"usage-worker"}),
     )
     .await;
@@ -610,7 +641,7 @@ async fn verify_usage_run(
     let (code, body) = post_json(
         router,
         &format!("{callback}/completed"),
-        &worker,
+        worker.expose_str(),
         completion,
     )
     .await;

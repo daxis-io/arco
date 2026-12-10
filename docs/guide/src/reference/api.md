@@ -23,7 +23,8 @@ resolve the published orchestration manifest or use the run/task REST API. The
 client runtime owns SQL planning, execution, and engine-specific tests.
 
 The API is required to operate the catalog; the operator chooses its deployment
-topology. The repository's Cloud Run split is one deployment recipe.
+topology and infrastructure. [Deploying Arco](../operations/deploying.md) lists
+the deployable binaries and their requirements.
 
 The current signed-URL route serves allowlisted published files on legacy
 catalog roots. It rejects catalog roots bound to `control/v1` until the
@@ -52,6 +53,45 @@ When changing public API behavior:
 2. Update `crates/arco-api/openapi.json`.
 3. Update relevant mdBook docs under `docs/guide/src/`.
 4. Include migration notes in PR/release notes for breaking or behavior-sensitive changes.
+
+## Preview a manual run selection
+
+`POST /api/v1/workspaces/{workspace_id}/runs/preview-selection` uses the
+authenticated workspace's currently deployed manifest. Send the same asset
+keys and expansion flags you would use for a fresh manual run. Both
+`includeUpstream` and `includeDownstream` default to `false`.
+
+```json
+{"selection": ["mart.joined"]}
+```
+
+The response identifies the manifest by `manifestId`, `manifestSha256` (the
+SHA-256 of its stored bytes), and `codeVersionId`. Each entry in
+`omittedUpstreams` names a selected task and one of its direct upstream
+assets outside the expanded selection. For example, if `mart.joined` depends
+on `raw.orders`, the list contains
+`{"taskKey":"mart.joined","upstreamAssetKey":"raw.orders"}`. Pairs are unique,
+sorted by task then upstream, and use canonical dotted keys. The list is empty
+when every selected task's direct upstreams are included.
+
+Only `selection`, `includeUpstream`, and `includeDownstream` are accepted
+in the JSON body. Unsupported fields, including partition selectors, rerun
+modes, and run keys, return HTTP 422. HTTP 400 covers an empty selection, a selection
+that exceeds the item count or key length limit, a malformed or unknown asset
+key, or a workspace with no deployed manifest. Query parameters or an
+`Idempotency-Key` header also return HTTP 400. Missing or invalid authentication
+returns HTTP 401. A workspace ID in the URL that differs from the authenticated
+workspace returns HTTP 404.
+
+HTTP 200 describes how the selection expands against the manifest identified
+in the response. A fresh trigger resolves the manifest deployed at submission
+time, so a deployment after preview can change the result. At trigger time,
+worker-pull admission checks validate execution limits and output declarations
+and verify authorization for any native Delta output.
+
+Preview reads manifest metadata without inspecting published inputs, reserving
+a run key, saving a plan, appending events, or dispatching work. A trigger may
+admit a partial selection. Workers resolve input data when user code reads it.
 
 ## Run Log Pagination
 

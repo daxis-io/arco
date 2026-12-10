@@ -21,7 +21,6 @@ use tracing::instrument;
 
 use arco_catalog::SchemaPatch;
 use arco_catalog::authz::privileges::Privilege;
-use arco_catalog::write_options::WriteOptions;
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
@@ -102,7 +101,7 @@ async fn list_namespaces(
     ensure_prefix(&path.prefix, &state.config)?;
     let separator = state.config.namespace_separator_decoded();
     authz::require_catalog(&ctx, Privilege::UseCatalog)?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let parent_filter = query
         .parent
@@ -250,9 +249,7 @@ pub(crate) async fn create_namespace(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -307,7 +304,7 @@ async fn get_namespace(
     authz::require_catalog(&ctx, Privilege::UseCatalog)?;
     authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let ns = catalog
         .get_native_namespace(&namespace_name)
@@ -356,7 +353,7 @@ async fn head_namespace(
     authz::require_catalog(&ctx, Privilege::UseCatalog)?;
     authz::require_namespace(&ctx, &namespace_name, Privilege::UseSchema)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read(&state, &ctx).await?;
 
     let exists = catalog
         .get_native_namespace(&namespace_name)
@@ -417,9 +414,7 @@ pub(crate) async fn delete_namespace(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -486,7 +481,7 @@ pub(crate) async fn update_namespace_properties(
     let namespace_name = join_namespace(&namespace_ident, &separator)?;
     authz::require_namespace(&ctx, &namespace_name, Privilege::Modify)?;
 
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let ns = catalog
         .get_native_namespace(&namespace_name)
@@ -515,10 +510,10 @@ pub(crate) async fn update_namespace_properties(
         }
     }
 
-    if let Some(comment) = new_comment {
-        if current_comment != Some(comment.as_str()) {
-            updated.push("comment".to_string());
-        }
+    if let Some(comment) = new_comment
+        && current_comment != Some(comment.as_str())
+    {
+        updated.push("comment".to_string());
     }
 
     for key in req.updates.keys() {
@@ -539,9 +534,7 @@ pub(crate) async fn update_namespace_properties(
         };
 
         let catalog = authority::write(&state, &ctx).await?;
-        let mut opts = WriteOptions::default()
-            .with_actor(format!("iceberg-api:{}", ctx.tenant))
-            .with_request_id(&ctx.request_id);
+        let mut opts = authority::write_options(&state, &ctx);
         if let Some(ref key) = ctx.idempotency_key {
             opts = opts.with_idempotency_key(key);
         }

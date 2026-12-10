@@ -173,7 +173,7 @@ class ProviderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = dict(schema=1, phase='provider', run_id='gate7-test', reserved_listing_requests=100_000,
-                          account='012832591253', role='arco-gate7-test', instance_id='i-test')
+                          account='123456789012', role='arco-gate7-test', instance_id='i-test')
             manifest = root / 'manifest.json'; manifest.write_text(json.dumps(config))
             expected = provider.digest(manifest)
             (root / 'manifest.sha256').write_text(expected)

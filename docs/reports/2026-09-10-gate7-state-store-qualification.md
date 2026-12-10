@@ -150,7 +150,7 @@ remain preserved. Discarded handles' cache ledgers are never summed into RSS.
 ## External execution packets
 
 Both execution phases remain blocked packets. Approved read-only AWS diagnostics on
-September 11 verified account `012832591253`, the Ohio region, the existing bucket's
+September 11 verified the account (id redacted), the Ohio region, the existing bucket's
 ownership/encryption/versioning/lifecycle, and an existing VPC/subnet/AMI. No dedicated
 EC2 host or runtime role exists. The existing bucket's seven-day lifecycle is unsuitable
 for the pilot's protected cohorts; its configuration remains unchanged. The selected

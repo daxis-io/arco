@@ -21,7 +21,7 @@ is visible; new writer reloads manifest and resumes."
 ## Detection
 
 - Control store: `ArcoControlStoreCasPublishFailureRateHigh`
-  (`infra/monitoring/alerts.yaml`, group `arco.state_store`) — sustained CAS
+  (`monitoring/alerts.yaml`, group `arco.state_store`) — sustained CAS
   loss is the observable signature of a fenced/competing writer.
 - Orchestration ledger path: `ArcoFlowStaleFenceRejects`
   (`arco_flow_orch_compactor_stale_fencing_rejects_total`) fires on stale
@@ -41,9 +41,9 @@ Two different fencing regimes exist today:
    newer writer already advanced the epoch.
 2. **Object-store control store (`control/v1`, epoch-fenced):** the publish
    protocol in `crates/arco-catalog/src/state_store/control_mvp.rs` relies on
-   three mechanisms — the IAM sole-writer binding
-   (`infra/terraform/iam_conditions.tf`, `api_write_state_store`: only the API
-   service account can write `control/`), the exact-version CAS precondition
+   three mechanisms — the sole-writer storage grant (only the API service
+   account can write `control/`; the deployment's storage access policy
+   enforces it), the exact-version CAS precondition
    on `head/current.json`, and the `writer_epoch` carried in the head and manifest.
    Publication requires the held epoch to equal the published one (internal
    check `validate_publication_epoch`): a lower epoch fails closed with
@@ -60,9 +60,9 @@ Two different fencing regimes exist today:
 
 Steps:
 
-1. Identify every writer candidate for the scope: Cloud Run revisions of the
-   API service currently serving traffic (`gcloud run revisions list`), plus
-   any job or operator session using API credentials.
+1. Identify every writer candidate for the scope: every API revision or
+   instance currently serving traffic (list them with your deployment
+   platform), plus any job or operator session using API credentials.
 2. For the legacy path, read the pointer epoch and the lock:
    the lock objects live under the workspace `locks/` prefix; the fencing
    token sequence is the epoch. Compare against the rejected writer's log line.
@@ -97,9 +97,9 @@ Steps:
 Status as of 2026-09-23: the control store fences by `writer_epoch` (claimed
 through head CAS, published-epoch equality on every commit, claim-id fencing
 of writer-authority claims) but still has no lease, lease TTL, or
-lease-expiry alert. Sole-writer protection for `control/` rests on the IAM
-prefix binding (`api_write_state_store`, conditioned on `control/` as of
-2026-09-23), head CAS, and epoch fencing. The scheduled
+lease-expiry alert. Sole-writer protection for `control/` rests on the
+deployment's prefix-scoped write grant (conditioned on `control/`), head CAS,
+and epoch fencing. The scheduled
 `arco-control-store-worker` job runs under the same API service account and
 publishes only as a cooperative writer. The control authority is route-wired
 for one exact root behind `ARCO_CATALOG_CONTROL_V1_*`, legacy by default, not

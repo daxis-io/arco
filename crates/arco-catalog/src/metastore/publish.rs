@@ -41,6 +41,27 @@ use super::replay::replay_events;
 const METASTORE_PROJECTION_POINTER: &str = "manifests/metastore_projection.pointer.json";
 const METASTORE_PROJECTION_MANIFEST_PREFIX: &str = "manifests/metastore_projection/";
 
+/// Publishes governance changes or repairs a previously interrupted publication.
+///
+/// # Errors
+/// Returns a retryable error if the current ledger watermark cannot be published.
+pub async fn publish_storage_governance_projection(storage: &ScopedStorage) -> Result<()> {
+    publish_current_metastore_projection(storage, &ProjectionRegistry::default())
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            tracing::warn!(internal_error = %error, "storage governance projection publication failed");
+            CatalogError::RequestFailed {
+                http_status: 503,
+                message: "storage_governance_projection_publication_failed: committed metastore \
+                          events remain durable; credential vending stays deny-closed until the \
+                          projection is republished by a retried governance request or an admin \
+                          POST /storage-governance/projection/republish"
+                    .into(),
+            }
+        })
+}
+
 /// Outcome of the pointer compare-and-swap step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerPublishResult {
@@ -247,15 +268,14 @@ impl PublishedStorageGovernanceCache {
                 message: "storage governance cache lock poisoned".to_string(),
             })?
             .as_ref()
+            && current.identity == identity
         {
-            if current.identity == identity {
-                metrics::inc_storage_governance_cache_hit();
-                return Ok(ObservedStorageGovernance {
-                    published: Arc::clone(&current.value),
-                    observed_at,
-                    observed_watermark: latest,
-                });
-            }
+            metrics::inc_storage_governance_cache_hit();
+            return Ok(ObservedStorageGovernance {
+                published: Arc::clone(&current.value),
+                observed_at,
+                observed_watermark: latest,
+            });
         }
 
         let _guard = self.refresh.lock().await;
@@ -273,15 +293,14 @@ impl PublishedStorageGovernanceCache {
                 message: "storage governance cache lock poisoned".to_string(),
             })?
             .as_ref()
+            && current.identity == identity
         {
-            if current.identity == identity {
-                metrics::inc_storage_governance_cache_hit();
-                return Ok(ObservedStorageGovernance {
-                    published: Arc::clone(&current.value),
-                    observed_at,
-                    observed_watermark: latest,
-                });
-            }
+            metrics::inc_storage_governance_cache_hit();
+            return Ok(ObservedStorageGovernance {
+                published: Arc::clone(&current.value),
+                observed_at,
+                observed_watermark: latest,
+            });
         }
 
         metrics::inc_storage_governance_cache_miss();
@@ -455,12 +474,12 @@ pub async fn publish_current_metastore_projection(
         return Ok(MetastoreProjectionPublication::EmptyLedger);
     };
 
-    if let Some(current) = load_current_projection_pointer(storage).await? {
-        if current.manifest.ledger_watermark_sequence >= latest.sequence {
-            return Ok(MetastoreProjectionPublication::AlreadyCurrent {
-                ledger_watermark_sequence: current.manifest.ledger_watermark_sequence,
-            });
-        }
+    if let Some(current) = load_current_projection_pointer(storage).await?
+        && current.manifest.ledger_watermark_sequence >= latest.sequence
+    {
+        return Ok(MetastoreProjectionPublication::AlreadyCurrent {
+            ledger_watermark_sequence: current.manifest.ledger_watermark_sequence,
+        });
     }
 
     let events = ledger.load_events().await?;
@@ -491,12 +510,12 @@ pub async fn publish_current_metastore_projection(
         Err(CatalogError::PreconditionFailed { message }) => {
             // A concurrent publisher may have moved the pointer to the same or
             // a newer watermark; that publication covers this one.
-            if let Some(current) = load_current_projection_pointer(storage).await? {
-                if current.manifest.ledger_watermark_sequence >= latest.sequence {
-                    return Ok(MetastoreProjectionPublication::AlreadyCurrent {
-                        ledger_watermark_sequence: current.manifest.ledger_watermark_sequence,
-                    });
-                }
+            if let Some(current) = load_current_projection_pointer(storage).await?
+                && current.manifest.ledger_watermark_sequence >= latest.sequence
+            {
+                return Ok(MetastoreProjectionPublication::AlreadyCurrent {
+                    ledger_watermark_sequence: current.manifest.ledger_watermark_sequence,
+                });
             }
             Err(CatalogError::PreconditionFailed { message })
         }

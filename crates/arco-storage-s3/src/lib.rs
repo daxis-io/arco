@@ -31,6 +31,10 @@ impl S3StorageBackend {
     /// Credentials and endpoint configuration are read by the upstream S3
     /// builder from its standard environment.
     ///
+    /// A 409 Conflict on a compare-and-swap write, which S3 can send to
+    /// concurrent `If-Match` writes (`ConditionalRequestConflict`), is
+    /// answered as a failed precondition with the current version read back.
+    ///
     /// # Errors
     ///
     /// Returns an error for an empty bucket or invalid S3 configuration.
@@ -128,6 +132,8 @@ impl S3StorageBackend {
                 Some(signer),
             )
         };
+        // S3 can answer concurrent `If-Match` writes with 409.
+        inner = inner.with_conditional_request_conflicts();
         if etag_version_tokens {
             inner = inner.with_etag_version_tokens();
         }
@@ -264,12 +270,13 @@ impl StorageBackend for S3StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::io;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
+    use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
     use arco_storage_object_store::ObjectStoreBackend;
     use bytes::Bytes;
     use object_store::DynObjectStore;
@@ -363,6 +370,138 @@ mod tests {
             }
             let _ = socket.shutdown().await;
         }
+    }
+
+    /// S3's answer to an `If-Match` PUT that races another conditional write.
+    const CONDITIONAL_REQUEST_CONFLICT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>ConditionalRequestConflict</Code><Message>A conflicting conditional operation is currently in progress against this resource. Please try again.</Message><Key>head.json</Key></Error>";
+
+    /// Answers every PUT with S3's 409 `ConditionalRequestConflict` and every
+    /// HEAD with `head`, recording each request's method and `If-Match` value.
+    async fn serve_conditional_conflict(
+        listener: TcpListener,
+        head: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    ) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(request) = read_request(&mut socket).await else {
+                continue;
+            };
+            let method = request.split(' ').next().unwrap_or_default().to_string();
+            let if_match = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("if-match"))
+                .map(|(_, value)| value.trim().to_string());
+            requests.lock().unwrap().push(if_match.map_or_else(
+                || method.clone(),
+                |etag| format!("{method} If-Match {etag}"),
+            ));
+            let response = match method.as_str() {
+                "PUT" => format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CONDITIONAL_REQUEST_CONFLICT}",
+                    CONDITIONAL_REQUEST_CONFLICT.len()
+                ),
+                "HEAD" => head.clone(),
+                _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// Answers every `ListObjectsV2` request with `body` and counts them.
+    async fn serve_list_page(listener: TcpListener, body: String, counts: Arc<RequestCounts>) {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(request) = read_request(&mut socket).await else {
+                continue;
+            };
+            let request_line = request.lines().next().unwrap_or_default();
+            let response = if request_line.starts_with("GET ")
+                && request_line.contains("list-type=2")
+            {
+                counts.gets.fetch_add(1, Ordering::SeqCst);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    }
+
+    /// Lists the bucket root through the production S3 clients against a
+    /// loopback endpoint serving `body`. Returns the listing and the number of
+    /// list requests the endpoint answered.
+    async fn list_loopback_page(body: String) -> (arco_core::Result<Vec<ObjectMeta>>, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let counts = Arc::new(RequestCounts::default());
+        let server = tokio::spawn(serve_list_page(listener, body, counts.clone()));
+        let builder = || {
+            configured_s3_builder("list-probe")
+                .with_endpoint(&endpoint)
+                .with_allow_http(true)
+                .with_access_key_id("test-access-key")
+                .with_secret_access_key("test-secret-key")
+                .with_region("us-east-1")
+        };
+        let (normal, conditional) = build_s3_clients(builder(), builder(), "list-probe").unwrap();
+        let backend = S3StorageBackend::from_clients("list-probe", normal, conditional, false);
+        let listed = timeout(Duration::from_secs(5), backend.list(""))
+            .await
+            .expect("S3 list probe timed out");
+        server.abort();
+        (listed, counts.gets.load(Ordering::SeqCst))
+    }
+
+    /// Renders one `ListObjectsV2` page in the layout of the S3 API reference,
+    /// appending `root_attributes` to the root start tag.
+    fn list_objects_v2_page(root_attributes: &str, contents: &[String]) -> String {
+        let key_count = contents.len();
+        let contents = contents.concat();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"{root_attributes}>
+  <Name>list-probe</Name>
+  <Prefix></Prefix>
+  <KeyCount>{key_count}</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>{contents}
+</ListBucketResult>
+"#
+        )
+    }
+
+    /// Renders one `Contents` entry. `key` and `etag` are raw XML text.
+    fn list_contents(key: &str, etag: &str, size: u64) -> String {
+        format!(
+            "
+  <Contents>
+    <Key>{key}</Key>
+    <LastModified>2026-11-29T12:00:00.000Z</LastModified>
+    <ETag>{etag}</ETag>
+    <Size>{size}</Size>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>"
+        )
+    }
+
+    fn listed_identity(objects: &[ObjectMeta]) -> Vec<(&str, u64, Option<&str>)> {
+        objects
+            .iter()
+            .map(|meta| (meta.path.as_str(), meta.size, meta.etag.as_deref()))
+            .collect()
     }
 
     fn assert_storage_backend<T: StorageBackend>() {}
@@ -478,6 +617,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflicting_if_match_put_is_a_typed_loser_with_the_head_version() {
+        struct Case {
+            etag_version_tokens: bool,
+            token: &'static str,
+            if_match: &'static str,
+            head_headers: &'static str,
+            current_version: &'static str,
+        }
+        let cases = [
+            // Another writer won the race: the loser learns its version.
+            Case {
+                etag_version_tokens: false,
+                token: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+                if_match: "\"s3-v1\"",
+                head_headers: "ETag: \"s3-v2\"\r\nx-amz-version-id: s3-v2-id\r\n",
+                current_version: r#"{"e_tag":"\"s3-v2\"","version":"s3-v2-id"}"#,
+            },
+            // S3 refused every racer: the head is unchanged, so the loser
+            // reads back the version it holds and can retry.
+            Case {
+                etag_version_tokens: false,
+                token: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+                if_match: "\"s3-v1\"",
+                head_headers: "ETag: \"s3-v1\"\r\nx-amz-version-id: s3-v1-id\r\n",
+                current_version: r#"{"e_tag":"\"s3-v1\"","version":"s3-v1-id"}"#,
+            },
+            // R2 tokens carry only the ETag, the one read back included.
+            Case {
+                etag_version_tokens: true,
+                token: r#"{"e_tag":"\"r2-v1\"","version":null}"#,
+                if_match: "\"r2-v1\"",
+                head_headers: "ETag: \"r2-v2\"\r\nx-amz-version-id: r2-internal-id\r\n",
+                current_version: r#"{"e_tag":"\"r2-v2\"","version":null}"#,
+            },
+        ];
+        for case in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n{}Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n",
+                case.head_headers
+            );
+            let server = tokio::spawn(serve_conditional_conflict(listener, head, requests.clone()));
+            let builder = || {
+                configured_s3_builder("conflict-probe")
+                    .with_endpoint(&endpoint)
+                    .with_allow_http(true)
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_region("us-east-1")
+            };
+            let (normal, conditional) =
+                build_s3_clients(builder(), builder(), "conflict-probe").unwrap();
+            let backend = S3StorageBackend::from_clients(
+                "conflict-probe",
+                normal,
+                conditional,
+                case.etag_version_tokens,
+            );
+            let write = timeout(
+                Duration::from_secs(5),
+                backend.put(
+                    "head.json",
+                    Bytes::from_static(b"candidate"),
+                    WritePrecondition::MatchesVersion(case.token.to_string()),
+                ),
+            )
+            .await
+            .expect("conditional PUT probe timed out");
+            server.abort();
+            let sent = requests.lock().unwrap().clone();
+            assert!(
+                matches!(
+                    &write,
+                    Ok(WriteResult::PreconditionFailed { current_version })
+                        if current_version == case.current_version
+                ),
+                "a 409 on If-Match {} must be a typed loser with the HEAD version: {write:?} after {sent:?}",
+                case.if_match
+            );
+            assert_eq!(
+                sent,
+                [
+                    format!("PUT If-Match {}", case.if_match),
+                    "HEAD".to_string()
+                ],
+                "the conflicting PUT is sent once, then the version is read back"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn safe_get_retries_but_ambiguous_conditional_put_is_attempted_once() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -526,5 +758,141 @@ mod tests {
         assert_eq!(counts.puts.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_response_namespace_flood_is_rejected() {
+        let contents = [list_contents("ledger/flood.json", "&quot;flood&quot;", 1)];
+        let (control, _) = list_loopback_page(list_objects_v2_page("", &contents)).await;
+        assert_eq!(
+            control
+                .expect("the page without the flood must parse")
+                .len(),
+            1
+        );
+
+        // A hostile or compromised endpoint can declare any number of
+        // namespaces on one start tag; quick-xml 0.41 caps them at 256.
+        let mut flood = String::new();
+        for index in 0..300 {
+            write!(flood, " xmlns:p{index}=\"urn:arco:flood:{index}\"").unwrap();
+        }
+        let (listed, served) = list_loopback_page(list_objects_v2_page(&flood, &contents)).await;
+        let error =
+            listed.expect_err("300 namespace declarations on one start tag must be rejected");
+        assert!(
+            format!("{error:?}").contains("TooManyDeclarations"),
+            "list failed for another reason: {error:?}"
+        );
+        assert_eq!(served, 1, "a rejected list response must not be retried");
+    }
+
+    #[tokio::test]
+    async fn list_response_keys_and_entities_survive_quick_xml_upgrade() {
+        let page = list_objects_v2_page(
+            "",
+            &[
+                list_contents(
+                    "ledger/a&amp;b &lt;c&gt; &apos;d&apos;.json",
+                    "&quot;0123456789abcdef0123456789abcdef&quot;",
+                    42,
+                ),
+                list_contents(
+                    "ledger/caf&#233;/r&#xE9;sum&#xe9;.json",
+                    "\"fedcba9876543210fedcba9876543210-2\"",
+                    0,
+                ),
+            ],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a benign list page must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [
+                (
+                    "ledger/a&b <c> 'd'.json",
+                    42,
+                    Some("\"0123456789abcdef0123456789abcdef\"")
+                ),
+                (
+                    "ledger/caf\u{e9}/r\u{e9}sum\u{e9}.json",
+                    0,
+                    Some("\"fedcba9876543210fedcba9876543210-2\"")
+                ),
+            ]
+        );
+        for meta in &objects {
+            assert_eq!(
+                meta.last_modified.map(|at| at.to_rfc3339()).as_deref(),
+                Some("2026-11-29T12:00:00+00:00")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_response_preserves_whitespace_around_keys_and_etags() {
+        // quick-xml 0.37 trimmed element text, so a key with surrounding
+        // spaces was listed under a path that does not exist. quick-xml 0.38
+        // and later keep keys and ETags exactly as the provider sent them.
+        let page = list_objects_v2_page(
+            "",
+            &[list_contents(
+                " padded/key.json ",
+                " &quot;padded-etag&quot; ",
+                7,
+            )],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a page with padded keys must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [(" padded/key.json ", 7, Some(" \"padded-etag\" "))]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_response_rejects_keys_with_line_breaks() {
+        // object_store rejects control characters in listed paths, so a key
+        // with a line break fails the listing on every quick-xml version. The
+        // LF that quick-xml 0.38 and later make of a literal CR therefore
+        // cannot list a key under a renamed path.
+        for key in [
+            "eol/cr\rkey.json",
+            "eol/crlf\r\nkey.json",
+            "eol/ref&#13;key.json",
+        ] {
+            let page = list_objects_v2_page("", &[list_contents(key, "&quot;eol&quot;", 1)]);
+            let (listed, served) = list_loopback_page(page).await;
+            let error = listed.expect_err("a listed key with a line break must be rejected");
+            assert!(
+                format!("{error:?}").contains("illegal character sequence"),
+                "listing {key:?} failed for another reason: {error:?}"
+            );
+            assert_eq!(served, 1, "a rejected list response must not be retried");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_response_normalizes_literal_line_breaks_in_etags() {
+        // From quick-xml 0.38, literal CR and CRLF in element text become LF,
+        // as XML 1.0 requires, while a `&#13;` character reference is kept.
+        // quick-xml 0.37 kept the literal line breaks.
+        let page = list_objects_v2_page(
+            "",
+            &[list_contents(
+                "eol/etag.json",
+                "&quot;cr\rcrlf\r\nref&#13;&quot;",
+                3,
+            )],
+        );
+        let (listed, served) = list_loopback_page(page).await;
+        let objects = listed.expect("a page with line breaks in an ETag must parse");
+        assert_eq!(served, 1);
+        assert_eq!(
+            listed_identity(&objects),
+            [("eol/etag.json", 3, Some("\"cr\ncrlf\nref\r\""))]
+        );
     }
 }

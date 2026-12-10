@@ -143,8 +143,19 @@ Proof sketch, for a revocation committed to the metastore ledger at time `T`:
    case the revoked scope no longer resolves to a path authority and vending
    denies, or it is stale and the request denies closed with HTTP 503
    `credential_scope_unavailable`. Pending or unreadable watermark markers
-   also deny closed. There is therefore no window in which a decision is made
-   from state that predates the revocation.
+   also deny closed. A pending watermark ahead of the latest watermark is
+   settled by the next ledger read: an event that landed is rolled into the
+   latest watermark at once, and an event still absent is fenced with a no-op
+   `append_aborted` event that the original event can never replace, once the
+   slot the pending watermark names has been idle for 60 s (a lower reserved
+   slot, which only writers that choose sequences ahead of the head leave,
+   after 300 s). Either way the latest watermark then
+   moves past the published projection, so vending, managed Delta allocation
+   and governed table-location checks keep denying closed as stale until the
+   projection is republished, by the next governance write or by an
+   administrator's projection republish
+   (`docs/runbooks/metastore-ledger-head.md`). There is therefore no window in
+   which a decision is made from state that predates the revocation.
 2. **Credentials minted before `T` expire within `MAX_CREDENTIAL_TTL`.**
    `CredentialVendingEngine` clamps every allow decision to
    `min(requested_ttl, MAX_CREDENTIAL_TTL)` and stamps the corresponding

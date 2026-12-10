@@ -295,7 +295,7 @@ mod tests {
         let config = GcsCredentialConfig::default().with_ttl(Duration::from_secs(30));
         assert_eq!(config.ttl, super::super::MIN_CREDENTIAL_TTL);
 
-        let config = GcsCredentialConfig::default().with_ttl(Duration::from_secs(7200));
+        let config = GcsCredentialConfig::default().with_ttl(Duration::from_hours(2));
         assert_eq!(config.ttl, super::super::MAX_CREDENTIAL_TTL);
     }
 

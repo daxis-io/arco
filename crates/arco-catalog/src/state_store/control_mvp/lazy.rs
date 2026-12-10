@@ -5,6 +5,7 @@ use super::TxnOptions;
 use super::build_scan_page;
 use super::cost;
 use super::hash_tag;
+use super::physical;
 use super::{
     ArcoStateTxn, BTreeMap, BTreeSet, BlockScanBudget, BlockScanCursor, Bytes, CatalogError,
     CommitOutcome, ControlMvpBase, ControlMvpManifest, ControlMvpProjectionOutboxRecord,
@@ -665,6 +666,20 @@ pub(super) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl ControlMvpTxn {
+    /// Runs one bounded read against this transaction's version and object memos.
+    ///
+    /// Both live on the transaction, never on its `Base`, which can outlive a
+    /// request. A commit opens fresh ones, so it re-reads and re-checks everything.
+    pub(super) fn memoized_read<F: Future>(
+        &self,
+        read: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        super::object_memo::scope(
+            &self.objects,
+            physical::memoize_version_checks(&self.checked_versions, read),
+        )
+    }
+
     pub(super) async fn validate_bounded_preconditions(&self) -> Result<()> {
         let TransactionBase::Bounded(base) = &self.base else {
             return Err(super::unsupported("bounded validation on V1 authority"));
@@ -729,7 +744,7 @@ impl ControlMvpTxn {
             return Ok(value.clone());
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            let value = base.get(&self.store, key).await?;
+            let value = self.memoized_read(base.get(&self.store, key)).await?;
             return self.reads.point(key, value);
         }
         let value = match self.base.manifest() {
@@ -756,7 +771,7 @@ impl ControlMvpTxn {
                 .cloned());
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            return base.active(&self.store, id).await;
+            return self.memoized_read(base.active(&self.store, id)).await;
         }
         match self.base.manifest() {
             None => Ok(None),
@@ -846,8 +861,8 @@ impl ControlMvpTxn {
             return Ok(*result);
         }
         if let TransactionBase::Bounded(base) = &self.base {
-            let rows = base
-                .range(&self.store, range.start(), Some(range.end()))
+            let rows = self
+                .memoized_read(base.range(&self.store, range.start(), Some(range.end())))
                 .await?;
             let mut hasher = Sha256::new();
             hash_bytes(&mut hasher, range.start());
@@ -967,12 +982,12 @@ impl ControlMvpTxn {
         let after = request.effective_start_after();
         let mut stream = if let TransactionBase::Bounded(base) = &self.base {
             let end = prefix_end(request.prefix());
-            let rows = base
-                .range(
+            let rows = self
+                .memoized_read(base.range(
                     &self.store,
                     after.unwrap_or_else(|| request.prefix()),
                     end.as_deref(),
-                )
+                ))
                 .await?;
             ResolvedRows {
                 bounded: rows

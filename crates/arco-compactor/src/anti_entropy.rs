@@ -44,7 +44,7 @@ use arco_catalog::manifest::{
 use arco_core::error::Error as CoreError;
 use arco_core::scoped_storage::ScopedStorage;
 use arco_core::storage::WritePrecondition;
-use arco_core::{CatalogDomain, CatalogPaths};
+use arco_core::{CatalogDomain, CatalogPaths, Redacted};
 
 const DEFAULT_RUN_INTERVAL_SECS: u64 = 300;
 
@@ -82,16 +82,16 @@ pub struct AntiEntropyConfig {
     pub workspace_id: String,
 
     /// Compactor service base URL for reprocessing misses.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compactor_url: Option<String>,
+    #[serde(skip_serializing)]
+    pub compactor_url: Option<Redacted<String>>,
 
     /// Optional audience override for compactor identity tokens.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compactor_audience: Option<String>,
 
     /// Optional precomputed identity token for compactor invocation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compactor_id_token: Option<String>,
+    #[serde(skip_serializing)]
+    pub compactor_id_token: Option<Redacted<String>>,
 
     /// Maximum paths per reprocessing request.
     #[serde(default = "default_reprocess_batch_size")]
@@ -565,7 +565,7 @@ impl AntiEntropyJob {
                     })?
                     .is_some()
                 {
-                    Ok(legacy_path.to_string())
+                    Ok(legacy_path.clone())
                 } else {
                     Err(AntiEntropyError::WatermarkError {
                         message: format!(
@@ -609,10 +609,9 @@ impl AntiEntropyJob {
         }
 
         if let (Some(last_compaction_at), Some(last_modified)) = (last_compaction_at, last_modified)
+            && last_modified > last_compaction_at
         {
-            if last_modified > last_compaction_at {
-                return true;
-            }
+            return true;
         }
 
         false
@@ -624,7 +623,7 @@ impl AntiEntropyJob {
         compactor_url: &str,
     ) -> Result<Option<String>, AntiEntropyError> {
         if let Some(token) = &self.config.compactor_id_token {
-            return Ok(Some(token.clone()));
+            return Ok(Some(token.expose().clone()));
         }
 
         let audience = self
@@ -648,18 +647,21 @@ impl AntiEntropyJob {
             .send()
             .await
             .map_err(|e| AntiEntropyError::EnqueueError {
-                message: format!("failed to fetch id token: {e}"),
+                message: format!("failed to fetch id token: {}", e.without_url()),
             })?;
         let status = response.status();
         let body = response
             .text()
             .await
             .map_err(|e| AntiEntropyError::EnqueueError {
-                message: format!("failed to read id token response: {e}"),
+                message: format!("failed to read id token response: {}", e.without_url()),
             })?;
         if !status.is_success() {
             return Err(AntiEntropyError::EnqueueError {
-                message: format!("failed to fetch id token: {status} {body}"),
+                message: format!(
+                    "failed to fetch id token: {status} ({} response bytes)",
+                    body.len()
+                ),
             });
         }
 
@@ -671,13 +673,14 @@ impl AntiEntropyJob {
             return Ok(());
         }
 
-        let compactor_url =
-            self.config
-                .compactor_url
-                .as_ref()
-                .ok_or_else(|| AntiEntropyError::EnqueueError {
-                    message: "compactor_url is required to reprocess events".to_string(),
-                })?;
+        let compactor_url = self
+            .config
+            .compactor_url
+            .as_ref()
+            .map(Redacted::expose_str)
+            .ok_or_else(|| AntiEntropyError::EnqueueError {
+                message: "compactor_url is required to reprocess events".to_string(),
+            })?;
         let notify_url = format!("{}/internal/notify", compactor_url.trim_end_matches('/'));
         let timeout = Duration::from_secs(self.config.reprocess_timeout_secs);
         let client = reqwest::Client::builder()
@@ -703,18 +706,21 @@ impl AntiEntropyJob {
                 .send()
                 .await
                 .map_err(|e| AntiEntropyError::EnqueueError {
-                    message: format!("failed to call compactor notify: {e}"),
+                    message: format!("failed to call compactor notify: {}", e.without_url()),
                 })?;
             let status = response.status();
             let body = response
-                .text()
+                .bytes()
                 .await
                 .map_err(|e| AntiEntropyError::EnqueueError {
-                    message: format!("failed to read compactor response: {e}"),
+                    message: format!("failed to read compactor response: {}", e.without_url()),
                 })?;
             if !status.is_success() {
                 return Err(AntiEntropyError::EnqueueError {
-                    message: format!("compactor notify failed with {status}: {body}"),
+                    message: format!(
+                        "compactor notify failed with {status} ({} response bytes)",
+                        body.len()
+                    ),
                 });
             }
         }
@@ -813,6 +819,30 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn anti_entropy_config_diagnostics_redact_credentials() {
+        let sentinel = "anti-entropy-id-token-sentinel";
+        let mut input = serde_json::to_value(AntiEntropyConfig::default()).expect("defaults");
+        let password = "anti-entropy-url-password-sentinel";
+        input["compactor_id_token"] = serde_json::json!(sentinel);
+        input["compactor_url"] =
+            serde_json::json!(format!("https://admin:{password}@compactor.example"));
+        let config: AntiEntropyConfig = serde_json::from_value(input).expect("config");
+        assert_eq!(
+            config.compactor_id_token.as_ref().unwrap().expose_str(),
+            sentinel
+        );
+        let debug = format!("{config:?}");
+        let dump = serde_json::to_string(&config).expect("diagnostic JSON");
+        for secret in [sentinel, password] {
+            assert!(
+                !debug.contains(secret),
+                "anti-entropy Debug leaked {secret}"
+            );
+            assert!(!dump.contains(secret), "anti-entropy JSON leaked {secret}");
+        }
+    }
 
     #[derive(Debug, Default)]
     struct PagedOnlyBackend {

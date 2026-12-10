@@ -30,10 +30,14 @@ jwt-rust-crypto = ["jwt-aws-lc"]
 test-utils = ["arco-core/test-utils", "http-client", "dep:proptest", "dep:tempfile"]
 
 [dependencies]
-arco-core = { path = "../arco-core", default-features = false }
+arco-core = { path = "../arco-core", default-features = false, features = ["tower"] }
 arco-proto = { path = "../arco-proto" }
 arco-worker-contract = { path = "../arco-worker-contract" }
 arco-storage = { path = "../arco-storage" }
+# Path conversion only: the task output guard resolves publication paths
+# exactly as the object-store storage adapter does.
+object_store = { workspace = true }
+rivers-retry = { path = "../../vendor/rivers-retry-d7cbc206" }
 
 # Async runtime
 tokio = { workspace = true }

@@ -44,7 +44,7 @@ fn test_router_prod() -> axum::Router {
         debug: false,
         posture: Posture::Private,
         jwt: arco_api::config::JwtConfig {
-            hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+            hs256_secret: Some(TEST_JWT_SECRET.into()),
             issuer: Some(TEST_JWT_ISSUER.to_string()),
             audience: Some(TEST_JWT_AUDIENCE.to_string()),
             ..arco_api::config::JwtConfig::default()
@@ -60,7 +60,7 @@ fn test_router_public() -> axum::Router {
         debug: false,
         posture: Posture::Public,
         jwt: arco_api::config::JwtConfig {
-            hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+            hs256_secret: Some(TEST_JWT_SECRET.into()),
             issuer: Some(TEST_JWT_ISSUER.to_string()),
             audience: Some(TEST_JWT_AUDIENCE.to_string()),
             ..arco_api::config::JwtConfig::default()
@@ -1956,7 +1956,7 @@ mod orchestration {
     use chrono::Utc;
 
     use arco_core::ScopedStorage;
-    use arco_core::storage::{MemoryBackend, StorageBackend};
+    use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition, WriteResult};
     use arco_flow::orchestration::LedgerWriter;
     use arco_flow::orchestration::compactor::MicroCompactor;
     use arco_flow::orchestration::controllers::ReadyDispatchController;
@@ -1996,13 +1996,6 @@ mod orchestration {
     #[serde(rename_all = "camelCase")]
     struct TaskCallbackResponse {
         acknowledged: bool,
-    }
-
-    #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct RunLogsResponse {
-        path: String,
-        size_bytes: u64,
     }
 
     #[derive(Debug, Deserialize)]
@@ -2055,6 +2048,82 @@ mod orchestration {
                 run_requests: Vec::new(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn manual_computation_only_completion_and_default_output_requirement() -> Result<()> {
+        for publishes_output in [false, true] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+            let router = ServerBuilder::new()
+                .debug(true)
+                .storage_backend(backend.clone())
+                .build()
+                .test_router();
+            let mut manifest = serde_json::json!({
+                "manifestVersion": "1.0", "codeVersionId": "abc123",
+                "assets": [{"key": {"namespace": "analytics", "name": "users"}, "id": "asset1"}]
+            });
+            if !publishes_output {
+                manifest["assets"][0]["publishesOutput"] = serde_json::json!(false);
+            }
+            let (status, _): (_, serde_json::Value) = helpers::post_json(
+                router.clone(),
+                "/api/v1/workspaces/test-workspace/manifests",
+                manifest,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED);
+            let (status, trigger): (_, TriggerRunResponse) = helpers::post_json(
+                router.clone(),
+                "/api/v1/workspaces/test-workspace/runs",
+                serde_json::json!({"selection": ["analytics.users"]}),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::CREATED);
+            let run_path = format!("/api/v1/workspaces/test-workspace/runs/{}", trigger.run_id);
+            let (_, run): (_, RunResponse) = helpers::get_json(router.clone(), &run_path).await?;
+            let task_key = &run.tasks.first().context("expected task")?.task_key;
+            let storage = ScopedStorage::new(backend, "test-tenant", "test-workspace")?;
+            let ledger = LedgerWriter::new(storage.clone());
+            let compactor = MicroCompactor::new(storage);
+            let (manifest, state) = compactor.load_state().await?;
+            let events: Vec<_> = ReadyDispatchController::with_defaults()
+                .reconcile(&manifest, &state)
+                .into_iter()
+                .filter_map(
+                    arco_flow::orchestration::controllers::ReadyDispatchAction::into_event_data,
+                )
+                .map(|data| OrchestrationEvent::new("test-tenant", "test-workspace", data))
+                .collect();
+            let (attempt, attempt_id) = events
+                .iter()
+                .find_map(|event| match &event.data {
+                    OrchestrationEventData::DispatchRequested {
+                        attempt,
+                        attempt_id,
+                        ..
+                    } => Some((*attempt, attempt_id.clone())),
+                    _ => None,
+                })
+                .context("expected dispatch")?;
+            let paths: Vec<_> = events.iter().map(LedgerWriter::event_path).collect();
+            ledger.append_all(events).await?;
+            compactor.compact_events(paths).await?;
+            let (status, _): (_, TaskCallbackResponse) = helpers::post_json_with_headers(router.clone(), &format!("/api/v1/tasks/{task_key}/started"), serde_json::json!({"attempt": attempt, "attemptId": attempt_id, "workerId": "worker-1", "startedAt": Utc::now().to_rfc3339()}), &[("Authorization", "Bearer test-token")]).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _): (_, TaskCallbackResponse) = helpers::post_json_with_headers(router.clone(), &format!("/api/v1/tasks/{task_key}/completed"), serde_json::json!({"attempt": attempt, "attemptId": attempt_id, "workerId": "worker-1", "outcome": "SUCCEEDED", "completedAt": Utc::now().to_rfc3339()}), &[("Authorization", "Bearer test-token")]).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (_, run): (_, serde_json::Value) = helpers::get_json(router, &run_path).await?;
+            assert_eq!(run["tasks"][0]["requiresVisibleOutput"], publishes_output);
+            if publishes_output {
+                assert_ne!(run["state"], "SUCCEEDED");
+                assert_eq!(run["tasks"][0]["outputVisibilityState"], "PENDING");
+            } else {
+                assert_eq!(run["state"], "SUCCEEDED");
+                assert_eq!(run["tasks"][0]["state"], "SUCCEEDED");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2156,24 +2225,17 @@ mod orchestration {
         assert_eq!(status, StatusCode::OK);
         assert!(started.acknowledged);
 
-        let logs_request = serde_json::json!({
-            "taskKey": task_key.clone(),
-            "attempt": attempt,
-            "stdout": "hello stdout",
-            "stderr": "hello stderr",
-        });
-        let (status, logs): (_, RunLogsResponse) = helpers::post_json(
-            router.clone(),
-            &format!(
-                "/api/v1/workspaces/test-workspace/runs/{}/logs",
-                trigger.run_id
-            ),
-            logs_request,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(logs.path.contains("attempt-1.log"));
-        assert!(logs.size_bytes > 0);
+        // Logs written before the legacy upload route was retired remain readable.
+        let put = storage
+            .put_raw(
+                &format!("logs/{}/{task_key}/attempt-{attempt}.log", trigger.run_id),
+                bytes::Bytes::from_static(
+                    b"=== stdout ===\nhello stdout\n=== stderr ===\nhello stderr\n",
+                ),
+                WritePrecondition::DoesNotExist,
+            )
+            .await?;
+        assert!(matches!(put, WriteResult::Success { .. }));
 
         let completed_request = serde_json::json!({
             "attempt": attempt,
@@ -2351,12 +2413,12 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
                 managed_delta_root: None,
             },
             jwt: arco_api::config::JwtConfig {
-                hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+                hs256_secret: Some(TEST_JWT_SECRET.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..Default::default()
             },
-            compactor_url,
+            compactor_url: compactor_url.map(arco_core::Redacted::new),
             ..Config::default()
         }
     }
@@ -2376,7 +2438,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2413,7 +2475,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2449,7 +2511,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2485,7 +2547,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2522,7 +2584,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
         }
 
         let exp = SystemTime::now()
-            .checked_add(Duration::from_secs(60 * 60))
+            .checked_add(Duration::from_hours(1))
             .context("compute JWT expiry")?
             .duration_since(UNIX_EPOCH)
             .context("system time before unix epoch")?
@@ -2898,7 +2960,7 @@ QzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/by2h
             debug: false,
             posture: Posture::Private,
             jwt: arco_api::config::JwtConfig {
-                rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.to_string()),
+                rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..arco_api::config::JwtConfig::default()
@@ -3129,7 +3191,7 @@ mod audit {
             debug: false,
             posture: Posture::Private,
             jwt: arco_api::config::JwtConfig {
-                hs256_secret: Some(TEST_JWT_SECRET.to_string()),
+                hs256_secret: Some(TEST_JWT_SECRET.into()),
                 issuer: Some(TEST_JWT_ISSUER.to_string()),
                 audience: Some(TEST_JWT_AUDIENCE.to_string()),
                 ..arco_api::config::JwtConfig::default()

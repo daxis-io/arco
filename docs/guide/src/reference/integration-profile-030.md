@@ -17,8 +17,11 @@ No Turntable, Daxis or Axon service is required to use these interfaces.
 The [frozen intent contract](frozen-flow-intent.md),
 [read descriptor](catalog-read-handoff-030.md), and
 [operator dispatch runbook](../../../runbooks/operator-owned-flow-dispatcher.md)
-define the supported local integration behavior. Provider conformance follows the
-[Arco-owned campaign](../../../runbooks/provider-qualification-030.md).
+define the supported local integration behavior. Provider conformance is checked
+by the live provider suites, which run against a provider you configure
+([Running the live provider suites](../operations/live-provider-suites.md)); the
+[provider qualification record](../../../runbooks/provider-qualification-030.md)
+holds the 0.3.0 support matrix and Arco's qualification evidence.
 Signed URL authorization occurs at issuance; immediate URL revocation requires a
 consumer-owned delivery boundary.
 

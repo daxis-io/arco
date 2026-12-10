@@ -453,7 +453,7 @@ mod tests {
             fault
                 .signed_url(
                     "tenant=native-owner/workspace=qualification/value",
-                    Duration::from_secs(60)
+                    Duration::from_mins(1)
                 )
                 .await
                 .is_err()

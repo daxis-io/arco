@@ -8,16 +8,17 @@ use serde::{Deserialize, Serialize};
 
 use arco_catalog::{CatalogAuthorityBinding, CatalogAuthorityBindings};
 pub use arco_core::TaskTokenConfig;
-use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Result};
+use arco_core::{Error, MAX_TASK_TOKEN_TTL_SECONDS, Redacted, Result};
 pub use arco_uc::GovernedCatalogReadConfig;
 
 use crate::rate_limit::RateLimitConfig;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
 /// Deployment posture for runtime guardrails.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Posture {
     /// Local development posture (debug allowed).
+    #[default]
     Dev,
     /// Internal deployment posture (debug forbidden).
     Private,
@@ -39,17 +40,12 @@ impl Posture {
     }
 }
 
-impl Default for Posture {
-    fn default() -> Self {
-        Self::Dev
-    }
-}
-
 /// Compactor auth mode for sync compaction calls.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactorAuthMode {
     /// Do not attach authorization headers.
+    #[default]
     None,
     /// Attach a static bearer token configured via environment.
     StaticBearer,
@@ -57,41 +53,21 @@ pub enum CompactorAuthMode {
     GcpIdToken,
 }
 
-impl Default for CompactorAuthMode {
-    fn default() -> Self {
-        Self::None
-    }
-}
-
 /// Compactor auth configuration.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CompactorAuthConfig {
     /// Auth mode.
     #[serde(default)]
     pub mode: CompactorAuthMode,
     /// Static bearer token for `static_bearer` mode.
-    #[serde(default)]
-    pub static_bearer_token: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub static_bearer_token: Option<Redacted<String>>,
     /// Audience override for `gcp_id_token` mode.
     #[serde(default)]
     pub audience: Option<String>,
     /// Metadata URL override for `gcp_id_token` mode (primarily tests).
-    #[serde(default)]
-    pub metadata_url: Option<String>,
-}
-
-impl std::fmt::Debug for CompactorAuthConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompactorAuthConfig")
-            .field("mode", &self.mode)
-            .field(
-                "static_bearer_token",
-                &self.static_bearer_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("audience", &self.audience)
-            .field("metadata_url", &self.metadata_url)
-            .finish()
-    }
+    #[serde(default, skip_serializing)]
+    pub metadata_url: Option<Redacted<String>>,
 }
 
 impl CompactorAuthConfig {
@@ -111,7 +87,7 @@ impl CompactorAuthConfig {
     pub fn static_bearer(token: impl Into<String>) -> Self {
         Self {
             mode: CompactorAuthMode::StaticBearer,
-            static_bearer_token: Some(token.into()),
+            static_bearer_token: Some(Redacted::new(token.into())),
             audience: None,
             metadata_url: None,
         }
@@ -131,7 +107,7 @@ impl CompactorAuthConfig {
     /// Test helper to override metadata URL.
     #[must_use]
     pub fn with_metadata_url(mut self, metadata_url: impl Into<String>) -> Self {
-        self.metadata_url = Some(metadata_url.into());
+        self.metadata_url = Some(Redacted::new(metadata_url.into()));
         self
     }
 
@@ -144,7 +120,8 @@ impl CompactorAuthConfig {
         if self.mode == CompactorAuthMode::StaticBearer
             && self
                 .static_bearer_token
-                .as_deref()
+                .as_ref()
+                .map(Redacted::expose_str)
                 .is_none_or(|token| token.trim().is_empty())
         {
             return Err(Error::InvalidInput(
@@ -162,6 +139,8 @@ impl CompactorAuthConfig {
 }
 
 /// Configuration for the Arco API server.
+///
+/// Serialized diagnostics omit credential inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// HTTP server port.
@@ -170,6 +149,14 @@ pub struct Config {
     /// gRPC server port.
     pub grpc_port: u16,
 
+    /// IP address shared by the HTTP and gRPC listeners.
+    #[serde(default = "default_bind_ip")]
+    pub bind_ip: std::net::IpAddr,
+
+    /// Operator-owned configuration file for the exact worker-pull pilot scope.
+    #[serde(default)]
+    pub worker_pull_pilot_path: Option<std::path::PathBuf>,
+
     /// Optional shared secret required to access `/metrics`.
     ///
     /// When set to a non-empty value, callers must provide either:
@@ -177,8 +164,8 @@ pub struct Config {
     /// - `Authorization: Bearer <secret>`
     ///
     /// Empty/whitespace values are treated as unset.
-    #[serde(default)]
-    pub metrics_secret: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub metrics_secret: Option<Redacted<String>>,
 
     /// Enable debug mode.
     ///
@@ -214,16 +201,16 @@ pub struct Config {
     pub storage: StorageConfig,
 
     /// Compactor base URL for sync compaction (e.g., `<http://compactor:8081>`).
-    #[serde(default)]
-    pub compactor_url: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub compactor_url: Option<Redacted<String>>,
 
     /// Compactor auth mode/token/audience for sync compaction calls.
     #[serde(default)]
     pub compactor_auth: CompactorAuthConfig,
 
     /// Orchestration compactor base URL for sync compaction (e.g., `<http://arco-flow-compactor:8080>`).
-    #[serde(default)]
-    pub orchestration_compactor_url: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub orchestration_compactor_url: Option<Redacted<String>>,
 
     /// Cutoff timestamp for strict `run_key` fingerprint validation (RFC3339).
     ///
@@ -271,7 +258,7 @@ pub struct Config {
     ///
     /// Required whenever the pilot root is configured. Private deployment
     /// tooling must supply the same secret to every replica and restart.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub catalog_control_v1_cursor_key: Option<ControlV1CursorKeyConfig>,
 
     /// Audit configuration for security event logging.
@@ -286,6 +273,53 @@ pub struct Config {
     /// Default: 300 (5 minutes).
     #[serde(default = "default_idempotency_stale_timeout_secs")]
     pub idempotency_stale_timeout_secs: u64,
+
+    /// Maximum past clock skew, in seconds, for newly admitted orchestration event IDs.
+    /// The supported range is 1 to 300 seconds; the default is 300.
+    #[serde(default = "default_orchestration_event_id_max_skew_secs")]
+    pub orchestration_event_id_max_skew_secs: u64,
+
+    /// Maximum future clock skew, in seconds, for newly admitted orchestration event IDs.
+    /// The supported range is 1 to 29 seconds; the default is 10.
+    #[serde(default = "default_orchestration_event_id_max_future_skew_secs")]
+    pub orchestration_event_id_max_future_skew_secs: u64,
+
+    /// Largest task output, in bytes, that `PUT /api/v1/tasks/{taskId}/output`
+    /// accepts. Larger bodies are refused with `413` before they are buffered.
+    ///
+    /// Default: 4 MiB, which fits behind the narrowest common serverless front
+    /// door. Range: 1 byte to 256 MiB, the version-1 publication verification
+    /// limit. Raise it only as far as every proxy in front of the API accepts.
+    #[serde(default = "default_task_output_max_bytes")]
+    pub task_output_max_bytes: u64,
+
+    /// Largest number of task output uploads and task input reads one API
+    /// process serves at once; both share one pool of permits. Further
+    /// requests get `503` with `Retry-After` until a permit frees.
+    ///
+    /// Each transfer holds the buffered file and up to one 8 MiB range, so
+    /// plan for roughly
+    /// `(max(task_output_max_bytes, task_input_max_bytes) + 8 MiB) x` this value
+    /// of process memory (96 MiB at the defaults), before buffer and adapter
+    /// overheads. Default: 8. Range: 1 to 1024.
+    #[serde(default = "default_task_output_max_concurrent_uploads")]
+    pub task_output_max_concurrent_uploads: usize,
+
+    /// Largest upstream output, in bytes, that
+    /// `GET /api/v1/tasks/{taskId}/inputs/{inputName}` serves. A larger
+    /// verified publication is refused with `413` before any of it is read.
+    ///
+    /// Default: 4 MiB, which fits the response limit of the narrowest common
+    /// serverless front door. Range: 1 byte to 256 MiB, the version-1
+    /// publication verification limit. Raise it only as far as every proxy in
+    /// front of the API returns.
+    #[serde(default = "default_task_input_max_bytes")]
+    pub task_input_max_bytes: u64,
+
+    /// Concurrent task log uploads per API process, independent of task output uploads.
+    /// Default: 2. Range: 1 to 32. Further uploads get `503` with `Retry-After`.
+    #[serde(default = "default_task_log_max_concurrent_uploads")]
+    pub task_log_max_concurrent_uploads: usize,
 
     /// Enable the operator-only control-store endpoints at
     /// `/internal/control-store/*`.
@@ -328,8 +362,75 @@ fn default_idempotency_stale_timeout_secs() -> u64 {
     300 // 5 minutes, matching arco_catalog::idempotency::DEFAULT_STALE_TIMEOUT
 }
 
+const MAX_ORCHESTRATION_EVENT_ID_FUTURE_SKEW_SECS: u64 = 29;
+
+const fn default_orchestration_event_id_max_future_skew_secs() -> u64 {
+    10
+}
+
+const fn default_orchestration_event_id_max_skew_secs() -> u64 {
+    300
+}
+
+const fn default_task_output_max_bytes() -> u64 {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_BYTES
+}
+
+const fn default_task_output_max_concurrent_uploads() -> usize {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS
+}
+
+const fn default_task_input_max_bytes() -> u64 {
+    arco_flow::orchestration::callbacks::DEFAULT_TASK_INPUT_MAX_BYTES
+}
+
+fn validate_task_input_max_bytes(bytes: u64) -> Result<u64> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_INPUT_BYTES;
+    if bytes == 0 || bytes > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_INPUT_MAX_BYTES must be between 1 and {max}"
+        )));
+    }
+    Ok(bytes)
+}
+
+const MAX_TASK_LOG_CONCURRENT_UPLOADS: usize = 32;
+
+const fn default_task_log_max_concurrent_uploads() -> usize {
+    2
+}
+
+fn validate_task_log_max_concurrent_uploads(uploads: usize) -> Result<usize> {
+    if !(1..=MAX_TASK_LOG_CONCURRENT_UPLOADS).contains(&uploads) {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS must be between 1 and {MAX_TASK_LOG_CONCURRENT_UPLOADS}"
+        )));
+    }
+    Ok(uploads)
+}
+
+fn validate_task_output_max_concurrent_uploads(uploads: usize) -> Result<usize> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_CONCURRENT_UPLOADS;
+    if uploads == 0 || uploads > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS must be between 1 and {max}"
+        )));
+    }
+    Ok(uploads)
+}
+
+fn validate_task_output_max_bytes(bytes: u64) -> Result<u64> {
+    let max = arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES;
+    if bytes == 0 || bytes > max {
+        return Err(Error::InvalidInput(format!(
+            "ARCO_FLOW_TASK_OUTPUT_MAX_BYTES must be between 1 and {max}"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Audit configuration for security event logging.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AuditConfig {
     /// HMAC key for pseudonymizing actor identifiers (base64-encoded).
     ///
@@ -339,24 +440,14 @@ pub struct AuditConfig {
     ///
     /// If unset, plain SHA-256 is used (less secure, vulnerable to
     /// dictionary attacks if logs leak).
-    pub actor_hmac_key: Option<String>,
+    #[serde(skip_serializing)]
+    pub actor_hmac_key: Option<Redacted<String>>,
 
     #[serde(skip)]
-    actor_hmac_key_bytes: Option<Arc<[u8]>>,
+    actor_hmac_key_bytes: Option<Redacted<Arc<[u8]>>>,
 
     #[serde(skip)]
     actor_hmac_key_invalid: bool,
-}
-
-impl std::fmt::Debug for AuditConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditConfig")
-            .field(
-                "actor_hmac_key",
-                &self.actor_hmac_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish_non_exhaustive()
-    }
 }
 
 impl AuditConfig {
@@ -364,13 +455,13 @@ impl AuditConfig {
         self.actor_hmac_key_bytes = None;
         self.actor_hmac_key_invalid = false;
 
-        let Some(key_b64) = self.actor_hmac_key.as_deref() else {
+        let Some(key_b64) = self.actor_hmac_key.as_ref().map(Redacted::expose_str) else {
             return;
         };
 
         match STANDARD.decode(key_b64) {
             Ok(key) => {
-                self.actor_hmac_key_bytes = Some(Arc::from(key));
+                self.actor_hmac_key_bytes = Some(Redacted::new(Arc::from(key)));
             }
             Err(_) => {
                 self.actor_hmac_key_invalid = true;
@@ -379,7 +470,9 @@ impl AuditConfig {
     }
 
     pub(crate) fn actor_hmac_key_bytes(&self) -> Option<&[u8]> {
-        self.actor_hmac_key_bytes.as_deref()
+        self.actor_hmac_key_bytes
+            .as_ref()
+            .map(|key| key.expose().as_ref())
     }
 
     pub(crate) const fn actor_hmac_key_invalid(&self) -> bool {
@@ -414,6 +507,8 @@ impl Default for Config {
         Self {
             http_port: 8080,
             grpc_port: 9090,
+            bind_ip: default_bind_ip(),
+            worker_pull_pilot_path: None,
             metrics_secret: None,
             debug: false,
             posture: Posture::Dev,
@@ -437,10 +532,21 @@ impl Default for Config {
             catalog_control_v1_cursor_key: None,
             audit: AuditConfig::default(),
             idempotency_stale_timeout_secs: default_idempotency_stale_timeout_secs(),
+            orchestration_event_id_max_skew_secs: default_orchestration_event_id_max_skew_secs(),
+            orchestration_event_id_max_future_skew_secs:
+                default_orchestration_event_id_max_future_skew_secs(),
+            task_output_max_bytes: default_task_output_max_bytes(),
+            task_output_max_concurrent_uploads: default_task_output_max_concurrent_uploads(),
+            task_input_max_bytes: default_task_input_max_bytes(),
+            task_log_max_concurrent_uploads: default_task_log_max_concurrent_uploads(),
             control_store_operator_endpoints: false,
             control_store_operator_group: None,
         }
     }
+}
+
+const fn default_bind_ip() -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
 }
 
 /// Exact synthetic tenant/workspace root selected for the `control/v1` pilot.
@@ -453,19 +559,19 @@ pub struct ControlV1CatalogRootConfig {
 }
 
 /// Redacted deployment-stable key used only for sealed control list cursors.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
-pub struct ControlV1CursorKeyConfig(String);
+pub struct ControlV1CursorKeyConfig(Redacted<String>);
 
 impl ControlV1CursorKeyConfig {
     /// Wraps one base64-encoded key without exposing it through debug output.
     #[must_use]
     pub fn new(encoded: impl Into<String>) -> Self {
-        Self(encoded.into())
+        Self(Redacted::new(encoded.into()))
     }
 
     fn decode(&self) -> Result<[u8; 32]> {
-        let bytes = STANDARD.decode(&self.0).map_err(|_| {
+        let bytes = STANDARD.decode(self.0.expose_str()).map_err(|_| {
             Error::InvalidInput("ARCO_CATALOG_CONTROL_V1_CURSOR_KEY must be base64".to_string())
         })?;
         bytes.try_into().map_err(|_| {
@@ -473,12 +579,6 @@ impl ControlV1CursorKeyConfig {
                 "ARCO_CATALOG_CONTROL_V1_CURSOR_KEY must decode to exactly 32 bytes".to_string(),
             )
         })
-    }
-}
-
-impl std::fmt::Debug for ControlV1CursorKeyConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("ControlV1CursorKeyConfig(<redacted>)")
     }
 }
 
@@ -614,6 +714,8 @@ impl Config {
     ///
     /// Supported env vars:
     /// - `ARCO_HTTP_PORT`
+    /// - `ARCO_BIND_IP`
+    /// - `ARCO_FLOW_WORKER_PULL_PILOT_PATH`
     /// - `ARCO_GRPC_PORT`
     /// - `ARCO_METRICS_SECRET`
     /// - `ARCO_DEBUG`
@@ -666,6 +768,11 @@ impl Config {
     /// - `ARCO_CATALOG_CONTROL_V1_CURSOR_KEY`
     /// - `ARCO_AUDIT_ACTOR_HMAC_KEY`
     /// - `ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS` (10-3600, default: 300)
+    /// - `ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS` (past, 1–300, default: 300)
+    /// - `ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS` (1–29, default: 10)
+    /// - `ARCO_FLOW_TASK_OUTPUT_MAX_BYTES` (1-268435456, default: 4194304)
+    /// - `ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS` (1-1024, default: 8)
+    /// - `ARCO_FLOW_TASK_INPUT_MAX_BYTES` (1-268435456, default: 4194304)
     ///
     /// JWTs must include tenant/workspace/user claims. The user claim defaults
     /// to `sub` unless overridden via `ARCO_JWT_USER_CLAIM`.
@@ -677,13 +784,39 @@ impl Config {
     pub fn from_env() -> Result<Self> {
         let mut config = Self::default();
 
+        if let Some(seconds) = env_u64("ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS")? {
+            if !(1..=300).contains(&seconds) {
+                return Err(Error::InvalidInput(
+                    "ARCO_ORCHESTRATION_EVENT_ID_MAX_SKEW_SECS must be between 1 and 300".into(),
+                ));
+            }
+            config.orchestration_event_id_max_skew_secs = seconds;
+        }
+
+        if let Some(seconds) = env_u64("ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS")? {
+            if !(1..=MAX_ORCHESTRATION_EVENT_ID_FUTURE_SKEW_SECS).contains(&seconds) {
+                return Err(Error::InvalidInput(
+                    "ARCO_ORCHESTRATION_EVENT_ID_MAX_FUTURE_SKEW_SECS must be between 1 and 29"
+                        .into(),
+                ));
+            }
+            config.orchestration_event_id_max_future_skew_secs = seconds;
+        }
+
         if let Some(port) = env_u16("ARCO_HTTP_PORT")? {
             config.http_port = port;
         }
         if let Some(port) = env_u16("ARCO_GRPC_PORT")? {
             config.grpc_port = port;
         }
-        config.metrics_secret = env_string("ARCO_METRICS_SECRET");
+        if let Some(ip) = env_string("ARCO_BIND_IP") {
+            config.bind_ip = ip
+                .parse()
+                .map_err(|_| Error::InvalidInput("ARCO_BIND_IP must be an IP address".into()))?;
+        }
+        config.worker_pull_pilot_path =
+            std::env::var_os("ARCO_FLOW_WORKER_PULL_PILOT_PATH").map(std::path::PathBuf::from);
+        config.metrics_secret = env_string("ARCO_METRICS_SECRET").map(Redacted::new);
         if let Some(debug) = env_bool("ARCO_DEBUG")? {
             config.debug = debug;
         }
@@ -698,10 +831,10 @@ impl Config {
         }
 
         if let Some(secret) = env_string("ARCO_JWT_SECRET") {
-            config.jwt.hs256_secret = Some(secret);
+            config.jwt.hs256_secret = Some(secret.into());
         }
         if let Some(pem) = env_string("ARCO_JWT_PUBLIC_KEY_PEM") {
-            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem));
+            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem).into());
         }
         if let Some(path) = env_string("ARCO_JWT_PUBLIC_KEY_PATH") {
             if config.jwt.rs256_public_key_pem.is_some() {
@@ -715,7 +848,7 @@ impl Config {
                     "ARCO_JWT_PUBLIC_KEY_PATH failed to read {path}: {e}"
                 ))
             })?;
-            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem));
+            config.jwt.rs256_public_key_pem = Some(normalize_pem(&pem).into());
         }
         if let Some(issuer) = env_string("ARCO_JWT_ISSUER") {
             config.jwt.issuer = Some(issuer);
@@ -736,7 +869,7 @@ impl Config {
             config.jwt.groups_claim = claim;
         }
         if let Some(secret) = env_string("ARCO_TASK_TOKEN_SECRET") {
-            config.task_token.hs256_secret = secret;
+            config.task_token.hs256_secret = secret.into();
         }
         if let Some(issuer) = env_string("ARCO_TASK_TOKEN_ISSUER") {
             config.task_token.issuer = Some(issuer);
@@ -763,28 +896,32 @@ impl Config {
         }
         config.storage.managed_delta_root = env_string("ARCO_MANAGED_DELTA_ROOT");
         if let Some(url) = env_string("ARCO_COMPACTOR_URL") {
-            config.compactor_url = Some(url);
+            config.compactor_url = Some(url.into());
         }
         if let Some(mode) = env_string("ARCO_COMPACTOR_AUTH_MODE") {
             config.compactor_auth.mode =
                 parse_compactor_auth_mode("ARCO_COMPACTOR_AUTH_MODE", &mode)?;
         }
         if let Some(token) = env_string("ARCO_COMPACTOR_AUTH_STATIC_BEARER_TOKEN") {
-            config.compactor_auth.static_bearer_token = Some(token);
+            config.compactor_auth.static_bearer_token = Some(token.into());
         }
         if let Some(audience) = env_string("ARCO_COMPACTOR_AUTH_AUDIENCE") {
             config.compactor_auth.audience = Some(audience);
         }
         if let Some(metadata_url) = env_string("ARCO_COMPACTOR_GCP_METADATA_URL") {
-            config.compactor_auth.metadata_url = Some(metadata_url);
+            config.compactor_auth.metadata_url = Some(metadata_url.into());
         }
         if let Some(url) = env_string("ARCO_ORCH_COMPACTOR_URL") {
-            config.orchestration_compactor_url = Some(url);
+            config.orchestration_compactor_url = Some(url.into());
         }
         if let Some(cutoff) = env_datetime("ARCO_RUN_KEY_FINGERPRINT_CUTOFF")? {
             config.run_key_fingerprint_cutoff = Some(cutoff);
         }
-        if let Some(cutoff) = env_datetime("ARCO_PARTITION_TIME_STRING_CUTOFF")? {
+        if let Some(cutoff) =
+            arco_flow::orchestration::interim_manifest_planning::parse_partition_time_string_cutoff(
+            )
+            .map_err(|error| Error::InvalidInput(error.to_string()))?
+        {
             config.partition_time_string_cutoff = Some(cutoff);
         }
         if let Some(code_version) = env_string("ARCO_CODE_VERSION") {
@@ -892,7 +1029,7 @@ impl Config {
             env_string("ARCO_CATALOG_CONTROL_V1_CURSOR_KEY").map(ControlV1CursorKeyConfig::new);
 
         if let Some(key) = env_string("ARCO_AUDIT_ACTOR_HMAC_KEY") {
-            config.audit.actor_hmac_key = Some(key);
+            config.audit.actor_hmac_key = Some(key.into());
         }
 
         if let Some(secs) = env_u64("ARCO_IDEMPOTENCY_STALE_TIMEOUT_SECS")? {
@@ -907,6 +1044,21 @@ impl Config {
                 )));
             }
             config.idempotency_stale_timeout_secs = secs;
+        }
+        if let Some(bytes) = env_u64("ARCO_FLOW_TASK_OUTPUT_MAX_BYTES")? {
+            config.task_output_max_bytes = validate_task_output_max_bytes(bytes)?;
+        }
+        if let Some(uploads) = env_usize("ARCO_FLOW_TASK_OUTPUT_MAX_CONCURRENT_UPLOADS")? {
+            config.task_output_max_concurrent_uploads =
+                validate_task_output_max_concurrent_uploads(uploads)?;
+        }
+        if let Some(bytes) = env_u64("ARCO_FLOW_TASK_INPUT_MAX_BYTES")? {
+            config.task_input_max_bytes = validate_task_input_max_bytes(bytes)?;
+        }
+
+        if let Some(uploads) = env_usize("ARCO_FLOW_TASK_LOG_MAX_CONCURRENT_UPLOADS")? {
+            config.task_log_max_concurrent_uploads =
+                validate_task_log_max_concurrent_uploads(uploads)?;
         }
 
         if !config.unity_catalog.mount_prefix.starts_with('/') {
@@ -953,6 +1105,55 @@ impl Config {
                 .activity_tables
                 .resolve(tenant, workspace),
         )
+    }
+
+    /// Returns the effective task output upload cap in bytes.
+    ///
+    /// A deserialized configuration bypasses the environment validation, so
+    /// the value is clamped into the supported range here as well.
+    #[must_use]
+    pub fn task_output_max_bytes(&self) -> u64 {
+        self.task_output_max_bytes.clamp(
+            1,
+            arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_BYTES,
+        )
+    }
+
+    /// Returns the effective task input read cap in bytes.
+    ///
+    /// Clamped into the supported range like [`Self::task_output_max_bytes`].
+    #[must_use]
+    pub fn task_input_max_bytes(&self) -> u64 {
+        self.task_input_max_bytes
+            .clamp(1, arco_flow::orchestration::callbacks::MAX_TASK_INPUT_BYTES)
+    }
+
+    /// Returns the effective bound on concurrent task output uploads and task
+    /// input reads, which share one pool of permits.
+    ///
+    /// Clamped into the supported range like [`Self::task_output_max_bytes`].
+    #[must_use]
+    pub fn task_output_max_concurrent_uploads(&self) -> usize {
+        self.task_output_max_concurrent_uploads.clamp(
+            1,
+            arco_flow::orchestration::callbacks::MAX_TASK_OUTPUT_CONCURRENT_UPLOADS,
+        )
+    }
+
+    pub(crate) fn orchestration_event_id_window_ms(&self) -> (u64, u64) {
+        (
+            self.orchestration_event_id_max_skew_secs.clamp(1, 300) * 1000,
+            self.orchestration_event_id_max_future_skew_secs
+                .clamp(1, MAX_ORCHESTRATION_EVENT_ID_FUTURE_SKEW_SECS)
+                * 1000,
+        )
+    }
+
+    /// Returns the effective bound on concurrent task log uploads.
+    #[must_use]
+    pub fn task_log_max_concurrent_uploads(&self) -> usize {
+        self.task_log_max_concurrent_uploads
+            .clamp(1, MAX_TASK_LOG_CONCURRENT_UPLOADS)
     }
 
     /// Returns the idempotency stale timeout as a `chrono::Duration`.
@@ -1144,13 +1345,13 @@ pub struct JwtConfig {
     ///
     /// In production this should be delivered via secret manager / env var,
     /// not checked into config files.
-    #[serde(default)]
-    pub hs256_secret: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub hs256_secret: Option<Redacted<String>>,
     /// RS256 public key in PEM format for verifying bearer tokens.
     ///
     /// Prefer `ARCO_JWT_PUBLIC_KEY_PATH` to avoid multiline env vars.
-    #[serde(default)]
-    pub rs256_public_key_pem: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub rs256_public_key_pem: Option<Redacted<String>>,
 
     /// Optional issuer (`iss`) to enforce.
     #[serde(default)]
@@ -1224,6 +1425,188 @@ mod tests {
     use arco_catalog::CatalogAuthorityKind;
 
     use super::*;
+
+    #[test]
+    fn task_output_cap_defaults_to_4_mib_and_is_bounded() {
+        let config = Config::default();
+        assert_eq!(config.task_output_max_bytes(), 4 * 1024 * 1024);
+        assert_eq!(validate_task_output_max_bytes(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_output_max_bytes(256 * 1024 * 1024).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert!(validate_task_output_max_bytes(0).is_err());
+        assert!(validate_task_output_max_bytes(256 * 1024 * 1024 + 1).is_err());
+
+        let oversized: Config = serde_json::from_value(serde_json::json!({
+            "http_port": 8080,
+            "grpc_port": 9090,
+            "debug": false,
+            "task_output_max_bytes": u64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(oversized.task_output_max_bytes(), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn task_input_cap_defaults_to_4_mib_and_is_bounded() {
+        assert_eq!(Config::default().task_input_max_bytes(), 4 * 1024 * 1024);
+        assert_eq!(validate_task_input_max_bytes(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_input_max_bytes(256 * 1024 * 1024).unwrap(),
+            256 * 1024 * 1024
+        );
+        assert!(validate_task_input_max_bytes(0).is_err());
+        assert!(validate_task_input_max_bytes(256 * 1024 * 1024 + 1).is_err());
+        let oversized: Config = serde_json::from_value(serde_json::json!({
+            "http_port": 8080,
+            "grpc_port": 9090,
+            "debug": false,
+            "task_input_max_bytes": u64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(oversized.task_input_max_bytes(), 256 * 1024 * 1024);
+        let zero = Config {
+            task_input_max_bytes: 0,
+            ..Config::default()
+        };
+        assert_eq!(zero.task_input_max_bytes(), 1);
+    }
+
+    #[test]
+    fn task_output_upload_concurrency_defaults_to_8_and_is_bounded() {
+        assert_eq!(Config::default().task_output_max_concurrent_uploads(), 8);
+        assert_eq!(validate_task_output_max_concurrent_uploads(1).unwrap(), 1);
+        assert_eq!(
+            validate_task_output_max_concurrent_uploads(1024).unwrap(),
+            1024
+        );
+        assert!(validate_task_output_max_concurrent_uploads(0).is_err());
+        assert!(validate_task_output_max_concurrent_uploads(1025).is_err());
+        let zero = Config {
+            task_output_max_concurrent_uploads: 0,
+            ..Config::default()
+        };
+        assert_eq!(zero.task_output_max_concurrent_uploads(), 1);
+    }
+
+    #[test]
+    fn task_log_upload_concurrency_limits() {
+        assert_eq!(Config::default().task_log_max_concurrent_uploads(), 2);
+        assert_eq!(validate_task_log_max_concurrent_uploads(1).unwrap(), 1);
+        assert_eq!(validate_task_log_max_concurrent_uploads(32).unwrap(), 32);
+        assert!(validate_task_log_max_concurrent_uploads(0).is_err());
+        assert!(validate_task_log_max_concurrent_uploads(33).is_err());
+        let config = Config {
+            task_log_max_concurrent_uploads: 33,
+            ..Config::default()
+        };
+        assert_eq!(config.task_log_max_concurrent_uploads(), 32);
+    }
+
+    #[test]
+    fn api_secret_config_diagnostics_redact_secrets() {
+        use crate::server::AppState;
+        use arco_core::storage::MemoryBackend;
+        use serde_json::{from_value, json, to_string};
+
+        let jwt = "api-jwt-config-sentinel";
+        let metrics = "api-metrics-config-sentinel";
+        let task = "api-task-config-sentinel-at-least-32-bytes";
+        let bearer = "api-compactor-bearer-sentinel";
+        let audit = STANDARD.encode("api-audit-key-sentinel");
+        let cursor = STANDARD.encode("api-cursor-key-sentinel-32-bytes");
+        let pem = "misconfigured-api-key-pem-sentinel";
+        let compactor_url = "https://user:compactor-url-password-sentinel@compactor.example";
+        let orchestration_url = "https://bearer:orchestration-url-token-sentinel@compactor.example";
+        let metadata_url = "https://user:metadata-url-password-sentinel@metadata.example";
+        let mut input = serde_json::to_value(Config::default()).expect("config defaults");
+        input["debug"] = json!(true);
+        input["jwt"]["hs256_secret"] = json!(jwt);
+        input["jwt"]["rs256_public_key_pem"] = json!(pem);
+        input["compactor_url"] = json!(compactor_url);
+        input["orchestration_compactor_url"] = json!(orchestration_url);
+        input["metrics_secret"] = json!(metrics);
+        input["task_token"]["hs256Secret"] = json!(task);
+        input["compactor_auth"] = json!({
+            "mode": "static_bearer",
+            "static_bearer_token": bearer,
+            "metadata_url": metadata_url
+        });
+        input["audit"]["actor_hmac_key"] = json!(audit);
+        input["catalog_control_v1_root"] = json!({
+            "tenant_id": "pilot-tenant",
+            "workspace_id": "pilot-workspace"
+        });
+        input["catalog_control_v1_cursor_key"] = json!(cursor);
+        let config: Config = from_value(input).expect("config input");
+        config
+            .task_token
+            .validate()
+            .expect("valid task token config");
+        config
+            .compactor_auth
+            .validate(config.debug)
+            .expect("valid compactor auth");
+        assert_eq!(config.jwt.hs256_secret.as_ref().unwrap().expose_str(), jwt);
+        assert_eq!(
+            config
+                .catalog_control_v1_cursor_key
+                .as_ref()
+                .unwrap()
+                .decode()
+                .unwrap(),
+            *b"api-cursor-key-sentinel-32-bytes"
+        );
+        let error = config
+            .compactor_auth
+            .validate(false)
+            .expect_err("metadata URL requires debug mode");
+        assert!(!format!("{error:?} {error}").contains("metadata-url-password-sentinel"));
+        let dump = to_string(&config).expect("diagnostic JSON");
+        let debug = format!("{config:?}");
+        let state = AppState::new(config, Arc::new(MemoryBackend::new()));
+        let state_debug = format!("{state:?}");
+        for sentinel in [
+            jwt,
+            metrics,
+            task,
+            bearer,
+            &audit,
+            &cursor,
+            pem,
+            "compactor-url-password-sentinel",
+            "orchestration-url-token-sentinel",
+            "metadata-url-password-sentinel",
+        ] {
+            assert!(!debug.contains(sentinel), "Config Debug leaked {sentinel}");
+            assert!(
+                !state_debug.contains(sentinel),
+                "AppState Debug leaked {sentinel}"
+            );
+            assert!(
+                !dump.contains(sentinel),
+                "configuration JSON leaked {sentinel}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_secret_config_validation_redacts_malformed_key() {
+        let sentinel = "invalid-cursor-config-sentinel";
+        let config = Config {
+            catalog_control_v1_root: Some(ControlV1CatalogRootConfig {
+                tenant_id: "pilot-tenant".into(),
+                workspace_id: "pilot-workspace".into(),
+            }),
+            catalog_control_v1_cursor_key: Some(ControlV1CursorKeyConfig::new(sentinel)),
+            ..Config::default()
+        };
+        let error = config
+            .catalog_authority_bindings()
+            .expect_err("malformed key");
+        assert!(!format!("{error:?} {error}").contains(sentinel));
+    }
 
     #[test]
     fn posture_rejects_invalid_environment() {

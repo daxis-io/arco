@@ -6,6 +6,8 @@
 pub(super) mod delta;
 mod discovery;
 
+pub use delta::validate_native_delta_append;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -238,12 +240,12 @@ async fn authorized_table_read(
     verify_unchanged_object(&storage, &object.relative_path, &initial_meta).await?;
     final_path_authorization.revalidate(state, ctx).await?;
 
-    if let Some(expected_snapshot_id) = request.expected_snapshot_id.as_deref() {
-        if expected_snapshot_id != snapshot_id {
-            return Err(UnityCatalogError::Conflict {
-                message: "table_read_snapshot_mismatch".to_string(),
-            });
-        }
+    if let Some(expected_snapshot_id) = request.expected_snapshot_id.as_deref()
+        && expected_snapshot_id != snapshot_id
+    {
+        return Err(UnityCatalogError::Conflict {
+            message: "table_read_snapshot_mismatch".to_string(),
+        });
     }
 
     audit::emit_table_read_allow(

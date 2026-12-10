@@ -12,7 +12,7 @@ use crate::storage_governance::path_normalization::GovernedPath;
 use crate::storage_governance::{PathAuthorityKind, StorageGovernanceState};
 
 /// Default requested credential TTL when the client omits one.
-pub const DEFAULT_CREDENTIAL_TTL: Duration = Duration::from_secs(3600);
+pub const DEFAULT_CREDENTIAL_TTL: Duration = Duration::from_hours(1);
 
 /// Maximum ledger staleness (in seconds) the vending path may serve from.
 ///
@@ -406,7 +406,7 @@ fn authorization_privilege_matches(
             CredentialOperation::Manage | CredentialOperation::Delete => Privilege::Manage,
         }
     };
-    authorization.privilege.implies(required)
+    authorization.privilege.legacy_implies(required)
 }
 
 fn authority_object_type(kind: PathAuthorityKind) -> &'static str {

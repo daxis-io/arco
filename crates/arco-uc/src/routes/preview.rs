@@ -70,7 +70,10 @@ pub fn catalog_list_request(
         CatalogListRequest::new(limit).map_err(|error| UnityCatalogError::BadRequest {
             message: error.to_string(),
         })?;
-    Ok(page_token.map_or(request.clone(), |token| request.with_page_token(token)))
+    let Some(token) = page_token else {
+        return Ok(request);
+    };
+    Ok(request.with_page_token(token))
 }
 
 pub fn validate_legacy_page_token(page_token: Option<&str>) -> UnityCatalogResult<()> {

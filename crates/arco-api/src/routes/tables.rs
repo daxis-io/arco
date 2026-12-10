@@ -173,7 +173,7 @@ pub(crate) async fn register_table(
 
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -278,7 +278,7 @@ pub(crate) async fn list_tables(
         "Listing tables"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -367,7 +367,7 @@ pub(crate) async fn get_table(
         "Getting table"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_native_table(&namespace, &name)
@@ -442,7 +442,7 @@ pub(crate) async fn update_table(
         "Updating table"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -526,7 +526,7 @@ pub(crate) async fn drop_table(
         "Dropping table"
     );
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

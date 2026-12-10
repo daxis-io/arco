@@ -223,7 +223,7 @@ mod tests {
         let key =
             base64::engine::general_purpose::STANDARD.encode(b"test-secret-key-32-bytes-long!!");
         let mut config = AuditConfig::default();
-        config.actor_hmac_key = Some(key);
+        config.actor_hmac_key = Some(key.into());
         config.prepare();
         let hash = hash_actor("alice@example.com", &config);
         assert!(hash.starts_with("user:"));
@@ -237,7 +237,7 @@ mod tests {
         let key =
             base64::engine::general_purpose::STANDARD.encode(b"test-secret-key-32-bytes-long!!");
         let mut hmac_config = AuditConfig::default();
-        hmac_config.actor_hmac_key = Some(key);
+        hmac_config.actor_hmac_key = Some(key.into());
         hmac_config.prepare();
 
         let plain_hash = hash_actor("alice@example.com", &plain_config);

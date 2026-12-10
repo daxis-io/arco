@@ -1,4 +1,7 @@
-//! Opt-in conformance test against a real Azure Blob Storage container.
+//! Opt-in conformance test against an Azure Blob Storage container.
+//!
+//! Runs against a real container or, with `AZURE_STORAGE_USE_EMULATOR=true`,
+//! against Azurite from the root `docker-compose.yml` (see CONTRIBUTING.md).
 
 #![allow(clippy::expect_used)]
 
@@ -12,7 +15,7 @@ use arco_core::storage::StorageBackend;
 use arco_storage_azure::AzureStorageBackend;
 
 #[tokio::test]
-#[ignore = "requires ARCO_TEST_AZURE_CONTAINER and cloud credentials"]
+#[ignore = "requires ARCO_TEST_AZURE_CONTAINER and Azure credentials (a real container or Azurite)"]
 async fn azure_backend_satisfies_storage_conformance() {
     let container =
         std::env::var("ARCO_TEST_AZURE_CONTAINER").expect("ARCO_TEST_AZURE_CONTAINER must be set");

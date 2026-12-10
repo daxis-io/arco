@@ -36,6 +36,51 @@ use tower::ServiceExt;
 const TENANT: &str = "test-tenant";
 const WORKSPACE: &str = "test-workspace";
 
+// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+fn table_metadata(table_uuid: uuid::Uuid) -> TableMetadata {
+    TableMetadata {
+        extra: serde_json::Map::new(),
+        format_version: 2,
+        table_uuid: TableUuid::new(table_uuid),
+        location: format!("tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders"),
+        last_sequence_number: 0,
+        last_updated_ms: 1_700_000_000_000,
+        last_column_id: 1,
+        current_schema_id: 0,
+        schemas: vec![Schema {
+            extra: serde_json::Map::new(),
+            schema_id: 0,
+            schema_type: "struct".to_string(),
+            fields: vec![SchemaField {
+                extra: serde_json::Map::new(),
+                id: 1,
+                name: "id".to_string(),
+                field_type: serde_json::Value::String("long".to_string()),
+                required: true,
+            }],
+        }],
+        default_spec_id: 0,
+        partition_specs: vec![PartitionSpec {
+            extra: serde_json::Map::new(),
+            spec_id: 0,
+            fields: vec![],
+        }],
+        last_partition_id: 999,
+        default_sort_order_id: 0,
+        sort_orders: vec![SortOrder {
+            extra: serde_json::Map::new(),
+            order_id: 0,
+            fields: vec![],
+        }],
+        properties: Default::default(),
+        current_snapshot_id: None,
+        refs: Default::default(),
+        snapshots: vec![],
+        snapshot_log: vec![],
+        metadata_log: vec![],
+    }
+}
+
 async fn setup_state_with_table(sink: Arc<TestAuditSink>) -> (IcebergState, uuid::Uuid) {
     let storage: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
     let scoped =
@@ -69,42 +114,7 @@ async fn setup_state_with_table(sink: Arc<TestAuditSink>) -> (IcebergState, uuid
 
     let table_uuid = uuid::Uuid::parse_str(&table_record.id).expect("table uuid");
 
-    let metadata = TableMetadata {
-        format_version: 2,
-        table_uuid: TableUuid::new(table_uuid),
-        location: format!("tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders"),
-        last_sequence_number: 0,
-        last_updated_ms: 1_700_000_000_000,
-        last_column_id: 1,
-        current_schema_id: 0,
-        schemas: vec![Schema {
-            schema_id: 0,
-            schema_type: "struct".to_string(),
-            fields: vec![SchemaField {
-                id: 1,
-                name: "id".to_string(),
-                field_type: serde_json::Value::String("long".to_string()),
-                required: true,
-            }],
-        }],
-        default_spec_id: 0,
-        partition_specs: vec![PartitionSpec {
-            spec_id: 0,
-            fields: vec![],
-        }],
-        last_partition_id: 999,
-        default_sort_order_id: 0,
-        sort_orders: vec![SortOrder {
-            order_id: 0,
-            fields: vec![],
-        }],
-        properties: Default::default(),
-        current_snapshot_id: None,
-        refs: Default::default(),
-        snapshots: vec![],
-        snapshot_log: vec![],
-        metadata_log: vec![],
-    };
+    let metadata = table_metadata(table_uuid);
 
     let metadata_location = format!(
         "tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders/metadata/00000.metadata.json"
@@ -172,42 +182,7 @@ async fn setup_state_with_table_write_enabled(
 
     let table_uuid = uuid::Uuid::parse_str(&table_record.id).expect("table uuid");
 
-    let metadata = TableMetadata {
-        format_version: 2,
-        table_uuid: TableUuid::new(table_uuid),
-        location: format!("tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders"),
-        last_sequence_number: 0,
-        last_updated_ms: 1_700_000_000_000,
-        last_column_id: 1,
-        current_schema_id: 0,
-        schemas: vec![Schema {
-            schema_id: 0,
-            schema_type: "struct".to_string(),
-            fields: vec![SchemaField {
-                id: 1,
-                name: "id".to_string(),
-                field_type: serde_json::Value::String("long".to_string()),
-                required: true,
-            }],
-        }],
-        default_spec_id: 0,
-        partition_specs: vec![PartitionSpec {
-            spec_id: 0,
-            fields: vec![],
-        }],
-        last_partition_id: 999,
-        default_sort_order_id: 0,
-        sort_orders: vec![SortOrder {
-            order_id: 0,
-            fields: vec![],
-        }],
-        properties: Default::default(),
-        current_snapshot_id: None,
-        refs: Default::default(),
-        snapshots: vec![],
-        snapshot_log: vec![],
-        metadata_log: vec![],
-    };
+    let metadata = table_metadata(table_uuid);
 
     let metadata_location = format!(
         "tenant={TENANT}/workspace={WORKSPACE}/warehouse/orders/metadata/00000.metadata.json"

@@ -399,14 +399,14 @@ def provider_command(executable, evidence, source, tenant, listing_proxy, gc_sta
         shutil.copy2(source / name, target)
     source = snapshot.resolve()
     build = evidence / 'build-inputs.json'
-    build.write_text(json.dumps(dict(rust='1.88.0', target='credential-free-rehearsal', cargo_lock_sha256=sha(source / 'Cargo.lock'))))
+    build.write_text(json.dumps(dict(rust='1.95.0', target='credential-free-rehearsal', cargo_lock_sha256=sha(source / 'Cargo.lock'))))
     inventories = json.loads(subprocess.check_output([str(executable), 'inventory']))
     inventory = inventories['gc'] if gc_stage else inventories['provider']
     config = dict(schema=1, phase='provider', run_id=tenant, base_sha='92fd19f11a547ece5004ac94cad83a3527471812',
                   source_root=str(source), source_manifest=artifact(source_manifest), binary_patch=artifact(patch_file),
                   contract=artifact(source / 'docs' / 'plans' / '2026-09-10-state-store-vnext-gate-7.md'), build_inputs=artifact(build),
                   supervisor=artifact(source / 'scripts/gate7_provider.py'),
-                  executable_sha256=sha(executable), scenarios=inventory, account='012832591253', role='arco-gate7-rehearsal',
+                  executable_sha256=sha(executable), scenarios=inventory, account='123456789012', role='arco-gate7-rehearsal',
                   instance_id='i-rehearsal', region='us-east-2', bucket='gate7-loopback', tenant=tenant, workspace='qualification',
                   evidence_dir=str((evidence / 'run').resolve()),
                   listing_proxy=listing_proxy, reserved_listing_requests=100_000,

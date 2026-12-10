@@ -13,8 +13,8 @@ gh api "repos/${REPO}/automated-security-fixes" -X PUT
 
 echo "Enabling secret scanning and push protection..."
 gh api "repos/${REPO}" -X PATCH \
-  -F security_and_analysis[secret_scanning][status]=enabled \
-  -F security_and_analysis[secret_scanning_push_protection][status]=enabled
+  -F 'security_and_analysis[secret_scanning][status]=enabled' \
+  -F 'security_and_analysis[secret_scanning_push_protection][status]=enabled'
 
 echo "Enabling private vulnerability reporting..."
 gh api "repos/${REPO}/private-vulnerability-reporting" -X PUT
@@ -89,44 +89,6 @@ gh api "repos/${REPO}/rulesets" -X POST \
 EOF
 
 echo ""
-echo "=== Phase 3.1a: Create dev Environment ==="
-
-gh api "repos/${REPO}/environments/dev" -X PUT \
-  --input - <<'EOF'
-{
-  "deployment_branch_policy": {
-    "protected_branches": false,
-    "custom_branch_policies": true
-  }
-}
-EOF
-
-gh api "repos/${REPO}/environments/dev/deployment-branch-policies" -X POST \
-  -F name="main" \
-  -F type="branch"
-
-echo ""
-echo "=== Phase 3.1b: Create prod Environment ==="
-
-gh api "repos/${REPO}/environments/prod" -X PUT \
-  --input - <<'EOF'
-{
-  "wait_timer": 5,
-  "reviewers": [
-    {"type": "User", "id": 0}
-  ],
-  "deployment_branch_policy": {
-    "protected_branches": false,
-    "custom_branch_policies": true
-  }
-}
-EOF
-
-gh api "repos/${REPO}/environments/prod/deployment-branch-policies" -X POST \
-  -F name="release/*" \
-  -F type="branch"
-
-echo ""
 echo "=== Verification ==="
 
 echo "Checking security settings..."
@@ -145,10 +107,6 @@ gh api "repos/${REPO}/actions/permissions"
 echo ""
 echo "Checking rulesets..."
 gh api "repos/${REPO}/rulesets" | jq 'length'
-
-echo ""
-echo "Checking environments..."
-gh api "repos/${REPO}/environments" | jq '.total_count'
 
 echo ""
 echo "=== Setup Complete ==="

@@ -62,19 +62,128 @@ use arco_proto::arco::controlplane::v1::{
     RootTxParticipant, RootTxReceipt as ProtoRootTxReceipt, RootTxStatus, ScopedMetastoreMutation,
     TransactionDomain, TransactionStatus, domain_mutation,
 };
-use arco_proto::arco::orchestration::v1::OrchestrationEventEnvelope;
+use arco_proto::arco::orchestration::v1::{
+    OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
+};
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::orchestration_compaction::{
     OrchestrationCommitError, OrchestrationCommitOutcome, append_events_and_compact_with_result,
-    compact_event_paths_with_result,
+    compact_event_paths_with_result, validate_cancellable_runs,
 };
 use crate::server::AppState;
 
 mod handles;
 #[cfg(test)]
 mod handles_tests;
+
+#[cfg(test)]
+mod admission_tests {
+    use super::OrchestrationBatchMutation;
+    use arco_proto::arco::orchestration::v1::{
+        self as proto, OrchestrationEventEnvelope, orchestration_event_envelope::Event,
+    };
+
+    #[test]
+    fn transaction_batches_accept_only_run_cancellation() {
+        let forbidden = vec![
+            Event::RunTriggered(proto::RunTriggered::default()),
+            Event::RunRequested(proto::RunRequested::default()),
+            Event::PlanCreated(proto::PlanCreated::default()),
+            Event::TaskStarted(proto::TaskStarted::default()),
+            Event::TaskHeartbeat(proto::TaskHeartbeat::default()),
+            Event::TaskFinished(proto::TaskFinished::default()),
+            Event::TaskCompletionRecorded(proto::TaskCompletionRecorded::default()),
+            Event::TaskOutputVisibilityChanged(proto::TaskOutputVisibilityChanged::default()),
+            Event::DispatchRequested(proto::DispatchRequested::default()),
+            Event::DispatchEnqueued(proto::DispatchEnqueued::default()),
+            Event::TimerRequested(proto::TimerRequested::default()),
+            Event::TimerEnqueued(proto::TimerEnqueued::default()),
+            Event::TimerFired(proto::TimerFired::default()),
+            Event::ScheduleDefinitionUpserted(proto::ScheduleDefinitionUpserted::default()),
+            Event::ScheduleTicked(proto::ScheduleTicked::default()),
+            Event::SensorEvaluated(proto::SensorEvaluated::default()),
+            Event::BackfillCreated(proto::BackfillCreated::default()),
+            Event::BackfillChunkPlanned(proto::BackfillChunkPlanned::default()),
+            Event::RunRequestRejected(proto::RunRequestRejected::default()),
+            Event::BackfillLegacyRejected(proto::BackfillLegacyRejected::default()),
+            Event::BackfillPlanningFailed(proto::BackfillPlanningFailed::default()),
+            Event::BackfillStateChanged(proto::BackfillStateChanged::default()),
+        ];
+        for event in forbidden {
+            let name = format!("{event:?}").split('(').next().unwrap().to_string();
+            let envelope = OrchestrationEventEnvelope {
+                event: Some(event),
+                ..Default::default()
+            };
+            let error = OrchestrationBatchMutation::from_parts(&[envelope]).expect_err(&name);
+            assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert!(error.message().contains(&name), "{name}: {error:?}");
+        }
+        let envelope = OrchestrationEventEnvelope {
+            event_id: ulid::Ulid::new().to_string(),
+            timestamp: super::chrono_to_timestamp(chrono::Utc::now()),
+            idempotency_key: "cancel_req:run".into(),
+            event: Some(Event::RunCancelRequested(proto::RunCancelRequested {
+                run_id: "run".into(),
+                reason: None,
+                requested_by: "principal".into(),
+            })),
+            ..Default::default()
+        };
+        assert!(OrchestrationBatchMutation::from_parts(&[envelope]).is_ok());
+    }
+
+    #[test]
+    fn event_id_skew_checks_both_inclusive_boundaries() {
+        let now = chrono::DateTime::from_timestamp(1_784_000_000, 0).expect("time");
+        let now_ms = u64::try_from(now.timestamp_millis()).expect("positive time");
+        for (config, past_ms, future_ms) in [
+            (crate::config::Config::default(), 300_000, 10_000),
+            (
+                crate::config::Config {
+                    orchestration_event_id_max_skew_secs: 2,
+                    orchestration_event_id_max_future_skew_secs: 20,
+                    ..crate::config::Config::default()
+                },
+                2_000,
+                20_000,
+            ),
+            (
+                crate::config::Config {
+                    orchestration_event_id_max_future_skew_secs: 30,
+                    ..crate::config::Config::default()
+                },
+                300_000,
+                29_000,
+            ),
+        ] {
+            for (offset, accepted) in [
+                (-past_ms - 1, false),
+                (-past_ms, true),
+                (future_ms, true),
+                (future_ms + 1, false),
+            ] {
+                let timestamp = u64::try_from(i128::from(now_ms) + offset).expect("positive time");
+                let event_id = ulid::Ulid::from_parts(timestamp, 1).to_string();
+                assert_eq!(
+                    super::validate_event_id_window([event_id.as_str()], now, &config).is_ok(),
+                    accepted,
+                    "offset {offset}"
+                );
+            }
+        }
+    }
+}
+
+/// Prefix of the idempotency keys root transactions derive for their
+/// participants (`root:{key}:{domain}`).
+///
+/// Derived keys share each domain's idempotency namespace with caller keys,
+/// so callers may not use the prefix. The derived format is persisted in
+/// marker paths and must not change.
+const RESERVED_ROOT_CHILD_KEY_PREFIX: &str = "root:";
 
 /// Service entry point for transaction commit and lookup operations.
 pub struct ControlPlaneTransactionService<'a> {
@@ -141,15 +250,17 @@ impl<'a> ControlPlaneTransactionService<'a> {
     /// Commits an orchestration batch and returns the visible receipt.
     pub async fn commit_orchestration_batch(
         &self,
-        request: CommitOrchestrationBatchRequest,
+        mut request: CommitOrchestrationBatchRequest,
     ) -> Result<CommitOrchestrationBatchResponse, ApiError> {
+        crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
+        stamp_cancellation_principal(&mut request.events, &self.ctx);
+        let batch = OrchestrationBatchMutation::from_parts(&request.events)?;
         request
             .validate_contract()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
 
         let meta = self.resolve_commit_metadata()?;
-        let batch = OrchestrationBatchMutation::from_request(&request)?;
-        let outcome = self.execute_orchestration_batch(&meta, batch).await?;
+        let outcome = Box::pin(self.execute_orchestration_batch(&meta, batch, false)).await?;
         Ok(CommitOrchestrationBatchResponse {
             receipt: Some(orchestration_receipt_to_proto(&outcome.receipt)),
             repair_pending: outcome.repair_pending,
@@ -210,9 +321,18 @@ impl<'a> ControlPlaneTransactionService<'a> {
 
     async fn commit_root_transaction_with_policy(
         &self,
-        request: CommitRootTransactionRequest,
+        mut request: CommitRootTransactionRequest,
         claim_policy: IdempotencyClaimPolicy<'_>,
     ) -> Result<CommitRootTransactionResponse, ApiError> {
+        crate::worker_pull_pilot::require_legacy_flow_writes(&self.state.config)?;
+        for mutation in &mut request.mutations {
+            if let Some(domain_mutation::Kind::Orchestration(batch)) = &mut mutation.kind {
+                if !claim_policy.is_frozen() {
+                    stamp_cancellation_principal(&mut batch.events, &self.ctx);
+                }
+                OrchestrationBatchMutation::from_spec(batch)?;
+            }
+        }
         request
             .validate_contract()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
@@ -238,6 +358,14 @@ impl<'a> ControlPlaneTransactionService<'a> {
         }
 
         let request_hash = root_request_hash(&mutations, &meta)?;
+        let admission = if claim_policy.is_frozen() {
+            None
+        } else {
+            mutations.iter().find_map(|mutation| match mutation {
+                RootMutation::Orchestration(batch) => Some(batch),
+                _ => None,
+            })
+        };
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Root,
             meta.idempotency_key.as_str(),
@@ -249,6 +377,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 &meta,
                 &request_hash,
                 claim_policy,
+                admission,
             )
             .await?;
 
@@ -545,7 +674,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
         handle_owned: bool,
     ) -> Result<TxExecutionOutcome<RootTxReceipt>, ApiError> {
         let root_lock_path = ControlPlaneTxPaths::root_lock();
-        let root_lock = DistributedLock::new(self.storage.backend().clone(), &root_lock_path);
+        let root_lock = self.scoped_lock(&root_lock_path);
         let guard = root_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -553,7 +682,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 ApiError::conflict(format!("failed to acquire root transaction lock: {error}"))
             })?;
         let fencing_token = guard.fencing_token().sequence();
-        let result = async {
+        let result = Box::pin(async {
             if mutations.iter().any(RootMutation::is_metastore) {
                 return Err(ApiError::not_implemented(
                     "metastore root mutations are not implemented yet",
@@ -617,7 +746,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             )
                             .await?
                         } else {
-                            self.execute_orchestration_batch(&participant_meta, batch.clone())
+                            self.execute_orchestration_batch(&participant_meta, batch.clone(), true)
                                 .await?
                         };
                         repair_pending |= outcome.repair_pending;
@@ -794,7 +923,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 receipt,
                 repair_pending: root_repair_pending,
             })
-        }
+        })
         .await;
 
         if let Err(error) = guard.release().await {
@@ -948,6 +1077,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 meta,
                 &request_hash,
                 claim_policy,
+                None,
             )
             .await?;
 
@@ -1097,11 +1227,13 @@ impl<'a> ControlPlaneTransactionService<'a> {
         &self,
         meta: &ResolvedRequestMetadata,
         batch: OrchestrationBatchMutation,
+        admitted_by_root: bool,
     ) -> Result<TxExecutionOutcome<OrchestrationTxReceipt>, ApiError> {
         self.execute_orchestration_batch_with_policy(
             meta,
             batch,
             IdempotencyClaimPolicy::LegacyReplaceRetryable,
+            admitted_by_root,
         )
         .await
     }
@@ -1116,6 +1248,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             meta,
             batch,
             IdempotencyClaimPolicy::FrozenHandle { expected_tx_id },
+            true,
         )
         .await
     }
@@ -1126,9 +1259,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
         meta: &ResolvedRequestMetadata,
         batch: OrchestrationBatchMutation,
         claim_policy: IdempotencyClaimPolicy<'_>,
+        already_admitted: bool,
     ) -> Result<TxExecutionOutcome<OrchestrationTxReceipt>, ApiError> {
         let events = batch.events(meta)?;
         let request_hash = batch.request_hash_for_events(&events)?;
+        let admission = (!already_admitted).then_some(&batch);
         let idempotency_path = ControlPlaneTxPaths::idempotency(
             ControlPlaneTxDomain::Orchestration,
             meta.idempotency_key.as_str(),
@@ -1140,6 +1275,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 meta,
                 &request_hash,
                 claim_policy,
+                admission,
             )
             .await?;
 
@@ -1267,7 +1403,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1367,7 +1503,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
             "locks/transactions/orchestration/{}.repair.lock.json",
             existing.tx_id
         );
-        let repair_lock = DistributedLock::new(self.storage.backend().clone(), &repair_lock_path);
+        let repair_lock = self.scoped_lock(&repair_lock_path);
         let guard = repair_lock
             .acquire(DEFAULT_LOCK_TTL, 10)
             .await
@@ -1811,7 +1947,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             tenant: meta.tenant.clone(),
             workspace: meta.workspace.clone(),
             request_id: meta.request_id.clone(),
-            idempotency_key: format!("root:{}:{}", meta.idempotency_key, domain.as_str()),
+            idempotency_key: format!(
+                "{RESERVED_ROOT_CHILD_KEY_PREFIX}{}:{}",
+                meta.idempotency_key,
+                domain.as_str()
+            ),
         }
     }
 
@@ -2108,6 +2248,17 @@ impl<'a> ControlPlaneTransactionService<'a> {
         Ok(CatalogWriter::new(self.storage.clone()).with_sync_compactor(compactor))
     }
 
+    /// Builds a distributed lock whose object lives under this request's
+    /// tenant/workspace scope.
+    ///
+    /// `DistributedLock` writes the exact key it is given, so a scope-relative
+    /// key on the raw backend would create one bucket-root object shared by
+    /// every tenant and workspace. Persisted `lock_path` fields keep the
+    /// scope-relative key, like every other stored path.
+    fn scoped_lock(&self, lock_path: &str) -> DistributedLock<ScopedStorage> {
+        DistributedLock::new(Arc::new(self.storage.clone()), lock_path)
+    }
+
     fn catalog_write_options(
         &self,
         meta: &ResolvedRequestMetadata,
@@ -2120,7 +2271,15 @@ impl<'a> ControlPlaneTransactionService<'a> {
         let mut options = WriteOptions::default()
             .with_actor(actor)
             .with_request_id(meta.request_id.as_str())
-            .with_idempotency_key(meta.idempotency_key.as_str());
+            .with_idempotency_key(meta.idempotency_key.as_str())
+            .with_decision_sink(self.state.catalog_decision_sink());
+        // The server-derived caller (ADR-045 phase P2): after the scope's
+        // format-capability marker the transaction's create event records the
+        // principal as owner, and its event source is the principal. An
+        // anonymous create records `would_deny`.
+        if let Some(caller) = self.ctx.catalog_caller() {
+            options = options.with_caller(caller);
+        }
         if let Some(identity) = transaction_identity {
             options = options.with_transaction_identity(identity.clone());
         }
@@ -2135,6 +2294,11 @@ impl<'a> ControlPlaneTransactionService<'a> {
             .ok_or_else(|| ApiError::bad_request("idempotency_key is required"))?;
         if idempotency_key.is_empty() {
             return Err(ApiError::bad_request("idempotency_key is required"));
+        }
+        if idempotency_key.starts_with(RESERVED_ROOT_CHILD_KEY_PREFIX) {
+            return Err(ApiError::bad_request(format!(
+                "idempotency_key must not use the reserved '{RESERVED_ROOT_CHILD_KEY_PREFIX}' prefix"
+            )));
         }
 
         Ok(ResolvedRequestMetadata {
@@ -2152,20 +2316,64 @@ impl<'a> ControlPlaneTransactionService<'a> {
         meta: &ResolvedRequestMetadata,
         request_hash: &str,
         policy: IdempotencyClaimPolicy<'_>,
+        admission: Option<&OrchestrationBatchMutation>,
     ) -> Result<IdempotencyClaim, ApiError> {
-        let _handle_identity_guard =
-            if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
-                handles::guard_legacy_handle_identity(
-                    self,
-                    domain,
-                    kind,
-                    meta.idempotency_key.as_str(),
-                )
-                .await?
-            } else {
-                None
-            };
+        // The production activation check (ADR-045 section 14.3): a scope whose
+        // format-capability marker this binary cannot write refuses the claim
+        // before anything is written.
+        arco_catalog::authz::formats::load_format_gate(
+            &self.storage,
+            arco_catalog::authz::formats::FormatAccess::Write,
+        )
+        .await
+        .map_err(ApiError::from)?;
         let path = ControlPlaneTxPaths::idempotency(domain, meta.idempotency_key.as_str());
+        // Caller binding (ADR-045 section 7.1). A request with a principal is
+        // checked against a bound claim; after the scope's format-capability
+        // marker a new claim is bound to it. Frozen handle claims stay
+        // unbound: the handle's own identity records bind them.
+        let replay_bindings = Box::pin(arco_catalog::authz::ownership::request_replay_bindings(
+            &self.storage,
+            self.ctx.catalog_caller().as_ref(),
+            tx_kind_family(kind),
+            request_hash,
+        ))
+        .await
+        .map_err(ApiError::from)?;
+        // Only a binding admitted with a new-format permit for its scope
+        // reaches a claim (ADR-045 section 14.3).
+        let record_binding = if policy.is_frozen() {
+            None
+        } else {
+            replay_bindings
+                .record
+                .as_ref()
+                .map(|record| record.binding().clone())
+        };
+
+        // Check a new public cancellation before reserving any identities. An
+        // exact replay may itself be what made the run terminal.
+        let mut existing_claim = policy.expected_tx_id().is_some();
+        if !existing_claim && let Some(batch) = admission {
+            existing_claim = self
+                .load_json_required::<ControlPlaneIdempotencyRecord>(&path)
+                .await?
+                .is_some();
+            if !existing_claim {
+                batch.validate_event_ids(Utc::now(), &self.state.config)?;
+                validate_cancellable_runs(self.storage.clone(), &batch.events).await?;
+            }
+        }
+
+        if matches!(policy, IdempotencyClaimPolicy::LegacyReplaceRetryable) {
+            handles::guard_legacy_handle_identity(
+                self,
+                domain,
+                kind,
+                meta.idempotency_key.as_str(),
+            )
+            .await?;
+        }
         for _ in 0..4 {
             let claim = ControlPlaneIdempotencyRecord {
                 tx_id: Ulid::new().to_string(),
@@ -2176,9 +2384,10 @@ impl<'a> ControlPlaneTransactionService<'a> {
                 created_at: Utc::now(),
                 visible_at: None,
                 tx_record: None,
+                binding: record_binding.clone(),
             };
 
-            let claim_write = if policy.expected_tx_id().is_some() {
+            let claim_write = if existing_claim {
                 WriteOutcome::PreconditionFailed
             } else {
                 self.write_json(&path, &claim, WritePrecondition::DoesNotExist)
@@ -2210,18 +2419,16 @@ impl<'a> ControlPlaneTransactionService<'a> {
                             "frozen handle idempotency ownership changed",
                         ));
                     }
+                    // A repair-pending predecessor never relaxes the request-body gate: the
+                    // repair path replays the durably appended events recorded by the original
+                    // request, so accepting a different body here would return a success receipt
+                    // for events that were never appended.
                     if existing.value.request_hash != request_hash {
-                        if matches!(
-                            self.classify_existing_idempotency(domain, &existing.value, policy)
-                                .await?,
-                            ExistingClaimDisposition::RepairPending
-                        ) {
-                            return Ok(IdempotencyClaim::ExistingRepairPending(existing.value));
-                        }
                         return Err(ApiError::conflict(
                             "Idempotency-Key already used with different request body",
                         ));
                     }
+                    admit_bound_claim(&existing.value, replay_bindings.request.as_ref())?;
                     match self
                         .classify_existing_idempotency(domain, &existing.value, policy)
                         .await?
@@ -2250,6 +2457,7 @@ impl<'a> ControlPlaneTransactionService<'a> {
                                 created_at: Utc::now(),
                                 visible_at: None,
                                 tx_record: None,
+                                binding: record_binding.clone(),
                             };
                             match self
                                 .write_json(
@@ -3165,6 +3373,35 @@ impl<'a> ControlPlaneTransactionService<'a> {
     }
 }
 
+/// The operation family a transaction claim binding records.
+const fn tx_kind_family(kind: ControlPlaneTxKind) -> &'static str {
+    match kind {
+        ControlPlaneTxKind::CatalogDdl => "catalog_ddl",
+        ControlPlaneTxKind::OrchestrationBatch => "orchestration_batch",
+        ControlPlaneTxKind::RootCommit => "root_commit",
+    }
+}
+
+/// Replay admission for a bound transaction claim (ADR-045 section 7.1).
+///
+/// A claim without a binding was written before the scope's format-capability
+/// marker and replays as before. A bound claim answers only a request with the
+/// same scope, principal, operation family and request hash; `request` is the
+/// binding the replaying request would write, or `None` when it has no
+/// principal. Every mismatch gets the same conflict as a reused key with a
+/// different body, so a mismatch never discloses the claim's status.
+fn admit_bound_claim(
+    existing: &ControlPlaneIdempotencyRecord,
+    request: Option<&arco_core::ReplayBinding>,
+) -> Result<(), ApiError> {
+    match &existing.binding {
+        Some(binding) if binding.admits(request).is_err() => Err(ApiError::conflict(
+            "Idempotency-Key already used with different request body",
+        )),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedRequestMetadata {
     tenant: String,
@@ -3339,18 +3576,11 @@ struct OrchestrationBatchMutation {
 }
 
 impl OrchestrationBatchMutation {
-    fn from_request(request: &CommitOrchestrationBatchRequest) -> Result<Self, ApiError> {
-        Self::from_parts(&request.events)
-    }
-
     fn from_spec(spec: &OrchestrationBatchSpec) -> Result<Self, ApiError> {
         Self::from_parts(&spec.events)
     }
 
     fn from_parts(events: &[OrchestrationEventEnvelope]) -> Result<Self, ApiError> {
-        use arco_proto::arco::orchestration::v1::{
-            OutputVisibilityState, orchestration_event_envelope::Event,
-        };
         if events.is_empty() {
             return Err(ApiError::bad_request(
                 "orchestration batch must include at least one event",
@@ -3358,37 +3588,24 @@ impl OrchestrationBatchMutation {
         }
 
         for envelope in events {
-            let publication_claim = match envelope.event.as_ref() {
-                Some(Event::TaskFinished(event)) => event
-                    .callback_output
-                    .as_ref()
-                    .is_some_and(|output| output.publication.is_some()),
-                Some(Event::TaskCompletionRecorded(event)) => {
-                    event
-                        .callback_output
-                        .as_ref()
-                        .is_some_and(|output| output.publication.is_some())
-                        || event.output_visibility.as_ref().is_some_and(|update| {
-                            update.publication.is_some()
-                                || update.visibility_state == OutputVisibilityState::Visible as i32
-                        })
-                }
-                Some(Event::TaskOutputVisibilityChanged(event)) => {
-                    event.publication.is_some()
-                        || event.visibility_state == OutputVisibilityState::Visible as i32
-                }
-                _ => false,
-            };
-            if publication_claim {
-                return Err(ApiError::bad_request(
-                    "publication claims must use task-scoped callbacks and owner verification",
-                ));
-            }
+            transaction_event_from_envelope("", "", envelope)?;
         }
 
         Ok(Self {
             events: events.to_vec(),
         })
+    }
+
+    fn validate_event_ids(
+        &self,
+        now: DateTime<Utc>,
+        config: &crate::config::Config,
+    ) -> Result<(), ApiError> {
+        validate_event_id_window(
+            self.events.iter().map(|event| event.event_id.as_str()),
+            now,
+            config,
+        )
     }
 
     fn request_hash_value(
@@ -3422,7 +3639,7 @@ impl OrchestrationBatchMutation {
     fn events(&self, meta: &ResolvedRequestMetadata) -> Result<Vec<OrchestrationEvent>, ApiError> {
         self.events
             .iter()
-            .map(|event| envelope_to_event(meta, event))
+            .map(|event| transaction_event_from_envelope(&meta.tenant, &meta.workspace, event))
             .collect()
     }
 }
@@ -3712,18 +3929,25 @@ impl CatalogMutation {
                 catalog,
                 description,
             } => {
-                writer
-                    .create_catalog_transaction(catalog, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_catalog_transaction(
+                    catalog,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::CreateSchema {
                 catalog,
                 schema,
                 description,
             } => {
-                writer
-                    .create_schema_transaction(catalog, schema, description.as_deref(), options)
-                    .await
+                Box::pin(writer.create_schema_transaction(
+                    catalog,
+                    schema,
+                    description.as_deref(),
+                    options,
+                ))
+                .await
             }
             Self::RegisterTable {
                 catalog,
@@ -3734,22 +3958,21 @@ impl CatalogMutation {
                 format,
                 columns,
             } => {
-                writer
-                    .register_table_in_schema_transaction(
-                        catalog,
-                        schema,
-                        RegisterTableInSchemaRequest {
-                            name: table.clone(),
-                            description: description.clone(),
-                            location: location.clone(),
-                            format: format.clone(),
-                            table_type: None,
-                            properties: None,
-                            columns: columns.clone(),
-                        },
-                        options,
-                    )
-                    .await
+                Box::pin(writer.register_table_in_schema_transaction(
+                    catalog,
+                    schema,
+                    RegisterTableInSchemaRequest {
+                        name: table.clone(),
+                        description: description.clone(),
+                        location: location.clone(),
+                        format: format.clone(),
+                        table_type: None,
+                        properties: None,
+                        columns: columns.clone(),
+                    },
+                    options,
+                ))
+                .await
             }
             Self::UpdateTable {
                 catalog,
@@ -3875,11 +4098,18 @@ fn root_request_hash(
     mutations: &[RootMutation],
     meta: &ResolvedRequestMetadata,
 ) -> Result<String, ApiError> {
-    let value = serde_json::json!({
-        "mutations": mutations
+    hash_root_mutations(
+        mutations
             .iter()
-            .map(|mutation| mutation.request_hash_value(meta))
-            .collect::<Result<Vec<_>, _>>()?,
+            .map(|mutation| mutation.request_hash_value(meta)),
+    )
+}
+
+fn hash_root_mutations(
+    mutations: impl Iterator<Item = Result<serde_json::Value, ApiError>>,
+) -> Result<String, ApiError> {
+    let value = serde_json::json!({
+        "mutations": mutations.collect::<Result<Vec<_>, _>>()?,
     });
     prefixed_request_hash(&value)
         .map_err(|error| ApiError::bad_request(format!("failed to hash root request: {error}")))
@@ -3924,12 +4154,104 @@ fn sanitize_runtime_events_for_request_hash(
         .collect()
 }
 
-fn envelope_to_event(
-    meta: &ResolvedRequestMetadata,
+fn stamp_cancellation_principal(events: &mut [OrchestrationEventEnvelope], ctx: &RequestContext) {
+    for envelope in events {
+        if let Some(ProtoEvent::RunCancelRequested(event)) = &mut envelope.event {
+            ctx.user_id
+                .as_deref()
+                .unwrap_or("api")
+                .clone_into(&mut event.requested_by);
+        }
+    }
+}
+
+fn transaction_event_from_envelope(
+    tenant: &str,
+    workspace: &str,
     envelope: &OrchestrationEventEnvelope,
 ) -> Result<OrchestrationEvent, ApiError> {
-    event_from_proto_envelope(&meta.tenant, &meta.workspace, envelope)
-        .map_err(|error| ApiError::bad_request(format!("invalid orchestration event: {error}")))
+    let kind = envelope
+        .event
+        .as_ref()
+        .ok_or_else(|| ApiError::bad_request("orchestration event kind is required"))?;
+    let name = match kind {
+        ProtoEvent::RunCancelRequested(_) => None,
+        ProtoEvent::RunTriggered(_) => Some("RunTriggered"),
+        ProtoEvent::RunRequested(_) => Some("RunRequested"),
+        ProtoEvent::PlanCreated(_) => Some("PlanCreated"),
+        ProtoEvent::TaskStarted(_) => Some("TaskStarted"),
+        ProtoEvent::TaskHeartbeat(_) => Some("TaskHeartbeat"),
+        ProtoEvent::TaskFinished(_) => Some("TaskFinished"),
+        ProtoEvent::TaskCompletionRecorded(_) => Some("TaskCompletionRecorded"),
+        ProtoEvent::TaskOutputVisibilityChanged(_) => Some("TaskOutputVisibilityChanged"),
+        ProtoEvent::DispatchRequested(_) => Some("DispatchRequested"),
+        ProtoEvent::DispatchEnqueued(_) => Some("DispatchEnqueued"),
+        ProtoEvent::TimerRequested(_) => Some("TimerRequested"),
+        ProtoEvent::TimerEnqueued(_) => Some("TimerEnqueued"),
+        ProtoEvent::TimerFired(_) => Some("TimerFired"),
+        ProtoEvent::ScheduleDefinitionUpserted(_) => Some("ScheduleDefinitionUpserted"),
+        ProtoEvent::ScheduleTicked(_) => Some("ScheduleTicked"),
+        ProtoEvent::SensorEvaluated(_) => Some("SensorEvaluated"),
+        ProtoEvent::BackfillCreated(_) => Some("BackfillCreated"),
+        ProtoEvent::BackfillChunkPlanned(_) => Some("BackfillChunkPlanned"),
+        ProtoEvent::RunRequestRejected(_) => Some("RunRequestRejected"),
+        ProtoEvent::BackfillLegacyRejected(_) => Some("BackfillLegacyRejected"),
+        ProtoEvent::BackfillPlanningFailed(_) => Some("BackfillPlanningFailed"),
+        ProtoEvent::BackfillStateChanged(_) => Some("BackfillStateChanged"),
+    };
+    if let Some(name) = name {
+        return Err(controller_owned_event(name));
+    }
+    let mut event = event_from_proto_envelope(tenant, workspace, envelope)
+        .map_err(|error| ApiError::bad_request(format!("invalid orchestration event: {error}")))?;
+    validate_transaction_event_key(&event)?;
+    // The admitted ULID fixes ledger time without making identical retries depend on wall time.
+    event.timestamp = canonical_event_id_time(&event.event_id)?;
+    Ok(event)
+}
+
+fn controller_owned_event(name: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "orchestration event type {name} is controller-owned or worker-owned; transaction batches accept only RunCancelRequested"
+    ))
+}
+
+fn validate_transaction_event_key(event: &OrchestrationEvent) -> Result<(), ApiError> {
+    if event.idempotency_key != event.data.idempotency_key() {
+        return Err(ApiError::bad_request(
+            "orchestration idempotency_key must match the event's derived key",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_event_id_time(id: &str) -> Result<DateTime<Utc>, ApiError> {
+    Ulid::from_string(id)
+        .ok()
+        .filter(|parsed| parsed.to_string() == id)
+        .and_then(|parsed| i64::try_from(parsed.timestamp_ms()).ok())
+        .and_then(DateTime::from_timestamp_millis)
+        .ok_or_else(|| ApiError::bad_request("orchestration event_id must be a canonical ULID"))
+}
+
+fn validate_event_id_window<'a>(
+    event_ids: impl IntoIterator<Item = &'a str>,
+    now: DateTime<Utc>,
+    config: &crate::config::Config,
+) -> Result<(), ApiError> {
+    let (past_ms, future_ms) = config.orchestration_event_id_window_ms();
+    for event_id in event_ids {
+        let delta = canonical_event_id_time(event_id)?.timestamp_millis() - now.timestamp_millis();
+        let limit = if delta < 0 { past_ms } else { future_ms };
+        if delta.unsigned_abs() > limit {
+            return Err(ApiError::bad_request(format!(
+                "orchestration event_id must be at most {} seconds in the past or {} seconds in the future",
+                past_ms / 1000,
+                future_ms / 1000,
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn chrono_to_timestamp(timestamp: DateTime<Utc>) -> Option<prost_types::Timestamp> {
@@ -4104,5 +4426,54 @@ fn proto_status(status: ControlPlaneTxStatus) -> TransactionStatus {
         ControlPlaneTxStatus::Prepared => TransactionStatus::Prepared,
         ControlPlaneTxStatus::Visible => TransactionStatus::Visible,
         ControlPlaneTxStatus::Aborted => TransactionStatus::Aborted,
+    }
+}
+
+#[cfg(test)]
+mod adr045_claim_binding_tests {
+    use super::*;
+
+    fn claim(binding: Option<arco_core::ReplayBinding>) -> ControlPlaneIdempotencyRecord {
+        ControlPlaneIdempotencyRecord {
+            tx_id: "01HX".into(),
+            kind: ControlPlaneTxKind::CatalogDdl,
+            request_id: "r".into(),
+            idempotency_key: "k".into(),
+            request_hash: "h".into(),
+            created_at: Utc::now(),
+            visible_at: None,
+            tx_record: None,
+            binding,
+        }
+    }
+
+    fn binding(principal: &str) -> arco_core::ReplayBinding {
+        arco_core::ReplayBinding::new(
+            &arco_core::AuthorityScope::workspace("acme", "analytics").expect("scope"),
+            principal,
+            "catalog_ddl",
+            "h",
+        )
+        .expect("binding")
+    }
+
+    #[test]
+    fn unbound_claims_replay_as_before() {
+        assert!(admit_bound_claim(&claim(None), None).is_ok());
+        assert!(admit_bound_claim(&claim(None), Some(&binding("bob"))).is_ok());
+    }
+
+    #[test]
+    fn bound_claims_replay_only_for_their_binding_with_the_body_conflict() {
+        let bound = claim(Some(binding("alice")));
+        assert!(admit_bound_claim(&bound, Some(&binding("alice"))).is_ok());
+        for request in [None, Some(binding("bob"))] {
+            let error = admit_bound_claim(&bound, request.as_ref()).expect_err("mismatch");
+            let body_conflict =
+                ApiError::conflict("Idempotency-Key already used with different request body");
+            assert_eq!(error.status(), body_conflict.status());
+            assert_eq!(error.code(), body_conflict.code());
+            assert_eq!(error.message(), body_conflict.message());
+        }
     }
 }

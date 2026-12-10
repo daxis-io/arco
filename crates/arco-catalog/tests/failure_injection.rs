@@ -270,7 +270,7 @@ const TEST_WORKSPACE: &str = "test-workspace";
 /// Scenario:
 /// 1. Initialize catalog (creates v0 manifest)
 /// 2. Configure backend to fail on manifest write
-/// 3. Attempt create_namespace (writes snapshot, then fails on CAS)
+/// 3. Attempt `create_namespace` (writes snapshot, then fails on CAS)
 /// 4. Verify: manifest still shows old version (snapshot invisible)
 /// 5. Verify: orphaned snapshot files may exist (GC will clean)
 #[tokio::test]
@@ -685,6 +685,7 @@ async fn sync_compact_does_not_create_legacy_manifest_mirror_or_report_repair_pe
         storage_root: None,
         created_at: 1_710_000_000_000,
         updated_at: 1_710_000_000_000,
+        owner_principal_id: None,
     };
     let event = CatalogDdlEvent::NamespaceCreated { namespace };
     let event_id = tier1_writer

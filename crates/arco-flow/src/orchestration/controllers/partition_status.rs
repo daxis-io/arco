@@ -87,14 +87,13 @@ pub fn compute_staleness(
     if let (Some(current), Some(last)) = (
         current_code_version,
         partition.last_materialization_code_version.as_deref(),
-    ) {
-        if current != last {
-            return StalenessResult {
-                is_stale: true,
-                reason: Some(StalenessReason::CodeChanged),
-                stale_since: Some(now),
-            };
-        }
+    ) && current != last
+    {
+        return StalenessResult {
+            is_stale: true,
+            reason: Some(StalenessReason::CodeChanged),
+            stale_since: Some(now),
+        };
     }
 
     // Check freshness policy
@@ -149,14 +148,13 @@ pub fn compute_staleness_with_upstreams(
     if let (Some(current), Some(last)) = (
         current_code_version,
         partition.last_materialization_code_version.as_deref(),
-    ) {
-        if current != last {
-            return StalenessResult {
-                is_stale: true,
-                reason: Some(StalenessReason::CodeChanged),
-                stale_since: Some(now),
-            };
-        }
+    ) && current != last
+    {
+        return StalenessResult {
+            is_stale: true,
+            reason: Some(StalenessReason::CodeChanged),
+            stale_since: Some(now),
+        };
     }
 
     // Check for upstreams that never materialized
@@ -173,14 +171,14 @@ pub fn compute_staleness_with_upstreams(
 
     // Check if any upstream materialized after this partition
     for upstream in upstreams {
-        if let Some(upstream_mat) = upstream.last_materialization_at {
-            if upstream_mat > last_mat {
-                return StalenessResult {
-                    is_stale: true,
-                    reason: Some(StalenessReason::UpstreamChanged),
-                    stale_since: Some(upstream_mat),
-                };
-            }
+        if let Some(upstream_mat) = upstream.last_materialization_at
+            && upstream_mat > last_mat
+        {
+            return StalenessResult {
+                is_stale: true,
+                reason: Some(StalenessReason::UpstreamChanged),
+                stale_since: Some(upstream_mat),
+            };
         }
     }
 
@@ -220,6 +218,7 @@ mod tests {
             last_materialization_run_id: last_mat_at.as_ref().map(|_| "run_123".into()),
             last_materialization_at: last_mat_at,
             last_materialization_code_version: code_version.map(ToString::to_string),
+            last_materialization_version: None,
             last_attempt_run_id: None,
             last_attempt_at: None,
             last_attempt_outcome: None,

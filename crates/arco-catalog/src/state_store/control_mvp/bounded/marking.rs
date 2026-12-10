@@ -375,7 +375,7 @@ async fn inventory(
             .list_page(&worker.lifecycle, prefix, cursor.as_deref(), 256)
             .await?;
         for object in page.objects {
-            let path = object.path.to_string();
+            let path = object.path.clone();
             if !path.starts_with(prefix)
                 || object.version.is_empty()
                 || result
@@ -1998,7 +1998,11 @@ mod tests {
         )
         .unwrap();
         let entries = (0_u64..8448).map(|ordinal| super::super::super::SyntheticKvEntry {
-            key: [vec![b'k'; 65], ordinal.to_be_bytes().to_vec()].concat(),
+            key: [
+                vec![b'k'; directory::INLINE_KEY_BYTES + 1],
+                ordinal.to_be_bytes().to_vec(),
+            ]
+            .concat(),
             generation: 1,
             value: Some(vec![42; 80]),
         });

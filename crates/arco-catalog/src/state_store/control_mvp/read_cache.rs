@@ -726,6 +726,10 @@ fn copy_error(error: &CatalogError) -> CatalogError {
 }
 fn copy_error_direct(error: &CatalogError) -> CatalogError {
     match error {
+        CatalogError::FormatMarkerUnreadable { path } => {
+            CatalogError::FormatMarkerUnreadable { path: path.clone() }
+        }
+        CatalogError::AuditUnavailable => CatalogError::AuditUnavailable,
         CatalogError::Storage { message } => CatalogError::Storage {
             message: message.clone(),
         },
@@ -903,17 +907,33 @@ impl ControlMvpStateStore {
         &self,
         reference: &ControlMvpSegmentRef,
     ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
+        self.cached_directory_with(reference, None).await
+    }
+    /// `bound_version` is an exact version the caller re-checks with a HEAD after
+    /// using the result, so the lookup and fill probes are skipped: a hit or a
+    /// fill whose object has since changed fails that post-use check.
+    pub(super) async fn cached_directory_with(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        bound_version: Option<&str>,
+    ) -> Result<(Bytes, ControlMvpSegmentIndex)> {
         let Some(cache) = &self.read_cache else {
             return self.load_segment_index_direct(reference).await;
         };
         lock(&cache.0.ledger).demands += 1;
         validate_owner(reference)?;
         let path = self.paths.segment_index(&reference.segment_id);
-        let Some(version) = self
-            .cache_version(cache, &path, reference.index_size_bytes)
-            .await
-        else {
-            return self.load_segment_index_direct(reference).await;
+        let bound = bound_version.is_some();
+        let version = match bound_version {
+            Some(version) if !version.is_empty() => version.into(),
+            Some(_) => return Err(invariant_violation("empty bound directory version")),
+            None => match self
+                .cache_version(cache, &path, reference.index_size_bytes)
+                .await
+            {
+                Some(version) => version,
+                None => return self.load_segment_index_direct(reference).await,
+            },
         };
         let request = self.cache_request(
             "directory",
@@ -929,9 +949,10 @@ impl ControlMvpStateStore {
             .load(request, move || async move {
                 let (bytes, index) = store.load_segment_index_direct(&owner).await?;
                 let encoded = cost::allocated(34, || Bytes::copy_from_slice(&bytes));
-                let eligible = store
-                    .cache_version_matches(&path, owner.index_size_bytes, &version)
-                    .await;
+                let eligible = bound
+                    || store
+                        .cache_version_matches(&path, owner.index_size_bytes, &version)
+                        .await;
                 Ok((Value::Directory(encoded, index), eligible))
             })
             .await?;
@@ -1000,6 +1021,15 @@ impl ControlMvpStateStore {
         reference: &ControlMvpSegmentRef,
         block: &ControlMvpBlock,
     ) -> Result<Vec<ControlMvpSegmentRow>> {
+        self.cached_block_with(reference, block, None).await
+    }
+    /// See [`Self::cached_directory_with`] for the `bound_version` contract.
+    pub(super) async fn cached_block_with(
+        &self,
+        reference: &ControlMvpSegmentRef,
+        block: &ControlMvpBlock,
+        bound_version: Option<&str>,
+    ) -> Result<Vec<ControlMvpSegmentRow>> {
         let Some(cache) = &self.read_cache else {
             return self.load_block_direct(reference, block).await;
         };
@@ -1016,11 +1046,17 @@ impl ControlMvpStateStore {
             return Err(invariant_violation("invalid cache block owner"));
         }
         let path = segment_path(self, reference);
-        let Some(version) = self
-            .cache_version(cache, &path, reference.segment_size_bytes)
-            .await
-        else {
-            return self.load_block_direct(reference, block).await;
+        let bound = bound_version.is_some();
+        let version = match bound_version {
+            Some(version) if !version.is_empty() => version.into(),
+            Some(_) => return Err(invariant_violation("empty bound segment version")),
+            None => match self
+                .cache_version(cache, &path, reference.segment_size_bytes)
+                .await
+            {
+                Some(version) => version,
+                None => return self.load_block_direct(reference, block).await,
+            },
         };
         let request = self.cache_request(
             "block",
@@ -1042,9 +1078,10 @@ impl ControlMvpStateStore {
             .load(request, move || async move {
                 let rows = store.load_block_direct(&owner, &descriptor).await?;
                 validate_rows(&owner, &rows)?;
-                let eligible = store
-                    .cache_version_matches(&path, owner.segment_size_bytes, &version)
-                    .await;
+                let eligible = bound
+                    || store
+                        .cache_version_matches(&path, owner.segment_size_bytes, &version)
+                        .await;
                 Ok((Value::Block(rows), eligible))
             })
             .await?;

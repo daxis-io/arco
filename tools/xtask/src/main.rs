@@ -2,7 +2,7 @@
 //!
 //! Run with: `cargo xtask <command>`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use arco_storage::from_bucket;
 
 /// Expected tool versions (should match CI)
 mod versions {
-    pub const RUST_CHANNEL: &str = "1.88";
+    pub const RUST_CHANNEL: &str = "1.95";
     pub const CARGO_DENY_MIN: &str = "0.18.9";
     pub const BUF_VERSION: &str = "1.70.0";
 }
@@ -335,11 +335,14 @@ fn run_ci() -> Result<()> {
 
     run_cmd("cargo", &["check", "--workspace", "--all-features"])?;
     run_cmd("cargo", &["fmt", "--all", "--check"])?;
+    // Same command as the CI clippy job: --all-targets keeps test, bench and
+    // example code inside the lint gate (#331).
     run_cmd(
         "cargo",
         &[
             "clippy",
             "--workspace",
+            "--all-targets",
             "--all-features",
             "--",
             "-D",
@@ -505,14 +508,12 @@ fn run_ci_parity_check() -> Result<()> {
         &mut errors,
         "security-audit.yml",
         &security_audit,
-        "issues: write",
-    );
-    require_absent(
-        &mut errors,
-        "security-audit.yml",
-        &security_audit,
         "pip install -e \".[dev]\"",
     );
+    // Write permissions are confined to the alert job by structure rather than
+    // banned outright: Security Audit Alert is the one job with issues: write.
+    check_security_audit_jobs(&security_audit, &mut errors);
+    check_advisory_exception_lanes(&ci, &mut errors);
 
     require_contains(&mut errors, "deny.toml", &deny_toml, "yanked = \"deny\"");
     require_contains(
@@ -539,6 +540,403 @@ fn run_ci_parity_check() -> Result<()> {
 
     println!("Local CI parity guardrails passed!");
     Ok(())
+}
+
+/// Scheduled Security Audit jobs that each run one check, with the command each
+/// must run. They must not depend on one another, so a failing check can never
+/// skip another.
+const SECURITY_AUDIT_CHECKS: [(&str, &str); 4] = [
+    ("cargo-deny-advisories", "cargo deny check advisories"),
+    (
+        "advisory-exceptions",
+        "check_advisory_exceptions.py --check-expiry --warn-within-days",
+    ),
+    (
+        "cargo-deny-policy",
+        "cargo deny check bans licenses sources",
+    ),
+    ("python-audit", "pip-audit"),
+];
+
+/// The only Security Audit job allowed to hold a write permission.
+const SECURITY_AUDIT_ALERT_JOB: &str = "audit-alert";
+
+/// Expressions the alert step may interpolate into its environment besides
+/// `needs.<check>.result`. The alert script validates each value before any
+/// of it reaches issue text.
+const SECURITY_AUDIT_ALERT_EXPRESSIONS: [&str; 6] = [
+    "github.token",
+    "github.repository",
+    "github.run_id",
+    "inputs.exercise_alert",
+    "vars.SECURITY_AUDIT_ASSIGNEE",
+    "needs.advisory-exceptions.outputs.upcoming_lapses",
+];
+
+const ADVISORY_EXCEPTION_CHECKER: &str = "python3 .github/scripts/check_advisory_exceptions.py";
+
+/// Enforce the scheduled Security Audit's job structure: one job per check,
+/// a read-only consolidated status, and a single least-privilege alert job.
+fn check_security_audit_jobs(workflow: &str, errors: &mut Vec<String>) {
+    const FILE: &str = "security-audit.yml";
+    let doc: serde_yaml::Value = match serde_yaml::from_str(workflow) {
+        Ok(doc) => doc,
+        Err(err) => {
+            errors.push(format!("{FILE}: invalid YAML: {err}"));
+            return;
+        }
+    };
+
+    if workflow_permissions(&doc) != Some(permission_set(&[("contents", "read")])) {
+        errors.push(format!(
+            "{FILE}: workflow-level permissions must be exactly contents: read"
+        ));
+    }
+    let Some(jobs) = doc.get("jobs").and_then(serde_yaml::Value::as_mapping) else {
+        errors.push(format!("{FILE}: missing jobs"));
+        return;
+    };
+
+    for (id, command) in SECURITY_AUDIT_CHECKS {
+        let Some(check) = jobs.get(id) else {
+            errors.push(format!("{FILE}: missing check job `{id}`"));
+            continue;
+        };
+        if !workflow_job_needs(check).is_empty() {
+            errors.push(format!(
+                "{FILE}: check job `{id}` must not depend on another job; a failing \
+                 dependency would skip it"
+            ));
+        }
+        if workflow_step_running(check, command).is_none() {
+            errors.push(format!("{FILE}: check job `{id}` must run `{command}`"));
+        }
+    }
+
+    let exported = jobs
+        .get("advisory-exceptions")
+        .and_then(|job| job.get("outputs"))
+        .and_then(|outputs| outputs.get("upcoming_lapses"))
+        .and_then(serde_yaml::Value::as_str);
+    if !exported.is_some_and(|value| value.contains("outputs.upcoming_lapses")) {
+        errors.push(format!(
+            "{FILE}: `advisory-exceptions` must export `upcoming_lapses` so the alert \
+             fires before an exception lapses"
+        ));
+    }
+
+    for (id, job) in jobs {
+        let id = id.as_str().unwrap_or_default();
+        if id != SECURITY_AUDIT_ALERT_JOB && grants_write(job.get("permissions")) {
+            errors.push(format!(
+                "{FILE}: only `{SECURITY_AUDIT_ALERT_JOB}` may hold a write permission; \
+                 `{id}` has one"
+            ));
+        }
+    }
+
+    match jobs.get("audit-status") {
+        Some(status) => check_security_audit_status(status, errors),
+        None => errors.push(format!("{FILE}: missing job `audit-status`")),
+    }
+    match jobs.get(SECURITY_AUDIT_ALERT_JOB) {
+        Some(alert) => check_security_audit_alert(alert, errors),
+        None => errors.push(format!("{FILE}: missing job `{SECURITY_AUDIT_ALERT_JOB}`")),
+    }
+}
+
+fn check_security_audit_status(status: &serde_yaml::Value, errors: &mut Vec<String>) {
+    const FILE: &str = "security-audit.yml";
+    if status.get("name").and_then(serde_yaml::Value::as_str) != Some("Security Audit Status") {
+        errors.push(format!(
+            "{FILE}: `audit-status` must keep the name `Security Audit Status`"
+        ));
+    }
+    if !workflow_guard(status).is_some_and(|guard| guard.contains("always()")) {
+        errors.push(format!(
+            "{FILE}: `audit-status` must run with `if: ${{{{ always() }}}}` to report \
+             every check"
+        ));
+    }
+    if workflow_permissions(status) != Some(permission_set(&[("contents", "read")])) {
+        errors.push(format!(
+            "{FILE}: `audit-status` must stay read-only (contents: read)"
+        ));
+    }
+    require_check_results(errors, "audit-status", status);
+}
+
+fn check_security_audit_alert(alert: &serde_yaml::Value, errors: &mut Vec<String>) {
+    const FILE: &str = "security-audit.yml";
+    const JOB: &str = SECURITY_AUDIT_ALERT_JOB;
+    if alert.get("name").and_then(serde_yaml::Value::as_str) != Some("Security Audit Alert") {
+        errors.push(format!(
+            "{FILE}: `{JOB}` must be named `Security Audit Alert`"
+        ));
+    }
+    match workflow_guard(alert) {
+        None => errors.push(format!(
+            "{FILE}: `{JOB}` must declare its guard as a ${{{{ ... }}}} expression; a \
+             bare leading `!` is a YAML tag"
+        )),
+        Some(guard) => {
+            for required in [
+                "!cancelled()",
+                "github.ref == 'refs/heads/main'",
+                "github.event_name == 'schedule'",
+                "github.event_name == 'workflow_dispatch'",
+            ] {
+                if !guard.contains(required) {
+                    errors.push(format!("{FILE}: `{JOB}` guard must include `{required}`"));
+                }
+            }
+        }
+    }
+    if workflow_permissions(alert)
+        != Some(permission_set(&[("contents", "read"), ("issues", "write")]))
+    {
+        errors.push(format!(
+            "{FILE}: `{JOB}` permissions must be exactly contents: read, issues: write"
+        ));
+    }
+    let concurrency = alert.get("concurrency");
+    let named_group = concurrency
+        .and_then(|concurrency| concurrency.get("group"))
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|group| !group.is_empty());
+    let keeps_in_flight = concurrency
+        .and_then(|concurrency| concurrency.get("cancel-in-progress"))
+        .and_then(serde_yaml::Value::as_bool)
+        == Some(false);
+    let serialized = named_group && keeps_in_flight;
+    if !serialized {
+        errors.push(format!(
+            "{FILE}: `{JOB}` must serialize issue updates with a named concurrency group \
+             and cancel-in-progress: false"
+        ));
+    }
+
+    for step in workflow_job_steps(alert) {
+        let uses = step
+            .get("uses")
+            .and_then(serde_yaml::Value::as_str)
+            .unwrap_or_default();
+        let persists = step
+            .get("with")
+            .and_then(|with| with.get("persist-credentials"))
+            .and_then(serde_yaml::Value::as_bool);
+        if uses.starts_with("actions/checkout@") && persists != Some(false) {
+            errors.push(format!(
+                "{FILE}: `{JOB}` checkout must set persist-credentials: false"
+            ));
+        }
+        if workflow_step_run(step).contains("${{") {
+            errors.push(format!(
+                "{FILE}: `{JOB}` run scripts must not interpolate expressions; pass values \
+                 through env"
+            ));
+        }
+        if let Some(env) = step.get("env").and_then(serde_yaml::Value::as_mapping) {
+            for (name, value) in env {
+                let name = name.as_str().unwrap_or_default();
+                for expression in workflow_expressions(value.as_str().unwrap_or_default()) {
+                    if !is_security_audit_alert_expression(expression) {
+                        errors.push(format!(
+                            "{FILE}: `{JOB}` env `{name}` interpolates `{expression}`; only job \
+                             results, the run identity and validated exception output may \
+                             reach the issue"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(step) =
+        workflow_step_running(alert, "python3 .github/scripts/security_audit_alert.py")
+    else {
+        errors.push(format!(
+            "{FILE}: `{JOB}` must run python3 .github/scripts/security_audit_alert.py"
+        ));
+        return;
+    };
+    require_check_results(errors, JOB, alert);
+    if workflow_step_env(step, "UPCOMING_LAPSES")
+        != Some("${{ needs.advisory-exceptions.outputs.upcoming_lapses }}")
+    {
+        errors.push(format!(
+            "{FILE}: `{JOB}` must pass UPCOMING_LAPSES from \
+             `needs.advisory-exceptions.outputs.upcoming_lapses`"
+        ));
+    }
+}
+
+/// Require `job` to need every check and to hand each result to its script.
+fn require_check_results(errors: &mut Vec<String>, id: &str, job: &serde_yaml::Value) {
+    const FILE: &str = "security-audit.yml";
+    let needs = workflow_job_needs(job);
+    let results = workflow_job_steps(job)
+        .iter()
+        .find_map(|step| workflow_step_env(step, "AUDIT_RESULTS"))
+        .unwrap_or_default();
+    for (check, _) in SECURITY_AUDIT_CHECKS {
+        if !needs.contains(&check) {
+            errors.push(format!("{FILE}: `{id}` must need `{check}`"));
+        }
+        let pair = format!("{check}=${{{{ needs.{check}.result }}}}");
+        if !results.contains(&pair) {
+            errors.push(format!("{FILE}: `{id}` AUDIT_RESULTS must name `{pair}`"));
+        }
+    }
+}
+
+fn is_security_audit_alert_expression(expression: &str) -> bool {
+    SECURITY_AUDIT_ALERT_EXPRESSIONS.contains(&expression)
+        || SECURITY_AUDIT_CHECKS
+            .iter()
+            .any(|(check, _)| expression == format!("needs.{check}.result"))
+}
+
+/// Pull requests warn about exception review dates; release tags fail on them.
+fn check_advisory_exception_lanes(ci: &str, errors: &mut Vec<String>) {
+    const FILE: &str = "ci.yml";
+    let doc: serde_yaml::Value = match serde_yaml::from_str(ci) {
+        Ok(doc) => doc,
+        Err(err) => {
+            errors.push(format!("{FILE}: invalid YAML: {err}"));
+            return;
+        }
+    };
+    let job = |id: &str| doc.get("jobs").and_then(|jobs| jobs.get(id));
+
+    let release_gate = format!("{ADVISORY_EXCEPTION_CHECKER} --check-expiry");
+    let release_gated = job("release-tag-discipline")
+        .and_then(|discipline| workflow_step_running(discipline, &release_gate))
+        .is_some();
+    if !release_gated {
+        errors.push(format!(
+            "{FILE}: `release-tag-discipline` must run `{release_gate}` so a release tag \
+             cannot ship a lapsed advisory exception"
+        ));
+    }
+
+    let Some(step) = job("deny-advisories")
+        .and_then(|deny| workflow_step_running(deny, ADVISORY_EXCEPTION_CHECKER))
+    else {
+        errors.push(format!(
+            "{FILE}: `deny-advisories` must run `{ADVISORY_EXCEPTION_CHECKER}`"
+        ));
+        return;
+    };
+    let run = workflow_step_run(step);
+    if !run.contains("check_advisory_exceptions.py --warn-within-days") {
+        errors.push(format!(
+            "{FILE}: `deny-advisories` must warn ahead of review dates with \
+             `check_advisory_exceptions.py --warn-within-days`"
+        ));
+    }
+    if run.contains("--check-expiry") {
+        errors.push(format!(
+            "{FILE}: `deny-advisories` must not fail pull requests on review dates; only \
+             Release Tag Discipline and the scheduled audit pass --check-expiry"
+        ));
+    }
+    if workflow_guard(step) != Some("${{ !cancelled() }}") {
+        errors.push(format!(
+            "{FILE}: `deny-advisories` must run the exception check with \
+             `if: ${{{{ !cancelled() }}}}` so a failing advisories step cannot hide it"
+        ));
+    }
+}
+
+fn workflow_job_needs(job: &serde_yaml::Value) -> Vec<&str> {
+    match job.get("needs") {
+        Some(serde_yaml::Value::String(one)) => vec![one.as_str()],
+        Some(serde_yaml::Value::Sequence(many)) => {
+            many.iter().filter_map(serde_yaml::Value::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn workflow_job_steps(job: &serde_yaml::Value) -> &[serde_yaml::Value] {
+    job.get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn workflow_step_run(step: &serde_yaml::Value) -> &str {
+    step.get("run")
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or_default()
+}
+
+fn workflow_step_running<'a>(
+    job: &'a serde_yaml::Value,
+    command: &str,
+) -> Option<&'a serde_yaml::Value> {
+    workflow_job_steps(job)
+        .iter()
+        .find(|step| workflow_step_run(step).contains(command))
+}
+
+fn workflow_step_env<'a>(step: &'a serde_yaml::Value, name: &str) -> Option<&'a str> {
+    step.get("env")?.get(name)?.as_str()
+}
+
+/// The `if:` of a job or step, only when it is a plain `${{ ... }}` string.
+/// A tagged scalar (a guard written with a bare leading `!`) does not count.
+fn workflow_guard(value: &serde_yaml::Value) -> Option<&str> {
+    match value.get("if") {
+        Some(serde_yaml::Value::String(guard))
+            if guard.starts_with("${{") && guard.trim_end().ends_with("}}") =>
+        {
+            Some(guard.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn workflow_permissions(value: &serde_yaml::Value) -> Option<BTreeMap<String, String>> {
+    value
+        .get("permissions")?
+        .as_mapping()?
+        .iter()
+        .map(|(scope, access)| Some((scope.as_str()?.to_string(), access.as_str()?.to_string())))
+        .collect()
+}
+
+fn permission_set(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(scope, access)| ((*scope).to_string(), (*access).to_string()))
+        .collect()
+}
+
+fn grants_write(permissions: Option<&serde_yaml::Value>) -> bool {
+    match permissions {
+        Some(serde_yaml::Value::String(all)) => all.contains("write"),
+        Some(serde_yaml::Value::Mapping(scopes)) => scopes
+            .values()
+            .any(|access| !matches!(access.as_str(), Some("read" | "none"))),
+        _ => false,
+    }
+}
+
+/// The trimmed inner text of every `${{ ... }}` expression in `value`.
+fn workflow_expressions(value: &str) -> Vec<&str> {
+    let mut expressions = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${{") {
+        let after = &rest[start + 3..];
+        let Some(end) = after.find("}}") else {
+            expressions.push(after.trim());
+            break;
+        };
+        expressions.push(after[..end].trim());
+        rest = &after[end + 2..];
+    }
+    expressions
 }
 
 fn require_workflow_actions_pinned(errors: &mut Vec<String>) -> Result<()> {
@@ -667,32 +1065,32 @@ fn report_dangling_doc_references(warnings: &[String]) -> Result<()> {
     );
     println!("================================================================\n");
 
-    if let Ok(summary_path) = std::env::var("GITHUB_STEP_SUMMARY") {
-        if !summary_path.is_empty() {
-            let mut summary = String::new();
-            summary.push_str("### Dangling doc references (warn-only)\n\n");
-            summary.push_str(&format!(
-                "`repo-hygiene-check` found **{}** citation(s) of documents that are not \
+    if let Ok(summary_path) = std::env::var("GITHUB_STEP_SUMMARY")
+        && !summary_path.is_empty()
+    {
+        let mut summary = String::new();
+        summary.push_str("### Dangling doc references (warn-only)\n\n");
+        summary.push_str(&format!(
+            "`repo-hygiene-check` found **{}** citation(s) of documents that are not \
                  tracked on this branch. This does not fail the build yet.\n\n",
-                warnings.len()
-            ));
-            for warning in warnings {
-                summary.push_str(&format!("- `{warning}`\n"));
-            }
-            summary.push_str(&format!(
-                "\nSet `{DANGLING_DOC_REFERENCES_FATAL_ENV}=1` to fail on these, and flip \
+            warnings.len()
+        ));
+        for warning in warnings {
+            summary.push_str(&format!("- `{warning}`\n"));
+        }
+        summary.push_str(&format!(
+            "\nSet `{DANGLING_DOC_REFERENCES_FATAL_ENV}=1` to fail on these, and flip \
                  `DANGLING_DOC_REFERENCES_FATAL` in `tools/xtask/src/main.rs` once the list \
                  is empty.\n"
-            ));
+        ));
 
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&summary_path)
-                .with_context(|| format!("open GITHUB_STEP_SUMMARY at {summary_path}"))?;
-            file.write_all(summary.as_bytes())
-                .with_context(|| format!("write GITHUB_STEP_SUMMARY at {summary_path}"))?;
-        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&summary_path)
+            .with_context(|| format!("open GITHUB_STEP_SUMMARY at {summary_path}"))?;
+        file.write_all(summary.as_bytes())
+            .with_context(|| format!("write GITHUB_STEP_SUMMARY at {summary_path}"))?;
     }
 
     Ok(())
@@ -713,6 +1111,15 @@ fn run_repo_hygiene_check() -> Result<()> {
         errors.extend(dangling);
     } else {
         dangling_warnings = dangling;
+    }
+
+    for path in &tracked {
+        if is_tracked_infrastructure_file(path) {
+            errors.push(format!(
+                "{path}: tracked infrastructure file; infrastructure-as-code belongs in the \
+                 private operations repository, not in this cloud-neutral tree"
+            ));
+        }
     }
 
     let forbidden_paths = forbidden_path_markers();
@@ -745,6 +1152,10 @@ fn run_repo_hygiene_check() -> Result<()> {
                     ));
                 }
             }
+        }
+
+        if is_workflow_file(path) {
+            errors.extend(scan_workflow_credential_wiring(path, &text));
         }
 
         for hit in scan_proto_denylist(path, &text) {
@@ -1162,6 +1573,134 @@ fn proto_denylist_cross_scope() -> [&'static str; 3] {
 
 fn proto_denylist_proto_only() -> [&'static str; 2] {
     ["FlowRun", "FlowTask"]
+}
+
+/// Reports infrastructure-as-code files. The public tree is cloud-neutral:
+/// Terraform, its variables, state and lock files, Cloud Build definitions and
+/// anything under `infra/` live in the private operations repository.
+fn is_tracked_infrastructure_file(path: &str) -> bool {
+    if path == "infra" || path.starts_with("infra/") {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.ends_with(".tf")
+        || name.ends_with(".tfvars")
+        || name.ends_with(".tfvars.example")
+        || name.ends_with(".tfvars.json")
+        || name.ends_with(".tfstate")
+        || name.ends_with(".tfstate.backup")
+        || name == ".terraform.lock.hcl"
+        || (name.starts_with("cloudbuild") && (name.ends_with(".yaml") || name.ends_with(".yml")))
+}
+
+fn is_workflow_file(path: &str) -> bool {
+    path.starts_with(".github/workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml"))
+}
+
+/// Reports credentialed environment wiring in a public workflow: cloud OIDC
+/// tokens, deployment environments, repository variables and secrets other
+/// than the repository's own token. That wiring lives in the private
+/// operations repository. Each allowance below is scoped to one workflow.
+fn scan_workflow_credential_wiring(path: &str, text: &str) -> Vec<String> {
+    let workflow = path.rsplit('/').next().unwrap_or(path);
+    // Release SBOM attestations need an OIDC token from GitHub, not a cloud.
+    let id_token_allowed = workflow == "release-sbom.yml";
+    // The scheduled audit assigns its alert issue to a configured maintainer.
+    let allowed_vars: &[&str] = if workflow == "security-audit.yml" {
+        &["SECURITY_AUDIT_ASSIGNEE"]
+    } else {
+        &[]
+    };
+
+    let mut findings = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let code = strip_yaml_comment(line);
+        let trimmed = code.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        let dense: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if (compact.contains("id-token: write") && !id_token_allowed)
+            || compact.contains("permissions: write-all")
+        {
+            findings.push(format!("{path}:{number}: requests id-token: write"));
+        }
+        if trimmed.starts_with("environment:") {
+            findings.push(format!(
+                "{path}:{number}: declares a deployment environment"
+            ));
+        }
+        for name in context_references(code, "vars.") {
+            if !allowed_vars.contains(&name.as_str()) {
+                findings.push(format!(
+                    "{path}:{number}: reads repository variable `vars.{name}`"
+                ));
+            }
+        }
+        for name in context_references(code, "secrets.") {
+            if !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
+                findings.push(format!("{path}:{number}: reads secret `secrets.{name}`"));
+            }
+        }
+        if dense.contains("secrets[") || dense.contains("toJSON(secrets)") {
+            findings.push(format!("{path}:{number}: reads the secrets context"));
+        }
+        if let Some(value) = trimmed.strip_prefix("secrets:")
+            && value.trim() == "inherit"
+        {
+            findings.push(format!(
+                "{path}:{number}: passes secrets to another workflow"
+            ));
+        }
+    }
+    findings
+}
+
+/// Returns the identifiers that follow `prefix` (for example `vars.`) where the
+/// prefix starts a context reference rather than the tail of a longer name.
+fn context_references(code: &str, prefix: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut search = 0;
+    while let Some(offset) = code[search..].find(prefix) {
+        let start = search + offset;
+        let preceded_by_name = code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        let rest = &code[start + prefix.len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !preceded_by_name && !name.is_empty() {
+            names.push(name);
+        }
+        search = start + prefix.len();
+    }
+    names
+}
+
+/// Drops a YAML comment: a `#` outside quotes that starts the line or follows
+/// whitespace.
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+    for (index, c) in line.char_indices() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' && previous.is_none_or(char::is_whitespace) => {
+                return &line[..index];
+            }
+            None => {}
+        }
+        previous = Some(c);
+    }
+    line
 }
 
 fn scan_proto_denylist(path: &str, text: &str) -> Vec<String> {
@@ -1773,12 +2312,12 @@ fn run_parity_matrix_check() -> Result<()> {
 
         for evidence_field in [code, tests, ci] {
             for span in extract_backtick_spans(evidence_field) {
-                if let Some(path) = normalize_repo_path(&span) {
-                    if !Path::new(&path).exists() {
-                        errors.push(format!(
-                            "{location}: evidence references missing path '{path}'"
-                        ));
-                    }
+                if let Some(path) = normalize_repo_path(&span)
+                    && !Path::new(&path).exists()
+                {
+                    errors.push(format!(
+                        "{location}: evidence references missing path '{path}'"
+                    ));
                 }
             }
         }
@@ -2822,7 +3361,7 @@ fn check_rust_version() -> Result<String> {
     let version = String::from_utf8_lossy(&output.stdout);
     let version = version.trim();
 
-    // Extract version number (e.g., "rustc 1.88.0 (..." -> "1.88.0")
+    // Extract version number (e.g., "rustc 1.95.0 (..." -> "1.95.0")
     let parts: Vec<&str> = version.split_whitespace().collect();
     let rust_version = parts.get(1).unwrap_or(&"unknown");
 
@@ -3090,6 +3629,359 @@ mod tests {
             "docs/guide/src/reference/system-catalog.md",
             &plans_marker
         ));
+    }
+
+    /// The job shape `check_security_audit_jobs` accepts, reduced to the keys
+    /// it reads. Each negative test below breaks exactly one rule.
+    const SECURITY_AUDIT_FIXTURE: &str = r#"
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cargo-deny-advisories:
+    steps:
+      - run: cargo deny check advisories --hide-inclusion-graph
+  advisory-exceptions:
+    outputs:
+      upcoming_lapses: ${{ steps.lifecycle.outputs.upcoming_lapses }}
+    steps:
+      - id: lifecycle
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry --warn-within-days 14
+  cargo-deny-policy:
+    steps:
+      - run: cargo deny check bans licenses sources --hide-inclusion-graph
+  python-audit:
+    steps:
+      - run: uv run --locked --extra dev --with "pip-audit==${PIP_AUDIT_VERSION}" pip-audit
+  audit-status:
+    name: Security Audit Status
+    if: ${{ always() }}
+    needs: [cargo-deny-advisories, advisory-exceptions, cargo-deny-policy, python-audit]
+    permissions:
+      contents: read
+    steps:
+      - run: echo summary
+        env:
+          AUDIT_RESULTS: >-
+            cargo-deny-advisories=${{ needs.cargo-deny-advisories.result }}
+            advisory-exceptions=${{ needs.advisory-exceptions.result }}
+            cargo-deny-policy=${{ needs.cargo-deny-policy.result }}
+            python-audit=${{ needs.python-audit.result }}
+  audit-alert:
+    name: Security Audit Alert
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    needs: [cargo-deny-advisories, advisory-exceptions, cargo-deny-policy, python-audit]
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: security-audit-alert
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/security_audit_alert.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_RESULTS: >-
+            cargo-deny-advisories=${{ needs.cargo-deny-advisories.result }}
+            advisory-exceptions=${{ needs.advisory-exceptions.result }}
+            cargo-deny-policy=${{ needs.cargo-deny-policy.result }}
+            python-audit=${{ needs.python-audit.result }}
+          UPCOMING_LAPSES: ${{ needs.advisory-exceptions.outputs.upcoming_lapses }}
+"#;
+
+    const CI_EXCEPTION_LANES_FIXTURE: &str = r#"
+jobs:
+  release-tag-discipline:
+    name: Release Tag Discipline
+    steps:
+      - run: bash tools/check-release-tag-discipline.sh --tag "${GITHUB_REF_NAME}"
+      - name: Release carries no lapsed advisory exceptions
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry
+  deny-advisories:
+    steps:
+      - run: cargo deny check advisories
+      - name: Advisory exceptions are tracked
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
+          python3 .github/scripts/check_advisory_exceptions.py --warn-within-days 14
+"#;
+
+    fn security_audit_errors(workflow: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        check_security_audit_jobs(workflow, &mut errors);
+        errors
+    }
+
+    fn exception_lane_errors(ci: &str) -> Vec<String> {
+        let mut errors = Vec::new();
+        check_advisory_exception_lanes(ci, &mut errors);
+        errors
+    }
+
+    /// Apply one edit to a fixture, failing loudly if the edit no longer matches.
+    fn mutate(fixture: &str, from: &str, to: &str) -> String {
+        assert!(
+            fixture.contains(from),
+            "fixture no longer contains {from:?}"
+        );
+        fixture.replacen(from, to, 1)
+    }
+
+    fn assert_reported(errors: &[String], needle: &str) {
+        assert!(
+            errors.iter().any(|error| error.contains(needle)),
+            "expected an error containing {needle:?}, got {errors:#?}"
+        );
+    }
+
+    #[test]
+    fn security_audit_fixture_satisfies_the_job_rules() {
+        assert_eq!(
+            security_audit_errors(SECURITY_AUDIT_FIXTURE),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn security_audit_check_jobs_must_stay_independent() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "  cargo-deny-policy:\n    steps:",
+            "  cargo-deny-policy:\n    needs: cargo-deny-advisories\n    steps:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "check job `cargo-deny-policy` must not depend on another job",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "  cargo-deny-policy:\n    steps:\n      - run: cargo deny check bans licenses sources --hide-inclusion-graph\n",
+            "",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "missing check job `cargo-deny-policy`",
+        );
+    }
+
+    #[test]
+    fn security_audit_rejects_write_permissions_outside_the_alert_job() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "permissions:\n  contents: read\njobs:",
+            "permissions:\n  contents: read\n  issues: write\njobs:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "workflow-level permissions must be exactly contents: read",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "      contents: read\n    steps:\n      - run: echo summary",
+            "      contents: read\n      issues: write\n    steps:\n      - run: echo summary",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "only `audit-alert` may hold a write permission; `audit-status`",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "  python-audit:\n    steps:",
+            "  python-audit:\n    permissions: write-all\n    steps:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "only `audit-alert` may hold a write permission; `python-audit`",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "      issues: write\n    concurrency:",
+            "      issues: write\n      pull-requests: write\n    concurrency:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`audit-alert` permissions must be exactly contents: read, issues: write",
+        );
+    }
+
+    #[test]
+    fn security_audit_status_must_report_every_check() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "if: ${{ always() }}",
+            "if: ${{ success() }}",
+        );
+        assert_reported(&security_audit_errors(&workflow), "always()");
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "    needs: [cargo-deny-advisories, advisory-exceptions, cargo-deny-policy, python-audit]\n    permissions:\n      contents: read\n    steps:",
+            "    needs: [cargo-deny-advisories, python-audit]\n    permissions:\n      contents: read\n    steps:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`audit-status` must need `advisory-exceptions`",
+        );
+    }
+
+    #[test]
+    fn security_audit_alert_must_stay_on_main_and_off_pull_requests() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            " && github.ref == 'refs/heads/main'",
+            "",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "github.ref == 'refs/heads/main'",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}\n",
+            "    if: !cancelled()\n",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`audit-alert` must declare its guard as a ${{ ... }} expression",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "persist-credentials: false",
+            "persist-credentials: true",
+        );
+        assert_reported(&security_audit_errors(&workflow), "persist-credentials");
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "    concurrency:\n      group: security-audit-alert\n      cancel-in-progress: false\n",
+            "",
+        );
+        assert_reported(&security_audit_errors(&workflow), "concurrency");
+    }
+
+    #[test]
+    fn security_audit_alert_interpolates_only_results_and_run_identity() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "          GH_TOKEN: ${{ github.token }}\n",
+            "          GH_TOKEN: ${{ github.token }}\n          HEAD: ${{ github.event.head_commit.message }}\n",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "interpolates `github.event.head_commit.message`",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "      - run: python3 .github/scripts/security_audit_alert.py\n",
+            "      - run: python3 .github/scripts/security_audit_alert.py --title '${{ github.event.inputs.title }}'\n",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`audit-alert` run scripts must not interpolate expressions",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "            python-audit=${{ needs.python-audit.result }}\n          UPCOMING_LAPSES:",
+            "          UPCOMING_LAPSES:",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`audit-alert` AUDIT_RESULTS must name `python-audit=${{ needs.python-audit.result }}`",
+        );
+    }
+
+    #[test]
+    fn security_audit_alert_receives_the_pre_lapse_warning_list() {
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "          UPCOMING_LAPSES: ${{ needs.advisory-exceptions.outputs.upcoming_lapses }}\n",
+            "",
+        );
+        assert_reported(&security_audit_errors(&workflow), "UPCOMING_LAPSES");
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "    outputs:\n      upcoming_lapses: ${{ steps.lifecycle.outputs.upcoming_lapses }}\n",
+            "",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "`advisory-exceptions` must export `upcoming_lapses`",
+        );
+
+        let workflow = mutate(
+            SECURITY_AUDIT_FIXTURE,
+            "--check-expiry --warn-within-days 14",
+            "--check-expiry",
+        );
+        assert_reported(
+            &security_audit_errors(&workflow),
+            "check_advisory_exceptions.py --check-expiry --warn-within-days",
+        );
+    }
+
+    #[test]
+    fn exception_lane_fixture_satisfies_the_lane_rules() {
+        assert_eq!(
+            exception_lane_errors(CI_EXCEPTION_LANES_FIXTURE),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn release_tags_must_fail_on_lapsed_exceptions() {
+        let ci = mutate(
+            CI_EXCEPTION_LANES_FIXTURE,
+            "        run: python3 .github/scripts/check_advisory_exceptions.py --check-expiry\n",
+            "        run: echo skipped\n",
+        );
+        assert_reported(
+            &exception_lane_errors(&ci),
+            "`release-tag-discipline` must run `python3 .github/scripts/check_advisory_exceptions.py --check-expiry`",
+        );
+    }
+
+    #[test]
+    fn pull_requests_warn_on_review_dates_and_never_fail_on_them() {
+        let ci = mutate(
+            CI_EXCEPTION_LANES_FIXTURE,
+            "check_advisory_exceptions.py --warn-within-days 14",
+            "check_advisory_exceptions.py --check-expiry --warn-within-days 14",
+        );
+        assert_reported(
+            &exception_lane_errors(&ci),
+            "`deny-advisories` must not fail pull requests on review dates",
+        );
+
+        let ci = mutate(
+            CI_EXCEPTION_LANES_FIXTURE,
+            "check_advisory_exceptions.py --warn-within-days 14",
+            "check_advisory_exceptions.py",
+        );
+        assert_reported(&exception_lane_errors(&ci), "--warn-within-days");
+
+        let ci = mutate(
+            CI_EXCEPTION_LANES_FIXTURE,
+            "      - name: Advisory exceptions are tracked\n        if: ${{ !cancelled() }}\n",
+            "      - name: Advisory exceptions are tracked\n",
+        );
+        assert_reported(&exception_lane_errors(&ci), "${{ !cancelled() }}");
     }
 
     #[test]

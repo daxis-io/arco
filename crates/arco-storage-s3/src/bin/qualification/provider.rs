@@ -285,7 +285,7 @@ impl Manifest {
             }
         }
         let build: serde_json::Value = serde_json::from_slice(&fs::read(&self.build_inputs.path)?)?;
-        if build.get("rust").and_then(serde_json::Value::as_str) != Some("1.88.0")
+        if build.get("rust").and_then(serde_json::Value::as_str) != Some("1.95.0")
             || build
                 .get("cargo_lock_sha256")
                 .and_then(serde_json::Value::as_str)
@@ -800,7 +800,7 @@ mod tests {
             supervisor: artifact(),
             executable_sha256: String::new(),
             scenarios: inventory(),
-            account: "012832591253".into(),
+            account: "123456789012".into(),
             role: "arco-gate7-test".into(),
             instance_id: "i-test".into(),
             region: "us-east-2".into(),

@@ -6,12 +6,13 @@ use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::authz::decision::{AuthzDecision, AuthzRequest, DecisionOutcome};
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::metastore::ledger::MetastoreLedger;
+use arco_catalog::metastore::publish::publish_storage_governance_projection as publish_governance;
 use arco_catalog::metastore::replay::MetastoreState;
 use arco_catalog::write_options::WriteOptions;
 use arco_catalog::{
     CatalogAuthority, CatalogAuthorityKind, CatalogError, StateScope, Tier1Compactor,
 };
-use arco_core::{AuthorityRoot, CatalogPaths, ControlPlaneScope, ScopedStorage};
+use arco_core::{CatalogPaths, ControlPlaneScope, ScopedStorage};
 use serde::{Deserialize, Deserializer};
 
 use crate::context::UnityCatalogRequestContext;
@@ -101,6 +102,16 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
                 retry_after_seconds: 5,
             }
         }
+        CatalogError::FormatMarkerUnreadable { path } => {
+            tracing::warn!(path = %path, "format-capability marker is unreadable");
+            UnityCatalogError::CatalogAuthorityUnavailable {
+                error_code: "FORMAT_MARKER_UNREADABLE",
+                message: format!(
+                    "this server needs read access to the scope's format-capability marker at {path} (relative to the workspace root)"
+                ),
+                retry_after_seconds: 5,
+            }
+        }
         CatalogError::RequestFailed {
             http_status,
             message,
@@ -137,10 +148,30 @@ pub(crate) fn map_catalog_error(err: CatalogError) -> UnityCatalogError {
     }
 }
 
-pub(crate) fn writer_options(ctx: &UnityCatalogRequestContext) -> WriteOptions {
-    let options = WriteOptions::default()
+/// Write options for a UC mutation.
+///
+/// They carry the request's verified principal as the catalog caller
+/// (ADR-045 phase P2): the write records it as actor and, after the scope's
+/// format-capability marker, as the owner of a create, and binds the
+/// receipt. They change no allow or deny decision.
+pub(crate) fn writer_options(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> WriteOptions {
+    let mut options = WriteOptions::default()
         .with_actor(format!("uc:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
+    if let Some(caller) = arco_catalog::authz::ownership::workspace_request_caller(
+        &ctx.tenant,
+        &ctx.workspace,
+        ctx.user_id.as_deref(),
+        &ctx.request_id,
+    ) {
+        options = options.with_caller(caller);
+    }
+    if let Some(sink) = state.decision_sink.clone() {
+        options = options.with_decision_sink(sink);
+    }
 
     if let Some(key) = ctx.idempotency_key.as_ref() {
         options.with_idempotency_key(key)
@@ -199,23 +230,10 @@ pub(crate) fn scoped_storage(
 pub(crate) async fn governance_mutation_view(
     ledger: &MetastoreLedger,
 ) -> Result<(MetastoreState, u64), UnityCatalogError> {
-    let watermark = ledger.latest_watermark().await.map_err(map_catalog_error)?;
-    let metastore = ledger.replay().await.map_err(map_catalog_error)?;
-    if metastore.ledger_watermark.as_deref()
-        != watermark.as_ref().map(|head| head.event_id.as_str())
-    {
-        return Err(UnityCatalogError::Conflict {
-            message: "storage_governance_changed_retry".to_string(),
-        });
-    }
-    // Mutations validated against the same cut contend on one sequence reservation.
-    let sequence = watermark
-        .map_or(0, |head| head.sequence)
-        .checked_add(1)
-        .ok_or_else(|| UnityCatalogError::Conflict {
-            message: "storage_governance_sequence_exhausted".to_string(),
-        })?;
-    Ok((metastore, sequence))
+    ledger
+        .governance_mutation_view()
+        .await
+        .map_err(map_catalog_error)
 }
 
 /// Publishes the metastore projection at the current ledger watermark.
@@ -232,22 +250,9 @@ pub(crate) async fn publish_storage_governance_projection(
     ctx: &UnityCatalogRequestContext,
 ) -> Result<(), UnityCatalogError> {
     let storage = scoped_storage(state, ctx)?;
-    arco_catalog::metastore::publish::publish_current_metastore_projection(
-        &storage,
-        &arco_catalog::metastore::projections::ProjectionRegistry::default(),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| {
-        tracing::warn!(internal_error = %error, "storage governance projection publication failed");
-        UnityCatalogError::ServiceUnavailable {
-            message: "storage_governance_projection_publication_failed: committed metastore \
-                      events remain durable; credential vending stays deny-closed until the \
-                      projection is republished by a retried governance request or an admin \
-                      POST /storage-governance/projection/republish"
-                .to_string(),
-        }
-    })
+    publish_governance(&storage)
+        .await
+        .map_err(map_catalog_error)
 }
 
 pub(crate) fn control_plane_scope(
@@ -278,14 +283,7 @@ pub(crate) async fn resolve_compiled_permissions(
         {
             Ok(permissions) => {
                 let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
-                let admitted = permissions.tenant_identity_cut().map_or(!required, |cut| {
-                    required
-                        && cut.logical_sequence() > 0
-                        && matches!(cut.scope().root(), AuthorityRoot::TenantIdentity)
-                        && cut.scope().domain() == "principals"
-                        && cut.scope().tenant_id() == ctx.tenant
-                });
-                if admitted {
+                if permissions.admits_tenant_identity_cut(&ctx.tenant, required) {
                     Some(permissions)
                 } else {
                     tracing::warn!(
@@ -296,8 +294,13 @@ pub(crate) async fn resolve_compiled_permissions(
                 }
             }
             Err(error) => {
+                let reason = permission_view_failure_reason(&error);
+                arco_catalog::metrics::record_permission_view_unavailable("uc", reason);
                 tracing::warn!(
                     internal_error = %error,
+                    reason,
+                    tenant = %ctx.tenant,
+                    workspace = %ctx.workspace,
                     request_id = %ctx.request_id,
                     "compiled permission view unavailable; denying closed"
                 );
@@ -311,6 +314,20 @@ pub(crate) async fn resolve_compiled_permissions(
         .tenant_identity_cut()
         .is_none()
         .then(|| Arc::clone(&guard))
+}
+
+/// Stable metric and log label for why a compiled permission view could not
+/// be resolved.
+fn permission_view_failure_reason(error: &CatalogError) -> &'static str {
+    match error {
+        CatalogError::InvariantViolation { .. } => "invariant_violation",
+        CatalogError::Storage { .. } => "storage",
+        CatalogError::Serialization { .. } => "serialization",
+        CatalogError::RequestFailed {
+            http_status: 403, ..
+        } => "denied",
+        _ => "other",
+    }
 }
 
 pub(crate) fn authz_context_denial_reason_for_watermark(
@@ -327,10 +344,10 @@ pub(crate) fn authz_context_denial_reason_for_watermark(
     if !compiled_permissions.fresh {
         return Some("authz_stale_projection".to_string());
     }
-    if let Some(expected_ledger_watermark) = expected_ledger_watermark {
-        if compiled_permissions.ledger_watermark != expected_ledger_watermark {
-            return Some("authz_stale_projection".to_string());
-        }
+    if let Some(expected_ledger_watermark) = expected_ledger_watermark
+        && compiled_permissions.ledger_watermark != expected_ledger_watermark
+    {
+        return Some("authz_stale_projection".to_string());
     }
     if principal_id.is_empty() {
         return Some("unauthenticated_principal".to_string());
@@ -399,10 +416,27 @@ pub(crate) async fn require_authz(
     Ok(())
 }
 
+/// Refuses a request in a scope whose format-capability marker this binary
+/// cannot serve for `access` (ADR-045 section 14.3): an invalid marker, a
+/// marker bound to another scope, or one above this binary's reader level
+/// (or, for writes, writer level).
+pub(crate) async fn require_format_access(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    access: arco_catalog::authz::formats::FormatAccess,
+) -> Result<(), UnityCatalogError> {
+    let storage = scoped_storage(state, ctx)?;
+    arco_catalog::authz::formats::load_format_gate(&storage, access)
+        .await
+        .map_err(map_catalog_error)?;
+    Ok(())
+}
+
 pub(crate) async fn authoritative_catalog_reader(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
 ) -> Result<Option<CatalogAuthority>, UnityCatalogError> {
+    require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
     let storage = scoped_storage(state, ctx)?;
     if state
         .catalog_authority_bindings
@@ -432,7 +466,49 @@ pub(crate) async fn authoritative_catalog_reader(
     )))
 }
 
+/// Resolves the request's catalog authority for a write, after the
+/// production activation check (ADR-045 section 14.3).
 pub(crate) async fn catalog_authority(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<CatalogAuthority, UnityCatalogError> {
+    require_format_access(
+        state,
+        ctx,
+        arco_catalog::authz::formats::FormatAccess::Write,
+    )
+    .await?;
+    catalog_authority_unchecked(state, ctx).await
+}
+
+/// Resolves the request's catalog authority for a read, after the production
+/// activation check for reads (ADR-045 section 14.3).
+pub(crate) async fn catalog_authority_for_read(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+) -> Result<CatalogAuthority, UnityCatalogError> {
+    require_format_access(state, ctx, arco_catalog::authz::formats::FormatAccess::Read).await?;
+    let storage = scoped_storage(state, ctx)?;
+    match state
+        .catalog_authority_bindings
+        .resolve(&ctx.tenant, &ctx.workspace)
+    {
+        // A read never initializes or writes: the existing-state constructor
+        // only reads what is there.
+        CatalogAuthorityKind::Legacy => Ok(CatalogAuthority::legacy_existing(
+            storage.clone(),
+            Arc::new(Tier1Compactor::new(storage)),
+        )),
+        CatalogAuthorityKind::ControlV1 => CatalogAuthority::control_v1_bound(
+            storage,
+            StateScope::new(&ctx.tenant, &ctx.workspace, "catalog"),
+            state.catalog_authority_bindings.as_ref(),
+        )
+        .map_err(map_catalog_error),
+    }
+}
+
+async fn catalog_authority_unchecked(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
 ) -> Result<CatalogAuthority, UnityCatalogError> {
@@ -479,6 +555,52 @@ mod tests {
                 assert!(!message.contains("tenant=acme"));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_view_failure_reasons_are_stable() {
+        for (error, reason) in [
+            (
+                CatalogError::InvariantViolation {
+                    message: "metastore latest watermark update is pending".to_string(),
+                },
+                "invariant_violation",
+            ),
+            (
+                CatalogError::Storage {
+                    message: "unreachable".to_string(),
+                },
+                "storage",
+            ),
+            (
+                CatalogError::Serialization {
+                    message: "corrupt".to_string(),
+                },
+                "serialization",
+            ),
+            (
+                CatalogError::RequestFailed {
+                    http_status: 403,
+                    message: "denied".to_string(),
+                },
+                "denied",
+            ),
+            (
+                CatalogError::RequestFailed {
+                    http_status: 503,
+                    message: "unavailable".to_string(),
+                },
+                "other",
+            ),
+            (
+                CatalogError::Validation {
+                    message: "invalid".to_string(),
+                },
+                "other",
+            ),
+        ] {
+            assert_eq!(permission_view_failure_reason(&error), reason, "{error:?}");
         }
     }
 }

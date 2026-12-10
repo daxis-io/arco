@@ -128,6 +128,27 @@ fn selection_marks_materialize_tasks_as_requiring_visible_output() {
 }
 
 #[test]
+fn selection_honors_computation_only_assets() {
+    let mut graph = AssetGraph::new();
+    graph.insert_asset("analytics.compute".into(), vec![]);
+    graph.insert_asset("analytics.output".into(), vec!["analytics.compute".into()]);
+    graph.set_computation_only("analytics.compute".into());
+    let tasks = build_task_defs_for_selection(
+        &graph,
+        &["analytics.output".into()],
+        SelectionOptions {
+            include_upstream: true,
+            include_downstream: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(!tasks[0].requires_visible_output);
+    assert!(tasks[1].requires_visible_output);
+}
+
+#[test]
 fn canonicalize_asset_key_rejects_invalid_inputs() {
     let invalid = [
         "analytics/",

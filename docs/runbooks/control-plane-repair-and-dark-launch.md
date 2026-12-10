@@ -170,6 +170,157 @@ curl -fsS http://$ARCO_FLOW_COMPACTOR_HOST/internal/reconcile \
 `repairScope=current_head_only` remains accepted for compatibility, but it should no longer find
 new work after legacy mirror and catalog commit-record removal.
 
+## Orchestration Manifest Chain
+
+The orchestration check walks the manifest chain from the snapshot that the pointer selects,
+through each predecessor link, and protects every manifest it reaches and the base and L0
+directories those manifests reference. Everything else under those prefixes is reported as an
+orphan.
+
+### Chains started by v0.1.0 through v0.1.4
+
+Those builds linked the snapshot they published while no pointer existed, normally the first one,
+to the retired legacy root manifest, `state/orchestration/manifest.json`, and overwrote that object
+with each head they published. Before #500 the walk read the object as the oldest snapshot's
+predecessor and followed its copied link back into the chain, so every pass failed: with a cycle at
+the legacy root path while the object still copied the first snapshot, with a cycle at an earlier
+snapshot path when it copied a later head, or with not found on the legacy root path when the
+object had been removed. The walk now ends at the legacy root, whether or not the object still
+exists, and protects what the object references. A legacy root that cannot be read or does not
+parse fails the check and the repair.
+
+Without a pointer the compactor bootstraps from the legacy root, so while no manifest snapshot
+exists the check protects what that object references. Once a snapshot exists, only the pointer
+tells which snapshot holds the current state; see the missing pointer error below.
+
+After upgrading a workspace that failed this way:
+
+- Review the first dry-run report before you delete anything by hand. Once the check passes, it
+  reports the orphans that accumulated while it was failing.
+- Expect the flow repair backlog warnings, `ArcoControlPlaneRepairBacklogCountHigh` and
+  `ArcoControlPlaneRepairBacklogAgeHigh`, to keep firing while the repair loop runs, in `enforce`
+  mode too. The reconcile endpoint and the repair loop repair the report they have just created,
+  and the one-hour delete quarantine defers every deletion, so these orphans do not drain (#532).
+
+### Chain errors
+
+Three errors make the check and the repair fail closed, so nothing is deleted while they remain.
+Repair automation counts each such run as `check_failed`, so
+`ArcoControlPlaneRepairAutomationFailures` fires, and logs the message in the `error` field of its
+`orchestration repair automation check failed` event. The reconcile endpoint returns the message in
+the body of its 500 response, which `curl -f` discards: to see it, run the dry-run command above
+with `curl -sS`, without `-f`. The two chain messages name the current manifest and the hops, each
+with the manifest id, revision and epoch that the manifest records. On chains longer than 16 hops
+they name the first eight hops, the last eight and, for a cycle, the revisited one, and count the
+rest. Do not delete or edit snapshots while investigating any of the errors.
+
+**The pointer is missing while manifest snapshots exist:**
+
+```
+orchestration manifest pointer state/orchestration/manifest.pointer.json is missing while manifest snapshots exist: legacy root manifest state/orchestration/manifest.json (manifest_id <id>, revision <revision>, epoch <epoch>); <k> snapshots, newest first: <path>, ...
+```
+
+Without a legacy root the message says `legacy root manifest state/orchestration/manifest.json
+absent` instead. It names the eight newest snapshots and counts the rest. Every publish creates the
+pointer right after its snapshot, so a snapshot that has had no pointer for longer than the
+one-hour delete quarantine means that the pointer was lost, or that a first publish stopped before
+it wrote the pointer. Meanwhile compactions normally fail with `immutable manifest snapshot already
+exists`, because the snapshot they would publish next exists. The legacy root can predate every
+snapshot, because builds since v0.1.5 no longer update it, so the reconciler cannot tell which
+snapshot holds the current state. The check reports a snapshot younger than the quarantine as an
+orphan instead. While the pointer is still missing, a repair whose report has aged past the
+quarantine fails the same way, without deleting anything, when the report or storage lists any
+snapshot.
+
+First check whether the workspace uses the opt-in worker-pull pilot: its snapshots then carry a
+`worker_pull` section. Such a workspace does not wait for an operator after a lost pointer (#542).
+Its next worker-pull request, even a worker's idle claim poll, starts over from empty state: it
+publishes a snapshot with an id above every existing one and no `previous_manifest_path`, and
+writes a new pointer. Accepted runs, permits and receipts are lost, the check passes again, and
+the old chain is reported as orphans. So before anything else, stop the workspace's workers and
+stop or scale down the API deployment that serves the pilot (the one that sets
+`ARCO_FLOW_WORKER_PULL_PILOT_PATH`), or block its worker-pull and run routes. Do not just unset
+the variable: that re-enables the legacy orchestration routes, which compact the workspace
+outside the pilot, and moves every API root when the pilot file sets a storage prefix. Then delete
+nothing and escalate; the restore below does not apply there.
+
+A reset can also have happened already. Follow `previous_manifest_path` from the current snapshot
+back to the first snapshot of its chain. Orphans with a `worker_pull` section and a lower id than
+that first snapshot mean a reset, or a first proposal abandoned before its pointer write: delete
+nothing and escalate.
+
+In any other workspace, restore the pointer instead of running a repair. It must select the newest
+snapshot, the first one the message names. The pointer changes on every publish, so a backup, or
+any object version but the latest, is almost always older than the head. A pointer that selects
+an older snapshot passes the check, but the visible orchestration state rolls back, the check
+reports the newer snapshots and the directories only they reference as orphans, and compactions
+keep failing with `immutable manifest snapshot already exists`. Deleting those orphans drops every
+run published after the selected snapshot.
+
+- If object versioning keeps the pointer's latest version, restore that version only when its
+  `manifest_path` is the newest snapshot and its `manifest_id` is that snapshot's id.
+- Otherwise select the newest snapshot once you have checked that its `manifest_id` matches the id
+  in its path and that the base and L0 objects it references exist. If it fails these checks,
+  escalate; never select an older snapshot. Create the pointer with that id, the snapshot's path
+  and the snapshot's `epoch`:
+
+  ```
+  {
+    "manifest_id": "<id>",
+    "manifest_path": "state/orchestration/manifests/<id>.json",
+    "epoch": <epoch>,
+    "updated_at": "<current time, RFC 3339>"
+  }
+  ```
+
+Then rerun the dry-run reconcile command above. Confirm that the check passes, that the pointer's
+`manifest_id` is the id in its `manifest_path`, and that the report lists no orphan snapshot whose
+id is greater than the id of the snapshot the pointer selects. If it lists one, the pointer is
+stale: point it at the newest snapshot as above, and delete nothing. Do not delete reported
+orphans while compactions fail with `immutable manifest snapshot already exists`.
+
+**The legacy root ends the chain above older snapshots:**
+
+```
+orchestration manifest chain ends at the legacy root manifest state/orchestration/manifest.json while older manifest snapshots exist: current manifest <path>, <n> hops: hop 1 <path> (manifest_id <id>, revision <revision>, epoch <epoch>) -> ... -> state/orchestration/manifest.json; <k> older snapshots outside the chain, newest first: <path>, ...
+```
+
+The last hop links to the legacy root. The message names the eight newest older snapshots and
+counts the rest. Builds before v0.1.5 linked a snapshot to the legacy root only while no pointer
+existed, which normally means that no older snapshot existed either. The listed snapshots are
+older and the walk did not reach them: either the last hop's link was rewritten, or such a build
+published without a pointer while they existed, for example after the pointer was lost. They, and
+the directories only they reference, may be live history.
+
+- If object versioning or a backup shows that the last hop's link was rewritten, restore that
+  snapshot's original content.
+- If the older snapshots are history from before a lost pointer and you decide that nothing needs
+  them, move them out of `state/orchestration/manifests/` instead of deleting them. The directories
+  that only they reference are then reported as orphans, and an enforcing repair with an aged
+  report deletes them. To keep the option of moving the snapshots back, copy those directories
+  too.
+
+Then rerun the dry-run reconcile command above and confirm the check passes.
+
+**A link revisits a manifest the walk already read:**
+
+```
+cycle detected in orchestration manifest chain at <path>: current manifest <path>, <n> hops: hop 1 <path> (manifest_id <id>, revision <revision>, epoch <epoch>) -> ... -> <path>, which is hop <i>
+```
+
+A cycle means a create-only snapshot was rewritten. An intact snapshot at
+`state/orchestration/manifests/<id>.json` records manifest id `<id>`, and writers link each
+snapshot to one with a smaller id, so the ids in the paths decrease along an intact chain. Find the
+rewritten snapshot from the ids in the paths, not only the `manifest_id` fields:
+
+- A hop whose path names a different id than its `manifest_id` was overwritten with another
+  snapshot's content.
+- Otherwise, the first hop whose link names a path with an id that is not smaller than the id in
+  its own path holds the rewritten link. That is usually the looping hop, the last one named.
+
+Restore that snapshot's original content, for example from object versioning or a backup, then
+rerun the dry-run reconcile command above and confirm the check passes.
+
 ## Retention Mutation Epoch Recovery
 
 Every operation that can mutate retention-visible state — catalog GC, reconciler repair, workspace

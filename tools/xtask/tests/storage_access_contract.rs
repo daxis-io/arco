@@ -2842,6 +2842,11 @@ fn orchestration_families() -> Vec<Family> {
                     Item::Fn("check"),
                     "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
                 ),
+                caller(
+                    FLOW_RECONCILER,
+                    Item::Fn("repair_with_scope"),
+                    "let manifest_paths = self.list_paths(ORCHESTRATION_MANIFEST_PREFIX).await?;",
+                ),
                 does(
                     Delete,
                     FLOW_RECONCILER,

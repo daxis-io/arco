@@ -61,12 +61,14 @@ Required env:
 - `ARCO_STORAGE_BUCKET`
 - Optional `ARCO_ORCH_DELTA_TOMBSTONES` (default off): enables L0 delta tombstone emission and, with it, orchestration retention. See "Delta tombstone rollout" below — this flag must not be turned on until every process that compacts the workspace understands tombstones, and turning it on does not repair pre-existing history.
 - Optional `ARCO_ORCH_TERMINAL_RUN_RETENTION_DAYS` (default `90`; `0` disables): terminal runs (succeeded/failed/cancelled) older than this many days are expired from the orchestration projection via delta tombstones during compaction. Set it consistently on every process that performs orchestration compaction (this service and `arco-api`). Retention only runs when `ARCO_ORCH_DELTA_TOMBSTONES` is enabled, because an expiry that cannot be recorded as a tombstone would resurrect from the delta chain on the next load.
-- Optional internal OIDC for `/compact`, `/rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
+- Required internal OIDC for `/compact`, `/export`, `/restore`, `/legacy/salvage-rebuild`, and `/internal/reconcile`: `ARCO_INTERNAL_AUTH_ISSUER`, `ARCO_INTERNAL_AUTH_AUDIENCE`, `ARCO_INTERNAL_AUTH_ALLOWED_SUBS` and/or `ARCO_INTERNAL_AUTH_ALLOWED_EMAILS`, `ARCO_INTERNAL_AUTH_ENFORCE`
 
 HTTP:
 - `GET /health`
 - `POST /compact`
-- `POST /rebuild`
+- `POST /export`
+- `POST /restore`
+- `POST /legacy/salvage-rebuild`
 - `POST /internal/reconcile`
 
 ### `arco_flow_dispatcher`
@@ -275,9 +277,9 @@ appending tombstone-free deltas to it.
 `deletions` references and the base-snapshot marker are fields it drops. A
 manifest that declares the channel but lacks those artifacts is therefore
 self-contradictory, and compaction fails closed with an error naming the strip
-and demanding a rebuild. Recover by rebuilding the projections from the ledger
-(`POST /rebuild` on `arco_flow_compactor`) into a clean projection state — do
-not attempt to fold the stripped manifest forward.
+and demanding a rebuild. Restore the last intact selected cut into a clean destination. If only bare
+ledger paths survive, the legacy salvage procedure can produce a different
+projection. See the [recovery runbook](disaster-recovery-coordinator-orchestration.md).
 
 ### Pre-feature history requires a rebuild
 

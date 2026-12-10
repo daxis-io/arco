@@ -2065,10 +2065,12 @@ mod tests {
         let mut metadata = test_metadata();
         metadata.metadata_log = vec![
             MetadataLogEntry {
+                extra: serde_json::Map::new(),
                 metadata_file: "gs://bucket/table/metadata/00000.metadata.json".to_string(),
                 timestamp_ms: 1,
             },
             MetadataLogEntry {
+                extra: serde_json::Map::new(),
                 metadata_file: claimed.clone(),
                 timestamp_ms: 2,
             },
@@ -2109,6 +2111,7 @@ mod tests {
             metadata.metadata_log = files
                 .iter()
                 .map(|file| MetadataLogEntry {
+                    extra: serde_json::Map::new(),
                     metadata_file: (*file).clone(),
                     timestamp_ms: 0,
                 })

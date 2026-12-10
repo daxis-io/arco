@@ -14,7 +14,7 @@ Thanks for contributing. Arco is an Apache-2.0 project that values clear proposa
 
 ### Prerequisites
 
-- Rust 1.88+
+- Rust 1.95+
 - `protoc`
 - `mdbook` (for docs)
 
@@ -34,7 +34,7 @@ cargo check --workspace --all-features
 4. Run local verification:
    ```bash
    cargo fmt --check
-   cargo clippy --workspace --all-features -- -D warnings
+   cargo clippy --workspace --all-targets --all-features -- -D warnings
    cargo xtask adr-check
    cargo xtask parity-matrix-check
    cargo check --workspace --all-features
@@ -45,6 +45,91 @@ cargo check --workspace --all-features
    cd docs/guide && mdbook build
    ```
 6. Open a pull request with summary, motivation, risk, and verification notes.
+
+## Running storage integration tests locally
+
+The S3, Azure, and GCS adapters have opt-in (`#[ignore]`) conformance tests.
+They run against a real bucket when credentials are supplied, or against the
+local emulators in the root `docker-compose.yml`, which the `Storage Emulators`
+CI workflow also uses. You need Docker with Compose v2. The emulator settings
+below are fixed public values, not secrets. Not every emulator implements
+every semantic Arco relies on; see the
+[storage emulator fidelity reference](docs/guide/src/reference/storage-emulator-fidelity.md)
+before you add a test to an emulator lane.
+
+Run the test commands in a clean environment. Inherited provider variables
+take precedence over the emulator settings below:
+
+- `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, and SAS or token
+  variables replace Azurite's development account.
+- `GOOGLE_APPLICATION_CREDENTIALS` is parsed once the GCS opt-in is set, and
+  breaks the fake-gcs-server command if it points at a real credential file.
+- `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL`, and other `AWS_*` values mix into
+  the S3 client configuration.
+
+The commands below therefore start from `env -i`, which keeps only `HOME`
+and `PATH`.
+
+Keeping `HOME` matters for GCS. The GCS client reads
+`$HOME/.config/gcloud/application_default_credentials.json` whenever that file
+exists, even for the emulator, and a malformed file there fails the
+fake-gcs-server command. `CLOUDSDK_CONFIG` does not redirect it. The GCS
+command therefore runs with a temporary `HOME` and passes the cargo and rustup
+locations through explicitly.
+
+S3 (MinIO-compatible server):
+
+```bash
+docker compose up -d --wait minio-init
+env -i HOME="$HOME" PATH="$PATH" \
+  ARCO_TEST_S3_BUCKET=arco-conformance \
+  AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true AWS_REGION=us-east-1 \
+  AWS_ACCESS_KEY_ID=arco-emulator AWS_SECRET_ACCESS_KEY=arco-emulator-password \
+  cargo test -p arco-storage-s3 --test live_conformance \
+    s3_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+Azure Blob Storage (Azurite):
+
+```bash
+docker compose up -d --wait azurite-init
+env -i HOME="$HOME" PATH="$PATH" \
+  ARCO_TEST_AZURE_CONTAINER=arco-conformance AZURE_STORAGE_USE_EMULATOR=true \
+  cargo test -p arco-storage-azure --test live_conformance \
+    azure_backend_satisfies_storage_conformance -- --ignored --exact --nocapture
+```
+
+Azurite keeps its data in memory. If Azurite restarts, `azurite-init`
+reports unhealthy because the container is gone; run `docker compose down -v`
+and start the lane again.
+
+GCS (fake-gcs-server). It cannot run the conditional-write suite through the
+adapter, so this lane runs the read-path subset and checks the known gaps.
+The GCS adapter reads `GOOGLE_*` variables only with
+`ARCO_GCS_USE_ENV_CONFIG=true`. It accepts the emulator key's
+`disable_oauth` only because `gcs_base_url` names a host outside
+`googleapis.com`.
+
+```bash
+docker compose up -d --wait fake-gcs
+env -i PATH="$PATH" HOME="$(mktemp -d)" \
+  CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  ARCO_TEST_GCS_BUCKET=arco-conformance ARCO_GCS_USE_ENV_CONFIG=true \
+  GOOGLE_SERVICE_ACCOUNT_KEY='{"gcs_base_url":"http://localhost:4443","disable_oauth":true,"client_email":"","private_key":"","private_key_id":""}' \
+  cargo test -p arco-storage-gcs --test fake_gcs_emulator -- --ignored --nocapture
+```
+
+Stop the emulators and discard their data with `docker compose down -v`.
+
+To run the same suites against real cloud storage, use a dedicated, disposable
+bucket or container and point the standard provider environment at it
+(`AWS_*` or `AZURE_STORAGE_*`) instead of the emulator values. For GCS, run
+`gcs_backend_satisfies_storage_conformance` in `--test live_conformance`. By
+default the GCS adapter uses the upstream default credential discovery: the
+gcloud user credentials file, then instance metadata. To use a service-account
+key or `GOOGLE_APPLICATION_CREDENTIALS` instead, also set
+`ARCO_GCS_USE_ENV_CONFIG=true`. Only real-provider runs count as provider
+qualification.
 
 ## Pull Request Expectations
 

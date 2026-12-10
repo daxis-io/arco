@@ -24,7 +24,10 @@ pub fn catalog_list_request(
         None => DEFAULT_PAGE_SIZE,
     };
     let request = CatalogListRequest::new(size).map_err(IcebergError::from)?;
-    Ok(page_token.map_or(request.clone(), |token| request.with_page_token(token)))
+    let Some(token) = page_token else {
+        return Ok(request);
+    };
+    Ok(request.with_page_token(token))
 }
 
 /// Validates the catalog prefix in the request path.

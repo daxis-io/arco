@@ -2011,7 +2011,7 @@ impl WorkspaceSnapshotService {
         let mut guard = budget
             .acquire_retention_lock(self.storage.clone(), "workspace-snapshot-retry")
             .await?;
-        let result = async {
+        let result = Box::pin(async {
             let (initial, latest) = budget.read_pin(&self.storage, snapshot.target_pin_id()).await?;
             if initial != Self::snapshot_initial_pin(&snapshot)?
                 || latest.retained_until() > snapshot.usable_retention_deadline()
@@ -2057,7 +2057,7 @@ impl WorkspaceSnapshotService {
             }
             epoch.settle_bounded(&mut guard, budget).await?;
             Ok(snapshot)
-        }.await;
+        }).await;
         let released = budget.release_retention_lock(guard).await;
         match (result, released) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),

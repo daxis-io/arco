@@ -20,6 +20,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+arco-core = { path = "../arco-core", default-features = false }
+
 # CLI framework
 clap = { version = "4", features = ["derive", "env"] }
 

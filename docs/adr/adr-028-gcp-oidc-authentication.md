@@ -1,6 +1,13 @@
 # ADR-028: GCP Workload Identity Federation for CI Authentication
 
-**Status**: Proposed
+**Status**: Superseded
+
+> **Superseded (2026-11-29).** The public repository no longer runs credentialed CI. The
+> `iam-smoke` job this ADR targeted, and every other lane that needed cloud credentials, moved
+> to the private operations repository; public workflows read no cloud secrets and request no
+> cloud OIDC tokens. This ADR is kept as design history. Operators who run Arco's live tests
+> against their own infrastructure should apply the same principle: short-lived federated
+> credentials instead of static keys.
 
 ## Context
 
@@ -17,91 +24,12 @@ Migrate GitHub Actions GCP authentication from static service account keys to Wo
 
 ### Implementation
 
-#### 1. GCP Infrastructure Setup
-
-Create Workload Identity Pool and OIDC Provider:
-
-```bash
-PROJECT_ID="your-project-id"
-GITHUB_ORG="daxis-io"
-
-gcloud iam workload-identity-pools create "github" \
-  --project="${PROJECT_ID}" \
-  --location="global" \
-  --display-name="GitHub Actions Pool"
-
-gcloud iam workload-identity-pools providers create-oidc "arco-repo" \
-  --project="${PROJECT_ID}" \
-  --location="global" \
-  --workload-identity-pool="github" \
-  --display-name="Arco Repository Provider" \
-  --attribute-mapping="google.subject=assertion.sub,attribute.actor=assertion.actor,attribute.repository=assertion.repository,attribute.repository_owner=assertion.repository_owner" \
-  --attribute-condition="assertion.repository_owner == '${GITHUB_ORG}'" \
-  --issuer-uri="https://token.actions.githubusercontent.com"
-```
-
-#### 2. Service Account IAM Binding
-
-Allow the Workload Identity Pool to impersonate the service account:
-
-```bash
-SERVICE_ACCOUNT="github-actions@${PROJECT_ID}.iam.gserviceaccount.com"
-WORKLOAD_IDENTITY_POOL_ID=$(gcloud iam workload-identity-pools describe "github" \
-  --project="${PROJECT_ID}" --location="global" --format="value(name)")
-
-gcloud iam service-accounts add-iam-policy-binding "${SERVICE_ACCOUNT}" \
-  --project="${PROJECT_ID}" \
-  --role="roles/iam.workloadIdentityUser" \
-  --member="principalSet://iam.googleapis.com/${WORKLOAD_IDENTITY_POOL_ID}/attribute.repository/${GITHUB_ORG}/arco"
-```
-
-#### 3. GitHub Actions Workflow Update
-
-Update the `iam-smoke` job in `.github/workflows/ci.yml`:
-
-```yaml
-iam-smoke:
-  name: IAM Smoke Tests
-  runs-on: ubuntu-latest
-  if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-  environment: dev
-  needs: [check, test]
-  permissions:
-    contents: read
-    id-token: write
-  steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-    - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7
-      with:
-        toolchain: 1.88
-    - uses: Swatinem/rust-cache@ad397744b0d591a723ab90405b7247fac0e6b8db
-
-    - name: Authenticate to GCP
-      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
-      with:
-        workload_identity_provider: 'projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github/providers/arco-repo'
-        service_account: 'github-actions@PROJECT_ID.iam.gserviceaccount.com'
-
-    - name: Run API IAM smoke tests
-      env:
-        ARCO_TEST_BUCKET: ${{ vars.ARCO_BUCKET_DEV }}
-      run: |
-        cargo test --package arco-integration-tests \
-          --features iam-smoke \
-          -- --ignored --test-threads=1
-```
-
-#### 4. Environment Variables
-
-Store these in GitHub repository variables (not secrets):
-- `GCP_WORKLOAD_IDENTITY_PROVIDER`: The full provider resource name
-- `GCP_SERVICE_ACCOUNT`: The service account email
-
-#### 5. Cleanup
-
-After migration is verified:
-1. Remove `GCP_SA_KEY_API` from GitHub Secrets
-2. Rotate and eventually delete the JSON key in GCP
+The proposed implementation would create a workload identity pool and an OIDC provider
+restricted to the repository owner, allow that pool to impersonate a dedicated CI service
+account, switch the `iam-smoke` job to OIDC (`id-token: write`) with the provider and service
+account names held in repository variables, and then remove the static key. It was not completed
+in this repository: the `iam-smoke` job still authenticated with the static key when it moved to
+the private operations repository.
 
 ## Consequences
 

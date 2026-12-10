@@ -236,7 +236,7 @@ impl RestoreCertificateV1 {
             || !valid_raw_digest(&self.projection_source.sha256)
             || self.terminal.next_ordinal == 0
             || self.terminal.next_ordinal != self.terminal.receipt_count
-            || self.output_kv_root_b64.len() != 380
+            || self.output_kv_root_b64.len() != directory::ROOT_B64_LEN
         {
             return Err(invariant_violation(
                 "restore certificate digest or terminal is invalid",

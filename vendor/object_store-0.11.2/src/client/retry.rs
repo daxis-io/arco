@@ -274,7 +274,24 @@ impl RetryableRequest {
                 *request.body_mut() = Some(payload.body());
             }
 
-            match self.client.execute(request).await {
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                (observer.before)(
+                    request.method().as_str(),
+                    request.url().host_str().unwrap_or_default(),
+                    request.url().path(),
+                );
+            }
+            let response = self.client.execute(request).await;
+            #[cfg(feature = "qualification-http-observer")]
+            if let Some(observer) = crate::QUALIFICATION_HTTP_OBSERVER.get() {
+                (observer.after)(
+                    self.request.method().as_str(),
+                    retries,
+                    response.as_ref().ok().map(|r| r.status().as_u16()),
+                );
+            }
+            match response {
                 Ok(r) => match r.error_for_status_ref() {
                     Ok(_) if r.status().is_success() => {
                         // For certain S3 requests, 200 response may contain `InternalError` or

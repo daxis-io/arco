@@ -2,7 +2,9 @@
 //!
 //! Provides health, ready, and API endpoints for the Arco catalog.
 
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,8 +44,9 @@ use crate::error::ApiError;
 use crate::grpc_transactions;
 use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
-use arco_core::Result;
-use arco_core::audit::AuditEmitter;
+use arco_core::audit::{AuditEmitter, DurableAuditSink};
+use arco_core::lifecycle::{AbortOnDrop, Lifecycle, Shutdown, incoming_until_shutdown};
+use arco_core::{Redacted, Result};
 
 const PUBLIC_PROTOCOL_RATE_LIMIT_TENANT: &str = "__public__";
 
@@ -146,8 +149,15 @@ pub struct AppState {
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     /// Audit event emitter for security decision logging.
     audit: Arc<AuditEmitter>,
+    /// Durable decision-audit sink for future authorization consumers.
+    durable_audit: Arc<DurableAuditSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
+    worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
+    /// Permits for concurrent task output uploads and task input reads in
+    /// this process, which buffer task data in memory.
+    task_transfer_permits: Arc<tokio::sync::Semaphore>,
+    task_log_upload_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -164,7 +174,17 @@ impl std::fmt::Debug for AppState {
             .field("sync_compactor", &self.sync_compactor.is_some())
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit", &self.audit)
+            .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
+            .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
+            .field(
+                "task_transfer_permits",
+                &self.task_transfer_permits.available_permits(),
+            )
+            .field(
+                "task_log_upload_permits",
+                &self.task_log_upload_permits.available_permits(),
+            )
             .finish()
     }
 }
@@ -213,6 +233,13 @@ impl AppState {
             client
         });
         let audit = audit_emitter.unwrap_or_else(|| Arc::new(AuditEmitter::with_tracing()));
+        let task_transfer_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.task_output_max_concurrent_uploads(),
+        ));
+        let task_log_upload_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.task_log_max_concurrent_uploads(),
+        ));
+        let durable_audit = Arc::new(DurableAuditSink::new(Arc::clone(&storage)));
         Self {
             config,
             catalog_permissions: Arc::new(MetastorePermissionSource::new(Arc::clone(&storage))),
@@ -222,8 +249,23 @@ impl AppState {
             sync_compactor,
             sensor_evaluator,
             audit,
+            durable_audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
+            worker_pull_pilot: None,
+            task_transfer_permits,
+            task_log_upload_permits,
         }
+    }
+
+    /// Returns the permits that bound concurrent task output uploads and task
+    /// input reads.
+    pub(crate) fn task_transfer_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.task_transfer_permits)
+    }
+
+    /// Returns the independent per-process task log upload pool.
+    pub(crate) fn task_log_upload_permits(&self) -> &tokio::sync::Semaphore {
+        &self.task_log_upload_permits
     }
 
     /// Creates new application state with in-memory storage (for testing).
@@ -254,6 +296,10 @@ impl AppState {
         Ok(Arc::clone(&self.storage))
     }
 
+    pub(crate) fn worker_pull_pilot(&self) -> Option<&crate::worker_pull_pilot::WorkerPullPilot> {
+        self.worker_pull_pilot.as_deref()
+    }
+
     /// Returns the sync compactor if configured.
     #[must_use]
     pub fn sync_compactor(&self) -> Option<Arc<dyn SyncCompactor>> {
@@ -276,6 +322,19 @@ impl AppState {
     #[must_use]
     pub fn audit(&self) -> &AuditEmitter {
         &self.audit
+    }
+
+    /// Returns the durable decision-audit sink.
+    #[must_use]
+    pub fn durable_audit(&self) -> &DurableAuditSink {
+        &self.durable_audit
+    }
+
+    /// Returns the decision sink for the best-effort shadow records of
+    /// catalog writes (ADR-045 section 15.3, class D).
+    #[must_use]
+    pub fn catalog_decision_sink(&self) -> arco_catalog::write_options::DecisionSink {
+        arco_catalog::write_options::DecisionSink::new(Arc::clone(&self.durable_audit))
     }
 
     /// Returns the validated exact-root catalog authority registry.
@@ -443,6 +502,7 @@ async fn iceberg_auth_middleware(
         workspace: ctx.workspace.clone(),
         request_id: ctx.request_id.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
+        user_id: ctx.user_id.clone(),
     };
     parts.extensions.insert(iceberg_ctx);
 
@@ -537,8 +597,10 @@ async fn event_stream_context(
     next.run(request).await
 }
 
-fn normalize_metrics_secret(secret: Option<&str>) -> Option<&str> {
-    secret.map(str::trim).filter(|secret| !secret.is_empty())
+fn normalize_metrics_secret(secret: Option<&Redacted<String>>) -> Option<&str> {
+    secret
+        .map(|value| value.expose_str().trim())
+        .filter(|secret| !secret.is_empty())
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -569,7 +631,7 @@ fn metrics_request_authorized(headers: &HeaderMap, secret: &str) -> bool {
 }
 
 async fn api_metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(secret) = normalize_metrics_secret(state.config.metrics_secret.as_deref())
+    if let Some(secret) = normalize_metrics_secret(state.config.metrics_secret.as_ref())
         && !metrics_request_authorized(&headers, secret)
     {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -605,12 +667,12 @@ fn api_error_to_iceberg_response(err: &ApiError) -> Response {
     };
 
     let mut response = iceberg_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }
@@ -638,12 +700,12 @@ fn api_error_to_unity_catalog_response(
     };
 
     let mut response = uc_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }
@@ -770,6 +832,7 @@ pub struct Server {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for Server {
@@ -779,6 +842,10 @@ impl std::fmt::Debug for Server {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -794,6 +861,7 @@ impl Server {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -808,6 +876,7 @@ impl Server {
             storage,
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -825,25 +894,40 @@ impl Server {
 
     fn create_state(&self) -> Result<Arc<AppState>> {
         let bindings = self.config.catalog_authority_bindings()?;
+        let (storage, worker_pull_pilot) = match self.config.worker_pull_pilot_path.as_deref() {
+            Some(path) => {
+                crate::worker_pull_pilot::validate_api_config(&self.config)?;
+                let (storage, pilot) = crate::worker_pull_pilot::WorkerPullPilot::load(
+                    path,
+                    Arc::clone(&self.storage),
+                )?;
+                (storage, Some(Arc::new(pilot)))
+            }
+            None => (Arc::clone(&self.storage), None),
+        };
         let mut state = AppState::new_with_audit(
             self.config.clone(),
-            Arc::clone(&self.storage),
+            storage,
             Arc::clone(&self.sensor_evaluator),
             self.audit_emitter.clone(),
         )
         .with_catalog_authority_bindings(Arc::new(bindings));
-        state.managed_delta_storage = self
-            .config
-            .storage
-            .managed_delta_root
-            .as_deref()
-            .map(|root| {
-                arco_catalog::managed_delta::ManagedDeltaStorage::open(
-                    root,
-                    arco_storage::from_bucket,
-                )
-            })
-            .transpose()?;
+        state.managed_delta_storage = match self.managed_delta_storage.clone() {
+            Some(storage) => Some(storage),
+            None => self
+                .config
+                .storage
+                .managed_delta_root
+                .as_deref()
+                .map(|root| {
+                    arco_catalog::managed_delta::ManagedDeltaStorage::open(
+                        root,
+                        arco_storage::from_bucket,
+                    )
+                })
+                .transpose()?,
+        };
+        state.worker_pull_pilot = worker_pull_pilot;
         Ok(Arc::new(state))
     }
 
@@ -865,8 +949,7 @@ impl Server {
                 ),
                 ..arco_uc::UnityCatalogConfig::default()
             };
-            let uc_state = Self::unity_catalog_state(&state, uc_config)
-                .with_audit_emitter(state.audit().clone());
+            let uc_state = Self::unity_catalog_state(&state, uc_config);
             Self::mount_unity_catalog(
                 router,
                 &state,
@@ -882,14 +965,27 @@ impl Server {
             .with_state(state)
     }
 
+    /// Builds the state behind every mounted Unity Catalog router: the facade,
+    /// event streams, usage and the governed read profile. The state carries
+    /// the service audit emitter, so the decision audits that arco-uc emits are
+    /// recorded whichever of these routers serves the request.
     fn unity_catalog_state(
         state: &AppState,
         config: arco_uc::UnityCatalogConfig,
     ) -> UnityCatalogState {
-        UnityCatalogState::with_config(Arc::clone(&state.storage), config)
+        let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
+            .with_audit_emitter(state.audit().clone())
+            .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
-            .with_permission_source(Arc::clone(&state.catalog_permissions))
+            .with_permission_source(Arc::clone(&state.catalog_permissions));
+        if let Some(pilot) = &state.worker_pull_pilot
+            && pilot.native_delta_table_id.is_some()
+        {
+            uc.with_managed_root_revocation(pilot.clone())
+        } else {
+            uc
+        }
     }
 
     fn mount_unity_catalog(
@@ -947,6 +1043,18 @@ impl Server {
                     .route_layer(task_rate_limit_layer)
                     .layer(task_auth_layer),
             );
+
+        if let Some(pilot) = state.worker_pull_pilot() {
+            let pull =
+                if pilot.native_delta_table_id.is_some() {
+                    pilot.host.execution_router().merge(
+                        crate::worker_pull_pilot::native_delta::routes(state.clone()),
+                    )
+                } else {
+                    pilot.host.router()
+                };
+            router = router.nest_service(crate::worker_pull_pilot::MOUNT, pull);
+        }
 
         // Operator-only control-store surface (roadmap Phase 4/5: "write APIs
         // behind internal or operator-only access"). Default off: when the
@@ -1015,7 +1123,9 @@ impl Server {
             }
 
             // Wire audit emitter for security event logging
-            iceberg_state = iceberg_state.with_audit_emitter(state.audit().clone());
+            iceberg_state = iceberg_state
+                .with_audit_emitter(state.audit().clone())
+                .with_decision_sink(state.catalog_decision_sink());
 
             let iceberg_service = ServiceBuilder::new()
                 .layer(middleware::from_fn_with_state(
@@ -1182,13 +1292,57 @@ impl Server {
         }
     }
 
-    /// Starts the server and blocks until shutdown.
+    /// Starts the server and blocks until a shutdown signal drains it.
+    ///
+    /// Reads the lifecycle settings (`ARCO_SHUTDOWN_TIMEOUT_SECONDS`,
+    /// `ARCO_SHUTDOWN_CRITICAL_GRACE_SECONDS`, `ARCO_METRICS_ADDR`), installs
+    /// the `SIGTERM`/`SIGINT` handlers, then [binds](Self::bind) and
+    /// [runs](BoundServer::run) the server. A signal during startup aborts
+    /// the startup and returns `Ok(())`.
+    ///
+    /// This library entry point never exits the process: it does not arm
+    /// the deadline watchdog ([`Lifecycle::arm_process_exit`]). The
+    /// `arco-api` binary arms it itself.
     ///
     /// # Errors
     ///
-    /// Returns an error if the server cannot start or bind to the port.
-    #[allow(clippy::cognitive_complexity)]
+    /// Returns an error if the configuration is invalid, the signal handlers
+    /// cannot be installed, or a listener cannot bind.
     pub async fn serve(&self) -> Result<()> {
+        let lifecycle = Lifecycle::from_env()?;
+        lifecycle
+            .install_signal_handlers()
+            .map_err(|e| arco_core::Error::Internal {
+                message: format!("failed to install shutdown signal handlers: {e}"),
+            })?;
+        match lifecycle
+            .unless_shutdown(self.bind(lifecycle.clone()))
+            .await
+        {
+            Some(bound) => bound?.run().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Validates the configuration and binds every listener without serving.
+    ///
+    /// Binds the HTTP listener, the gRPC listener (unless the governed catalog
+    /// read profile is active) and, when `lifecycle` carries a metrics
+    /// address, the internal operations listener. Port 0 binds an ephemeral
+    /// port; the bound addresses are logged and reported by [`BoundServer`].
+    ///
+    /// Shutdown is driven by `lifecycle`: triggering
+    /// [`Lifecycle::shutdown`] (the signal handlers do) closes the HTTP and
+    /// gRPC listeners and drains in-flight requests with `axum` and `tonic`
+    /// graceful shutdown. A binary that armed the process exit
+    /// ([`Lifecycle::arm_process_exit`]) has the deadline enforced by its
+    /// watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration is invalid or a listener cannot bind.
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    pub async fn bind(&self, lifecycle: Lifecycle) -> Result<BoundServer> {
         self.validate_config()?;
         let governed = self.config.governed_catalog_read.is_some();
         let iceberg_credentials = !governed
@@ -1227,7 +1381,7 @@ impl Server {
         };
 
         let state = self.create_state()?;
-        let http_addr = SocketAddr::from(([0, 0, 0, 0], self.config.http_port));
+        let http_addr = SocketAddr::new(self.config.bind_ip, self.config.http_port);
         let router = self.create_router(Arc::clone(&state), credential_provider);
 
         let http_listener = tokio::net::TcpListener::bind(http_addr)
@@ -1235,49 +1389,229 @@ impl Server {
             .map_err(|e| arco_core::Error::Internal {
                 message: format!("failed to bind HTTP listener to {http_addr}: {e}"),
             })?;
-        let serve_http = async {
-            axum::serve(http_listener, router)
+        let http_addr = local_addr(&http_listener)?;
+
+        let ops_listener =
+            lifecycle
+                .bind_ops_listener()
                 .await
                 .map_err(|e| arco_core::Error::Internal {
-                    message: format!("http server error: {e}"),
-                })
-        };
+                    message: e.to_string(),
+                })?;
+        let ops_addr = ops_listener.as_ref().map(local_addr).transpose()?;
+        let ops = ops_listener.map(|listener| {
+            let router = Self::create_ops_router(Arc::clone(&state), lifecycle.shutdown().clone());
+            (listener, router)
+        });
+
         if governed {
-            tracing::info!(
-                http_port = self.config.http_port,
-                "Starting governed catalog read server"
-            );
-            return serve_http.await;
+            tracing::info!(http_addr = %http_addr, "Starting governed catalog read server");
+            return Ok(BoundServer {
+                lifecycle,
+                http_addr,
+                grpc_addr: None,
+                ops_addr,
+                http: (http_listener, router),
+                grpc: None,
+                ops,
+            });
         }
 
-        let grpc_addr = SocketAddr::from(([0, 0, 0, 0], self.config.grpc_port));
+        let grpc_addr = SocketAddr::new(self.config.bind_ip, self.config.grpc_port);
         let grpc_service = grpc_transactions::service(state);
-        tracing::info!(
-            http_port = self.config.http_port,
-            grpc_port = self.config.grpc_port,
-            "Starting Arco API server"
-        );
         let grpc_listener = tokio::net::TcpListener::bind(grpc_addr)
             .await
             .map_err(|e| arco_core::Error::Internal {
                 message: format!("failed to bind gRPC listener to {grpc_addr}: {e}"),
             })?;
+        let grpc_addr = local_addr(&grpc_listener)?;
+        tracing::info!(
+            http_addr = %http_addr,
+            grpc_addr = %grpc_addr,
+            "Starting Arco API server"
+        );
 
-        tokio::try_join!(serve_http, async {
-            GrpcServer::builder()
-                .add_service(grpc_service)
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                    grpc_listener,
-                ))
-                .await
-                .map_err(|e| arco_core::Error::Internal {
-                    message: format!("gRPC server error: {e}"),
-                })
-        })?;
-
-        Ok(())
+        Ok(BoundServer {
+            lifecycle,
+            http_addr,
+            grpc_addr: Some(grpc_addr),
+            ops_addr,
+            http: (http_listener, router),
+            grpc: Some((grpc_listener, grpc_service)),
+            ops,
+        })
     }
 
+    /// Router for the internal operations listener (`ARCO_METRICS_ADDR`).
+    ///
+    /// `/metrics` is served in every posture, behind the same
+    /// `ARCO_METRICS_SECRET` gate as the API listener; the listener's
+    /// reachability is the operator's network boundary. `/ready` reports
+    /// `503 shutting down` once a shutdown signal arrived so load balancers
+    /// stop routing while the API drains.
+    fn create_ops_router(state: Arc<AppState>, shutdown: Shutdown) -> Router {
+        Router::new()
+            .route("/health", get(health))
+            .route(
+                "/ready",
+                get(move |state: State<Arc<AppState>>| {
+                    let shutdown = shutdown.clone();
+                    async move {
+                        if shutdown.is_triggered() {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(ReadyResponse {
+                                    ready: false,
+                                    message: Some("shutting down".to_string()),
+                                }),
+                            )
+                                .into_response();
+                        }
+                        ready(state).await.into_response()
+                    }
+                }),
+            )
+            .route("/metrics", get(api_metrics))
+            .with_state(state)
+    }
+}
+
+fn local_addr(listener: &tokio::net::TcpListener) -> Result<SocketAddr> {
+    listener
+        .local_addr()
+        .map_err(|e| arco_core::Error::Internal {
+            message: format!("failed to read bound listener address: {e}"),
+        })
+}
+
+type GrpcService = arco_proto::arco::controlplane::v1::control_plane_transaction_service_server::ControlPlaneTransactionServiceServer<grpc_transactions::GrpcControlPlaneTransactionService>;
+
+/// An API server whose listeners are bound but not yet serving.
+///
+/// Created by [`Server::bind`]; [`BoundServer::run`] serves until the
+/// lifecycle's shutdown token fires and the drain completes.
+pub struct BoundServer {
+    lifecycle: Lifecycle,
+    http_addr: SocketAddr,
+    grpc_addr: Option<SocketAddr>,
+    ops_addr: Option<SocketAddr>,
+    http: (tokio::net::TcpListener, Router),
+    grpc: Option<(tokio::net::TcpListener, GrpcService)>,
+    ops: Option<(tokio::net::TcpListener, Router)>,
+}
+
+impl std::fmt::Debug for BoundServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundServer")
+            .field("http_addr", &self.http_addr)
+            .field("grpc_addr", &self.grpc_addr)
+            .field("ops_addr", &self.ops_addr)
+            .field("lifecycle", &self.lifecycle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundServer {
+    /// Address of the HTTP listener.
+    #[must_use]
+    pub const fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    /// Address of the gRPC listener; `None` for the governed catalog read profile.
+    #[must_use]
+    pub const fn grpc_addr(&self) -> Option<SocketAddr> {
+        self.grpc_addr
+    }
+
+    /// Address of the internal operations listener, when enabled.
+    #[must_use]
+    pub const fn ops_addr(&self) -> Option<SocketAddr> {
+        self.ops_addr
+    }
+
+    /// The lifecycle driving this server's shutdown.
+    #[must_use]
+    pub const fn lifecycle(&self) -> &Lifecycle {
+        &self.lifecycle
+    }
+
+    /// Serves until shutdown, drains in-flight requests, and returns.
+    ///
+    /// HTTP uses `axum` graceful shutdown. gRPC keeps `tonic`'s server with
+    /// its default transport settings (HTTP/2 only, no stream limit, no
+    /// `TCP_NODELAY` on accepted sockets) and drains through
+    /// `serve_with_incoming_shutdown`, over an accept stream that closes the
+    /// socket on shutdown so new connections are refused. The operations
+    /// listener keeps answering, with `/ready` at 503, until this returns or
+    /// is dropped.
+    ///
+    /// In the `arco-api` binary, which arms the process exit, the deadline
+    /// watchdog bounds the drain.
+    /// An embedder that cancels this future on a runtime it keeps should
+    /// expect `axum`/`tonic` connection tasks to finish on their own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a listener fails before shutdown.
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            lifecycle,
+            http,
+            grpc,
+            ops,
+            ..
+        } = self;
+        let _ops = ops.map(|(listener, router)| {
+            AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, router).await {
+                    tracing::warn!(error = %error, "operations listener failed");
+                }
+            }))
+        });
+
+        let shutdown = lifecycle.shutdown().clone();
+        let (http_listener, router) = http;
+        let serve_http = axum::serve(http_listener, router.layer(lifecycle.in_flight("http")))
+            .with_graceful_shutdown(shutdown.wait())
+            .into_future();
+        let serve_http = async move {
+            serve_http.await.map_err(|e| arco_core::Error::Internal {
+                message: format!("http server error: {e}"),
+            })
+        };
+        let work: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match grpc {
+            None => Box::pin(serve_http),
+            Some((listener, service)) => {
+                // Once its own shutdown signal fires, tonic stops polling its
+                // incoming stream but keeps it alive, so the socket would stay
+                // bound for the whole drain. Instead the stream ends on
+                // shutdown and closes the socket, and tonic, seeing the end,
+                // drains its open connections. tonic's own signal never
+                // fires; passing one only enables that graceful drain.
+                let incoming = incoming_until_shutdown(listener, shutdown);
+                let in_flight = lifecycle.in_flight("grpc");
+                let serve_grpc = async move {
+                    GrpcServer::builder()
+                        .layer(in_flight)
+                        .add_service(service)
+                        .serve_with_incoming_shutdown(incoming, std::future::pending::<()>())
+                        .await
+                        .map_err(|e| arco_core::Error::Internal {
+                            message: format!("gRPC server error: {e}"),
+                        })
+                };
+                Box::pin(async move {
+                    tokio::try_join!(serve_http, serve_grpc)?;
+                    Ok(())
+                })
+            }
+        };
+        lifecycle.run("arco-api", work).await
+    }
+}
+
+impl Server {
     /// Creates a test router for the server.
     ///
     /// This is useful for integration tests where you want to test
@@ -1476,6 +1810,7 @@ pub struct ServerBuilder {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for ServerBuilder {
@@ -1485,6 +1820,10 @@ impl std::fmt::Debug for ServerBuilder {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -1496,6 +1835,7 @@ impl Default for ServerBuilder {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 }
@@ -1535,7 +1875,7 @@ impl ServerBuilder {
     /// Required when `debug` is false.
     #[must_use]
     pub fn jwt_hs256_secret(mut self, secret: impl Into<String>) -> Self {
-        self.config.jwt.hs256_secret = Some(secret.into());
+        self.config.jwt.hs256_secret = Some(Redacted::new(secret.into()));
         self
     }
 
@@ -1552,6 +1892,21 @@ impl ServerBuilder {
     #[must_use]
     pub fn storage_backend(mut self, storage: Arc<dyn arco_core::storage::StorageBackend>) -> Self {
         self.storage = storage;
+        self
+    }
+
+    /// Sets the approved managed Delta analytical store.
+    ///
+    /// By default the server opens `storage.managed_delta_root` from its
+    /// configuration. An embedder (or a test) that already holds the store
+    /// supplies it here instead, as it supplies the catalog storage through
+    /// [`Self::storage_backend`].
+    #[must_use]
+    pub fn managed_delta_storage(
+        mut self,
+        storage: arco_catalog::managed_delta::ManagedDeltaStorage,
+    ) -> Self {
+        self.managed_delta_storage = Some(storage);
         self
     }
 
@@ -1584,6 +1939,7 @@ impl ServerBuilder {
             storage: self.storage,
             sensor_evaluator: self.sensor_evaluator,
             audit_emitter: self.audit_emitter,
+            managed_delta_storage: self.managed_delta_storage,
         }
     }
 }
@@ -1601,6 +1957,25 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::Posture;
+
+    #[tokio::test]
+    async fn durable_audit_is_wired_to_server_storage() -> Result<()> {
+        let storage = Arc::new(arco_core::storage::MemoryBackend::new());
+        let state = AppState::new(Config::default(), storage.clone());
+        state
+            .durable_audit()
+            .probe(&arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("tenant", "workspace")?,
+            ))
+            .await?;
+        let objects = arco_core::storage::StorageBackend::list(
+            &*storage,
+            "tenant=tenant/workspace=workspace/decision-audit/v1/probes/",
+        )
+        .await?;
+        assert_eq!(objects.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_posture_allows_debug_in_dev() -> Result<()> {
@@ -1646,7 +2021,7 @@ mod tests {
     #[tokio::test]
     async fn configured_metrics_secret_enforces_documented_headers() -> Result<()> {
         let mut builder = ServerBuilder::new();
-        builder.config.metrics_secret = Some("  metrics-test-secret  ".to_string());
+        builder.config.metrics_secret = Some("  metrics-test-secret  ".into());
         let router = builder.build().test_router();
 
         let denied = router
@@ -1705,7 +2080,7 @@ mod tests {
     async fn public_posture_hides_metrics_even_with_configured_secret() -> Result<()> {
         let mut builder = ServerBuilder::new();
         builder.config.posture = Posture::Public;
-        builder.config.metrics_secret = Some("metrics-test-secret".to_string());
+        builder.config.metrics_secret = Some("metrics-test-secret".into());
         let router = builder.build().test_router();
 
         let response = router
@@ -1739,10 +2114,9 @@ mod tests {
         builder.config.debug = false;
         builder.config.posture = Posture::Private;
         builder.config.storage.bucket = Some("test-bucket".to_string());
-        builder.config.compactor_url = Some("http://compactor:8081".to_string());
-        builder.config.jwt.hs256_secret = Some("test-secret".to_string());
-        builder.config.task_token.hs256_secret =
-            "test-task-token-secret-at-least-32-bytes".to_string();
+        builder.config.compactor_url = Some("http://compactor:8081".into());
+        builder.config.jwt.hs256_secret = Some("test-secret".into());
+        builder.config.task_token.hs256_secret = "test-task-token-secret-at-least-32-bytes".into();
         builder.config.task_token.issuer = Some("task-issuer".to_string());
         builder.config.task_token.audience = Some("task-audience".to_string());
     }
@@ -1770,7 +2144,7 @@ mod tests {
             ..Config::default()
         };
         config.storage.bucket = Some("s3://governed-bucket".to_string());
-        config.jwt.hs256_secret = Some("reader-test-secret".to_string());
+        config.jwt.hs256_secret = Some("reader-test-secret".into());
         config.jwt.issuer = Some("reader-test-issuer".to_string());
         config.jwt.audience = Some("reader-test-audience".to_string());
         let validate = |config: &Config| Server::new(config.clone()).validate_config();

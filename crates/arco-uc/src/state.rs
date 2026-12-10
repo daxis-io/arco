@@ -8,6 +8,7 @@ use std::time::Duration;
 use arco_catalog::CatalogAuthorityBindings;
 use arco_catalog::authz::compiler::CompiledPermissionSet;
 use arco_catalog::metastore::publish::PublishedStorageGovernanceCache;
+pub use arco_catalog::storage_governance::managed_roots::ManagedRootRevocationGuard;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogResult};
 use crate::event_streams::EventStreamBindings;
 use crate::permissions::CompiledPermissionSource;
+use crate::routes::event_streams::EventStreamBatcher;
 use arco_core::audit::AuditEmitter;
 use arco_core::storage::StorageBackend;
 use arco_core::{ControlPlaneScope, Error, Result};
@@ -141,10 +143,17 @@ pub struct UnityCatalogState {
     pub storage_governance_cache: Arc<PublishedStorageGovernanceCache>,
     /// Optional security audit event emitter.
     pub audit_emitter: Option<AuditEmitter>,
+    /// Optional decision sink for the best-effort shadow records of catalog
+    /// writes, such as the `would_deny` of a create without a principal
+    /// (ADR-045 sections 4.1 and 15.3).
+    pub decision_sink: Option<arco_catalog::write_options::DecisionSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     pub catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     /// Arco-owned analytical storage for allocated Delta tables.
     pub managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
+    pub(crate) event_stream_batcher: Arc<EventStreamBatcher>,
+    /// Optional publication guard for managed-root revocation.
+    pub(crate) managed_root_revocation: Option<Arc<dyn ManagedRootRevocationGuard>>,
 }
 
 impl UnityCatalogState {
@@ -158,8 +167,11 @@ impl UnityCatalogState {
             permission_source: None,
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            event_stream_batcher: Arc::new(EventStreamBatcher::default()),
+            managed_root_revocation: None,
         }
     }
 
@@ -173,8 +185,11 @@ impl UnityCatalogState {
             permission_source: None,
             storage_governance_cache: Arc::new(PublishedStorageGovernanceCache::default()),
             audit_emitter: None,
+            decision_sink: None,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             managed_delta_storage: None,
+            event_stream_batcher: Arc::new(EventStreamBatcher::default()),
+            managed_root_revocation: None,
         }
     }
 
@@ -185,6 +200,16 @@ impl UnityCatalogState {
         storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
     ) -> Self {
         self.managed_delta_storage = storage;
+        self
+    }
+
+    /// Installs the managed-root revocation guard for this deployment.
+    #[must_use]
+    pub fn with_managed_root_revocation(
+        mut self,
+        guard: Arc<dyn ManagedRootRevocationGuard>,
+    ) -> Self {
+        self.managed_root_revocation = Some(guard);
         self
     }
 
@@ -210,6 +235,13 @@ impl UnityCatalogState {
     #[must_use]
     pub fn with_audit_emitter(mut self, audit_emitter: AuditEmitter) -> Self {
         self.audit_emitter = Some(audit_emitter);
+        self
+    }
+
+    /// Adds the decision sink for the shadow records of catalog writes.
+    #[must_use]
+    pub fn with_decision_sink(mut self, sink: arco_catalog::write_options::DecisionSink) -> Self {
+        self.decision_sink = Some(sink);
         self
     }
 

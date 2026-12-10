@@ -3,16 +3,67 @@
 use arco_core::control_plane_transactions::ControlPlaneDurableAppend;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
 use arco_core::{ScopedStorage, VisibilityStatus};
-use arco_flow::compaction_client::compact_orchestration_events_fenced;
+use std::collections::BTreeSet;
+
+use arco_flow::compaction_client::compact_orchestration_events_fenced_requiring;
 use arco_flow::error::Error as FlowError;
 use arco_flow::orchestration::OrchestrationLedgerWriter;
 use arco_flow::orchestration::compactor::MicroCompactor;
 use arco_flow::orchestration::events::OrchestrationEvent;
+use arco_flow::orchestration::fold_capabilities;
 use arco_flow::orchestration::ledger::LedgerWriter;
 use arco_flow::orchestration_compaction_lock_path;
+use arco_proto::arco::orchestration::v1::{
+    OrchestrationEventEnvelope, orchestration_event_envelope::Event as ProtoEvent,
+};
 
 use crate::config::Config;
 use crate::error::ApiError;
+
+/// Checks cancellation targets against one committed snapshot before transaction admission.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot cannot be read or a cancellation target is missing, terminal,
+/// or awaiting publication (code `run_awaiting_publication`).
+pub async fn validate_cancellable_runs(
+    storage: ScopedStorage,
+    events: &[OrchestrationEventEnvelope],
+) -> Result<(), ApiError> {
+    let (_, state) = MicroCompactor::new(storage)
+        .load_state()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "failed to load orchestration state for transaction admission");
+            ApiError::internal("could not load orchestration state")
+        })?;
+    for envelope in events {
+        let Some(ProtoEvent::RunCancelRequested(cancel)) = &envelope.event else {
+            return Err(ApiError::internal(
+                "expected a cancellation event at admission",
+            ));
+        };
+        let run_id = &cancel.run_id;
+        let run = state
+            .runs
+            .get(run_id)
+            .ok_or_else(|| ApiError::not_found(format!("run not found: {run_id}")))?;
+        if run.state.is_terminal() {
+            return Err(ApiError::conflict(format!(
+                "run is already terminal: {run_id}"
+            )));
+        }
+        // A run that only awaits owner verification has stopped executing;
+        // the fold would ignore the cancel, so admission refuses it as the
+        // run cancel route does.
+        if state.run_awaits_publication(run_id) {
+            return Err(ApiError::run_awaiting_publication(format!(
+                "run is awaiting publication: {run_id}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Appends an orchestration event and compacts it while holding the shared lock.
 ///
@@ -112,6 +163,8 @@ pub async fn append_events_and_compact_with_result(
     events: Vec<OrchestrationEvent>,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCommitOutcome, OrchestrationCommitError> {
+    crate::worker_pull_pilot::require_legacy_flow_writes(config)
+        .map_err(OrchestrationCommitError::Definite)?;
     if events.is_empty() {
         return Err(OrchestrationCommitError::Definite(ApiError::bad_request(
             "orchestration batch must include at least one event",
@@ -127,6 +180,7 @@ pub async fn append_events_and_compact_with_result(
     })?;
     let fencing_token = guard.fencing_token().sequence();
 
+    let required_fold_capabilities = fold_capabilities::required_by(&events);
     let outcome = async {
         let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
         let durable_append = ControlPlaneDurableAppend {
@@ -141,13 +195,14 @@ pub async fn append_events_and_compact_with_result(
             )))
         })?;
 
-        let publish_result = compact_orchestration_events_with_fencing(
+        let publish_result = compact_orchestration_events_requiring(
             config,
             storage.clone(),
             event_paths.clone(),
             fencing_token,
             lock_path,
             request_id,
+            &required_fold_capabilities,
         )
         .await
         .map_err(|error| OrchestrationCommitError::AmbiguousAfterAppend {
@@ -192,6 +247,7 @@ pub async fn compact_event_paths_with_result(
     event_paths: Vec<String>,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCommitOutcome, ApiError> {
+    crate::worker_pull_pilot::require_legacy_flow_writes(config)?;
     if event_paths.is_empty() {
         return Err(ApiError::bad_request(
             "orchestration repair must include at least one event path",
@@ -207,15 +263,23 @@ pub async fn compact_event_paths_with_result(
     })?;
     let fencing_token = guard.fencing_token().sequence();
 
-    let publish_result = compact_orchestration_events_with_fencing(
-        config,
-        storage,
-        event_paths.clone(),
-        fencing_token,
-        lock_path,
-        request_id,
-    )
-    .await;
+    // A remote compactor must see the fold capabilities the repaired events
+    // depend on, so one that predates them refuses instead of mis-folding.
+    let publish_result = match repaired_fold_capabilities(config, &storage, &event_paths).await {
+        Ok(required_fold_capabilities) => {
+            compact_orchestration_events_requiring(
+                config,
+                storage,
+                event_paths.clone(),
+                fencing_token,
+                lock_path,
+                request_id,
+                &required_fold_capabilities,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
 
     if let Err(error) = guard.release().await {
         tracing::warn!(
@@ -239,6 +303,30 @@ pub async fn compact_event_paths_with_result(
     })
 }
 
+/// Reads the fold capabilities that already-appended events depend on, when a
+/// remote compactor will fold them. The in-process compactor reads them itself.
+async fn repaired_fold_capabilities(
+    config: &Config,
+    storage: &ScopedStorage,
+    event_paths: &[String],
+) -> Result<BTreeSet<String>, ApiError> {
+    if config.orchestration_compactor_url.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let mut required = BTreeSet::new();
+    for path in event_paths {
+        let bytes = storage.get_raw(path).await.map_err(|e| {
+            ApiError::internal(format!("failed to read orchestration event {path}: {e}"))
+        })?;
+        let event: OrchestrationEvent = serde_json::from_slice(&bytes).map_err(|e| {
+            ApiError::internal(format!("failed to parse orchestration event {path}: {e}"))
+        })?;
+        required.extend(event.fold_capabilities);
+    }
+    Ok(required)
+}
+
+#[cfg(test)]
 async fn compact_orchestration_events_with_fencing(
     config: &Config,
     storage: ScopedStorage,
@@ -247,7 +335,28 @@ async fn compact_orchestration_events_with_fencing(
     lock_path: &str,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCompactionResult, ApiError> {
-    if event_paths.is_empty() {
+    compact_orchestration_events_requiring(
+        config,
+        storage,
+        event_paths,
+        fencing_token,
+        lock_path,
+        request_id,
+        &BTreeSet::new(),
+    )
+    .await
+}
+
+async fn compact_orchestration_events_requiring(
+    config: &Config,
+    storage: ScopedStorage,
+    event_paths: Vec<String>,
+    fencing_token: u64,
+    lock_path: &str,
+    request_id: Option<&str>,
+    required_fold_capabilities: &BTreeSet<String>,
+) -> Result<OrchestrationCompactionResult, ApiError> {
+    if event_paths.is_empty() && required_fold_capabilities.is_empty() {
         return Ok(OrchestrationCompactionResult {
             events_processed: 0,
             delta_id: None,
@@ -260,12 +369,13 @@ async fn compact_orchestration_events_with_fencing(
     }
 
     if let Some(url) = config.orchestration_compactor_url.as_ref() {
-        let response = compact_orchestration_events_fenced(
-            url,
+        let response = compact_orchestration_events_fenced_requiring(
+            url.expose_str(),
             event_paths,
             fencing_token,
             lock_path,
             request_id,
+            required_fold_capabilities,
         )
         .await
         .map_err(map_flow_compaction_error)?;
@@ -274,7 +384,12 @@ async fn compact_orchestration_events_with_fencing(
 
     let compactor = MicroCompactor::new(storage);
     let result = compactor
-        .compact_events_fenced(event_paths, fencing_token, lock_path)
+        .compact_events_fenced_requiring(
+            event_paths,
+            required_fold_capabilities,
+            fencing_token,
+            lock_path,
+        )
         .await
         .map_err(map_flow_compaction_error)?;
     require_visible_compaction(OrchestrationCompactionResult {
@@ -473,39 +588,6 @@ mod tests {
         format!("http://{addr}")
     }
 
-    async fn spawn_delay_server(delay: Duration) -> String {
-        let app = Router::new().route(
-            "/compact",
-            post(move || {
-                let delay = delay;
-                async move {
-                    tokio::time::sleep(delay).await;
-                    (
-                        StatusCode::OK,
-                        Json(OrchestrationCompactionResponse {
-                            events_processed: 1,
-                            delta_id: None,
-                            manifest_id: "00000000000000000001".to_string(),
-                            manifest_revision: "manifest-rev".to_string(),
-                            pointer_version: "ptr-1".to_string(),
-                            visibility_status: VisibilityStatus::Visible,
-                            repair_pending: false,
-                        }),
-                    )
-                }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        format!("http://{addr}")
-    }
-
     async fn spawn_bearer_server(expected_auth: &'static str) -> String {
         let app = Router::new().route(
             "/compact",
@@ -656,7 +738,7 @@ mod tests {
 
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -686,13 +768,112 @@ mod tests {
         assert!(err.message().contains("compactor unavailable"));
     }
 
+    /// The compaction request exactly as compactors released before the
+    /// fold-capability barrier deserialize it.
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct DeployedCompactRequest {
+        event_paths: Vec<String>,
+        fencing_token: u64,
+        lock_path: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    }
+
+    /// A remote compactor released before the barrier: it parses requests
+    /// with its own request shape and compacts whatever it accepts.
+    async fn spawn_deployed_compactor(accepted: Arc<Mutex<usize>>) -> String {
+        let app = Router::new().route(
+            "/compact",
+            post(move |Json(raw): Json<serde_json::Value>| {
+                let accepted = Arc::clone(&accepted);
+                async move {
+                    match serde_json::from_value::<DeployedCompactRequest>(raw) {
+                        Ok(_) => {
+                            *accepted.lock().expect("accepted lock") += 1;
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!(OrchestrationCompactionResponse {
+                                    events_processed: 0,
+                                    delta_id: None,
+                                    manifest_id: "00000000000000000001".to_string(),
+                                    manifest_revision: "manifest-rev".to_string(),
+                                    pointer_version: "ptr-1".to_string(),
+                                    visibility_status: VisibilityStatus::Visible,
+                                    repair_pending: false,
+                                })),
+                            )
+                        }
+                        Err(error) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": error.to_string() })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn barrier_request_to_a_compactor_without_the_capability_fails_closed() {
+        let accepted = Arc::new(Mutex::new(0));
+        let url = spawn_deployed_compactor(Arc::clone(&accepted)).await;
+        let config = Config {
+            debug: false,
+            orchestration_compactor_url: Some(url.into()),
+            ..Config::default()
+        };
+        let capabilities =
+            BTreeSet::from([fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
+
+        let storage = sample_storage();
+        let url = config
+            .orchestration_compactor_url
+            .as_ref()
+            .map(arco_core::Redacted::expose_str);
+        let result = arco_flow::orchestration::flow_service::establish_fold_capability_barrier(
+            &storage,
+            &MicroCompactor::new(storage.clone()),
+            url,
+            &capabilities,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the deployed compactor must refuse the barrier"
+        );
+        assert_eq!(*accepted.lock().expect("accepted lock"), 0);
+
+        // Requests that carry no capability-dependent work stay compatible.
+        compact_orchestration_events_with_fencing(
+            &config,
+            sample_storage(),
+            vec!["ledger/orchestration/2026-11-30/01JLEGACY.json".to_string()],
+            3,
+            orchestration_compaction_lock_path(),
+            None,
+        )
+        .await
+        .expect("legacy compaction request is accepted");
+        assert_eq!(*accepted.lock().expect("accepted lock"), 1);
+    }
+
     #[tokio::test]
     async fn append_events_and_compact_sends_canonical_fencing_request() {
         let captured_request = Arc::new(Mutex::new(None));
         let url = spawn_capture_server(Arc::clone(&captured_request)).await;
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -732,7 +913,7 @@ mod tests {
         );
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(authed_url),
+            orchestration_compactor_url: Some(authed_url.into()),
             ..Config::default()
         };
 
@@ -758,7 +939,7 @@ mod tests {
         .await;
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -788,12 +969,31 @@ mod tests {
         assert_eq!(err.status(), StatusCode::CONFLICT);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn append_events_and_compact_times_out_remote_compactor_requests() {
-        let url = spawn_delay_server(Duration::from_secs(10)).await;
+        let (received, receipt) = std::sync::mpsc::channel();
+        let app = Router::new().route(
+            "/compact",
+            post(move |Json(_): Json<OrchestrationCompactRequest>| {
+                let _ = received.send(());
+                std::future::pending::<StatusCode>()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        // A blocking task inhibits Tokio's automatic time advance during real
+        // socket I/O. Bound the handshake separately so a missing POST fails too.
+        let request_received = tokio::task::spawn_blocking(move || {
+            receipt
+                .recv_timeout(Duration::from_mins(1))
+                .expect("compactor received the POST");
+            receipt
+        });
         let config = Config {
             debug: false,
-            orchestration_compactor_url: Some(url),
+            orchestration_compactor_url: Some(url.into()),
             ..Config::default()
         };
 
@@ -822,16 +1022,21 @@ mod tests {
         )
         .await;
 
-        match result {
-            Ok(inner) => {
-                let err = inner.expect_err("timed out compaction must fail");
-                assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-                assert!(err.message().contains("timed out"));
-            }
-            Err(elapsed) => panic!(
-                "outer timeout elapsed; remote orchestration compaction still lacks a client timeout: {elapsed}"
-            ),
-        }
+        server.abort();
+        let receipt = request_received.await.unwrap();
+        assert!(
+            receipt.try_recv().is_err(),
+            "unexpected second POST /compact"
+        );
+        let err = result
+            .expect("the client timeout must fire within eight virtual seconds")
+            .expect_err("timed out compaction must fail");
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            err.message()
+                .contains("orchestration compaction request timed out"),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

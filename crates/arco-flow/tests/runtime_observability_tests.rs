@@ -38,6 +38,7 @@ fn run_row(
     triggered_at: chrono::DateTime<Utc>,
 ) -> arco_flow::orchestration::compactor::fold::RunRow {
     arco_flow::orchestration::compactor::fold::RunRow {
+        fold_capabilities: std::collections::BTreeSet::default(),
         run_id: run_id.to_string(),
         plan_id: format!("plan:{run_id}"),
         state: arco_flow::orchestration::compactor::fold::RunState::Triggered,
@@ -129,6 +130,7 @@ fn backlog_snapshot_reports_pending_counts_conflicts_and_lag() {
     state.runs.insert(
         "run_sched_1".to_string(),
         arco_flow::orchestration::compactor::fold::RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: "run_sched_1".to_string(),
             plan_id: "plan_sched_1".to_string(),
             state: arco_flow::orchestration::compactor::fold::RunState::Triggered,

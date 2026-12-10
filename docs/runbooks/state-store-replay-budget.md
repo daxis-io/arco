@@ -17,7 +17,7 @@ is exceeded."
 
 ## Detection
 
-Alerts (`infra/monitoring/alerts.yaml`, group `arco.state_store`):
+Alerts (`monitoring/alerts.yaml`, group `arco.state_store`):
 
 - `ArcoControlStoreReplayLatencyHigh` — replay p95 above the 2 s cold-start
   budget;
@@ -48,12 +48,14 @@ reads but do not shorten current-head replay.
    count `base_states` and `tx_refs`, and size the L1 and L0 segment prefixes
    (which also include unreachable segments not yet collected):
 
-   ```bash
-   BASE="gs://${BUCKET}/tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}"
-   gcloud storage cat "${BASE}/head/current.json" | jq -r .manifest_id
-   gcloud storage cat "${BASE}/manifests/${MANIFEST_ID}.json" | jq '{l1: (.base_states | length), l0: (.tx_refs | length)}'
-   gcloud storage du "${BASE}/segments/l1/" "${BASE}/segments/l0/"
-   ```
+   With `BASE=tenant=${TENANT}/workspace=${WORKSPACE}/control/v1/domains/${DOMAIN}`
+   in the catalog bucket, use your storage provider's object tools to:
+
+   - read `${BASE}/head/current.json` and take its manifest id with
+     `jq -r .manifest_id`;
+   - read `${BASE}/manifests/${MANIFEST_ID}.json` and count its entries with
+     `jq '{l1: (.base_states | length), l0: (.tx_refs | length)}'`;
+   - measure the total size of `${BASE}/segments/l1/` and `${BASE}/segments/l0/`.
 
 2. Identify the growth driver: a chatty caller committing many small
    transactions, or a domain that simply accumulated history.

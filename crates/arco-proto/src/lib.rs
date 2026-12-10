@@ -439,12 +439,12 @@ impl WorkerTaskStartedRequest {
 impl WorkerHeartbeatRequest {
     pub fn validate_contract(&self) -> Result<(), WorkerCallbackContractError> {
         validate_worker_attempt(self.attempt)?;
-        if let Some(progress_pct) = self.progress_pct {
-            if progress_pct > 100 {
-                return Err(WorkerCallbackContractError::ProgressPctOutOfRange(
-                    progress_pct,
-                ));
-            }
+        if let Some(progress_pct) = self.progress_pct
+            && progress_pct > 100
+        {
+            return Err(WorkerCallbackContractError::ProgressPctOutOfRange(
+                progress_pct,
+            ));
         }
         Ok(())
     }
@@ -1160,6 +1160,27 @@ impl OrchestrationEventEnvelope {
             }
             orchestration_event_envelope::Event::RunRequested(event) => {
                 validate_run_requested_event(event)?;
+            }
+            orchestration_event_envelope::Event::RunRequestRejected(event) => {
+                validate_event_string("run_request_rejected", "run_key", &event.run_key)?;
+                validate_event_string("run_request_rejected", "reason", &event.reason)?;
+                validate_event_string("run_request_rejected", "message", &event.message)?;
+            }
+            orchestration_event_envelope::Event::BackfillLegacyRejected(event) => {
+                validate_event_string(
+                    "backfill_legacy_rejected",
+                    "backfill_id",
+                    &event.backfill_id,
+                )?;
+                validate_event_string("backfill_legacy_rejected", "reason", &event.reason)?;
+            }
+            orchestration_event_envelope::Event::BackfillPlanningFailed(event) => {
+                validate_event_string(
+                    "backfill_planning_failed",
+                    "backfill_id",
+                    &event.backfill_id,
+                )?;
+                validate_event_string("backfill_planning_failed", "reason", &event.reason)?;
             }
             orchestration_event_envelope::Event::BackfillCreated(event) => {
                 validate_backfill_created_event(event)?;

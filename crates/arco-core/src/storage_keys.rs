@@ -67,20 +67,21 @@ use crate::CatalogDomain;
 ///
 /// # Contract
 ///
-/// `infra/terraform/iam_conditions.tf` scopes the API's `roles/storage.objectUser`
-/// grant with `startsWith("<this value>")` on the tenant/workspace-relative
-/// object path, and `tools/xtask/tests/terraform_iam.rs` asserts that the
-/// Terraform local carries this exact value and that exactly one bucket IAM
-/// binding reaches into it. `crates/arco-catalog/tests/state_store_layout_contract.rs`
-/// asserts that every kernel path starts with it. Change all three together
-/// or not at all.
+/// The storage access contract
+/// (`docs/guide/src/reference/storage-access-contract.md`) lists this value as
+/// the prefix of the `control-state-kernel` family, the prefix to which
+/// deployers scope the state kernel's write access.
+/// `tools/xtask/tests/storage_access_contract.rs` builds that family from this
+/// constant, and `crates/arco-catalog/tests/state_store_layout_contract.rs`
+/// asserts that every kernel path starts with it. Change them together or not
+/// at all.
 ///
-/// The value must be a directory prefix (trailing `/`): the IAM condition uses
-/// `startsWith()`, and `control` without the slash would also match an
-/// unrelated `controlX/` prefix.
+/// The value must be a directory prefix (trailing `/`): a grant scoped to the
+/// prefix `control` without the slash would also match an unrelated
+/// `controlX/` prefix.
 ///
-/// The previous grant targeted `state-store/`; that prefix is retired and no
-/// code writes under it.
+/// The kernel previously wrote under `state-store/`; that prefix is retired
+/// and no code writes under it.
 pub const CONTROL_STATE_OBJECT_PREFIX: &str = "control/";
 
 /// A typed storage key that encodes path structure.
@@ -560,8 +561,9 @@ mod tests {
 
     #[test]
     fn test_control_state_object_prefix_is_the_iam_scoped_directory() {
-        // Terraform's startsWith() condition and the xtask guard pin this exact
-        // literal; a change here must land together with iam_conditions.tf.
+        // The storage access contract scopes the state kernel to this exact
+        // literal; a change here must land together with a regenerated
+        // docs/guide/src/reference/storage-access-contract.v1.json.
         assert_eq!(CONTROL_STATE_OBJECT_PREFIX, "control/");
         assert!(CONTROL_STATE_OBJECT_PREFIX.ends_with('/'));
         assert!(!CONTROL_STATE_OBJECT_PREFIX.starts_with('/'));

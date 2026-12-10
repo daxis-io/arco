@@ -170,10 +170,10 @@ impl TaskQueue for InMemoryTaskQueue {
             });
         }
 
-        if let Some(max) = self.max_capacity {
-            if state.queue.len() >= max {
-                return Ok(EnqueueResult::QueueFull);
-            }
+        if let Some(max) = self.max_capacity
+            && state.queue.len() >= max
+        {
+            return Ok(EnqueueResult::QueueFull);
         }
 
         let message_id = Self::generate_message_id();

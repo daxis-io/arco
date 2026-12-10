@@ -24,20 +24,15 @@ This runbook covers running storage integrity checks against live Arco workspace
 
 ### Prerequisites
 
-1. **Credentials**: Ensure you have access to the target bucket
-   ```bash
-   # GCS
-   gcloud auth application-default login
+1. **Credentials**: Ensure you have read access to the target bucket, with
+   credentials available the way your storage provider's SDK discovers them
+   (for example its standard environment variables or the host's identity)
 
-   # AWS
-   aws configure
-   ```
-
-2. **Environment**: Set the storage bucket (or pass `--bucket`)
+2. **Environment**: Set the storage bucket (or pass `--bucket`) with an
+   explicit scheme:
    ```bash
-   export ARCO_STORAGE_BUCKET=gs://my-arco-bucket
-   # or
    export ARCO_STORAGE_BUCKET=s3://my-arco-bucket
+   # or gs://my-arco-bucket, or az://my-arco-container
    ```
 
 ### Repo-Only Checks (CI Mode)
@@ -60,15 +55,16 @@ This validates:
 Run against a specific tenant/workspace:
 
 ```bash
+# BUCKET is the bucket reference, for example s3://arco-production
 cargo xtask verify-integrity \
   --tenant=acme-corp \
   --workspace=production \
-  --bucket=gs://arco-production
+  --bucket="$BUCKET"
 ```
 
 Or using environment variable:
 ```bash
-export ARCO_STORAGE_BUCKET=gs://arco-production
+export ARCO_STORAGE_BUCKET="$BUCKET"
 cargo xtask verify-integrity --tenant=acme-corp --workspace=production
 ```
 
@@ -109,7 +105,7 @@ Verifying catalog integrity...
 
 === Workspace Integrity ===
   Scope: tenant=acme-corp, workspace=production
-  Bucket: gs://arco-production
+  Bucket: s3://arco-production
   Root manifest... [ok]
   Domain manifests... [ok]
   Catalog manifest history... [ok] 47 manifests
@@ -135,13 +131,10 @@ Errors:
 **Cause**: Workspace not initialized or bucket path incorrect.
 
 **Resolution**:
-```bash
-# Verify path exists
-gsutil ls gs://BUCKET/tenant=TENANT/workspace=WORKSPACE/manifests/
-
-# If missing, workspace needs initialization
-# Contact platform team for workspace bootstrap
-```
+1. List `tenant=TENANT/workspace=WORKSPACE/manifests/` in the bucket with your
+   storage provider's tools to verify the path exists
+2. If it is missing, the workspace needs initialization; contact the platform
+   team for workspace bootstrap
 
 #### 2. Catalog Manifest History Broken
 
@@ -155,14 +148,9 @@ Errors:
 **Cause**: Storage corruption, incomplete immutable-manifest upload, or manual tampering.
 
 **Resolution**:
-1. Inspect the missing or mismatched immutable manifest:
-   ```bash
-   gsutil cat gs://BUCKET/.../manifests/catalog/00000000000000000041.json
-   ```
-2. Verify the current pointer target:
-   ```bash
-   gsutil cat gs://BUCKET/.../manifests/catalog.pointer.json
-   ```
+1. Inspect the missing or mismatched immutable manifest
+   (`.../manifests/catalog/00000000000000000041.json` under the workspace root)
+2. Verify the current pointer target (`.../manifests/catalog.pointer.json`)
 3. If an intermediate immutable manifest is missing, check object-store versioning and repair
    from a known-good predecessor or rebuild path before resuming writes
 
@@ -178,9 +166,9 @@ Errors:
 **Cause**: File corruption, incomplete upload, or storage backend issue.
 
 **Resolution**:
-1. Try re-downloading the file to verify:
+1. Try re-downloading the file
+   (`.../snapshots/catalog/v47/namespaces.parquet`) to `/tmp/` and verify it:
    ```bash
-   gsutil cp gs://BUCKET/.../snapshots/catalog/v47/namespaces.parquet /tmp/
    sha256sum /tmp/namespaces.parquet
    ```
 2. Check if previous snapshot version is healthy
@@ -197,13 +185,17 @@ Errors:
 **Cause**: Process crashed while holding lock, very old debris.
 
 **Resolution**:
-```bash
-# View lock contents
-gsutil cat gs://BUCKET/.../locks/catalog.lock.json
+1. View the lock contents (`.../locks/catalog.lock.json`)
+2. If it is safe to clean up (no active operations), delete that lock object
 
-# If safe to clean up (no active operations)
-gsutil rm gs://BUCKET/.../locks/catalog.lock.json
-```
+This applies only to the catalog domain locks this check reads. Never delete
+the orchestration compaction lock record, `locks/orchestration.compaction.lock.json`
+at the root of the bucket, however long ago it expired: releasing that lock
+leaves an expired record on purpose, and its `sequenceNumber` is the fencing
+sequence that orchestration writers, the flow compactor and the sweeper's
+freshness check depend on. The `arco_flow_sweeper` storage access notes in the
+[split-services topology runbook](split-services-topology.md) describe how to
+clear a stuck holder and how to recover a deleted or corrupted record.
 
 #### 5. Recently Expired Lock (Warning)
 
@@ -234,7 +226,7 @@ Warnings:
 
 set -e
 
-BUCKET="${ARCO_STORAGE_BUCKET:-gs://arco-production}"
+BUCKET="${ARCO_STORAGE_BUCKET:?set ARCO_STORAGE_BUCKET to the bucket reference}"
 TENANTS=("acme-corp" "beta-inc")
 WORKSPACES=("production" "staging")
 
@@ -250,16 +242,8 @@ for tenant in "${TENANTS[@]}"; do
 done
 ```
 
-### Cloud Scheduler (GCP)
-
-```yaml
-# cloud-scheduler-job.yaml
-name: arco-integrity-check
-schedule: "0 */6 * * *"  # Every 6 hours
-httpTarget:
-  uri: https://arco-api.example.com/internal/integrity-check
-  httpMethod: POST
-```
+Run the script on the schedule above with any job scheduler, for example a
+cron entry `0 */6 * * *` for every six hours.
 
 ## CI Integration
 

@@ -102,6 +102,7 @@ state/orchestration/manifests/{manifest_id}.json
 state/orchestration/base/{snapshot_id}/{table}.{hash}.parquet
 state/orchestration/l0/{delta_id}/{table}.{hash}.parquet
 state/orchestration/rebuilds/{rebuild_id}.json
+state/orchestration/recovery-cuts/{cut_id}.json
 ```
 
 `table` is one of the manifest-tracked projection tables, including at minimum
@@ -120,12 +121,29 @@ POST /compact
 ```
 
 ```http
-POST /rebuild
+POST /legacy/salvage-rebuild
 {
-  "rebuild_manifest_path": "state/orchestration/rebuilds/20260328-120000.json",
+  "salvage_manifest_path": "state/orchestration/rebuilds/20260328-120000.json",
   "fencing_token": 42,
   "lock_path": "locks/orchestration.compaction.lock.json",
   "request_id": "01J...."
+}
+```
+
+Bare event paths support legacy salvage. For exact recovery, `POST /export`
+returns the pinned cut bytes and their `x-arco-retained-cut-sha256` digest.
+Retain both independently. Supply the trusted digest and the expected
+destination pointer version to the fenced installer. Omit the version for an
+empty destination.
+
+```http
+POST /restore
+{
+  "retained_cut_path": "state/orchestration/recovery-cuts/selected.json",
+  "retained_cut_sha256": "sha256:<64 hex digits>",
+  "expected_destination_pointer_version": "<observed version>",
+  "fencing_token": 42,
+  "lock_path": "locks/orchestration.compaction.lock.json"
 }
 ```
 

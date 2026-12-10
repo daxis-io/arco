@@ -254,6 +254,213 @@ fn citations_after_a_fenced_block_are_still_checked() {
     );
 }
 
+#[test]
+fn tracked_infrastructure_files_are_rejected() {
+    let workspace = TempDir::new().expect("create temporary workspace");
+    write_minimal_hygiene_workspace(workspace.path());
+
+    let infrastructure = [
+        "infra/README.md",
+        "deploy/main.tf",
+        "deploy/environments/prod.tfvars",
+        "deploy/environments/dev.tfvars.example",
+        "deploy/terraform.tfstate",
+        "deploy/terraform.tfstate.backup",
+        "deploy/.terraform.lock.hcl",
+        "ci/cloudbuild.yaml",
+        "cloudbuild-release.yml",
+    ];
+    for path in infrastructure {
+        write_workspace_file(workspace.path(), path, "placeholder\n");
+    }
+    // Look-alikes that are not infrastructure code must stay allowed.
+    for path in [
+        "docs/infra-notes.md",
+        "src/terraform_names.rs",
+        "notes/cloudbuild.md",
+    ] {
+        write_workspace_file(workspace.path(), path, "placeholder\n");
+    }
+
+    let (success, output_text) = run_repo_hygiene_check(workspace.path());
+
+    assert!(
+        !success,
+        "tracked infrastructure files must fail repo-hygiene-check:\n{output_text}"
+    );
+    for path in infrastructure {
+        assert!(
+            output_text.contains(&format!("{path}: tracked infrastructure file")),
+            "failure should name {path}:\n{output_text}"
+        );
+    }
+    for path in [
+        "docs/infra-notes.md",
+        "src/terraform_names.rs",
+        "notes/cloudbuild.md",
+    ] {
+        assert!(
+            !output_text.contains(&format!("{path}: tracked infrastructure file")),
+            "{path} is not infrastructure code:\n{output_text}"
+        );
+    }
+}
+
+#[test]
+fn credentialed_workflow_wiring_is_rejected() {
+    let workspace = TempDir::new().expect("create temporary workspace");
+    write_minimal_hygiene_workspace(workspace.path());
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/live.yml",
+        "name: Live\n\
+         on: workflow_dispatch\n\
+         permissions:\n  \
+           contents: read\n  \
+           id-token: write\n\
+         jobs:\n  \
+           live:\n    \
+             runs-on: ubuntu-24.04\n    \
+             environment: production\n    \
+             steps:\n      \
+               - run: ./probe.sh\n        \
+                 env:\n          \
+                   BUCKET: ${{ vars.TEST_BUCKET }}\n          \
+                   KEY: ${{ secrets.CLOUD_KEY }}\n          \
+                   ALL: ${{ toJSON(secrets) }}\n          \
+                   INDEXED: ${{ secrets['OTHER_KEY'] }}\n  \
+           reuse:\n    \
+             uses: ./.github/workflows/reusable.yml\n    \
+             secrets: inherit\n",
+    );
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/broad.yaml",
+        "name: Broad\non: push\npermissions: write-all\njobs: {}\n",
+    );
+
+    let (success, output_text) = run_repo_hygiene_check(workspace.path());
+
+    assert!(
+        !success,
+        "credentialed workflow wiring must fail repo-hygiene-check:\n{output_text}"
+    );
+    for expected in [
+        ".github/workflows/live.yml:5: requests id-token: write",
+        ".github/workflows/live.yml:9: declares a deployment environment",
+        ".github/workflows/live.yml:13: reads repository variable `vars.TEST_BUCKET`",
+        ".github/workflows/live.yml:14: reads secret `secrets.CLOUD_KEY`",
+        ".github/workflows/live.yml:15: reads the secrets context",
+        ".github/workflows/live.yml:16: reads the secrets context",
+        ".github/workflows/live.yml:19: passes secrets to another workflow",
+        ".github/workflows/broad.yaml:3: requests id-token: write",
+    ] {
+        assert!(
+            output_text.contains(expected),
+            "failure should report `{expected}`:\n{output_text}"
+        );
+    }
+}
+
+#[test]
+fn allowlisted_workflow_credentials_pass() {
+    let workspace = TempDir::new().expect("create temporary workspace");
+    write_minimal_hygiene_workspace(workspace.path());
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/ci.yml",
+        "name: CI\n\
+         on: push\n\
+         # The repository's own token is the one secret workflows may read.\n\
+         jobs:\n  \
+           build:\n    \
+             runs-on: ubuntu-24.04\n    \
+             steps:\n      \
+               - run: gh api repos/example/example\n        \
+                 env:\n          \
+                   GH_TOKEN: ${{ github.token }}\n          \
+                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
+    );
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/release-sbom.yml",
+        "name: Release SBOM\n\
+         on: push\n\
+         permissions:\n  \
+           contents: write\n  \
+           attestations: write\n  \
+           id-token: write\n\
+         jobs: {}\n",
+    );
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/security-audit.yml",
+        "name: Security Audit\n\
+         on: schedule\n\
+         jobs:\n  \
+           alert:\n    \
+             runs-on: ubuntu-24.04\n    \
+             steps:\n      \
+               - run: python3 alert.py\n        \
+                 env:\n          \
+                   ASSIGNEE: ${{ vars.SECURITY_AUDIT_ASSIGNEE }}\n",
+    );
+
+    let (success, output_text) = run_repo_hygiene_check(workspace.path());
+
+    assert!(
+        success,
+        "GITHUB_TOKEN, the release attestation id-token and the security-audit \
+         assignee variable are allowlisted:\n{output_text}"
+    );
+}
+
+#[test]
+fn workflow_allowlist_is_scoped_to_its_workflow() {
+    let workspace = TempDir::new().expect("create temporary workspace");
+    write_minimal_hygiene_workspace(workspace.path());
+    write_workspace_file(
+        workspace.path(),
+        ".github/workflows/other.yml",
+        "name: Other\n\
+         on: push\n\
+         permissions:\n  \
+           id-token: write\n\
+         jobs:\n  \
+           alert:\n    \
+             runs-on: ubuntu-24.04\n    \
+             steps:\n      \
+               - run: python3 alert.py\n        \
+                 env:\n          \
+                   ASSIGNEE: ${{ vars.SECURITY_AUDIT_ASSIGNEE }}\n",
+    );
+
+    let (success, output_text) = run_repo_hygiene_check(workspace.path());
+
+    assert!(
+        !success,
+        "allowlist entries must not apply outside their own workflow:\n{output_text}"
+    );
+    assert!(
+        output_text.contains(".github/workflows/other.yml:4: requests id-token: write"),
+        "the release attestation allowance is specific to release-sbom.yml:\n{output_text}"
+    );
+    assert!(
+        output_text.contains(
+            ".github/workflows/other.yml:11: reads repository variable `vars.SECURITY_AUDIT_ASSIGNEE`"
+        ),
+        "the assignee variable allowance is specific to security-audit.yml:\n{output_text}"
+    );
+}
+
+fn write_workspace_file(workspace: &Path, relative: &str, contents: &str) {
+    let path = workspace.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent directory");
+    }
+    fs::write(&path, contents).expect("write workspace file");
+}
+
 /// Creates the minimum tracked layout the hygiene check expects: an mdBook
 /// summary without links plus empty plan/spec directories.
 fn write_minimal_hygiene_workspace(workspace: &Path) {

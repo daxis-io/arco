@@ -1150,7 +1150,7 @@ fn admitted_expected_plan<'a>(
                 &fields.base_active_id_root_b64,
                 &fields.base_delivery_order_root_b64,
             ] {
-                if root.len() != 380 {
+                if root.len() != crate::state_store::control_mvp::directory::ROOT_B64_LEN {
                     return Err(invariant_violation("selected directory root width differs"));
                 }
             }
@@ -1916,21 +1916,19 @@ fn validate_cursor_transition(
     for (cursor, singleton) in [(before, singleton_before), (after, singleton_after)] {
         let key = pending_key(singleton)?;
         match (singleton, key) {
-            (SingletonState::Pending { .. }, Some(key)) => {
+            (SingletonState::Pending { .. }, Some(key))
                 if matches!(cursor.global, GlobalCut::End)
-                    || global_key(&cursor.global)?.is_some_and(|cut| cut >= key)
-                {
-                    return Err(invariant_violation("global cut passed a pending singleton"));
-                }
+                    || global_key(&cursor.global)?.is_some_and(|cut| cut >= key) =>
+            {
+                return Err(invariant_violation("global cut passed a pending singleton"));
             }
-            (SingletonState::Complete { .. }, Some(key)) => {
+            (SingletonState::Complete { .. }, Some(key))
                 if matches!(cursor.global, GlobalCut::Start)
-                    || global_key(&cursor.global)?.is_some_and(|cut| cut < key)
-                {
-                    return Err(invariant_violation(
-                        "completed singleton has not advanced its cut",
-                    ));
-                }
+                    || global_key(&cursor.global)?.is_some_and(|cut| cut < key) =>
+            {
+                return Err(invariant_violation(
+                    "completed singleton has not advanced its cut",
+                ));
             }
             _ => {}
         }
@@ -3905,17 +3903,17 @@ mod behavioral_tests {
                     value.counts.output_blocks = 0;
                     value.counts.output_encoded_bytes = 0;
                 }
-                if matches!(case, 0 | 4 | 5 | 6) {
-                    if let Some(output) = output.as_ref() {
-                        value.outputs.push(output_binding_witness(
-                            &store,
-                            output,
-                            &output.descriptor.value().segment.segment_id,
-                            u8::from(case == 5),
-                        ));
-                        value.counts.output_blocks = 1;
-                        value.counts.output_encoded_bytes = output.descriptor.value().block.length;
-                    }
+                if matches!(case, 0 | 4 | 5 | 6)
+                    && let Some(output) = output.as_ref()
+                {
+                    value.outputs.push(output_binding_witness(
+                        &store,
+                        output,
+                        &output.descriptor.value().segment.segment_id,
+                        u8::from(case == 5),
+                    ));
+                    value.counts.output_blocks = 1;
+                    value.counts.output_encoded_bytes = output.descriptor.value().block.length;
                 }
                 if case == 1 {
                     value.predecessor_chain_sha256 = prefixed_sha256(b"wrong chain");
@@ -4760,7 +4758,7 @@ mod behavioral_tests {
         {
             let final_route = false; // Control transport is ordinary-only; rejection has separate coverage.
             for case in 0..19 {
-                selected_read_case(final_route, case).await;
+                Box::pin(selected_read_case(final_route, case)).await;
             }
         }
     }
@@ -6518,10 +6516,22 @@ mod behavioral_tests {
     async fn admitted_expected_plan_validates_every_directory_root() {
         let (store, original) = super::super::tests::inspection_fixture().await;
         for (malformation, replacement) in [
-            ("short", "A".repeat(379)),
-            ("long", "A".repeat(381)),
-            ("base64", "!".repeat(380)),
-            ("directory", "A".repeat(380)),
+            (
+                "short",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN - 1),
+            ),
+            (
+                "long",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN + 1),
+            ),
+            (
+                "base64",
+                "!".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN),
+            ),
+            (
+                "directory",
+                "A".repeat(crate::state_store::control_mvp::directory::ROOT_B64_LEN),
+            ),
         ] {
             for root in 0..6 {
                 // Deliberately malformed private model, never selected as authority.

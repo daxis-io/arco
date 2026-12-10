@@ -12,6 +12,8 @@ use utoipa::ToSchema;
 use arco_catalog::CatalogError;
 use arco_core::Error as CoreError;
 
+use crate::redaction::redact_diagnostic;
+
 /// API result type.
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -96,9 +98,22 @@ impl ApiError {
         Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
     }
 
+    /// Returns an error response for a retired resource.
+    pub(crate) fn gone(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::GONE, "GONE", message)
+    }
+
     /// Returns an error response for conflict (already exists / CAS).
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, "CONFLICT", message)
+    }
+
+    /// Refuses to cancel a run that has finished executing and only awaits
+    /// owner verification of a required output (`409`, code
+    /// `run_awaiting_publication`). The verification settles the run; a
+    /// caller cancelling many runs can skip it as it skips a finished run.
+    pub fn run_awaiting_publication(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "run_awaiting_publication", message)
     }
 
     /// Returns an error response when the request media type is not supported.
@@ -127,6 +142,50 @@ impl ApiError {
     /// Returns an internal error response.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL", message)
+    }
+
+    /// 503 `DELTA_REPLAY_INDEX_UNAVAILABLE`: the placement-independent Delta
+    /// replay index could not be read or written (ADR-045 section 7.2). For a
+    /// failed reservation nothing was committed; for a failed completion the
+    /// commit is durable and the key stays bound to its principal, whose
+    /// identical retry completes it.
+    #[must_use]
+    pub fn delta_replay_index_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DELTA_REPLAY_INDEX_UNAVAILABLE",
+            "delta_replay_index_unavailable",
+        )
+    }
+
+    /// 409 `DELTA_COMMIT_OUTCOME_UNAVAILABLE`: a keyed Delta commit's
+    /// reservation is pending and its table or managed placement is gone, so
+    /// whether it committed cannot be determined (ADR-045 section 7.2). The
+    /// server never reports a completion it cannot prove; the outcome stays
+    /// unavailable for that key.
+    #[must_use]
+    pub fn delta_commit_outcome_unavailable() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "DELTA_COMMIT_OUTCOME_UNAVAILABLE",
+            "delta_commit_outcome_unavailable",
+        )
+    }
+
+    /// 409 `DELTA_IDEMPOTENCY_KEY_UNSETTLED`: an identical retry of a keyed
+    /// Delta commit was refused again while the key's reservation is pending
+    /// (ADR-045 section 7.2). A refusal does not prove that nothing commits
+    /// under the key, so the key stays bound to this request: the client
+    /// retries the identical request, or sends a corrected request (for
+    /// example a fresh `read_version`) with a new Idempotency-Key. A
+    /// different payload under this key stays an idempotency conflict.
+    #[must_use]
+    pub fn delta_idempotency_key_unsettled() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "DELTA_IDEMPOTENCY_KEY_UNSETTLED",
+            "delta_idempotency_key_unsettled: retry the identical request, or send a corrected request with a new Idempotency-Key",
+        )
     }
 
     /// Builds an API error from an HTTP status and message.
@@ -162,6 +221,17 @@ impl ApiError {
     /// Returns a not implemented error response.
     pub fn not_implemented(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NOT_IMPLEMENTED", message)
+    }
+
+    /// The durable decision-audit sink is unavailable.
+    #[must_use]
+    pub fn audit_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "audit_unavailable",
+            "Audit service unavailable",
+        )
+        .with_retry_after(1)
     }
 
     /// Returns bounded backpressure when overlapping probes repeatedly race with cleanup.
@@ -310,20 +380,20 @@ impl IntoResponse for ApiError {
         )
             .into_response();
 
-        if let Some(request_id) = request_id {
-            if let Ok(value) = HeaderValue::from_str(&request_id) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static("x-request-id"), value);
-            }
+        if let Some(request_id) = request_id
+            && let Ok(value) = HeaderValue::from_str(&request_id)
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), value);
         }
 
-        if let Some(secs) = retry_after_secs {
-            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static("retry-after"), value);
-            }
+        if let Some(secs) = retry_after_secs
+            && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+        {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("retry-after"), value);
         }
 
         response
@@ -333,6 +403,7 @@ impl IntoResponse for ApiError {
 impl From<CatalogError> for ApiError {
     fn from(value: CatalogError) -> Self {
         match value {
+            CatalogError::AuditUnavailable => Self::audit_unavailable(),
             CatalogError::Validation { message } => Self::bad_request(message),
             CatalogError::AlreadyExists { entity, name } => {
                 Self::conflict(format!("{entity} already exists: {name}"))
@@ -343,7 +414,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::PreconditionFailed { message } => Self::precondition_failed(message),
             CatalogError::CasFailed { message } => Self::conflict(message).with_retry_after(1),
             CatalogError::StaleWriterEpoch { message } => {
-                tracing::warn!(internal_error = %message, "catalog authority fencing failure");
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog authority fencing failure");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_FENCED",
@@ -352,7 +423,10 @@ impl From<CatalogError> for ApiError {
                 .with_retry_after(1)
             }
             CatalogError::AmbiguousAuthorityOutcome { message } => {
-                tracing::warn!(internal_error = %message, "ambiguous catalog authority outcome");
+                tracing::warn!(
+                    internal_error = %redact_diagnostic(&message),
+                    "ambiguous catalog authority outcome"
+                );
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNKNOWN_OUTCOME",
@@ -361,7 +435,7 @@ impl From<CatalogError> for ApiError {
                 .with_retry_after(1)
             }
             CatalogError::MaintenanceBackpressure { message } => {
-                tracing::warn!(internal_error = %message, "catalog authority maintenance backpressure");
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog authority maintenance backpressure");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_MAINTENANCE_BACKPRESSURE",
@@ -370,7 +444,7 @@ impl From<CatalogError> for ApiError {
                 .with_retry_after(5)
             }
             CatalogError::UnsupportedAuthorityFormat { message } => {
-                tracing::warn!(internal_error = %message, "unsupported catalog authority format");
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "unsupported catalog authority format");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNSUPPORTED_FORMAT",
@@ -378,16 +452,25 @@ impl From<CatalogError> for ApiError {
                 )
                 .with_retry_after(5)
             }
+            CatalogError::FormatMarkerUnreadable { path } => {
+                tracing::warn!(path = %path, "format-capability marker is unreadable");
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "FORMAT_MARKER_UNREADABLE",
+                    format!(
+                        "this server needs read access to the scope's format-capability marker at {path} (relative to the workspace root)"
+                    ),
+                )
+            }
             CatalogError::RequestFailed {
                 http_status,
                 message,
             } => Self::from_status_and_message(http_status, message),
-            // Storage, serialization, and invariant failures carry internal
-            // detail (object paths, ledger event IDs, object versions, raw
-            // provider errors). Correlate them in logs; expose only the stable
-            // `INTERNAL` code and a fixed message.
+            // Storage and integrity failures expose stable public codes and
+            // messages. Operator logs retain the cause with URLs and
+            // credential headers sanitized.
             CatalogError::Storage { message } => {
-                tracing::warn!(internal_error = %message, "redacted catalog storage error");
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "catalog storage error");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNAVAILABLE",
@@ -398,7 +481,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::Serialization { message }
             | CatalogError::Parquet { message }
             | CatalogError::InvariantViolation { message } => {
-                tracing::warn!(internal_error = %message, "redacted corrupt catalog authority state");
+                tracing::warn!(internal_error = %redact_diagnostic(&message), "redacted corrupt catalog authority state");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_CORRUPT",
@@ -407,7 +490,7 @@ impl From<CatalogError> for ApiError {
             }
             CatalogError::UnsupportedOperation { message } => Self::not_acceptable(message),
             error => {
-                tracing::warn!(internal_error = %error, "redacted unknown catalog authority error");
+                tracing::warn!(internal_error = %redact_diagnostic(&error.to_string()), "redacted unknown catalog authority error");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CATALOG_AUTHORITY_UNAVAILABLE",
@@ -425,15 +508,25 @@ impl From<CoreError> for ApiError {
             CoreError::InvalidId { message }
             | CoreError::InvalidInput(message)
             | CoreError::Validation { message } => Self::bad_request(message),
+            CoreError::AuditUnavailable => Self::audit_unavailable(),
             CoreError::TenantIsolation { message } => Self::forbidden(message),
             CoreError::NotFound(message) => Self::not_found(message),
             CoreError::ResourceNotFound { resource_type, id } => {
                 Self::not_found(format!("{resource_type} not found: {id}"))
             }
             CoreError::PreconditionFailed { message } => Self::precondition_failed(message),
-            CoreError::Storage { message, .. }
-            | CoreError::Serialization { message }
-            | CoreError::Internal { message } => Self::internal(message),
+            CoreError::Storage { message, source } => {
+                let source = source.map(|error| redact_diagnostic(&error.to_string()));
+                tracing::warn!(
+                    internal_error = %redact_diagnostic(&message),
+                    source = source.as_deref(),
+                    "storage operation failed"
+                );
+                Self::internal("Storage operation failed")
+            }
+            CoreError::Serialization { message } | CoreError::Internal { message } => {
+                Self::internal(message)
+            }
             error => Self::internal(error.to_string()),
         }
     }
@@ -442,6 +535,71 @@ impl From<CoreError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_unavailable_response_is_retryable_and_stable() {
+        let error = ApiError::from(CoreError::AuditUnavailable);
+        assert_eq!(error.code(), "audit_unavailable");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "1");
+    }
+
+    #[test]
+    fn storage_error_diagnostics_redact_provider_details() {
+        use std::io::{Read, Seek};
+
+        let signature = "storage-error-url-sentinel";
+        let password = "storage-error-password-sentinel";
+        let header = "storage-error-header-sentinel";
+        let message = format!(
+            "provider denied GET url=\"https://user:{password}@storage.example/object?sig={signature}\" Authorization: Bearer {header}"
+        );
+        let source = std::io::Error::other(
+            "upstream timeout at https://storage.example/object?token=storage-source-token-sentinel",
+        );
+        let mut log_file = tempfile::tempfile().expect("log file");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log_file.try_clone().expect("log writer"))
+            .without_time()
+            .finish();
+        let (core, catalog, ambiguous) = tracing::subscriber::with_default(subscriber, || {
+            (
+                ApiError::from(CoreError::storage_with_source(&message, source)),
+                ApiError::from(CatalogError::Storage {
+                    message: message.clone(),
+                }),
+                ApiError::from(CatalogError::AmbiguousAuthorityOutcome { message }),
+            )
+        });
+        assert_eq!(core.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(core.message(), "Storage operation failed");
+        assert_eq!(catalog.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ambiguous.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let mut logs = String::new();
+        log_file.rewind().expect("rewind logs");
+        log_file.read_to_string(&mut logs).expect("read logs");
+        assert!(logs.contains("catalog storage error"));
+        assert!(logs.contains("ambiguous catalog authority outcome"));
+        assert!(logs.contains("storage operation failed"));
+        assert!(logs.contains("provider denied GET"));
+        assert!(logs.contains("https://storage.example/object?sig=REDACTED"));
+        assert!(logs.contains("upstream timeout"));
+        for (field, sentinel) in [
+            ("signature", signature),
+            ("password", password),
+            ("Authorization", header),
+            ("source token", "storage-source-token-sentinel"),
+        ] {
+            assert!(!logs.contains(sentinel), "{field} leaked in storage logs");
+            for error in [&core, &catalog, &ambiguous] {
+                assert!(
+                    !format!("{error:?}").contains(sentinel),
+                    "{field} leaked in API error"
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_conflict_in_progress_has_retry_after() {

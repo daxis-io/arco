@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arco_core::root_storage::RootBackendIdentity;
-use arco_core::{AuthorityRoot, AuthorityScope, RootStorage, ScopedStorage};
+use arco_core::{AuthorityRoot, AuthorityScope, Redacted, RootStorage, ScopedStorage};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -1198,14 +1198,8 @@ const SCAN_CONTINUATION_V3_AAD: &[u8] = b"arco/control-v1/scan-continuation/v3";
 /// secret. It is deliberately non-serializable and redacted from debug output;
 /// explicit key rotation invalidates old cursors rather than exposing the
 /// authority token they retain.
-#[derive(Clone)]
-pub(crate) struct ScanContinuationKey(Arc<[u8; 32]>);
-
-impl fmt::Debug for ScanContinuationKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ScanContinuationKey(<redacted>)")
-    }
-}
+#[derive(Clone, Debug)]
+pub(crate) struct ScanContinuationKey(Redacted<Arc<[u8; 32]>>);
 
 impl ScanContinuationKey {
     pub(crate) fn generate() -> Result<Self> {
@@ -1215,18 +1209,18 @@ impl ScanContinuationKey {
             .map_err(|_| CatalogError::Storage {
                 message: "secure scan-continuation key generation failed".to_string(),
             })?;
-        Ok(Self(Arc::new(key)))
+        Ok(Self(Redacted::new(Arc::new(key))))
     }
 
     pub(crate) fn from_bytes(key: &[u8]) -> Result<Self> {
         let key: [u8; 32] = key.try_into().map_err(|_| CatalogError::Validation {
             message: "scan-continuation key must contain exactly 32 bytes".to_string(),
         })?;
-        Ok(Self(Arc::new(key)))
+        Ok(Self(Redacted::new(Arc::new(key))))
     }
 
     fn less_safe_key(&self) -> Result<LessSafeKey> {
-        UnboundKey::new(&aead::AES_256_GCM, self.0.as_ref())
+        UnboundKey::new(&aead::AES_256_GCM, self.0.expose().as_ref())
             .map(LessSafeKey::new)
             .map_err(|_| CatalogError::InvariantViolation {
                 message: "scan-continuation key has an invalid length".to_string(),
@@ -3884,6 +3878,14 @@ mod tests {
             CurrentStateStore::new().read_checkpoint(token).await,
             "read_checkpoint",
         );
+    }
+
+    #[test]
+    fn scan_continuation_key_diagnostics_redact_key() {
+        let sentinel = b"catalog-scan-key-sentinel-32byte";
+        let key = ScanContinuationKey::from_bytes(sentinel).expect("32-byte key");
+        assert!(!format!("{key:?}").contains(&format!("{sentinel:?}")));
+        assert_eq!(format!("{}", key.0), "[REDACTED]");
     }
 
     #[test]

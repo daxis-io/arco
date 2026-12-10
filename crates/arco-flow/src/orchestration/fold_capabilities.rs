@@ -1,0 +1,125 @@
+//! Named fold capabilities: the one registry behind the orchestration
+//! compactor rollout barrier (ADR-046, "Fold capability barrier").
+//!
+//! A fold capability names fold semantics that a deployed, older compactor
+//! would apply incorrectly. Every capability uses the same mechanism:
+//!
+//! 1. **One barrier.** Enabling a capability on the selected manifest
+//!    ([`OrchestrationManifest::enable_fold_capability`]) adds it to
+//!    [`OrchestrationManifest::fold_capabilities`] and raises the manifest to
+//!    [`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`], keeping the prior
+//!    delete-channel and worker-pull level in
+//!    [`OrchestrationManifest::fold_capability_base_schema_version`].
+//!    Compactors released before the barrier refuse that schema version on
+//!    every compaction and rebuild path. A capability-aware compactor refuses
+//!    any enabled capability it does not implement ([`first_unsupported`]), so
+//!    a rollback halts compaction instead of mis-folding.
+//! 2. **One check.** A writer selects new semantics for new work only when
+//!    [`manifest_supports`] holds for the selected manifest. An unreadable or
+//!    unsupported manifest keeps the legacy behaviour.
+//! 3. **Enabled before dependent work.** The barrier is published before any
+//!    fact that depends on it is written. For [`LEASE_EXPIRY_V1`], compactors
+//!    configured as ready publish it and writers refresh it through the
+//!    compactor (`flow_service::refresh_lease_expiry_support`). For
+//!    [`DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1`], the writer that binds a run
+//!    first requests a capability-only fenced compaction (remote requests
+//!    carry `required_fold_capabilities`) and checks the result is visible;
+//!    the worker-pull pilot publishes the requirement atomically with the
+//!    plan. If the barrier cannot be established, the work keeps the legacy
+//!    rule.
+//! 4. **Server-authored binding.** Bound work names the capability in a
+//!    server-authored field of its event envelope, never in client input. For
+//!    dependency release that is [`OrchestrationEvent::fold_capabilities`] on
+//!    the frozen run event; a compaction that folds such an event also enables
+//!    the capability and refuses ones this build does not implement.
+//!
+//! A future fold change adds one constant here, lists it in
+//! [`SUPPORTED_FOLD_CAPABILITIES`], binds new work through a server-authored
+//! field, and gates its writer on [`manifest_supports`] plus an established
+//! barrier. Existing names are never repurposed.
+//!
+//! [`OrchestrationEvent::fold_capabilities`]: crate::orchestration::events::OrchestrationEvent::fold_capabilities
+//! [`OrchestrationManifest::enable_fold_capability`]: crate::orchestration::compactor::OrchestrationManifest
+//! [`OrchestrationManifest::fold_capabilities`]: crate::orchestration::compactor::OrchestrationManifest::fold_capabilities
+//! [`OrchestrationManifest::fold_capability_base_schema_version`]: crate::orchestration::compactor::OrchestrationManifest::fold_capability_base_schema_version
+//! [`MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`]: crate::orchestration::compactor::MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+
+use std::collections::BTreeSet;
+
+use arco_core::ScopedStorage;
+
+pub use super::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+use super::compactor::{MicroCompactor, OrchestrationManifest};
+
+/// Downstream tasks wait for owner-verified upstream output.
+pub const DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1: &str = "dependency_release.verified_output.v1";
+
+/// Every fold capability this build implements, sorted.
+pub const SUPPORTED_FOLD_CAPABILITIES: &[&str] =
+    &[DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, LEASE_EXPIRY_V1];
+
+/// Returns whether this build implements `capability`.
+#[must_use]
+pub fn is_supported(capability: &str) -> bool {
+    SUPPORTED_FOLD_CAPABILITIES.contains(&capability)
+}
+
+/// Returns the first capability in `capabilities` this build does not implement.
+#[must_use]
+pub fn first_unsupported<'a, I>(capabilities: I) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    capabilities
+        .into_iter()
+        .map(String::as_str)
+        .find(|capability| !is_supported(capability))
+}
+
+/// Returns the selected orchestration manifest for writer checks.
+///
+/// Fails closed: a workspace with no visible manifest, or a manifest that
+/// cannot be read, yields `None`, so the writer keeps the legacy behaviour.
+pub async fn visible_manifest(storage: &ScopedStorage) -> Option<OrchestrationManifest> {
+    match MicroCompactor::new(storage.clone())
+        .visible_manifest()
+        .await
+    {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "visible orchestration manifest is unreadable; keeping legacy fold semantics"
+            );
+            None
+        }
+    }
+}
+
+/// Collects the capabilities that `events` depend on.
+#[must_use]
+pub fn required_by<'a, I>(events: I) -> BTreeSet<String>
+where
+    I: IntoIterator<Item = &'a super::events::OrchestrationEvent>,
+{
+    events
+        .into_iter()
+        .flat_map(|event| event.fold_capabilities.iter().cloned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_lists_every_capability_once_in_sorted_order() {
+        let mut sorted = SUPPORTED_FOLD_CAPABILITIES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, SUPPORTED_FOLD_CAPABILITIES);
+        assert!(is_supported(LEASE_EXPIRY_V1));
+        assert!(is_supported(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1));
+        assert!(!is_supported("future_area.feature.v9"));
+    }
+}

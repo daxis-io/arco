@@ -89,18 +89,18 @@ async fn publication_v2_wire_vector() {
     let (empty, page) = directory.page_node(1, &[]).unwrap();
     assert_eq!(
         hex::encode(page),
-        "4152434f44495232c8ef5da2efd4880551bb4b99ac381598b72f03f62eb9d3ded7e792923a0d2fb1010000890501a0222b23066e75c5007f3dc2ed9c0e9789f07e01fdeea4e3e667810286"
+        "4152434f44495234c8ef5da2efd4880551bb4b99ac381598b72f03f62eb9d3ded7e792923a0d2fb1010000890501a0222b23066e75c5007f3dc2ed9c0e9789f07e01fdeea4e3e667810286"
     );
     assert_eq!(
         hex::encode(empty.digest),
-        "b5a662810c7d16cc6e308f5b4fc97ce01f9f2ed59a6714ff16a3dc5ca49c471b"
+        "2e466cfd25b7e79b5e5be709c27bd41abdcca7ad896cbbd866e6aad039dfd194"
     );
-    let key = directory.key_ref(&[b'k'; 100]).unwrap();
+    let key = directory.key_ref(&[b'k'; 200]).unwrap();
     assert_eq!(
         hex::encode(key.digest),
-        "999e569c122bde7c1adfd1355834ca88e27551ce4b1b28010cd72aa94475399a"
+        "77b2eef3140db37ec4d71463a97cce6534760045258e023d7c3c0e112de0b19d"
     );
-    assert_eq!(key.bytes, KEY_V2_FLAG | 100);
+    assert_eq!(key.bytes, KEY_V2_FLAG | 0xc8);
 }
 
 #[tokio::test]
@@ -162,6 +162,28 @@ fn salted_page_counts_its_header_against_the_probe_ceiling() {
         Err(CatalogError::MaintenanceBackpressure { message })
             if message == "directory page fence-probe budget exceeded"
     ));
+}
+
+#[tokio::test]
+async fn salted_builder_splits_before_exceeding_probe_limit() {
+    let dir = directory("salted-probe-split").with_publication_salt([4; 32]);
+    let mut writer = dir.builder();
+    for index in 0_u8..8 {
+        // Together these fences leave 16 bytes for the 32-byte page salt.
+        let last_len = if index == 7 { 261_924 } else { 261_912 };
+        writer
+            .push(Leaf {
+                first: vec![2 * index; 261_912],
+                last: vec![2 * index + 1; last_len],
+                ..leaf(u64::from(index))
+            })
+            .await
+            .unwrap();
+    }
+
+    let root = writer.finish().await.unwrap();
+    assert_eq!(root.depth(), 2);
+    assert_eq!(root.row_count(), 16);
 }
 
 #[tokio::test]
@@ -522,8 +544,8 @@ async fn warm_handle_rejects_changed_deleted_and_oversized_objects() {
     writer.push(leaf(0)).await.unwrap();
     writer
         .push(Leaf {
-            first: vec![42; 65],
-            last: vec![43; 65],
+            first: vec![42; INLINE_KEY_BYTES + 1],
+            last: vec![43; INLINE_KEY_BYTES + 1],
             bytes: 200,
             ..leaf(1)
         })
@@ -665,7 +687,7 @@ async fn exact_eight_level_capacity_can_finish() {
             last: dir.write_key(&entry.last).await.unwrap(),
             digest: entry.digest,
         };
-        writer.push_node(node).await.unwrap();
+        writer.push_node(&node).await.unwrap();
     }
     let root = writer.finish().await.unwrap();
     assert_eq!(root.node.depth, 8);
@@ -690,7 +712,7 @@ async fn canonical_wire_vector_and_hash_domain_framing() {
     // Independently generated from the frozen binary specification using Python struct/hashlib.
     assert_eq!(
         hex::encode(root.encode()),
-        "4152434f524f5431c8ef5da2efd4880551bb4b99ac381598b72f03f62eb9d3ded7e792923a0d2fb10120010000020000000000000012f4555a104abac26774b285f7240b19d43d17cd99a65320994667341d7c0d170800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b03a8657d6a4e4a4109f3db08ca3fe9e7b5df3a585b7bb661e65e7324bddf315080000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000043a069de87ca62ad811f251dc9164e7fa64580a480182a17d1d139b8f6f22d2a"
+        "4152434f524f5432c8ef5da2efd4880551bb4b99ac381598b72f03f62eb9d3ded7e792923a0d2fb101a0010000020000000000000012f4555a104abac26774b285f7240b19d43d17cd99a65320994667341d7c0d17080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b03a8657d6a4e4a4109f3db08ca3fe9e7b5df3a585b7bb661e65e7324bddf315080000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000bb9e3bc7aa22821380631779015cb59a4e42b6bd3aa591046cc70f347ccf375b"
     );
     let make = |tenant, workspace| {
         Directory::new(
@@ -822,10 +844,10 @@ impl arco_core::storage::StorageBackend for PutFaultBackend {
     ) -> arco_core::Result<WriteResult> {
         use std::sync::atomic::Ordering::SeqCst;
         let ordinal = self.puts.fetch_add(1, SeqCst);
-        if ordinal < 2 {
-            if let Some(gate) = &self.gate {
-                gate.wait().await;
-            }
+        if ordinal < 2
+            && let Some(gate) = &self.gate
+        {
+            gate.wait().await;
         }
         let mut result = self.inner.put(path, bytes, condition).await?;
         let version = match &mut result {
@@ -881,8 +903,8 @@ async fn rebuild_reconciles_lost_put_and_competing_identical_writers() {
         .unwrap();
         if lost {
             let entry = Leaf {
-                first: vec![3; 65],
-                last: vec![4; 65],
+                first: vec![3; INLINE_KEY_BYTES + 1],
+                last: vec![4; INLINE_KEY_BYTES + 1],
                 bytes: 200,
                 ..leaf(0)
             };
@@ -1046,28 +1068,38 @@ fn legacy_l1_index_rejects_keys_larger_than_directory_fence_limit() {
 #[tokio::test]
 async fn inline_fences_have_one_canonical_encoding_at_all_boundaries() {
     let dir = directory("catalog");
-    for bytes in [vec![], vec![0], vec![1; 64], vec![1; 65], vec![1, 0]] {
+    for bytes in [
+        vec![],
+        vec![0],
+        vec![1; INLINE_KEY_BYTES],
+        vec![1; INLINE_KEY_BYTES + 1],
+        vec![1, 0],
+    ] {
         let key = dir.write_key(&bytes).await.unwrap();
         let mut budget = ReadBudget::default();
         assert_eq!(
             dir.read_key(key, &mut budget).await.unwrap().as_ref(),
             bytes
         );
-        assert_eq!(budget.objects, usize::from(bytes.len() > 64));
+        assert_eq!(budget.objects, usize::from(bytes.len() > INLINE_KEY_BYTES));
         assert_eq!(
             dir.storage
                 .head(&dir.path("keys", &key.digest))
                 .await
                 .unwrap()
                 .is_some(),
-            bytes.len() > 64
+            bytes.len() > INLINE_KEY_BYTES
         );
         let mut bad = key;
         bad.digest[0] ^= 1;
         assert!(dir.read_key(bad, &mut ReadBudget::default()).await.is_err());
-        if bytes.len() < 64 || bytes.len() > 64 {
+        if bytes.len() != INLINE_KEY_BYTES {
             let mut bad = key;
-            bad.inline[if bytes.len() < 64 { bytes.len() } else { 0 }] = 1;
+            bad.inline[if bytes.len() < INLINE_KEY_BYTES {
+                bytes.len()
+            } else {
+                0
+            }] = 1;
             assert!(dir.read_key(bad, &mut ReadBudget::default()).await.is_err());
         }
     }
@@ -1111,7 +1143,7 @@ async fn floor_leaf_authenticates_the_predecessor_of_an_insertion_gap() {
 #[tokio::test]
 async fn authenticated_external_fence_is_reused_within_one_read_budget() {
     let dir = directory("fence-reuse");
-    let key = vec![b'a'; 83];
+    let key = vec![b'a'; INLINE_KEY_BYTES + 19];
     let reference = dir.write_key(&key).await.unwrap();
     let mut budget = ReadBudget::new(1, key.len() + 1).unwrap();
     assert_eq!(dir.read_key(reference, &mut budget).await.unwrap(), key);
@@ -1127,7 +1159,7 @@ async fn fresh_budget_rejects_corrupt_unselected_external_sibling() {
     let mut builder = dir.builder();
     let mut final_key = Vec::new();
     for number in 0_u64..128 {
-        let mut key = vec![b'k'; 80];
+        let mut key = vec![b'k'; INLINE_KEY_BYTES + 16];
         key.extend_from_slice(&number.to_be_bytes());
         final_key = key.clone();
         builder
@@ -1142,7 +1174,7 @@ async fn fresh_budget_rejects_corrupt_unselected_external_sibling() {
             .unwrap();
     }
     let root = builder.finish().await.unwrap();
-    let mut first_key = vec![b'k'; 80];
+    let mut first_key = vec![b'k'; INLINE_KEY_BYTES + 16];
     first_key.extend_from_slice(&0_u64.to_be_bytes());
     assert!(
         dir.lookup(&root, &first_key, &mut ReadBudget::default())
@@ -1174,7 +1206,7 @@ async fn external_fence_reuse_respects_entry_and_payload_admission_limits() {
     let mut budget = ReadBudget::default();
     let mut references = Vec::new();
     for number in 0_u64..1025 {
-        let mut key = vec![b'k'; 80];
+        let mut key = vec![b'k'; INLINE_KEY_BYTES + 16];
         key.extend_from_slice(&number.to_be_bytes());
         let reference = dir.write_key(&key).await.unwrap();
         assert_eq!(dir.read_key(reference, &mut budget).await.unwrap(), key);
@@ -1204,7 +1236,11 @@ async fn external_fence_reuse_respects_entry_and_payload_admission_limits() {
 
     let mut total_budget = ReadBudget::default();
     let mut total_references = Vec::new();
-    for key in [vec![b'a'; 64 * 1024], vec![b'b'; 64 * 1024], vec![b'c'; 65]] {
+    for key in [
+        vec![b'a'; 64 * 1024],
+        vec![b'b'; 64 * 1024],
+        vec![b'c'; INLINE_KEY_BYTES + 1],
+    ] {
         let reference = dir.write_key(&key).await.unwrap();
         dir.read_key(reference, &mut total_budget).await.unwrap();
         total_references.push(reference);

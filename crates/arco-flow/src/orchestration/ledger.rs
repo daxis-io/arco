@@ -25,7 +25,16 @@ use crate::paths::orchestration_event_path;
 /// Trait for writing orchestration events to the ledger.
 ///
 /// This trait is used by callback handlers and other components that need
-/// to emit events. The main implementation is [`LedgerWriter`].
+/// to emit events. A production implementation must append each batch inside
+/// an acquisition of the orchestration compaction lock and compact it under
+/// that acquisition's fencing token, as
+/// [`crate::orchestration::flow_service::append_events_and_compact`] does:
+/// the sweeper's freshness witness cannot see an append made outside one.
+/// The API's callback routes use such a locked, compacting writer.
+///
+/// The [`LedgerWriter`] implementation appends without taking the lock, so
+/// production callback handlers must not use it directly; it suits tests and
+/// tools that fold what they append themselves.
 pub trait OrchestrationLedgerWriter: Send + Sync {
     /// Writes an event to the ledger.
     fn write_event(
@@ -40,24 +49,35 @@ pub trait OrchestrationLedgerWriter: Send + Sync {
     ) -> impl Future<Output = std::result::Result<(), String>> + Send;
 }
 
+/// Error text the ledger reports when an event ID is already taken by a
+/// different payload. A writer that minted the ID itself may mint another and
+/// retry.
+pub const EVENT_ID_TAKEN: &str = "already exists with a different payload";
+
 /// Largest forward clock slack accepted in an appended event id.
 ///
-/// The ledger's on-disk layout derives each object's date prefix from the
-/// event id's ULID timestamp, and readers that need to prove "no unfolded
-/// event exists" scan a bounded window of those prefixes. An id whose ULID
-/// timestamp is arbitrarily far in the future would land in a prefix outside
-/// any such window, so the event would be durable and simultaneously invisible
-/// to the freshness scan. Rejecting out-of-policy ids at append is what makes
-/// the scan's bounded forward horizon sound.
+/// Event ids are the fold's replay order, and the compactor advances the
+/// manifest watermarks only when a batch ends on an id larger than the last
+/// committed one. A folded id whose ULID timestamp is far in the future would
+/// sort above every correctly clocked event appended after it, so
+/// `events_processed_through` and `last_processed_at` would stop moving until
+/// real time caught up with that id, and the wall-clock compaction-lag guard
+/// would read a healthy workspace as lagging. Rejecting out-of-policy ids at
+/// append keeps the watermark monotone in practice.
 ///
 /// The bound is generous enough to absorb real clock skew between control
-/// plane replicas while being far smaller than the one-day forward slack the
-/// freshness scan already covers.
+/// plane replicas.
 pub const MAX_EVENT_ID_FUTURE_SKEW: chrono::Duration = chrono::Duration::minutes(5);
 
 /// Writes orchestration events to the ledger (append-only JSON files).
 ///
 /// Events are written idempotently - duplicate writes are no-ops.
+///
+/// Production appends must run inside an acquisition of the orchestration
+/// compaction lock and be compacted under its fencing token, as
+/// [`crate::orchestration::flow_service::append_events_and_compact`] does.
+/// The sweeper's freshness witness counts lock acquisitions against published
+/// epochs, so an append made outside an acquisition is invisible to it.
 #[derive(Clone)]
 pub struct LedgerWriter {
     storage: ScopedStorage,
@@ -78,10 +98,9 @@ impl LedgerWriter {
 
     /// Rejects event ids whose ULID timestamp is beyond the append horizon.
     ///
-    /// See [`MAX_EVENT_ID_FUTURE_SKEW`]: an id further in the future than the
-    /// tolerated skew would place the event in a ledger date prefix that
-    /// bounded freshness scans never list, making a durable event invisible to
-    /// the check that decides whether repairs may run.
+    /// See [`MAX_EVENT_ID_FUTURE_SKEW`]: once folded, an id further in the
+    /// future than the tolerated skew would stop the fold watermark from
+    /// advancing for every correctly clocked event appended after it.
     ///
     /// Ids that are not ULIDs are left to the existing path-derivation
     /// fallback; only a parseable, out-of-policy ULID is rejected.
@@ -181,7 +200,7 @@ impl LedgerWriter {
                 } else {
                     Err(Error::Storage {
                         message: format!(
-                            "orchestration event '{}' already exists with a different payload",
+                            "orchestration event '{}' {EVENT_ID_TAKEN}",
                             event.event_id
                         ),
                         source: None,
@@ -233,6 +252,9 @@ impl LedgerWriter {
     }
 }
 
+/// Appends without taking the orchestration compaction lock; see
+/// [`OrchestrationLedgerWriter`] for why production handlers need a locked
+/// writer.
 impl OrchestrationLedgerWriter for LedgerWriter {
     async fn write_event(&self, event: &OrchestrationEvent) -> std::result::Result<(), String> {
         self.append(event.clone()).await.map_err(|e| format!("{e}"))

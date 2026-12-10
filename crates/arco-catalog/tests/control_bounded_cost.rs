@@ -856,7 +856,7 @@ async fn run_frozen_restore_workload(probe: FrozenWorkloadProbe) {
     }
     assert!(
         retained_rows > 0
-            && retained_rows % 2 == 0
+            && retained_rows.is_multiple_of(2)
             && target_rows > 0
             && (4..=retained_rows / 2 + 1).contains(&active_outbox)
     );

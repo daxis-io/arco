@@ -258,6 +258,10 @@ pub(crate) async fn add_edges(
 
     validate_edges(&req.edges)?;
 
+    // The production activation check (ADR-045 section 14.3) runs before the
+    // writer initializes, because initialization writes the catalog
+    // manifests; a refusal is the same 503 as on every other write path.
+    super::catalog_authority::require_format_writes(&state, &ctx).await?;
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
     let compactor = state
@@ -266,10 +270,7 @@ pub(crate) async fn add_edges(
     let writer = arco_catalog::CatalogWriter::new(storage).with_sync_compactor(compactor);
 
     // Ensure initialized
-    writer
-        .initialize()
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    writer.initialize().await.map_err(ApiError::from)?;
 
     let options = arco_catalog::write_options::WriteOptions::default()
         .with_actor(format!("api:{}", ctx.tenant))

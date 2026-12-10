@@ -190,7 +190,7 @@ async fn authorize_catalog_ddl(
             }),
         ) => {
             catalog_authz::table_access(
-                &catalog_authority::resolve_read(state, ctx)?,
+                &catalog_authority::resolve_read(state, ctx).await?,
                 catalog,
                 schema,
                 table,

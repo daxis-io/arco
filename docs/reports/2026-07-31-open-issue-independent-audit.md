@@ -657,7 +657,7 @@ claims rather than executable confirmations.
   **Confidence: high.** Raise from medium to high/critical operational priority
   for the inspected testing service, despite it not being a production project.
 - **Tested/claim:** `c3c0867` plus read-only Cloud Run description/IAM policy in
-  project `arco-testing-20260320`, region `us-central1`. Terraform enables debug
+  project `<testing-project>` (redacted), region `us-central1`. Terraform enables debug
   for non-public dev posture; debug request handling trusts caller-supplied scope
   metadata instead of token claims.
 - **Expected versus actual:** the issue's own caveat expected internal ingress/no
@@ -1275,7 +1275,7 @@ This batch distinguishes repository capability from deployed truth. PR #304
 (`4f421510`) landed the main repo-side guardrails and passed its CI, extended,
 Terraform, docs, and security checks. Those checks do not substitute for a
 deployed success artifact. Fresh passive observations below were collected on
-2026-08-01 from project `arco-testing-20260320`, region `us-central1`, without
+2026-08-01 from project `<testing-project>` (redacted), region `us-central1`, without
 calling a service endpoint, reading bucket objects, or changing cloud state.
 
 #### #218 — live-gated external-worker acceptance proof
@@ -1464,7 +1464,7 @@ calling a service endpoint, reading bucket objects, or changing cloud state.
   `roles/run.invoker` separately on catalog and flow compactors, with focused
   Terraform tests. This fixes the original binding omission.
 - **Current passive evidence:** both live IAM policies include
-  `arco-api-dev@arco-testing-20260320.iam.gserviceaccount.com`. IAM membership
+  the dev API service account (`arco-api-dev@<testing-project>`, redacted). IAM membership
   alone does not attach an ID token and therefore cannot prove that the original
   Cloud Run 403 is gone.
 - **WIP overlap/recommendation:** `audit-fixes` further modifies IAM and

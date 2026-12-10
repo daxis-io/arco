@@ -37,6 +37,7 @@ pub async fn require(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let Some(permissions) = arco_uc::permissions::resolve_admitted_permissions(
         state.catalog_permissions.as_ref(),
+        "native_catalog",
         &ctx.tenant,
         &ctx.workspace,
         &ctx.request_id,

@@ -565,10 +565,10 @@ async fn create_table_as(
         "columns": [],
         "storage_location": storage_location
     });
-    if let Some(object) = properties.as_object() {
-        if !object.is_empty() {
-            body["properties"] = properties;
-        }
+    if let Some(object) = properties.as_object()
+        && !object.is_empty()
+    {
+        body["properties"] = properties;
     }
     uc_request_as(app, principal, "POST", "/tables", body).await
 }

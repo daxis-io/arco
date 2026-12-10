@@ -74,7 +74,7 @@ pub struct CloudTasksConfig {
 }
 
 fn default_task_timeout() -> Duration {
-    Duration::from_secs(30 * 60)
+    Duration::from_mins(30)
 }
 
 fn default_apply_queue_retry_config() -> bool {
@@ -99,8 +99,8 @@ impl Default for RetryConfig {
         Self {
             max_attempts: 5,
             min_backoff: Duration::from_secs(10),
-            max_backoff: Duration::from_secs(300),
-            max_retry_duration: Duration::from_secs(3600),
+            max_backoff: Duration::from_mins(5),
+            max_retry_duration: Duration::from_hours(1),
         }
     }
 }
@@ -260,7 +260,7 @@ mod gcp_impl {
     }
 
     /// HTTP request configuration for Cloud Tasks.
-    #[derive(Debug, Serialize)]
+    #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct HttpRequest {
         /// Target URL.
@@ -276,6 +276,69 @@ mod gcp_impl {
         /// OIDC token configuration.
         #[serde(skip_serializing_if = "Option::is_none")]
         oidc_token: Option<OidcToken>,
+    }
+
+    impl std::fmt::Debug for HttpRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HttpRequest")
+                .field("url", &arco_core::Redacted::new(&self.url))
+                .field("http_method", &self.http_method)
+                .field(
+                    "headers",
+                    &self.headers.as_ref().map(arco_core::Redacted::new),
+                )
+                .field("body", &self.body.as_ref().map(arco_core::Redacted::new))
+                .field(
+                    "oidc_token",
+                    &self.oidc_token.as_ref().map(arco_core::Redacted::new),
+                )
+                .finish()
+        }
+    }
+
+    #[cfg(test)]
+    mod credential_tests {
+        use super::*;
+
+        #[test]
+        fn cloud_tasks_request_debug_redacts_headers_body_and_url() {
+            let header = "cloud-tasks-dispatch-header-sentinel";
+            let body = base64::engine::general_purpose::STANDARD.encode("cloud-tasks-body-token");
+            let password = "cloud-tasks-url-password-sentinel";
+            let url = format!("https://user:{password}@worker.example");
+            let request = CreateTaskRequest {
+                task: CloudTask {
+                    name: None,
+                    http_request: HttpRequest {
+                        url: url.clone(),
+                        http_method: "POST".into(),
+                        headers: Some(std::collections::HashMap::from([(
+                            "X-Arco-Dispatch-Secret".into(),
+                            header.into(),
+                        )])),
+                        body: Some(body.clone()),
+                        oidc_token: Some(OidcToken {
+                            service_account_email: "worker@example".into(),
+                            audience: Some(url.clone()),
+                        }),
+                    },
+                    schedule_time: None,
+                    dispatch_deadline: None,
+                },
+            };
+            let debug = format!("{request:?}");
+            for (field, value) in [("headers", header), ("body", &body), ("url", password)] {
+                assert!(
+                    !debug.contains(value),
+                    "{field} leaked in Cloud Tasks Debug"
+                );
+            }
+            let wire = serde_json::to_value(request).expect("Cloud Tasks wire request");
+            let http = &wire["task"]["httpRequest"];
+            assert_eq!(http["headers"]["X-Arco-Dispatch-Secret"], header);
+            assert_eq!(http["body"], body);
+            assert_eq!(http["url"], url);
+        }
     }
 
     /// OIDC token configuration for authenticated tasks.
@@ -864,7 +927,7 @@ mod tests {
             "https://example.run.app",
         )
         .with_service_account("sa@my-project.iam.gserviceaccount.com")
-        .with_task_timeout(Duration::from_secs(60 * 60))
+        .with_task_timeout(Duration::from_hours(1))
         .with_retry_config(RetryConfig {
             max_attempts: 10,
             ..Default::default()
@@ -874,7 +937,7 @@ mod tests {
             config.service_account_email,
             Some("sa@my-project.iam.gserviceaccount.com".to_string())
         );
-        assert_eq!(config.task_timeout, Duration::from_secs(3600));
+        assert_eq!(config.task_timeout, Duration::from_hours(1));
         assert_eq!(config.retry_config.max_attempts, 10);
         assert!(config.apply_queue_retry_config);
     }
@@ -885,8 +948,8 @@ mod tests {
 
         assert_eq!(config.max_attempts, 5);
         assert_eq!(config.min_backoff, Duration::from_secs(10));
-        assert_eq!(config.max_backoff, Duration::from_secs(300));
-        assert_eq!(config.max_retry_duration, Duration::from_secs(3600));
+        assert_eq!(config.max_backoff, Duration::from_mins(5));
+        assert_eq!(config.max_retry_duration, Duration::from_hours(1));
     }
 
     #[test]

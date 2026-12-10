@@ -8,6 +8,7 @@ import json
 import threading
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
@@ -65,7 +66,7 @@ class _RecordingClient:
     def task_heartbeat(self, **kwargs: Any) -> None:
         _ = kwargs
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:
@@ -472,3 +473,27 @@ def test_owner_that_never_reports_terminal_leaves_the_work_redeliverable() -> No
         # Nothing terminal was recorded, so the next delivery must execute.
         assert _post_dispatch(port, envelope) == 500
         assert len(executions) == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ApiError(500, "storage unavailable"),
+        ApiError(503, "log upload retries exhausted"),
+        httpx.ConnectError("offline"),
+        ValueError("bad response"),
+    ],
+)
+def test_log_upload_failure_does_not_fail_completion(error: Exception) -> None:
+    class FailingLogsClient(_RecordingClient):
+        def upload_task_logs(self, **kwargs: Any) -> None:
+            assert kwargs["task_id"] == "ct1_run-123_daily-sales"
+            assert kwargs["attempt_id"] == "att-1"
+            assert kwargs["task_token"] == _sample_envelope_dict()["task_token"]
+            raise error
+
+    client = FailingLogsClient()
+    worker = _make_worker(lambda _ctx: AssetOut([], row_count=1), client)
+    envelope = WorkerDispatchEnvelope.from_dict(_sample_envelope_dict())
+    assert worker.handle_dispatch(envelope) is DispatchOutcome.EXECUTED
+    assert client.completed_calls[0]["outcome"] == "SUCCEEDED"

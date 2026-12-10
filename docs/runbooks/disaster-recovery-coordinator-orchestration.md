@@ -1,9 +1,10 @@
-# Runbook: Delta Coordinator + Orchestration Rebuild Disaster Recovery
+# Runbook: Delta Coordinator + Orchestration Exact-Recovery Disaster Recovery
 
 ## Scope
 This runbook covers:
 - Delta commit coordinator recovery for crash windows between reserve/log/idempotency/finalize.
-- Orchestration projection rebuild from explicit ledger manifests (no bucket-wide listing dependency).
+- Orchestration exact recovery from a retained pointer-selected publication cut.
+- Explicit legacy ledger-path salvage, which makes no equivalence claim.
 - Post-recovery validation checks.
 
 ## Required Environment
@@ -12,37 +13,52 @@ export ARCO_TENANT_ID="<tenant>"
 export ARCO_WORKSPACE_ID="<workspace>"
 export ARCO_STORAGE_BUCKET="<bucket>"
 export ARCO_API_URL="https://<arco-api>"
+export ARCO_API_TOKEN="<bearer-token-of-a-principal-with-table-MODIFY>"
 export ARCO_ORCH_COMPACTOR_URL="https://<arco-flow-compactor>"
 export ARCO_INTERNAL_TOKEN="<internal-oidc-or-service-token>"
+export WORKSPACE_ROOT="tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}"
 ```
+
+Object keys below are relative to the catalog bucket `${ARCO_STORAGE_BUCKET}`. Read, list and
+upload them with your storage provider's object tools.
 
 ## 1) Delta Commit Coordinator Recovery
 
 ### 1.1 Inspect current coordinator state
 ```bash
 TABLE_ID="<uuid-v7-table-id>"
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/delta/coordinator/${TABLE_ID}.json" \
-  | jq
+COORDINATOR_KEY="${WORKSPACE_ROOT}/delta/coordinator/${TABLE_ID}.json"
 ```
+Read `${COORDINATOR_KEY}`, save it as `/tmp/coordinator.json`, and pretty-print it with `jq`.
+
 Expected:
 - `inflight` is present when recovering a stuck commit.
 - `latest_version` may lag committed delta log version if crash occurred before finalize.
 
 ### 1.2 Replay the original commit request (same idempotency key + request body)
+Prerequisites:
+- `ARCO_API_TOKEN` authenticates a principal in the table's tenant and workspace that holds `MODIFY`
+  on the table.
+- The API's storage identity can write the `delta/` key families (coordinator state, staged payloads
+  and idempotency markers) and create logs under the table's `_delta_log/`, which is under `tables/`
+  for a table at its default root. `docs/guide/src/reference/storage-access-contract.md` lists them.
+
+Send the original request unchanged. Its `Idempotency-Key` header is the reservation's `commit_id`,
+and the request hash covers `read_version`, `staged_path` and the staged bytes, so any other
+`read_version` is refused as a different request body. Without the original request, rebuild it from
+the reservation read in 1.1:
 ```bash
-IDEMPOTENCY_KEY="<original-uuid-v7-key>"
-cat > /tmp/delta-commit-request.json <<JSON
-{
-  "read_version": -1,
-  "staged_path": "<original-staged-path>",
-  "staged_version": "<original-staged-version>",
-  "idempotency_key": "${IDEMPOTENCY_KEY}"
-}
-JSON
+IDEMPOTENCY_KEY=$(jq -r '.inflight.commit_id' /tmp/coordinator.json)
+jq '.inflight | {
+  read_version: (.read_version // (.version - 1)),
+  staged_path,
+  staged_version
+}' /tmp/coordinator.json > /tmp/delta-commit-request.json
 
 curl -sS -X POST \
   "${ARCO_API_URL}/api/v1/delta/tables/${TABLE_ID}/commits" \
+  -H "Authorization: Bearer ${ARCO_API_TOKEN}" \
+  -H "Idempotency-Key: ${IDEMPOTENCY_KEY}" \
   -H "Content-Type: application/json" \
   --data @/tmp/delta-commit-request.json | jq
 ```
@@ -50,27 +66,119 @@ Expected:
 - HTTP `200`
 - Response includes stable `version` and `delta_log_path` (retries return identical values).
 
+If the replay returns 409 `delta_coordinator_root_migration_required`, the coordinator state predates
+root binding and the request path cannot recover it. Follow
+`docs/runbooks/delta-coordinator-root-migration.md`, which finalizes the reservation when it binds
+the root, then replay the request again.
+
 ### 1.3 Verify idempotency marker + finalized coordinator state
 ```bash
 KEY_HASH=$(printf '%s' "${IDEMPOTENCY_KEY}" | shasum -a 256 | awk '{print $1}')
 PREFIX=${KEY_HASH:0:2}
 
 IDEMP_PATH="delta/idempotency/${TABLE_ID}/${PREFIX}/${KEY_HASH}.json"
-gcloud storage ls \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${IDEMP_PATH}"
-
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/delta/coordinator/${TABLE_ID}.json" \
-  | jq '{latest_version, inflight}'
 ```
+Confirm that `${WORKSPACE_ROOT}/${IDEMP_PATH}` exists, then read `${COORDINATOR_KEY}` and check it
+with `jq '{latest_version, inflight}'`.
+
 Expected:
 - Idempotency marker object exists.
 - `inflight` is `null`.
 - `latest_version` is at least the replayed `version`.
 
-## 2) Orchestration Projection Rebuild (Manifest-Driven)
+## 2) Orchestration Exact Recovery
 
-### 2.1 Build an explicit ledger rebuild manifest
+Run recovery on an offline compactor sized for the retained history in memory.
+Quiesce writers, in-process compactors, controllers and destructive repair on the
+destination. Keep the bucket-wide lock renewed through replay and installation.
+The held destination sequence must be at least the selected pointer epoch.
+Equality permits installation. Restore a regressed lock from its authoritative
+backup before retrying.
+
+Version 1 requires recorded push inputs back to genesis and the matching tenant
+key for each replayed batch. It cannot export a chain containing a pre-format
+revision or a legacy salvage publication. There is no legacy checkpoint importer
+in version 1. Cuts from preview writers that omitted batch origin also lack
+provenance. Retain a compatible compactor binary with the backup.
+Supply the current key through `ARCO_TENANT_SECRET_B64`.
+For rotations, supply earlier keys to the recovery compactor as a JSON array
+of base64 strings in `ARCO_FLOW_REPLAY_KEYS_B64`. The cut carries fingerprints.
+
+### 2.1 Export and retain a cut
+
+The export response is an opaque retained-cut file. Store it outside the
+projection failure domain, record its digest header in the recovery inventory,
+and retain the root transaction records and immutable super-manifests alongside it.
+
+```bash
+curl --fail-with-body -sS -D /tmp/orch-cut.headers -o /tmp/orch-cut.json \
+  -X POST "${ARCO_ORCH_COMPACTOR_URL}/export" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}"
+RETAINED_CUT_SHA256=$(awk -F': ' 'tolower($1) == "x-arco-retained-cut-sha256" { gsub("\\r", "", $2); print $2 }' /tmp/orch-cut.headers)
+test -n "${RETAINED_CUT_SHA256}"
+```
+
+Upload the exact bytes to the independent recovery location, then retain the
+reported SHA-256 with the cut inventory. Import requires that inventory value.
+
+### 2.2 Restore a verified cut
+
+Obtain a sealed selected-history cut and its SHA-256 digest from the recovery
+inventory. The cut contains the selected pointer ancestry, witnessed batches,
+effective fold inputs, and the baseline required to replay that history. Upload
+the verified cut beneath `state/orchestration/recovery-cuts/` and acquire
+`locks/orchestration.compaction.lock.json` through the normal distributed-lock
+operation. Record its current fencing sequence and read the destination pointer
+version from the storage backend's object metadata before recovery. Omit the
+version for an empty destination. The reconciler protects selected ancestors
+and their base and L0 artifacts across merges. Keep the witnessed ledger
+objects for that same history when configuring storage lifecycle policies.
+
+Back up root transaction records and immutable super-manifests through the
+control-plane DR procedure with the retained cut. Push projection manifests
+have no reverse index for historical read tokens, and their original manifest
+and artifact bytes remain part of the retained inventory.
+
+Trigger the fenced restore with the digest from that inventory. The request
+must include `retained_cut_path`, `retained_cut_sha256`, `fencing_token`, and
+`lock_path`. Include `expected_destination_pointer_version` for a non-empty
+destination.
+
+```bash
+RETAINED_CUT_KEY="state/orchestration/recovery-cuts/<sealed-cut>.json"
+RETAINED_CUT_SHA256="sha256:<digest-from-recovery-inventory>"
+FENCING_TOKEN="<held-lock-sequence>"
+LOCK_PATH="locks/orchestration.compaction.lock.json"
+EXPECTED_POINTER_VERSION="<destination-pointer-version>"
+```
+
+```bash
+curl --fail-with-body -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/restore" \
+  -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}" \
+  -H "Content-Type: application/json" \
+  --data "$(jq -n --arg path "${RETAINED_CUT_KEY}" --arg digest "${RETAINED_CUT_SHA256}" --arg expected "${EXPECTED_POINTER_VERSION}" --arg lock "${LOCK_PATH}" --argjson fence "${FENCING_TOKEN}" '{retained_cut_path: $path, retained_cut_sha256: $digest, fencing_token: $fence, lock_path: $lock} + if $expected == "" then {} else {expected_destination_pointer_version: $expected} end')" | jq
+```
+
+The service verifies the trusted digest, authority, scope, profile, ancestry,
+witnesses, events, policies and staged projection before fenced conditional
+installation. A changed destination pointer, missing authority, or corrupt cut
+fails before installation. Repeating an installed cut succeeds without replay.
+Before resuming writers, compare the installed pointer bytes, revision and
+watermarks with the retained cut. A successful `visible` response confirms
+pointer installation. A persisted-mode source may have a committed event beyond
+its visible watermark, and restore preserves that lag. A CAS-losing source
+snapshot is outside the selected cut.
+
+For a divergent prefix or conflicting immutable bytes, preserve the existing
+destination and use a clean destination with the same tenant and workspace IDs.
+
+### 2.3 Fenced legacy salvage
+
+`POST /legacy/salvage-rebuild` accepts an explicit ledger-path manifest with
+the same fencing fields. It is an operator-directed legacy salvage mode and
+makes no equivalence claim. It must not be used where a selected cut exists.
+
+#### Build an explicit ledger salvage manifest
 ```bash
 cat > /tmp/orch-rebuild-manifest.json <<JSON
 {
@@ -81,19 +189,19 @@ cat > /tmp/orch-rebuild-manifest.json <<JSON
 }
 JSON
 
-REBUILD_KEY="state/orchestration/rebuilds/$(date +%Y%m%d-%H%M%S).json"
-gcloud storage cp /tmp/orch-rebuild-manifest.json \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${REBUILD_KEY}"
+SALVAGE_KEY="state/orchestration/rebuilds/$(date +%Y%m%d-%H%M%S).json"
 ```
+Upload `/tmp/orch-rebuild-manifest.json` to `${WORKSPACE_ROOT}/${SALVAGE_KEY}`.
+
 Expected:
 - Rebuild manifest uploaded under `state/orchestration/rebuilds/`.
 
-### 2.2 Trigger `/rebuild`
+#### Submit the fenced salvage request
 ```bash
-curl -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/rebuild" \
+curl -sS -X POST "${ARCO_ORCH_COMPACTOR_URL}/legacy/salvage-rebuild" \
   -H "Authorization: Bearer ${ARCO_INTERNAL_TOKEN}" \
   -H "Content-Type: application/json" \
-  --data "{\"rebuild_manifest_path\":\"${REBUILD_KEY}\"}" | jq
+  --data "$(jq -n --arg path "${SALVAGE_KEY}" --arg lock "${LOCK_PATH}" --argjson fence "${FENCING_TOKEN}" '{salvage_manifest_path: $path, fencing_token: $fence, lock_path: $lock}')" | jq
 ```
 Expected:
 - HTTP `200`
@@ -102,19 +210,17 @@ Expected:
   - `manifest_revision` (new revision when state changed)
   - `visibility_status` (`"visible"` or `"persisted_not_visible"`)
 
-### 2.3 Verify manifest watermark advanced
+#### Verify legacy salvage output
+Read `${WORKSPACE_ROOT}/state/orchestration/manifest.pointer.json` into `POINTER`, then:
 ```bash
-POINTER=$(gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/state/orchestration/manifest.pointer.json")
 MANIFEST_PATH=$(printf '%s' "$POINTER" | jq -r '.manifest_path')
-
-gcloud storage cat \
-  "gs://${ARCO_STORAGE_BUCKET}/tenant=${ARCO_TENANT_ID}/workspace=${ARCO_WORKSPACE_ID}/${MANIFEST_PATH}" \
-  | jq '.watermarks'
 ```
+Read `${WORKSPACE_ROOT}/${MANIFEST_PATH}` and check it with `jq '.watermarks'`.
+
 Expected:
-- `last_visible_event_id` advances to the newest replayed event visible to readers.
-- `last_processed_at` updates to current recovery run time.
+- When salvage advances the committed event watermark, `last_processed_at`
+  records that processing time. Visible durability also advances
+  `last_visible_event_id`. Persisted durability preserves its prior value.
 
 ## 3) Post-Recovery Validation Checklist
 
@@ -127,7 +233,7 @@ cargo test -p arco-flow --features test-utils --tests
 Expected:
 - All commands exit `0`.
 - `idempotency_replay` proves crash-window replay/finalize safety.
-- `orchestration_rebuild_dr` proves rebuild equivalence + stale-watermark recovery without ledger listing.
+- `orchestration_rebuild_dr` checks full-projection parity for selected-history restore and exercises the legacy salvage path.
 
 If any step fails:
 - Do not advance rollout.

@@ -182,7 +182,7 @@ pub(crate) async fn register_table(
 
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -287,7 +287,7 @@ pub(crate) async fn list_tables(
         "Listing tables"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let (tables, next_cursor) = if reader.kind() == CatalogAuthorityKind::Legacy {
         page_by_key(
@@ -376,7 +376,7 @@ pub(crate) async fn get_table(
         "Getting table"
     );
 
-    let reader = catalog_authority::resolve_read(&state, &ctx)?;
+    let reader = catalog_authority::resolve_read(&state, &ctx).await?;
 
     let table = reader
         .get_native_table(&namespace, &name)
@@ -452,7 +452,7 @@ pub(crate) async fn update_table(
     );
 
     let access = catalog_authz::table_access(
-        &catalog_authority::resolve_read(&state, &ctx)?,
+        &catalog_authority::resolve_read(&state, &ctx).await?,
         catalog_authz::NATIVE_CATALOG,
         &namespace,
         &name,
@@ -460,7 +460,7 @@ pub(crate) async fn update_table(
     .await?;
     catalog_authz::require(&state, &ctx, &access, "update_table_denied").await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 
@@ -545,7 +545,7 @@ pub(crate) async fn drop_table(
     );
 
     let access = catalog_authz::table_access(
-        &catalog_authority::resolve_read(&state, &ctx)?,
+        &catalog_authority::resolve_read(&state, &ctx).await?,
         catalog_authz::NATIVE_CATALOG,
         &namespace,
         &name,
@@ -553,7 +553,7 @@ pub(crate) async fn drop_table(
     .await?;
     catalog_authz::require(&state, &ctx, &access, "drop_table_denied").await?;
 
-    let options = arco_catalog::write_options::WriteOptions::default()
+    let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
 

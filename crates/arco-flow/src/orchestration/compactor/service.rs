@@ -48,6 +48,7 @@ use metrics::{counter, gauge, histogram};
 use crate::error::{Error, Result};
 use crate::metrics::{labels as metric_labels, names as metric_names};
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
+use crate::orchestration::fold_capabilities;
 use crate::orchestration::ledger::LedgerWriter;
 use crate::orchestration::worker_pull::{PULL_RECHECK, PullUpdate};
 use crate::paths::{
@@ -66,8 +67,8 @@ use super::fold::{
 use super::manifest::{
     BASE_SNAPSHOT_DELETE_CHANNEL_VERSION, BaseSnapshot, DeltaDeletions, EventRange, L0Delta,
     LedgerRebuildManifest, MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL, OrchestrationManifest,
-    OrchestrationManifestPointer, OrchestrationPublicationWitness, RowCounts, TableArtifact,
-    TablePaths, Watermarks, next_manifest_id,
+    OrchestrationManifestPointer, OrchestrationPublicationWitness, PublicationOrigin,
+    PublicationReplay, RowCounts, TableArtifact, TablePaths, Watermarks, next_manifest_id,
 };
 use super::parquet_util::{
     read_partition_status, write_backfill_chunks, write_backfills, write_catalog_run_index,
@@ -76,6 +77,15 @@ use super::parquet_util::{
     write_schedule_state, write_schedule_ticks, write_sensor_evals, write_sensor_state,
     write_tasks, write_timers,
 };
+
+mod replay;
+
+#[derive(Clone, Copy)]
+enum PublicationMode<'a> {
+    Live(&'a BTreeSet<String>),
+    Salvage,
+    Replay(&'a OrchestrationManifest),
+}
 
 const SENSOR_EVAL_RETENTION_DAYS: i64 = 30;
 const IDEMPOTENCY_KEY_RETENTION_DAYS: i64 = 30;
@@ -119,18 +129,13 @@ const WORKER_PULL_L0_READ_CONCURRENCY: usize = 4;
 /// contain rows a fold removed in memory. Turning emission on does **not**
 /// repair that history: the projections must be rebuilt from the ledger.
 /// See `docs/runbooks/split-services-topology.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeltaTombstoneMode {
     /// Read, apply and preserve tombstones; never emit them.
+    #[default]
     Understand,
     /// Emit tombstones, stamp the delete-channel markers, and run retention.
     Emit,
-}
-
-impl Default for DeltaTombstoneMode {
-    fn default() -> Self {
-        Self::Understand
-    }
 }
 
 impl DeltaTombstoneMode {
@@ -346,9 +351,11 @@ impl From<arco_core::error::Error> for PublishManifestError {
 pub struct MicroCompactor {
     storage: ScopedStorage,
     tenant_secret: Redacted<Vec<u8>>,
+    historical_replay_keys: BTreeMap<String, Redacted<Vec<u8>>>,
     durability_mode: DurabilityMode,
     retention_limits: RetentionLimits,
     tombstone_mode: DeltaTombstoneMode,
+    lease_expiry_fold_supported: bool,
 }
 
 /// Result of a micro-compaction run.
@@ -374,13 +381,7 @@ impl MicroCompactor {
     /// Creates a new micro-compactor.
     #[must_use]
     pub fn new(storage: ScopedStorage) -> Self {
-        Self {
-            storage,
-            tenant_secret: Redacted::default(),
-            durability_mode: DurabilityMode::Visible,
-            retention_limits: RetentionLimits::from_env_or_default(),
-            tombstone_mode: DeltaTombstoneMode::from_env(),
-        }
+        Self::with_tenant_secret(storage, Vec::new())
     }
 
     /// Creates a new micro-compactor with a tenant HMAC secret.
@@ -389,9 +390,36 @@ impl MicroCompactor {
         Self {
             storage,
             tenant_secret: tenant_secret.into(),
+            historical_replay_keys: BTreeMap::new(),
             durability_mode: DurabilityMode::Visible,
             retention_limits: RetentionLimits::from_env_or_default(),
             tombstone_mode: DeltaTombstoneMode::from_env(),
+            lease_expiry_fold_supported: std::env::var("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY")
+                .is_ok_and(|value| value.eq_ignore_ascii_case("true")),
+        }
+    }
+
+    fn publication_replay(
+        &self,
+        mode: PublicationMode<'_>,
+        from_genesis: bool,
+        merged_to_base: bool,
+    ) -> PublicationReplay {
+        PublicationReplay {
+            tenant_id: self.storage.tenant_id().into(),
+            workspace_id: self.storage.workspace_id().into(),
+            format_version: 1,
+            fold_version: 1,
+            origin: Some(match mode {
+                PublicationMode::Salvage => PublicationOrigin::LedgerSalvage,
+                PublicationMode::Live(_) | PublicationMode::Replay(_) => PublicationOrigin::Live,
+            }),
+            from_genesis,
+            emit_tombstones: self.tombstone_mode.emits(),
+            terminal_run_days: self.retention_limits.terminal_run_days,
+            tenant_key_version: sha256_prefixed(self.tenant_secret.expose()),
+            merged_to_base,
+            visible_durability: self.durability_mode == DurabilityMode::Visible,
         }
     }
 
@@ -417,6 +445,34 @@ impl MicroCompactor {
     pub const fn with_delta_tombstones(mut self, tombstone_mode: DeltaTombstoneMode) -> Self {
         self.tombstone_mode = tombstone_mode;
         self
+    }
+
+    /// Enables the lease-expiry marker after all compactor readers are upgraded.
+    #[must_use]
+    pub const fn with_lease_expiry_fold_support(mut self, enabled: bool) -> Self {
+        self.lease_expiry_fold_supported = enabled;
+        self
+    }
+
+    /// Returns whether this compactor is configured to advertise lease expiry.
+    #[must_use]
+    pub const fn lease_expiry_fold_enabled(&self) -> bool {
+        self.lease_expiry_fold_supported
+    }
+
+    /// Returns whether this compactor may first enable `capability` on the
+    /// selected manifest (ADR-046, "Fold capability barrier").
+    ///
+    /// `lease_expiry.v1` is enabled only by compactors configured as ready.
+    /// `dependency_release.verified_output.v1` is enabled when its writer
+    /// requests the barrier or bound work is folded. A marker the manifest
+    /// already carries is never subject to this check.
+    fn fold_capability_ready(&self, capability: &str) -> bool {
+        match capability {
+            fold_capabilities::LEASE_EXPIRY_V1 => self.lease_expiry_fold_supported,
+            fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1 => true,
+            _ => false,
+        }
     }
 
     /// Loads the current manifest and fold state (base snapshot + L0 deltas).
@@ -481,11 +537,69 @@ impl MicroCompactor {
     ///
     /// Returns an error if storage reads/writes or Parquet encoding fail.
     pub async fn compact_events(&self, event_paths: Vec<String>) -> Result<CompactionResult> {
-        self.compact_events_internal(event_paths, None, None, None, None)
-            .await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(&BTreeSet::new()),
+        )
+        .await
     }
 
-    /// Rebuilds orchestration projection state from an explicit ledger manifest.
+    /// Publishes a manifest that records `capabilities` as required, before any
+    /// work that depends on them is written.
+    ///
+    /// This is the fold-capability rollout barrier: the published manifest has
+    /// schema version [`super::manifest::MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES`],
+    /// which compactors released before the barrier refuse on every compaction
+    /// and rebuild path. It is a no-op when the visible manifest already
+    /// requires every capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this build does not implement a capability, the
+    /// visible manifest cannot be validated, or publication fails.
+    pub async fn require_fold_capabilities(
+        &self,
+        capabilities: &BTreeSet<String>,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Live(capabilities),
+        )
+        .await
+    }
+
+    /// Fenced form of [`Self::require_fold_capabilities`] for callers that hold
+    /// the orchestration compaction lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::require_fold_capabilities`], or if the fencing token is stale.
+    pub async fn require_fold_capabilities_fenced(
+        &self,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
+        self.compact_events_internal(
+            Vec::new(),
+            Some(fencing_token),
+            Some(lock_path),
+            None,
+            None,
+            PublicationMode::Live(capabilities),
+        )
+        .await
+    }
+
+    /// Salvages explicit ledger paths in global ID order, without live-state equivalence.
     ///
     /// This path is deterministic and manifest-driven:
     /// - callers provide explicit ledger event paths
@@ -495,7 +609,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if rebuild manifest paths are invalid or compaction fails.
-    pub async fn rebuild_from_ledger_manifest(
+    pub async fn salvage_from_ledger_manifest(
         &self,
         rebuild_manifest: LedgerRebuildManifest,
     ) -> Result<CompactionResult> {
@@ -503,7 +617,15 @@ impl MicroCompactor {
         let event_paths = rebuild_manifest
             .event_paths_after_watermark(&manifest.watermarks)
             .map_err(|message| Error::Core(arco_core::Error::InvalidInput(message)))?;
-        self.compact_events(event_paths).await
+        self.compact_events_internal(
+            event_paths,
+            None,
+            None,
+            None,
+            None,
+            PublicationMode::Salvage,
+        )
+        .await
     }
 
     /// Rebuilds orchestration projection state from a stored rebuild manifest JSON.
@@ -511,7 +633,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if the rebuild manifest cannot be read/parsed or replay fails.
-    pub async fn rebuild_from_ledger_manifest_path(
+    pub async fn salvage_from_ledger_manifest_path(
         &self,
         rebuild_manifest_path: &str,
     ) -> Result<CompactionResult> {
@@ -522,7 +644,7 @@ impl MicroCompactor {
                     "failed to parse ledger rebuild manifest at {rebuild_manifest_path}: {e}"
                 )))
             })?;
-        self.rebuild_from_ledger_manifest(rebuild_manifest).await
+        self.salvage_from_ledger_manifest(rebuild_manifest).await
     }
 
     /// Fenced rebuild path for callers that hold the orchestration compaction lock.
@@ -534,7 +656,7 @@ impl MicroCompactor {
     ///
     /// Returns an error if the rebuild manifest cannot be read or the supplied
     /// fencing token is stale.
-    pub async fn rebuild_from_ledger_manifest_path_fenced(
+    pub async fn salvage_from_ledger_manifest_path_fenced(
         &self,
         rebuild_manifest_path: &str,
         fencing_token: u64,
@@ -547,7 +669,7 @@ impl MicroCompactor {
                     "failed to parse ledger rebuild manifest at {rebuild_manifest_path}: {e}"
                 )))
             })?;
-        self.rebuild_from_ledger_manifest_fenced(rebuild_manifest, fencing_token, lock_path)
+        self.salvage_from_ledger_manifest_fenced(rebuild_manifest, fencing_token, lock_path)
             .await
     }
 
@@ -556,7 +678,7 @@ impl MicroCompactor {
     /// # Errors
     ///
     /// Returns an error if replay fails or the supplied fencing token is stale.
-    pub async fn rebuild_from_ledger_manifest_fenced(
+    pub async fn salvage_from_ledger_manifest_fenced(
         &self,
         rebuild_manifest: LedgerRebuildManifest,
         fencing_token: u64,
@@ -572,6 +694,7 @@ impl MicroCompactor {
             Some(lock_path),
             None,
             None,
+            PublicationMode::Salvage,
         )
         .await
     }
@@ -591,13 +714,36 @@ impl MicroCompactor {
         fencing_token: u64,
         lock_path: &str,
     ) -> Result<CompactionResult> {
-        self.compact_events_internal(
+        self.compact_events_fenced_requiring(
+            event_paths,
+            &BTreeSet::new(),
+            fencing_token,
+            lock_path,
+        )
+        .await
+    }
+
+    /// Fenced compaction that also records `capabilities` as required.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compact_events_fenced`], or if this build does not implement
+    /// a requested capability.
+    pub async fn compact_events_fenced_requiring(
+        &self,
+        event_paths: Vec<String>,
+        capabilities: &BTreeSet<String>,
+        fencing_token: u64,
+        lock_path: &str,
+    ) -> Result<CompactionResult> {
+        Box::pin(self.compact_events_internal(
             event_paths,
             Some(fencing_token),
             Some(lock_path),
             None,
             None,
-        )
+            PublicationMode::Live(capabilities),
+        ))
         .await
     }
 
@@ -620,12 +766,13 @@ impl MicroCompactor {
                 Some(orchestration_compaction_lock_path()),
                 Some(update),
                 capture_projection.then_some(&mut projection),
+                PublicationMode::Live(&BTreeSet::new()),
             )
             .await?;
         Ok((result, projection))
     }
 
-    #[tracing::instrument(skip(self, event_paths, pull, projection), fields(event_count = event_paths.len()))]
+    #[tracing::instrument(skip(self, event_paths, pull, projection, mode), fields(event_count = event_paths.len()))]
     #[allow(clippy::too_many_lines)]
     async fn compact_events_internal(
         &self,
@@ -634,7 +781,22 @@ impl MicroCompactor {
         lock_path: Option<&str>,
         pull: Option<&PullUpdate<'_>>,
         projection: Option<&mut Option<(OrchestrationManifest, FoldState)>>,
+        mode: PublicationMode<'_>,
     ) -> Result<CompactionResult> {
+        let empty = BTreeSet::new();
+        let (replay, requested_capabilities) = match mode {
+            PublicationMode::Live(capabilities) => (None, capabilities),
+            PublicationMode::Salvage => (None, &empty),
+            PublicationMode::Replay(selected) => (Some(selected), &selected.fold_capabilities),
+        };
+        if let Some(capability) = fold_capabilities::first_unsupported(requested_capabilities) {
+            return Err(Error::Core(arco_core::Error::Validation {
+                message: format!(
+                    "compaction requires fold capability '{capability}', which this compactor \
+                     does not implement"
+                ),
+            }));
+        }
         let ack_started = Instant::now();
         'retry: for retry_attempt in 0..=COMPACTION_PUBLISH_RETRY_DELAYS_MS.len() {
             self.validate_fencing_lock(fencing_token, lock_path).await?;
@@ -697,8 +859,28 @@ impl MicroCompactor {
             }
             let mut visible_pointer_version = pointer_version.clone().unwrap_or_default();
             let previous_manifest = manifest.clone();
+            let from_genesis = previous_pointer.is_none()
+                && pull.is_none()
+                && self
+                    .storage
+                    .head_raw(arco_core::FlowPaths::orchestration_manifest_path())
+                    .await?
+                    .is_none();
+            let has_lease_expiry =
+                super::manifest::manifest_supports(&manifest, super::manifest::LEASE_EXPIRY_V1);
+            // Compactors configured as ready publish the lease-expiry marker.
+            // Once published, it is never removed.
+            let lease_expiry_enabled = has_lease_expiry || self.lease_expiry_fold_supported;
 
-            if event_paths.is_empty() && pull.is_none() {
+            // A capability-only request still publishes, so the barrier exists
+            // before any work that depends on it is written.
+            if pull.is_none()
+                && has_lease_expiry == lease_expiry_enabled
+                && event_paths.is_empty()
+                && fencing_token.is_none()
+                && replay.is_none_or(|m| m.manifest_id == super::manifest::INITIAL_MANIFEST_ID)
+                && requested_capabilities.is_subset(&manifest.fold_capabilities)
+            {
                 let mut visibility_status = CompactionVisibility::Visible;
                 let mut repair_pending = false;
                 if pointer_version.is_none() {
@@ -708,6 +890,14 @@ impl MicroCompactor {
                     // object's link, which a build before v0.1.5 set to the
                     // legacy root itself (#500).
                     manifest.previous_manifest_path = None;
+                    if from_genesis {
+                        manifest.replay = Some(self.publication_replay(mode, true, false));
+                        manifest.publication_witness =
+                            Some(OrchestrationPublicationWitness { events: Vec::new() });
+                    } else {
+                        // A mutable legacy manifest has no independent genesis proof.
+                        manifest.replay = None;
+                    }
                     match self
                         .publish_manifest(
                             &manifest,
@@ -811,9 +1001,57 @@ impl MicroCompactor {
                 events.push((path.clone(), event));
             }
 
-            // Ledger event IDs are the replay order. Producer clocks can skew, so
-            // timestamps are only event metadata and must not affect fold order.
+            // Sort within this batch; selected manifest order governs batches.
             events.sort_by(|a, b| a.1.event_id.cmp(&b.1.event_id));
+
+            if events
+                .windows(2)
+                .any(|pair| matches!(pair, [a, b] if a.1.event_id == b.1.event_id))
+            {
+                return Err(Error::from(arco_core::Error::InvalidInput(
+                    "ambiguous duplicate event ID in publication".into(),
+                )));
+            }
+
+            // Fold-capability barrier: never fold work whose semantics this
+            // build does not implement, and record what accepted work depends on.
+            let mut required_capabilities =
+                fold_capabilities::required_by(events.iter().map(|(_, event)| event));
+            required_capabilities.extend(requested_capabilities.iter().cloned());
+            if let Some(capability) = fold_capabilities::first_unsupported(&required_capabilities) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "orchestration events require fold capability '{capability}', which \
+                         this compactor does not implement; refusing to fold them"
+                    ),
+                }));
+            }
+            // Each capability is first enabled only under its own readiness
+            // rule (ADR-046). A marker the selected manifest already carries is
+            // kept whatever this compactor's configuration.
+            if let Some(capability) = required_capabilities.iter().find(|capability| {
+                !manifest.fold_capabilities.contains(*capability)
+                    && !self.fold_capability_ready(capability)
+            }) {
+                return Err(Error::Core(arco_core::Error::Validation {
+                    message: format!(
+                        "fold capability '{capability}' is not ready on this compactor; \
+                         refusing to enable it{}",
+                        fold_capability_readiness_hint(capability)
+                    ),
+                }));
+            }
+            // Deltas keep acceptance (chain) order in every workspace whose
+            // selected manifest carries the fold-capability barrier, whether or
+            // not lease expiry is enabled. Only readers that implement the
+            // barrier can read such a manifest, and they all merge ordered
+            // deltas, so a later accepted row survives a reload even when its
+            // event ID sorts below the row it replaced. Workspaces without a
+            // capability keep the original merge rule, so their histories
+            // reload unchanged.
+            let task_acceptance_ordered = lease_expiry_enabled
+                || !manifest.fold_capabilities.is_empty()
+                || !required_capabilities.is_empty();
 
             // Fold events into state, advancing the retention frontier at
             // deterministic event-order points (see `advance_retention_frontier`).
@@ -835,7 +1073,8 @@ impl MicroCompactor {
                 }
                 let rivers_retry = match (&event.data, pull) {
                     (
-                        OrchestrationEventData::TaskCompletionRecorded { run_id, .. },
+                        OrchestrationEventData::TaskCompletionRecorded { run_id, .. }
+                        | OrchestrationEventData::TaskLeaseExpired { run_id, .. },
                         Some(update),
                     ) => update.state.uses_rivers_retry(run_id),
                     _ => false,
@@ -904,22 +1143,28 @@ impl MicroCompactor {
                 event_count: u32::try_from(events.len()).unwrap_or(u32::MAX),
             };
 
-            let should_merge_to_base = if has_delta {
-                let mut projected_manifest = manifest.clone();
-                projected_manifest.l0_deltas.push(L0Delta {
-                    delta_id: "pending".to_string(),
-                    created_at: delta_created_at,
-                    event_range: event_range.clone(),
-                    tables: TablePaths::default(),
-                    row_counts: row_counts.clone(),
-                    deletions: None,
-                    deletion_count: deletions.total(),
-                });
-                projected_manifest.l0_count += 1;
-                projected_manifest.should_compact_l0()
-            } else {
-                manifest.should_compact_l0()
-            };
+            let should_merge_to_base = replay.and_then(|m| m.replay.as_ref()).map_or_else(
+                || {
+                    if has_delta {
+                        let mut projected_manifest = manifest.clone();
+                        projected_manifest.l0_deltas.push(L0Delta {
+                            delta_id: "pending".to_string(),
+                            created_at: delta_created_at,
+                            event_range: event_range.clone(),
+                            tables: TablePaths::default(),
+                            row_counts: row_counts.clone(),
+                            deletions: None,
+                            deletion_count: deletions.total(),
+                            task_acceptance_ordered,
+                        });
+                        projected_manifest.l0_count += 1;
+                        projected_manifest.should_compact_l0()
+                    } else {
+                        manifest.should_compact_l0()
+                    }
+                },
+                |inputs| inputs.merged_to_base,
+            );
 
             let had_existing_l0 = !manifest.l0_deltas.is_empty();
             let mut delta_id = None;
@@ -997,6 +1242,7 @@ impl MicroCompactor {
                     row_counts,
                     deletions: deletions_artifact,
                     deletion_count: deletions.total(),
+                    task_acceptance_ordered,
                 });
                 manifest.l0_count += 1;
                 delta_id = Some(new_delta_id);
@@ -1011,24 +1257,42 @@ impl MicroCompactor {
             // legacy version until those deltas merge away, so the declaration
             // is never a lie a later reader has to fail closed on.
             if self.tombstone_mode.emits() && manifest.delete_channel_markers_complete() {
-                manifest.schema_version = manifest
-                    .schema_version
-                    .max(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
+                manifest.promote_base_schema(MANIFEST_SCHEMA_VERSION_DELETE_CHANNEL);
             }
 
             let watermark_changed =
                 update_watermarks(&mut manifest, &events, &last_event, self.durability_mode);
-            let manifest_changed = storage_changed || watermark_changed || pull.is_some();
+            if watermark_changed && let Some(selected) = replay {
+                manifest.watermarks.last_processed_at = selected.watermarks.last_processed_at;
+            }
+            let feature_changed = !has_lease_expiry && lease_expiry_enabled;
+            // Work that depends on a fold capability enables it on the same
+            // barrier as every other capability.
+            let requirements_changed = required_capabilities
+                .iter()
+                .any(|capability| !manifest.fold_capabilities.contains(capability));
+            for capability in &required_capabilities {
+                manifest.enable_fold_capability(capability);
+            }
+            let manifest_changed = storage_changed
+                || watermark_changed
+                || pull.is_some()
+                || feature_changed
+                || requirements_changed
+                || (event_paths.is_empty() && (fencing_token.is_some() || replay.is_some()));
             if let Some(update) = pull {
-                manifest.schema_version = super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+                manifest.promote_base_schema(super::manifest::MANIFEST_SCHEMA_VERSION_WORKER_PULL);
                 let mut authority = update.state.clone();
                 // Only the pointer-selected manifest admits inline facts. Raw ledger listings
                 // cannot discover, replay, or grant authority from an abandoned proposal.
                 authority.events.clone_from(&update.events);
                 manifest.worker_pull = Some(authority);
                 manifest.publication_witness = None;
+                manifest.replay = None;
                 manifest.watermarks.last_processed_file = None;
             } else if manifest_changed {
+                manifest.replay =
+                    Some(self.publication_replay(mode, from_genesis, should_merge_to_base));
                 let witnessed_events = events
                     .iter()
                     .map(|(_, event)| event.clone())
@@ -1037,6 +1301,9 @@ impl MicroCompactor {
                     OrchestrationPublicationWitness::for_events(&witnessed_events)
                         .map_err(|message| Error::Serialization { message })?,
                 );
+            }
+            if lease_expiry_enabled {
+                manifest.enable_fold_capability(super::manifest::LEASE_EXPIRY_V1);
             }
 
             let mut visibility_status = CompactionVisibility::Visible;
@@ -1050,7 +1317,19 @@ impl MicroCompactor {
                             Error::configuration("worker-pull compaction requires a fence")
                         })?
                 } else {
-                    next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?
+                    let mut id =
+                        next_manifest_id(&manifest.manifest_id).map_err(Error::serialization)?;
+                    if retry_attempt > 0 || event_paths.is_empty() {
+                        while self
+                            .storage
+                            .head_raw(&orchestration_manifest_snapshot_path(&id))
+                            .await?
+                            .is_some()
+                        {
+                            id = next_manifest_id(&id).map_err(Error::serialization)?;
+                        }
+                    }
+                    id
                 };
                 manifest.previous_manifest_path = previous_pointer
                     .as_ref()
@@ -1349,7 +1628,23 @@ impl MicroCompactor {
         Ok(state)
     }
 
-    async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
+    /// Returns the pointer-selected orchestration manifest, or `None` when the
+    /// workspace has not published one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or the manifest it selects cannot be read.
+    pub async fn visible_manifest(&self) -> Result<Option<OrchestrationManifest>> {
+        let (manifest, _, pointer, _) = self.read_manifest_with_version().await?;
+        Ok(pointer.is_some().then_some(manifest))
+    }
+
+    /// Loads the selected manifest without reading projection artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer or manifest cannot be read or decoded.
+    pub async fn load_current_manifest_only(&self) -> Result<OrchestrationManifest> {
         let (manifest, _, _, _) = self.read_manifest_with_version().await?;
         Ok(manifest)
     }
@@ -1362,6 +1657,9 @@ impl MicroCompactor {
 
     /// Loads current fold state from base snapshot + L0 deltas.
     async fn load_current_state(&self, manifest: &OrchestrationManifest) -> Result<FoldState> {
+        manifest
+            .validate_delete_channel()
+            .map_err(|message| Error::Core(arco_core::Error::Validation { message }))?;
         let mut state = if let Some(ref snapshot_id) = manifest.base_snapshot.snapshot_id {
             self.load_snapshot_state(snapshot_id, &manifest.base_snapshot.tables)
                 .await?
@@ -1381,8 +1679,9 @@ impl MicroCompactor {
             .take(concurrency)
             .map(|delta| self.load_delta_projection(delta))
             .collect();
-        while let Some((delta_state, deletions)) = reads.try_next().await? {
-            state = merge_states(state, delta_state);
+        while let Some((delta_state, deletions, task_acceptance_ordered)) = reads.try_next().await?
+        {
+            state = merge_states(state, delta_state, task_acceptance_ordered);
             if let Some(deletions) = deletions {
                 apply_deletions(&mut state, &deletions);
             }
@@ -1583,7 +1882,7 @@ impl MicroCompactor {
     async fn load_delta_projection(
         &self,
         delta: &L0Delta,
-    ) -> Result<(FoldState, Option<DeltaDeletions>)> {
+    ) -> Result<(FoldState, Option<DeltaDeletions>, bool)> {
         let rows = self
             .load_delta_state(&delta.delta_id, &delta.tables)
             .await?;
@@ -1592,7 +1891,7 @@ impl MicroCompactor {
         } else {
             None
         };
-        Ok((rows, deletions))
+        Ok((rows, deletions, delta.task_acceptance_ordered))
     }
 
     /// Writes fold state to L0 delta Parquet files.
@@ -2018,9 +2317,35 @@ fn parse_root_read_token(read_token: &str) -> Result<&str> {
     })
 }
 
-/// Merges two fold states, preferring newer row versions.
+/// Explains how to make `capability` ready, for a refused enabling request.
+fn fold_capability_readiness_hint(capability: &str) -> &'static str {
+    if capability == fold_capabilities::LEASE_EXPIRY_V1 {
+        ". Only compactors with ARCO_FLOW_LEASE_EXPIRY_FOLD_READY set enable it"
+    } else {
+        ""
+    }
+}
+
+/// Merges selected deltas, preserving checked expiry effects in chain order.
 #[allow(clippy::too_many_lines)]
-fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
+fn merge_states(base: FoldState, delta: FoldState, task_acceptance_ordered: bool) -> FoldState {
+    // A checked expiry was folded against the selected predecessor. Its
+    // effects must survive even when its producer minted a lower event ID.
+    let expiry_versions: BTreeSet<_> = delta
+        .idempotency_keys
+        .values()
+        .filter(|row| {
+            row.event_type == "TaskLeaseExpired"
+                && row.idempotency_key.starts_with("lease_expired:")
+        })
+        .map(|row| row.event_id.clone())
+        .collect();
+    let expiry_runs: BTreeSet<_> = delta
+        .tasks
+        .values()
+        .filter(|task| expiry_versions.contains(&task.row_version))
+        .map(|task| task.run_id.clone())
+        .collect();
     let mut merged = base;
 
     // Merge runs (newer row_version wins)
@@ -2029,7 +2354,10 @@ fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
             .runs
             .entry(run_id)
             .and_modify(|existing| {
-                if let Some(merged_row) = merge_run_rows(vec![existing.clone(), row.clone()]) {
+                if task_acceptance_ordered || expiry_versions.contains(&row.row_version) {
+                    *existing = row.clone();
+                } else if let Some(merged_row) = merge_run_rows(vec![existing.clone(), row.clone()])
+                {
                     *existing = merged_row;
                 }
             })
@@ -2042,7 +2370,11 @@ fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
             .tasks
             .entry(key)
             .and_modify(|existing| {
-                if let Some(merged_row) = merge_task_rows(vec![existing.clone(), row.clone()]) {
+                if task_acceptance_ordered || expiry_versions.contains(&row.row_version) {
+                    *existing = row.clone();
+                } else if let Some(merged_row) =
+                    merge_task_rows(vec![existing.clone(), row.clone()])
+                {
                     *existing = merged_row;
                 }
             })
@@ -2054,7 +2386,9 @@ fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
             .catalog_run_index
             .entry(key)
             .and_modify(|existing| {
-                if let Some(merged_row) =
+                if task_acceptance_ordered || expiry_runs.contains(&row.run_id) {
+                    *existing = row.clone();
+                } else if let Some(merged_row) =
                     merge_catalog_run_index_rows(vec![existing.clone(), row.clone()])
                 {
                     *existing = merged_row;
@@ -2069,7 +2403,9 @@ fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
             .dep_satisfaction
             .entry(key)
             .and_modify(|existing| {
-                if let Some(merged_row) =
+                if task_acceptance_ordered || expiry_versions.contains(&row.row_version) {
+                    *existing = row.clone();
+                } else if let Some(merged_row) =
                     merge_dep_satisfaction_rows(vec![existing.clone(), row.clone()])
                 {
                     *existing = merged_row;
@@ -2184,7 +2520,9 @@ fn merge_states(base: FoldState, delta: FoldState) -> FoldState {
             .partition_status
             .entry(key)
             .and_modify(|existing| {
-                if let Some(merged_row) =
+                if task_acceptance_ordered || expiry_versions.contains(&row.row_version) {
+                    *existing = row.clone();
+                } else if let Some(merged_row) =
                     merge_partition_status_rows(vec![existing.clone(), row.clone()])
                 {
                     *existing = merged_row;
@@ -2572,7 +2910,8 @@ fn advance_retention_frontier(
 /// re-pruned on each load. This closes the read-path half of #345; the delta
 /// chain written before emission was enabled still needs a ledger rebuild.
 /// Row timestamps are producer-supplied; only the reference time is
-/// server-derived.
+/// server-derived. An expiry key is retained while a task row still refers
+/// to that event, even if that outlasts the ordinary retention window.
 fn prune_sensor_evals(state: &mut FoldState, retention_now: DateTime<Utc>) {
     let cutoff = retention_now - chrono::Duration::days(SENSOR_EVAL_RETENTION_DAYS);
     state
@@ -2591,9 +2930,20 @@ fn prune_sensor_evals(state: &mut FoldState, retention_now: DateTime<Utc>) {
 /// server-derived.
 fn prune_idempotency_keys(state: &mut FoldState, retention_now: DateTime<Utc>) {
     let cutoff = retention_now - chrono::Duration::days(IDEMPOTENCY_KEY_RETENTION_DAYS);
-    state
-        .idempotency_keys
-        .retain(|_, row| row.recorded_at >= cutoff);
+    let mut task_versions: Option<BTreeSet<&str>> = None;
+    let tasks = &state.tasks;
+    state.idempotency_keys.retain(|_, row| {
+        row.recorded_at >= cutoff
+            || (row.event_type == "TaskLeaseExpired"
+                && task_versions
+                    .get_or_insert_with(|| {
+                        tasks
+                            .values()
+                            .map(|task| task.row_version.as_str())
+                            .collect()
+                    })
+                    .contains(row.event_id.as_str()))
+    });
 }
 
 /// Server-derived age reference for a terminal run.
@@ -2825,13 +3175,14 @@ fn record_compaction_publish_retry(
     clippy::large_futures
 )]
 mod tests {
+    mod selected_history;
     use super::super::manifest::{MANIFEST_SCHEMA_VERSION_LEGACY, parse_manifest_id};
     use super::super::reconciler::{
         OrchestrationManifestPointerMissing, OrchestrationReconciler,
         OrchestrationReconciliationPolicy,
     };
     use super::*;
-    use crate::orchestration::compactor::fold::{DispatchOutboxRow, TimerRow};
+    use crate::orchestration::compactor::fold::{DispatchOutboxRow, TaskState, TimerRow};
     use crate::orchestration::events::{
         OrchestrationEventData, PartitionSelector, RunRequest, SensorEvalStatus, SourceRef,
         TaskDef, TaskOutcome, TickStatus, TimerType, TriggerInfo, TriggerSource,
@@ -2854,6 +3205,388 @@ mod tests {
         let storage = ScopedStorage::new(backend, "tenant", "workspace")?;
         let compactor = MicroCompactor::new(storage.clone());
         Ok((compactor, storage))
+    }
+
+    #[tokio::test]
+    async fn unsupported_fold_capability_cannot_be_loaded_for_controller_decisions() -> Result<()> {
+        let (compactor, _) = create_test_compactor().await?;
+        let mut manifest = OrchestrationManifest::new("revision");
+        manifest.enable_fold_capability("future_area.feature.v9");
+        assert!(compactor.load_current_state(&manifest).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_expiry_survives_projection_merge_with_an_older_event_id() {
+        for terminal in [false, true] {
+            let mut state = FoldState::new();
+            let mut run = make_run_triggered_event();
+            run.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAR".into();
+            state.fold_event(&run);
+            let mut plan = make_plan_created_event();
+            plan.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAS".into();
+            if let OrchestrationEventData::PlanCreated { tasks, .. } = &mut plan.data {
+                tasks.first_mut().expect("extract task").max_attempts =
+                    if terminal { 1 } else { 3 };
+            }
+            state.fold_event(&plan);
+            let mut started = make_task_started_event("attempt1");
+            started.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+            state.fold_event(&started);
+            if terminal {
+                state.runs.get_mut("run_01").unwrap().row_version =
+                    "01ARZ3NDEKTSV4RRFFQ69G5FAX".into();
+                state
+                    .tasks
+                    .get_mut(&("run_01".into(), "transform".into()))
+                    .unwrap()
+                    .row_version = "01ARZ3NDEKTSV4RRFFQ69G5FAY".into();
+                for row in state.catalog_run_index.values_mut() {
+                    row.row_version = "01ARZ3NDEKTSV4RRFFQ69G5FAY".into();
+                }
+            }
+            let before = state.clone();
+            let task = state
+                .tasks
+                .get(&("run_01".into(), "extract".into()))
+                .unwrap();
+            let mut expiry = OrchestrationEvent::new(
+                "tenant",
+                "workspace",
+                OrchestrationEventData::TaskLeaseExpired {
+                    run_id: "run_01".into(),
+                    task_key: "extract".into(),
+                    attempt: 1,
+                    attempt_id: "attempt1".into(),
+                    observed_row_version: task.row_version.clone(),
+                    observed_last_heartbeat_at: task.last_heartbeat_at,
+                    heartbeat_timeout_sec: 300,
+                },
+            );
+            expiry.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+            state.fold_event(&expiry);
+            let delta = delta_from_states(&before, &state);
+            let rebuilt = merge_states(before, delta, false);
+            assert_eq!(rebuilt.tasks, state.tasks);
+            assert_eq!(rebuilt.runs, state.runs);
+            assert_eq!(rebuilt.dep_satisfaction, state.dep_satisfaction);
+            assert_eq!(rebuilt.catalog_run_index, state.catalog_run_index);
+        }
+    }
+
+    #[test]
+    fn accepted_heartbeat_and_completion_survive_lower_event_ids() {
+        for completion in [false, true] {
+            let mut state = FoldState::new();
+            let mut run = make_run_triggered_event();
+            run.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAM".into();
+            state.fold_event(&run);
+            let mut plan = make_plan_created_event();
+            plan.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAN".into();
+            state.fold_event(&plan);
+            let mut started = make_task_started_event("attempt1");
+            started.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+            state.fold_event(&started);
+            let before = state.clone();
+            let data = if completion {
+                OrchestrationEventData::TaskFinished {
+                    run_id: "run_01".into(),
+                    task_key: "extract".into(),
+                    attempt: 1,
+                    attempt_id: "attempt1".into(),
+                    worker_id: "worker".into(),
+                    outcome: TaskOutcome::Succeeded,
+                    materialization_id: None,
+                    error_message: None,
+                    output: None,
+                    error: None,
+                    metrics: None,
+                    cancelled_during_phase: None,
+                    partial_progress_json: None,
+                    asset_key: None,
+                    partition_key: None,
+                    code_version: None,
+                }
+            } else {
+                OrchestrationEventData::TaskHeartbeat {
+                    run_id: "run_01".into(),
+                    task_key: "extract".into(),
+                    attempt: 1,
+                    attempt_id: "attempt1".into(),
+                    worker_id: "worker".into(),
+                    heartbeat_at: Some(Utc::now()),
+                    progress_pct: None,
+                    message: None,
+                }
+            };
+            let mut event = OrchestrationEvent::new("tenant", "workspace", data);
+            event.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+            state.fold_event(&event);
+            let delta = delta_from_states(&before, &state);
+            let legacy = merge_states(before.clone(), delta.clone(), false);
+            assert_ne!(
+                legacy.tasks, state.tasks,
+                "legacy deltas retain their original version ordering"
+            );
+            let rebuilt = merge_states(before, delta, true);
+            assert_eq!(rebuilt.tasks, state.tasks);
+            assert_eq!(rebuilt.runs, state.runs);
+            assert_eq!(rebuilt.dep_satisfaction, state.dep_satisfaction);
+            assert_eq!(rebuilt.catalog_run_index, state.catalog_run_index);
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_expiry_with_older_id_remains_visible_after_compaction() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let mut run = make_run_triggered_event();
+        run.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAM".into();
+        let mut plan = make_plan_created_event();
+        plan.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAN".into();
+        let mut started = make_task_started_event("attempt1");
+        started.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        for event in [run, plan, started] {
+            compactor
+                .compact_events(write_events(&storage, vec![event]).await?)
+                .await?;
+        }
+        let (_, before) = compactor.load_state().await?;
+        let task = before
+            .tasks
+            .get(&("run_01".into(), "extract".into()))
+            .unwrap();
+        assert_eq!(task.state, TaskState::Running);
+        let mut expiry = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskLeaseExpired {
+                run_id: "run_01".into(),
+                task_key: "extract".into(),
+                attempt: 1,
+                attempt_id: "attempt1".into(),
+                observed_row_version: task.row_version.clone(),
+                observed_last_heartbeat_at: task.last_heartbeat_at,
+                heartbeat_timeout_sec: 300,
+            },
+        );
+        expiry.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+        compactor
+            .compact_events(write_events(&storage, vec![expiry.clone()]).await?)
+            .await?;
+        let (_, after) = compactor.load_state().await?;
+        assert_eq!(
+            after
+                .tasks
+                .get(&("run_01".into(), "extract".into()))
+                .unwrap()
+                .state,
+            TaskState::RetryWait
+        );
+        assert!(after.idempotency_keys.contains_key(&expiry.idempotency_key));
+        assert!(
+            after
+                .tasks
+                .get(&("run_01".into(), "extract".into()))
+                .unwrap()
+                .retry_not_before
+                .unwrap()
+                > expiry.timestamp
+        );
+        let heartbeat = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: "run_01".into(),
+                task_key: "extract".into(),
+                attempt: 1,
+                attempt_id: "attempt1".into(),
+                worker_id: "worker".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        compactor
+            .compact_events(write_events(&storage, vec![heartbeat]).await?)
+            .await?;
+        let (_, after_heartbeat) = compactor.load_state().await?;
+        assert_eq!(
+            after_heartbeat
+                .tasks
+                .get(&("run_01".into(), "extract".into()))
+                .unwrap()
+                .state,
+            TaskState::RetryWait
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_expiry_evidence_while_the_attempt_waits_for_retry() {
+        let mut state = FoldState::new();
+        state.fold_event(&make_run_triggered_event());
+        state.fold_event(&make_plan_created_event());
+        state.fold_event(&make_task_started_event("attempt1"));
+        let task = state
+            .tasks
+            .get(&("run_01".into(), "extract".into()))
+            .unwrap();
+        let mut expiry = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskLeaseExpired {
+                run_id: "run_01".into(),
+                task_key: "extract".into(),
+                attempt: 1,
+                attempt_id: "attempt1".into(),
+                observed_row_version: task.row_version.clone(),
+                observed_last_heartbeat_at: task.last_heartbeat_at,
+                heartbeat_timeout_sec: 300,
+            },
+        );
+        expiry.timestamp = Utc::now() - chrono::Duration::days(40);
+        state.fold_event(&expiry);
+        prune_idempotency_keys(&mut state, Utc::now());
+        assert!(state.idempotency_keys.contains_key(&expiry.idempotency_key));
+        let mut next = make_task_started_event("attempt2");
+        if let OrchestrationEventData::TaskStarted { attempt, .. } = &mut next.data {
+            *attempt = 2;
+        }
+        next.idempotency_key = next.data.idempotency_key();
+        state.fold_event(&next);
+        prune_idempotency_keys(&mut state, Utc::now());
+        assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+    }
+
+    #[tokio::test]
+    async fn empty_compaction_publishes_reader_rollout_marker() -> Result<()> {
+        let (mut compactor, storage) = create_test_compactor().await?;
+        compactor.lease_expiry_fold_supported = false;
+        compactor.compact_events(vec![]).await?;
+        assert!(!super::super::manifest::manifest_supports(
+            &compactor.load_state().await?.0,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
+        compactor.lease_expiry_fold_supported = true;
+        compactor.compact_events(vec![]).await?;
+        assert!(super::super::manifest::manifest_supports(
+            &compactor.load_state().await?.0,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
+        compactor.lease_expiry_fold_supported = false;
+        compactor
+            .compact_events(write_events(&storage, vec![make_run_triggered_event()]).await?)
+            .await?;
+        let (manifest, _) = compactor.load_state().await?;
+        assert!(super::super::manifest::manifest_supports(
+            &manifest,
+            super::super::manifest::LEASE_EXPIRY_V1
+        ));
+        assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        Ok(())
+    }
+
+    /// B2 (review r4): a generic compaction request cannot first enable
+    /// `lease_expiry.v1` on a compactor that is not configured as ready, and it
+    /// refuses the whole request. Once a ready compactor has published the
+    /// marker, a readiness-off compactor keeps it.
+    #[tokio::test]
+    async fn lease_marker_is_first_enabled_only_by_a_ready_compactor() -> Result<()> {
+        use super::super::manifest::{LEASE_EXPIRY_V1, manifest_supports};
+        use crate::orchestration::fold_capabilities::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1;
+
+        let (_, storage) = create_test_compactor().await?;
+        let lease = BTreeSet::from([LEASE_EXPIRY_V1.to_string()]);
+        let dependency_release =
+            BTreeSet::from([DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1.to_string()]);
+        let off = || MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        off().compact_events(vec![]).await?;
+
+        for requested in [lease.clone(), &lease | &dependency_release] {
+            let error = off()
+                .require_fold_capabilities(&requested)
+                .await
+                .expect_err("an unready capability is refused");
+            assert!(
+                error.to_string().contains(LEASE_EXPIRY_V1)
+                    && error.to_string().contains("not ready"),
+                "{error}"
+            );
+            let (manifest, _) = off().load_state().await?;
+            assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+            assert!(
+                !manifest_supports(&manifest, DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1),
+                "a refused request enables nothing"
+            );
+        }
+
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(true)
+            .require_fold_capabilities(&lease)
+            .await?;
+        assert!(manifest_supports(
+            &off().load_state().await?.0,
+            LEASE_EXPIRY_V1
+        ));
+
+        // Rollback to a readiness-off compactor: requests naming the published
+        // marker succeed, and no compaction removes it.
+        off().require_fold_capabilities(&lease).await?;
+        off()
+            .require_fold_capabilities(&(&lease | &dependency_release))
+            .await?;
+        off()
+            .compact_events(write_events(&storage, vec![make_run_triggered_event()]).await?)
+            .await?;
+        let (manifest, _) = off().load_state().await?;
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        assert!(manifest_supports(
+            &manifest,
+            DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_legacy_and_ordered_deltas_reconstruct_in_selected_order() -> Result<()> {
+        let (compactor, storage) = create_test_compactor().await?;
+        let legacy = compactor.with_lease_expiry_fold_support(false);
+        let mut run = make_run_triggered_event();
+        run.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAM".into();
+        let mut plan = make_plan_created_event();
+        plan.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAN".into();
+        let mut start = make_task_started_event("attempt1");
+        start.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW".into();
+        legacy
+            .compact_events(write_events(&storage, vec![run, plan, start]).await?)
+            .await?;
+        let ordered = legacy.with_lease_expiry_fold_support(true);
+        let mut heartbeat = OrchestrationEvent::new(
+            "tenant",
+            "workspace",
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: "run_01".into(),
+                task_key: "extract".into(),
+                attempt: 1,
+                attempt_id: "attempt1".into(),
+                worker_id: "worker".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        heartbeat.event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".into();
+        ordered
+            .compact_events(write_events(&storage, vec![heartbeat.clone()]).await?)
+            .await?;
+        let (manifest, state) = ordered.load_state().await?;
+        assert!(!manifest.l0_deltas.first().unwrap().task_acceptance_ordered);
+        assert!(manifest.l0_deltas.last().unwrap().task_acceptance_ordered);
+        assert_eq!(
+            state.tasks[&("run_01".into(), "extract".into())].row_version,
+            heartbeat.event_id
+        );
+        Ok(())
     }
 
     /// Builds a compactor in rollout phase 2 (tombstone emission enabled).
@@ -3963,6 +4696,8 @@ mod tests {
             .get("backfill:bf-01:0")
             .expect("backfill run_key_index");
         assert_eq!(bf_index.run_id.as_str(), bf_run_id);
+        let (exact, _) = create_test_compactor().await?;
+        selected_history::assert_restores(&reloaded, &exact).await?;
 
         Ok(())
     }
@@ -5787,7 +6522,7 @@ mod tests {
         event_paths.extend(write_events(&rebuilt_storage, vec![dispatch]).await?);
         event_paths.extend(write_events(&rebuilt_storage, vec![started]).await?);
         rebuilt
-            .rebuild_from_ledger_manifest(LedgerRebuildManifest { event_paths })
+            .salvage_from_ledger_manifest(LedgerRebuildManifest { event_paths })
             .await?;
 
         let (_, rebuilt_state) = rebuilt.load_state().await?;
@@ -6299,6 +7034,7 @@ mod tests {
             completed_at: Option<DateTime<Utc>>,
         ) -> RunRow {
             RunRow {
+                fold_capabilities: BTreeSet::default(),
                 run_id: run_id.to_string(),
                 plan_id: format!("{run_id}_plan"),
                 state,
@@ -6514,9 +7250,9 @@ mod tests {
     #[test]
     fn deletions_from_states_records_all_removed_keys_sorted() {
         use crate::orchestration::compactor::fold::{DispatchStatus, RunRow, RunState};
-
         let now = Utc::now();
         let run_row = RunRow {
+            fold_capabilities: BTreeSet::default(),
             run_id: "run_01".to_string(),
             plan_id: "plan_01".to_string(),
             state: RunState::Succeeded,

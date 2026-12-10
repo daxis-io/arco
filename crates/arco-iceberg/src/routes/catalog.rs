@@ -15,8 +15,6 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tracing::instrument;
 
-use arco_catalog::write_options::WriteOptions;
-
 use crate::audit::{
     REASON_COMMIT_CACHED_FAILURE, REASON_COMMIT_CAS_CONFLICT, REASON_COMMIT_IN_PROGRESS,
     REASON_COMMIT_INTERNAL_ERROR, REASON_COMMIT_MULTI_TABLE, REASON_COMMIT_REQUIREMENTS_FAILED,
@@ -28,10 +26,29 @@ use crate::coordinator::{
     MultiTableCommitError, MultiTableTransactionCoordinator, TableCommitInput,
 };
 use crate::error::{IcebergError, IcebergResult};
-use crate::governance::TableLocationGovernance;
-use crate::idempotency::{IdempotencyMarker, canonical_request_hash};
+use crate::idempotency::{IdempotencyMarker, transaction_request_hash};
 use crate::pointer::{PointerStoreImpl, UpdateSource};
 use crate::routes::authority;
+
+/// The operation family a multi-table transaction binding records.
+const ICEBERG_MULTI_TABLE_COMMIT_FAMILY: &str = "iceberg_multi_table_commit";
+
+/// Caller bindings of one multi-table transaction record (ADR-045 section
+/// 7.1). They change no allow or deny decision.
+async fn transaction_bindings(
+    storage: &arco_core::ScopedStorage,
+    ctx: &IcebergRequestContext,
+    request_hash: &str,
+) -> IcebergResult<arco_catalog::ReplayBindings> {
+    arco_catalog::authz::ownership::request_replay_bindings(
+        storage,
+        authority::caller(ctx).as_ref(),
+        ICEBERG_MULTI_TABLE_COMMIT_FAMILY,
+        request_hash,
+    )
+    .await
+    .map_err(IcebergError::from)
+}
 use crate::routes::utils::{
     commit_idempotency_key, ensure_prefix, is_iceberg_table, join_namespace,
 };
@@ -105,9 +122,7 @@ async fn rename_table(
 
     let catalog = authority::write(&state, &ctx).await?;
 
-    let mut options = WriteOptions::default()
-        .with_actor(format!("iceberg-api:{}", ctx.tenant))
-        .with_request_id(&ctx.request_id);
+    let mut options = authority::write_options(&state, &ctx);
 
     if let Some(ref key) = ctx.idempotency_key {
         options = options.with_idempotency_key(key);
@@ -220,14 +235,7 @@ async fn commit_transaction(
             error_type: "BadRequestException",
         })?;
 
-    let request_value = serde_json::to_value(&commit_req).map_err(|e| IcebergError::Internal {
-        message: format!("Failed to serialize commit request: {e}"),
-    })?;
-    let request_hash =
-        canonical_request_hash(&request_value).map_err(|err| IcebergError::BadRequest {
-            message: format!("Invalid commit request: {err}"),
-            error_type: "BadRequestException",
-        })?;
+    let request_hash = transaction_request_hash(std::slice::from_ref(&commit_req))?;
 
     if let Some(reason) = commit_req.check_guardrails() {
         return Err(IcebergError::BadRequest {
@@ -242,7 +250,7 @@ async fn commit_transaction(
     let namespace_name = join_namespace(&identifier.namespace, &separator)?;
 
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let table = catalog
         .get_native_table(&namespace_name, &identifier.name)
@@ -265,8 +273,7 @@ async fn commit_transaction(
         principal: None,
     };
 
-    let governance = TableLocationGovernance::new(storage.clone(), ctx.workspace.clone());
-    let commit_service = CommitService::new(Arc::new(storage), governance);
+    let commit_service = CommitService::new(Arc::new(storage));
 
     let result = commit_service
         .commit_table(
@@ -382,19 +389,11 @@ async fn handle_multi_table_commit(
     IdempotencyMarker::validate_uuidv7(&tx_id)
         .map_err(|err| IcebergError::invalid_idempotency_key(err.to_string()))?;
 
-    let request_value =
-        serde_json::to_value(&req.table_changes).map_err(|e| IcebergError::Internal {
-            message: format!("Failed to serialize commit request: {e}"),
-        })?;
-    let request_hash =
-        canonical_request_hash(&request_value).map_err(|err| IcebergError::BadRequest {
-            message: format!("Invalid commit request: {err}"),
-            error_type: "BadRequestException",
-        })?;
+    let request_hash = transaction_request_hash(&req.table_changes)?;
 
     let separator = state.config.namespace_separator_decoded();
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
-    let catalog = authority::read(&state, &ctx)?;
+    let catalog = authority::read_for_write(&state, &ctx).await?;
 
     let mut table_inputs = Vec::with_capacity(req.table_changes.len());
     for change in req.table_changes {
@@ -443,19 +442,19 @@ async fn handle_multi_table_commit(
         principal: None,
     };
 
+    let bindings = transaction_bindings(&storage, &ctx, &request_hash).await?;
     let pointer_store = Arc::new(PointerStoreImpl::new(Arc::new(storage.clone())));
-    let governance = TableLocationGovernance::new(storage.clone(), ctx.workspace.clone());
-    let coordinator =
-        MultiTableTransactionCoordinator::new(Arc::new(storage), pointer_store, governance);
+    let coordinator = MultiTableTransactionCoordinator::new(Arc::new(storage), pointer_store);
 
     match coordinator
-        .commit(
+        .commit_with_bindings(
             tx_id,
             request_hash,
             table_inputs,
             source,
             &ctx.tenant,
             &ctx.workspace,
+            bindings,
         )
         .await
     {

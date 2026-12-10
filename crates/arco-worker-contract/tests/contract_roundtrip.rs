@@ -6,9 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use arco_worker_contract::{
-    CallbackErrorResponse, HeartbeatRequest, HeartbeatResponse, TaskCompletedRequest,
-    TaskStartedRequest, WorkerDispatchEnvelope, callback_task_id, deterministic_attempt_id,
-    parse_callback_task_id,
+    CallbackErrorResponse, HeartbeatRequest, HeartbeatResponse, PublicationDescriptor,
+    TASK_INPUTS_VERSION, TaskCompletedRequest, TaskInputBinding, TaskInputReadQuery, TaskInputs,
+    TaskOutputUploadQuery, TaskOutputUploadResponse, TaskStartedRequest, WorkerDispatchEnvelope,
+    callback_task_id, deterministic_attempt_id, parse_callback_task_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -39,6 +40,76 @@ where
 #[test]
 fn canonical_worker_dispatch_envelope_matches_fixture() {
     assert_fixture_roundtrip::<WorkerDispatchEnvelope>("worker_dispatch_envelope.json");
+    let parsed: WorkerDispatchEnvelope =
+        serde_json::from_value(fixture_value("worker_dispatch_envelope.json")).expect("fixture");
+    assert_eq!(parsed.requires_visible_output, Some(true));
+    let inputs = parsed.inputs.expect("fixture binds inputs");
+    assert_eq!(inputs.version, TASK_INPUTS_VERSION);
+    assert_eq!(
+        inputs.binding("raw.events"),
+        Some(&TaskInputBinding {
+            name: "raw.events".to_string(),
+            asset_key: "raw.events".to_string(),
+            task_key: "raw.events".to_string(),
+        })
+    );
+    assert_eq!(inputs.binding("raw.missing"), None);
+}
+
+#[test]
+fn task_inputs_wire_types_use_camel_case_and_are_optional() {
+    let inputs: TaskInputs = serde_json::from_value(json!({
+        "version": 1,
+        "bindings": [{"name": "raw.a", "asset_key": "raw.a", "task_key": "raw.a"}],
+    }))
+    .expect("snake_case binding aliases");
+    assert_eq!(inputs.bindings[0].asset_key, "raw.a");
+    let wire = serde_json::to_value(&inputs).expect("serialize inputs");
+    assert_eq!(wire["bindings"][0]["assetKey"], "raw.a");
+    assert_eq!(wire["bindings"][0]["taskKey"], "raw.a");
+
+    let empty: TaskInputs = serde_json::from_value(json!({"version": 1})).expect("no bindings");
+    assert!(empty.bindings.is_empty());
+
+    let mut legacy = fixture_value("worker_dispatch_envelope.json");
+    legacy.as_object_mut().expect("object").remove("inputs");
+    let parsed: WorkerDispatchEnvelope = serde_json::from_value(legacy).expect("older envelope");
+    assert_eq!(parsed.inputs, None);
+    assert!(
+        serde_json::to_value(parsed)
+            .expect("serialize")
+            .get("inputs")
+            .is_none()
+    );
+
+    let query: TaskInputReadQuery =
+        serde_json::from_value(json!({"attempt": 3, "attemptId": "att-3"})).expect("query");
+    let alias: TaskInputReadQuery =
+        serde_json::from_value(json!({"attempt": 3, "attempt_id": "att-3"})).expect("alias");
+    assert_eq!(query, alias);
+    assert_eq!(query.attempt_id, "att-3");
+}
+
+#[test]
+fn future_input_versions_roundtrip_without_interpreting_their_bindings() {
+    for future in [
+        json!({"version": 2, "bindings": {"layout": "future"}, "newField": [1, 2]}),
+        json!({"version": 2}),
+    ] {
+        let mut envelope = fixture_value("worker_dispatch_envelope.json");
+        envelope["inputs"] = future;
+        let parsed: WorkerDispatchEnvelope =
+            serde_json::from_value(envelope.clone()).expect("opaque inputs");
+        assert!(
+            parsed
+                .inputs
+                .as_ref()
+                .expect("future inputs")
+                .binding("raw.events")
+                .is_none()
+        );
+        assert_eq!(serde_json::to_value(parsed).expect("roundtrip"), envelope);
+    }
 }
 
 #[test]
@@ -52,6 +123,7 @@ fn worker_dispatch_envelope_accepts_legacy_snake_case_fixture() {
     assert_eq!(parsed.execution_location_id.as_deref(), Some("local-dev"));
     assert_eq!(parsed.partition_key, None);
     assert_eq!(parsed.heartbeat_timeout_sec, None);
+    assert_eq!(parsed.requires_visible_output, None);
 
     let serialized = serde_json::to_value(parsed).expect("serialize canonical envelope");
     assert!(serialized.get("taskId").is_some());
@@ -59,6 +131,7 @@ fn worker_dispatch_envelope_accepts_legacy_snake_case_fixture() {
     assert!(serialized.get("task_key").is_none());
     assert!(serialized.get("partitionKey").is_none());
     assert!(serialized.get("heartbeatTimeoutSec").is_none());
+    assert!(serialized.get("requiresVisibleOutput").is_none());
 }
 
 #[test]
@@ -73,6 +146,7 @@ fn worker_dispatch_envelope_accepts_snake_case_partition_scope_aliases() {
         "dispatch_id": "dispatch:run-123:analytics.daily_sales:1",
         "partition_key": "date=d:2026-01-01",
         "heartbeat_timeout_sec": 120,
+        "requires_visible_output": false,
         "worker_queue": "default-queue",
         "callback_base_url": "https://callbacks.example",
         "task_token": "token",
@@ -85,6 +159,63 @@ fn worker_dispatch_envelope_accepts_snake_case_partition_scope_aliases() {
 
     assert_eq!(parsed.partition_key.as_deref(), Some("date=d:2026-01-01"));
     assert_eq!(parsed.heartbeat_timeout_sec, Some(120));
+    assert_eq!(parsed.requires_visible_output, Some(false));
+}
+
+#[test]
+fn output_upload_wire_types_use_camel_case() {
+    let query: TaskOutputUploadQuery =
+        serde_json::from_value(json!({"attempt": 2, "attemptId": "att-2"})).expect("query");
+    assert_eq!(query.attempt, 2);
+    assert_eq!(query.attempt_id, "att-2");
+    let legacy: TaskOutputUploadQuery =
+        serde_json::from_value(json!({"attempt": 2, "attempt_id": "att-2"})).expect("alias");
+    assert_eq!(legacy, query);
+
+    let checksum = "ab".repeat(32);
+    let publication = PublicationDescriptor::parquet_v1(
+        "outputs/run-1/analytics.daily/attempt-2-att-2/part-00000.parquet",
+        "opaque-version",
+        checksum.clone(),
+        42,
+    );
+    assert_eq!(publication.version, 1);
+    assert_eq!(publication.manifest_id, format!("sha256:{checksum}"));
+    assert_eq!(
+        publication.schema_ref,
+        format!("sha256:{checksum}#parquet-schema")
+    );
+    assert_eq!(publication.format, "parquet");
+    assert!(publication.owner_evidence.is_none());
+
+    let response = TaskOutputUploadResponse {
+        created: true,
+        publication,
+    };
+    let wire = serde_json::to_value(&response).expect("serialize response");
+    assert_eq!(wire["created"], true);
+    assert_eq!(wire["publication"]["objectVersion"], "opaque-version");
+    assert_eq!(wire["publication"]["checksumSha256"], checksum);
+    assert!(wire["publication"].get("ownerEvidence").is_none());
+    let parsed: TaskOutputUploadResponse = serde_json::from_value(wire).expect("roundtrip");
+    assert_eq!(parsed, response);
+
+    let too_large: CallbackErrorResponse = serde_json::from_value(json!({
+        "error": "payload_too_large",
+        "message": "Task output exceeds the upload limit of 4194304 bytes",
+        "limitBytes": 4_194_304,
+    }))
+    .expect("413 body");
+    assert_eq!(too_large.limit_bytes, Some(4_194_304));
+    let legacy: CallbackErrorResponse =
+        serde_json::from_value(fixture_value("callback_error_payload.json")).expect("fixture");
+    assert_eq!(legacy.limit_bytes, None);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("limitBytes")
+            .is_none()
+    );
 }
 
 #[test]

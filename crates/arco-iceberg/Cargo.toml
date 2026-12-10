@@ -39,6 +39,11 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 http = { workspace = true }
 
+# Iceberg table metadata (ADR-047). iceberg 0.11 has no optional features
+# (`default = []`). Until the commit, create and register paths move onto it,
+# only the metadata corpus test (tests/metadata_corpus.rs) uses it.
+iceberg = { workspace = true }
+
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -71,6 +76,9 @@ metrics-exporter-prometheus = { workspace = true }
 gcp_auth = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Tests publish ADR-045 format-capability markers; runtime builds never
+# enable the marker writer.
+arco-catalog = { path = "../arco-catalog", default-features = false, features = ["format-marker-admin"] }
 arco-test-utils = { path = "../arco-test-utils", default-features = false }
 tempfile = { workspace = true }
 tokio-test = { workspace = true }

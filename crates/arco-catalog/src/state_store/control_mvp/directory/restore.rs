@@ -712,10 +712,10 @@ pub(in super::super) async fn dense_eight_level_path(directory: &Directory) -> R
                     [2; 32]
                 },
             };
-            if index == 0 {
-                if let Some(previous) = selected {
-                    assert_eq!(child, previous);
-                }
+            if index == 0
+                && let Some(previous) = selected
+            {
+                assert_eq!(child, previous);
             }
             children.push(child);
         }

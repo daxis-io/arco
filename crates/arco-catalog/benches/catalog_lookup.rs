@@ -51,6 +51,7 @@ async fn setup_catalog(
             storage_root: None,
             created_at: now_ms,
             updated_at: now_ms,
+            owner_principal_id: None,
         })
         .collect();
 
@@ -68,6 +69,7 @@ async fn setup_catalog(
                 properties_json: None,
                 created_at: now_ms,
                 updated_at: now_ms,
+                owner_principal_id: None,
             })
         })
         .collect();
@@ -98,6 +100,7 @@ async fn setup_catalog(
         updated_at: now_ms,
         properties_json: None,
         storage_root: None,
+        owner_principal_id: None,
     }];
     let catalogs_bytes = parquet_util::write_catalogs(&catalogs).expect("write catalogs");
     let catalogs_path =

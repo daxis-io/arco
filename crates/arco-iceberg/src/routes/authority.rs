@@ -2,11 +2,47 @@
 
 use std::sync::Arc;
 
+use arco_catalog::authz::formats::{FormatAccess, load_format_gate};
 use arco_catalog::{CatalogAuthority, CatalogAuthorityKind, StateScope, Tier1Compactor};
 
 use crate::context::IcebergRequestContext;
 use crate::error::{IcebergError, IcebergResult};
 use crate::state::IcebergState;
+
+/// Write options for an Iceberg catalog mutation.
+///
+/// They carry the request's verified principal as the catalog caller
+/// (ADR-045 phase P2): the write records it as actor and, after the scope's
+/// format-capability marker, as the owner of a create, and binds the receipt.
+/// They change no allow or deny decision.
+pub(super) fn write_options(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> arco_catalog::write_options::WriteOptions {
+    let mut options = arco_catalog::write_options::WriteOptions::default()
+        .with_actor(format!("iceberg-api:{}", ctx.tenant))
+        .with_request_id(&ctx.request_id);
+    if let Some(caller) = caller(ctx) {
+        options = options.with_caller(caller);
+    }
+    if let Some(sink) = state.decision_sink.clone() {
+        options = options.with_decision_sink(sink);
+    }
+    options
+}
+
+/// The verified caller of the request, when the hosting server injected a
+/// principal.
+pub(super) fn caller(
+    ctx: &IcebergRequestContext,
+) -> Option<arco_catalog::authz::enforce::CatalogCaller> {
+    arco_catalog::authz::ownership::workspace_request_caller(
+        &ctx.tenant,
+        &ctx.workspace,
+        ctx.user_id.as_deref(),
+        &ctx.request_id,
+    )
+}
 
 pub(super) fn is_control_v1(state: &IcebergState, ctx: &IcebergRequestContext) -> bool {
     state
@@ -15,7 +51,43 @@ pub(super) fn is_control_v1(state: &IcebergState, ctx: &IcebergRequestContext) -
         == CatalogAuthorityKind::ControlV1
 }
 
-pub(super) fn read(
+/// Resolves the request's catalog authority for a read, after the production
+/// activation check for reads (ADR-045 section 14.3).
+pub(super) async fn read(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Read).await?;
+    read_unchecked(state, ctx)
+}
+
+/// Resolves the catalog authority of a handler that reads the catalog and
+/// then writes (a commit, drop, register or property update), after the
+/// production activation check for writes (ADR-045 section 14.3).
+pub(super) async fn read_for_write(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Write).await?;
+    read_unchecked(state, ctx)
+}
+
+/// Refuses a request in a scope whose format-capability marker this binary
+/// cannot serve for `access`: an invalid marker, a marker bound to another
+/// scope, or one above this binary's levels (ADR-045 section 14.3).
+async fn require_format_access(
+    state: &IcebergState,
+    ctx: &IcebergRequestContext,
+    access: FormatAccess,
+) -> IcebergResult<()> {
+    let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
+    load_format_gate(&storage, access)
+        .await
+        .map_err(IcebergError::from)?;
+    Ok(())
+}
+
+fn read_unchecked(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
@@ -38,6 +110,7 @@ pub(super) async fn write(
     state: &IcebergState,
     ctx: &IcebergRequestContext,
 ) -> IcebergResult<CatalogAuthority> {
+    require_format_access(state, ctx, FormatAccess::Write).await?;
     let storage = ctx.scoped_storage(Arc::clone(&state.storage))?;
     if is_control_v1(state, ctx) {
         return CatalogAuthority::control_v1_bound(

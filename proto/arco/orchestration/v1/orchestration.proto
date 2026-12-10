@@ -235,6 +235,36 @@ message WorkerDispatchEnvelope {
   // Workers should heartbeat at a small fraction of this value. Absent for
   // envelopes from older control planes.
   optional uint32 heartbeat_timeout_sec = 17;
+  // Whether this task's success stays RUNNING in public run state until an
+  // owner-verified publication is recorded for the attempt. When true, the
+  // worker uploads its output through PUT /api/v1/tasks/{taskId}/output and
+  // sends the returned descriptor on completion, or reports failure. Absent
+  // for envelopes from older control planes.
+  optional bool requires_visible_output = 18;
+  // Upstream inputs the accepted plan binds to this task in the same run. The
+  // worker reads each through GET /api/v1/tasks/{taskId}/inputs/{name}.
+  // Present for runs with an accepted plan, even when it binds none; absent
+  // for envelopes from older control planes and for legacy runs.
+  optional WorkerTaskInputs inputs = 19;
+}
+
+// Upstream inputs bound to one task attempt.
+message WorkerTaskInputs {
+  // Binding format version; 1.
+  uint32 version = 1;
+  // Bound inputs, sorted by name.
+  repeated WorkerTaskInputBinding bindings = 2;
+}
+
+// One upstream input, bound to an upstream task in the same run.
+message WorkerTaskInputBinding {
+  // Input name used in the read route; in version 1, the upstream asset's
+  // canonical key.
+  string name = 1;
+  // Canonical key of the upstream asset.
+  string asset_key = 2;
+  // Upstream task key in the same run.
+  string task_key = 3;
 }
 
 // Request body for task-started callbacks.
@@ -364,6 +394,9 @@ message WorkerCallbackError {
   optional uint32 received_attempt = 5;
   optional string expected_attempt_id = 6;
   optional string received_attempt_id = 7;
+  // Largest accepted request body in bytes, on a payload_too_large (413)
+  // rejection of a task output upload.
+  optional uint64 limit_bytes = 8;
 }
 
 message ManualTrigger {
@@ -677,6 +710,24 @@ message RunRequested {
   optional string code_version = 7;
 }
 
+message RunRequestRejected {
+  string run_key = 1;
+  string reason = 2;
+  string message = 3;
+  optional string manifest_sha256 = 4;
+  uint32 planner_version = 5;
+}
+
+message BackfillLegacyRejected {
+  string backfill_id = 1;
+  string reason = 2;
+}
+
+message BackfillPlanningFailed {
+  string backfill_id = 1;
+  string reason = 2;
+}
+
 message BackfillCreated {
   string backfill_id = 1;
   string client_request_id = 2;
@@ -708,10 +759,9 @@ message BackfillStateChanged {
 
 // Authoritative typed orchestration event envelope for cross-process commits.
 //
-// This file intentionally exposes the append-only event contract consumed by
-// `CommitOrchestrationBatch` and root transactions. Storage-only event shapes
-// should live outside the public proto tree instead of being tunneled here as
-// ad hoc JSON payloads.
+// The transaction APIs admit only RunCancelRequested. Other variants are
+// retained for the typed event contract and do not grant append authority.
+// Storage-only event shapes should live outside the public proto tree.
 message OrchestrationEventEnvelope {
   string event_id = 1;
   uint32 event_version = 2;
@@ -742,5 +792,8 @@ message OrchestrationEventEnvelope {
     BackfillStateChanged backfill_state_changed = 37;
     TaskOutputVisibilityChanged task_output_visibility_changed = 38;
     TaskCompletionRecorded task_completion_recorded = 39;
+    RunRequestRejected run_request_rejected = 40;
+    BackfillLegacyRejected backfill_legacy_rejected = 41;
+    BackfillPlanningFailed backfill_planning_failed = 42;
   }
 }

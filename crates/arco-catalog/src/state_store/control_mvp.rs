@@ -262,6 +262,8 @@ pub struct ControlMvpStateStore {
     cache_namespace: Option<DurableAuthorityBinding>,
     durable_authority_binding: Option<Arc<DurableAuthorityBinding>>,
     absent_restore_fence: Option<Arc<ControlMvpRestoreFenceWitness>>,
+    #[cfg(feature = "test-utils")]
+    pub(crate) inline_fixture_ids: bool,
     bounded_recovery_bytes: Option<Arc<std::sync::Mutex<usize>>>,
 }
 
@@ -664,6 +666,8 @@ impl ControlMvpStateStore {
             cache_namespace: None,
             durable_authority_binding: None,
             absent_restore_fence: None,
+            #[cfg(feature = "test-utils")]
+            inline_fixture_ids: false,
             bounded_recovery_bytes: None,
         };
         store.with_read_cache_config(ControlMvpReadCacheConfig::default())
@@ -957,6 +961,18 @@ impl ControlMvpStateStore {
             |request_id| format!("tx-{next_sequence:020}-{request_id}-{suffix}"),
         );
         let manifest_id = format!("manifest-{next_sequence:020}-{suffix}");
+
+        // The loopback renderer may race stock prewrites or another render of the same key.
+        #[cfg(feature = "test-utils")]
+        let (tx_id, manifest_id) = if self.inline_fixture_ids {
+            let nonce = Ulid::new();
+            (
+                format!("inline-{nonce}-{tx_id}"),
+                format!("inline-{nonce}-{manifest_id}"),
+            )
+        } else {
+            (tx_id, manifest_id)
+        };
 
         Ok(ControlMvpTxn {
             store: self.clone(),
@@ -4161,7 +4177,7 @@ impl ControlMvpMaintenanceWorker {
                     )
                     .await?;
                 for object in &page.objects {
-                    let path = object.path.to_string();
+                    let path = object.path.clone();
                     let id = path
                         .strip_prefix(&manifest_prefix)
                         .and_then(|path| path.strip_suffix(".json"))
@@ -4316,7 +4332,7 @@ impl ControlMvpMaintenanceWorker {
             .objects
             .into_iter()
             .filter_map(|object| {
-                let path = object.path.to_string();
+                let path = object.path.clone();
                 let suffix = if directory_phase {
                     path.strip_prefix(&directory_prefix)
                         .and_then(|path| path.strip_prefix("pages/"))
@@ -4608,10 +4624,9 @@ impl ControlMvpMaintenanceWorker {
         }
         if let Some(cursor) = continuation
             && self.lifecycle.as_legacy_scoped().is_some()
+            && let Some(plan) = maintenance::expired_pin_page(self, now, cursor).await?
         {
-            if let Some(plan) = maintenance::expired_pin_page(self, now, cursor).await? {
-                return Ok(plan);
-            }
+            return Ok(plan);
         }
         let base_prefix = format!("{}/", self.store.paths.base_prefix());
         let mut protected = BTreeSet::new();
@@ -6977,6 +6992,43 @@ impl ArcoStateReader for ControlMvpStateStore {
 }
 
 impl ControlMvpStateStore {
+    /// Selects the authenticated current revision once for a compound read.
+    pub(crate) async fn read_current(&self) -> Result<Option<impl ArcoStateReader>> {
+        let (token, source) = if self.authority_format == 8 {
+            let base = self.pin_bounded_base().await?;
+            let Some(token) = base.token(self) else {
+                return Ok(None);
+            };
+            (
+                token,
+                ControlMvpRetainedSource::Bounded {
+                    store: Box::new(self.clone()),
+                    base: Box::new(base),
+                },
+            )
+        } else {
+            let Some((pointer, _, _)) = self.load_pinned_pointer().await? else {
+                return Ok(None);
+            };
+            let manifest = self.load_manifest_for_pointer(&pointer).await?;
+            let token = self
+                .token(pointer.manifest_id, pointer.logical_sequence)
+                .with_manifest_witness(pointer.manifest_checksum_sha256);
+            (
+                token,
+                ControlMvpRetainedSource::Manifest {
+                    store: Box::new(self.clone()),
+                    manifest: Box::new(manifest),
+                },
+            )
+        };
+        Ok(Some(ControlMvpRetainedReader {
+            scope: self.scope.clone(),
+            token,
+            source,
+        }))
+    }
+
     async fn retained_reader_at(&self, token: StateToken) -> Result<ControlMvpRetainedReader> {
         if token.scope() != &self.scope {
             return Err(validation_failed(
@@ -9292,8 +9344,7 @@ fn segment_rows_for_state(state: &ControlMvpStateObject) -> Vec<ControlMvpSegmen
                 logical_ordinal: state
                     .outbox_start_ordinal
                     .unwrap_or(0)
-                    .checked_add(u64::try_from(ordinal).unwrap_or(u64::MAX))
-                    .unwrap_or(u64::MAX),
+                    .saturating_add(u64::try_from(ordinal).unwrap_or(u64::MAX)),
                 origin_sequence: entry.origin_sequence,
                 expires_at_ms: None,
             }

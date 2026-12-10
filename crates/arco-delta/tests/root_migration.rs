@@ -1728,6 +1728,75 @@ async fn a_default_root_first_stage_that_loses_the_bind_goes_ahead() {
     .await;
 }
 
+#[tokio::test]
+async fn a_rewrite_that_leaves_the_state_unbound_still_refuses_a_foreign_next_log() {
+    // 0.3.0 history with a log the coordinator never reserved at the version
+    // it would reserve next. While the guard reads that version, another
+    // writer rewrites the coordinator state with the same bytes, so the state
+    // has a new version but still no root. A new version alone does not show
+    // that a concurrent first write bound the root and committed that log, so
+    // the guard reads the state again and still refuses.
+    let (backend, storage) = racing_storage();
+    let registered = DeltaPaths::new(Uuid::now_v7(), ROOT).expect("registered root");
+    let canonical = DeltaPaths::legacy(Uuid::now_v7());
+    for paths in [&registered, &canonical] {
+        let root = paths.table_root();
+        let state_path = paths.coordinator_state();
+        let state = seed_v030_state(
+            &storage,
+            paths,
+            &DeltaCoordinatorState {
+                latest_version: 1,
+                inflight: None,
+            },
+        )
+        .await;
+        for version in 0..=1 {
+            put_log(&storage, paths, version, log(version)).await;
+        }
+        put_log(&storage, paths, 2, log(20)).await;
+        let before = objects(&storage).await;
+
+        let rival = backend.rival_scope();
+        let (rewrite_path, rewrite) = (state_path.clone(), state.clone());
+        backend.arm_rival(&paths.delta_log_json(2).expect("log path"), async move {
+            rival
+                .put_raw(&rewrite_path, rewrite, WritePrecondition::None)
+                .await
+                .expect("the rival rewrite");
+        });
+        let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), paths.clone());
+        let staged = coordinator.stage_commit_payload(log(2)).await;
+        assert!(backend.rival_ran(), "{root}: the rival ran");
+        assert!(
+            matches!(&staged, Err(DeltaError::Conflict { message }) if message == MIGRATION_REQUIRED),
+            "{root}: expected {MIGRATION_REQUIRED}, got {staged:?}"
+        );
+
+        let after = objects(&storage).await;
+        assert_ne!(
+            after[&state_path], before[&state_path],
+            "{root}: the rival gave the state a new version"
+        );
+        assert!(
+            after.keys().eq(before.keys()),
+            "{root}: the refused stage writes no object"
+        );
+        assert_eq!(
+            storage.get_raw(&state_path).await.expect("state"),
+            state,
+            "{root}: the state keeps the rival's unbound bytes"
+        );
+        assert!(
+            state_json(&storage, paths)
+                .await
+                .get("table_root")
+                .is_none(),
+            "{root}: the state has no root binding"
+        );
+    }
+}
+
 fn assert_state_changed(result: &Result<RootMigrationReport, RootMigrationError>) {
     assert!(
         matches!(

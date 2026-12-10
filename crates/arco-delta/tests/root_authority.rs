@@ -78,6 +78,55 @@ async fn first_stage_binds_the_root_before_an_alternate_stage() {
 }
 
 #[tokio::test]
+async fn first_owner_group_binds_the_registered_root() {
+    let (storage, registered, _) = fixture();
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered.clone());
+    let event = Uuid::now_v7();
+    let receipts = coordinator
+        .commit_owner_appends(&[(event, payload())], Utc::now())
+        .await
+        .expect("finalized first group");
+    let receipt = receipts.get(&event).expect("member receipt");
+    assert_eq!(
+        receipt.delta_log_path,
+        registered.delta_log_json(0).expect("log path")
+    );
+    let state = storage
+        .get_raw(&registered.coordinator_state())
+        .await
+        .expect("bound coordinator");
+    let state: Value = serde_json::from_slice(&state).expect("state JSON");
+    assert_eq!(state.get("table_root"), Some(&json!(ROOT)));
+}
+
+#[tokio::test]
+async fn owner_appends_reject_an_alternate_bound_root_before_staging() {
+    let (storage, registered, legacy) = fixture();
+    let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered);
+    coordinator
+        .ensure_root_authority()
+        .await
+        .expect("bind registered root");
+    let alternate = DeltaCommitCoordinator::with_paths(storage.clone(), legacy);
+    let event = Uuid::now_v7();
+    assert!(matches!(
+        alternate.commit_owner_appends(&[(event, payload())], Utc::now()).await,
+        Err(DeltaError::Conflict { message }) if message == "delta_coordinator_root_mismatch"
+    ));
+    assert!(matches!(
+        alternate.commit_owner_append(&event.to_string(), payload(), Utc::now()).await,
+        Err(DeltaError::Conflict { message }) if message == "delta_coordinator_root_mismatch"
+    ));
+    assert!(
+        storage
+            .list("delta/staging/")
+            .await
+            .expect("staging objects")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn replay_requires_the_bound_commit_root() {
     let (storage, registered, legacy) = fixture();
     let coordinator = DeltaCommitCoordinator::with_paths(storage.clone(), registered);

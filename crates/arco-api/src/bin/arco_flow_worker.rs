@@ -20,6 +20,9 @@
 //! graceful shutdown: a redelivered dispatch then fails at the
 //! `DoesNotExist` data write. Making redelivery resume instead is separate
 //! work.
+//!
+//! The separate `pull-once <request-id>` command runs one managed Delta pilot task through
+//! the worker-pull HTTP API.
 
 use std::{io::Write as _, sync::Arc};
 
@@ -49,6 +52,9 @@ use arco_flow::orchestration::worker_contract::WorkerDispatchEnvelope;
 use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve};
 use arco_storage::from_bucket;
 
+#[path = "arco_flow_worker/pull_once.rs"]
+mod pull_once;
+
 const DEFAULT_ASSET_NAMESPACE: &str = "pipeline";
 const DEFAULT_ASSET_NAME: &str = "orders_smoke";
 const DEFAULT_WORKER_ID: &str = "arco-flow-worker-smoke";
@@ -56,7 +62,7 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 180;
 const VERIFY_POLL_SECS: u64 = 5;
 /// Timeout for each API request the worker makes, including the callbacks.
 /// It bounds the dispatch critical section, which the drain never cancels.
-const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone)]
 struct AppState {
@@ -884,13 +890,17 @@ fn build_orders_parquet(rows: &[OrderRow]) -> Result<Vec<u8>> {
     )
     .context("failed to build Arrow batch")?;
 
+    write_parquet_batch(&batch)
+}
+
+fn write_parquet_batch(batch: &RecordBatch) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     let props = WriterProperties::builder().build();
     {
-        let mut writer =
-            ArrowWriter::try_new(&mut buffer, schema, Some(props)).context("parquet writer")?;
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props))
+            .context("parquet writer")?;
         writer
-            .write(&batch)
+            .write(batch)
             .context("failed to write parquet batch")?;
         writer.close().context("failed to close parquet writer")?;
     }
@@ -1079,9 +1089,17 @@ fn storage_from_config(config: &WorkerConfig) -> Result<ScopedStorage> {
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(LogFormat::Pretty);
-    let config = config_from_env()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
 
+    if args.first().is_some_and(|arg| arg == "pull-once") {
+        let [_, request_id] = args.as_slice() else {
+            bail!("usage: arco_flow_worker pull-once <request-id>");
+        };
+        let response = pull_once::run(request_id).await?;
+        return print_json_response(&response);
+    }
+
+    let config = config_from_env()?;
     if args.first().is_some_and(|arg| arg == "driver") {
         let response = run_driver(config).await?;
         print_json_response(&response)?;
@@ -1149,6 +1167,8 @@ mod tests {
             execution_location_id: None,
             partition_key: None,
             heartbeat_timeout_sec: Some(300),
+            requires_visible_output: None,
+            inputs: None,
             worker_queue: "default-queue".to_string(),
             callback_base_url: "https://api.example".to_string(),
             task_token: "token".to_string(),

@@ -1572,6 +1572,7 @@ mod tests {
                 updated_at: 11,
                 properties_json: Some(r#"{"tier":"gold"}"#.to_string()),
                 storage_root: Some("s3://warehouse/main".to_string()),
+                owner_principal_id: None,
             }],
             namespaces: vec![NamespaceRecord {
                 id: "schema-1".to_string(),
@@ -1582,6 +1583,7 @@ mod tests {
                 updated_at: 13,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             }],
             tables: vec![TableRecord {
                 id: "table-1".to_string(),
@@ -1594,6 +1596,7 @@ mod tests {
                 updated_at: 15,
                 table_type: Some("MANAGED".to_string()),
                 properties_json: Some(r#"{"owner":"analytics"}"#.to_string()),
+                owner_principal_id: None,
             }],
             columns: vec![ColumnRecord {
                 id: "column-1".to_string(),
@@ -1612,7 +1615,7 @@ mod tests {
         storage: &ScopedStorage,
         state: CatalogState,
     ) -> CatalogShadowSourceIdentity {
-        let snapshot = tier1_snapshot::write_catalog_snapshot(storage, 7, &state)
+        let snapshot = tier1_snapshot::write_catalog_snapshot(storage, 7, &state, None)
             .await
             .expect("write catalog snapshot");
         let manifest_id = format_manifest_id(snapshot.version);
@@ -2397,6 +2400,7 @@ mod tests {
                 updated_at: 13,
                 properties_json: None,
                 storage_root: None,
+                owner_principal_id: None,
             });
             for table_index in 0..10 {
                 let table_id = format!("table-{namespace_index}-{table_index}");
@@ -2411,6 +2415,7 @@ mod tests {
                     updated_at: 15,
                     table_type: Some("MANAGED".to_string()),
                     properties_json: None,
+                    owner_principal_id: None,
                 });
                 state.columns.push(ColumnRecord {
                     id: format!("column-{namespace_index}-{table_index}"),

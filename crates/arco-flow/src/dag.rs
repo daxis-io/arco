@@ -233,10 +233,10 @@ where
         let mut ready: BTreeSet<(K, usize)> = BTreeSet::new();
 
         for idx in self.graph.node_indices() {
-            if in_degree.get(&idx).copied().unwrap_or(0) == 0 {
-                if let Some(value) = self.graph.node_weight(idx) {
-                    ready.insert((key_fn(value), idx.index()));
-                }
+            if in_degree.get(&idx).copied().unwrap_or(0) == 0
+                && let Some(value) = self.graph.node_weight(idx)
+            {
+                ready.insert((key_fn(value), idx.index()));
             }
         }
 
@@ -256,10 +256,10 @@ where
             for neighbor in self.graph.neighbors_directed(idx, Direction::Outgoing) {
                 if let Some(deg) = in_degree.get_mut(&neighbor) {
                     *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        if let Some(value) = self.graph.node_weight(neighbor) {
-                            ready.insert((key_fn(value), neighbor.index()));
-                        }
+                    if *deg == 0
+                        && let Some(value) = self.graph.node_weight(neighbor)
+                    {
+                        ready.insert((key_fn(value), neighbor.index()));
                     }
                 }
             }

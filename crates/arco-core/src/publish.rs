@@ -509,18 +509,17 @@ where
     match pointer_result {
         WriteResult::Success { version } => {
             let mut repair_pending = false;
-            if let Some((legacy_path, legacy_payload)) = legacy_mirror {
-                if let Err(error) = storage
+            if let Some((legacy_path, legacy_payload)) = legacy_mirror
+                && let Err(error) = storage
                     .put_raw(legacy_path, legacy_payload, WritePrecondition::None)
                     .await
-                {
-                    repair_pending = true;
-                    tracing::warn!(
-                        path = %legacy_path,
-                        error = %error,
-                        "legacy mirror write failed after pointer CAS"
-                    );
-                }
+            {
+                repair_pending = true;
+                tracing::warn!(
+                    path = %legacy_path,
+                    error = %error,
+                    "legacy mirror write failed after pointer CAS"
+                );
             }
             Ok(SnapshotPointerPublishOutcome::Visible {
                 pointer_version: version,

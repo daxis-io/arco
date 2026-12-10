@@ -10,6 +10,7 @@ use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 
+use arco_catalog::authz::formats::NewFormatPermit;
 use arco_catalog::authz::privileges::Privilege;
 use arco_catalog::managed_delta::resolve_analytical_storage;
 use arco_core::error::Error as CoreError;
@@ -157,12 +158,28 @@ async fn reject_event_stream_target(
 struct DeltaTarget {
     paths: DeltaPaths,
     log_storage: ScopedStorage,
+    /// The scope's new-format permit, for a write target after the marker.
+    new_format_permit: Option<NewFormatPermit>,
 }
 
 impl DeltaTarget {
-    fn coordinator(&self, catalog: &ScopedStorage) -> DeltaCommitCoordinator {
-        DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
+    /// The target's coordinator. Its own commits replay through the payload
+    /// hash; a write target's coordinator holds the scope's permit after the
+    /// marker, so a native in-flight commit it recovers keeps its exact
+    /// fingerprint in the receipt.
+    fn coordinator(&self, catalog: &ScopedStorage) -> UnityCatalogResult<DeltaCommitCoordinator> {
+        // UC preview commits stage on the server: an identical retry
+        // re-stages the same bytes at a new object version, so fresh commits
+        // replay through the payload hash, not the exact fingerprint.
+        let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), self.paths.clone())
             .with_log_storage(self.log_storage.clone())
+            .with_server_managed_staging();
+        match &self.new_format_permit {
+            Some(permit) => coordinator
+                .with_new_format_permit(permit)
+                .map_err(map_delta_error),
+            None => Ok(coordinator),
+        }
     }
 }
 
@@ -175,6 +192,22 @@ async fn require_catalog_managed_delta_table(
     privilege: Privilege,
 ) -> UnityCatalogResult<DeltaTarget> {
     reject_event_stream_target(state, ctx, storage, table_id).await?;
+    let new_format_permit = if privilege == Privilege::Modify {
+        // A commit writes: the production activation check for writes
+        // (ADR-045 section 14.3), and the scope's new-format permit when the
+        // marker is active.
+        common::require_format_access(
+            state,
+            ctx,
+            arco_catalog::authz::formats::FormatAccess::Write,
+        )
+        .await?;
+        arco_catalog::authz::formats::new_format_permit_if_active(storage)
+            .await
+            .map_err(common::map_catalog_error)?
+    } else {
+        None
+    };
     let table_id_text = table_id.to_string();
     let reader = common::authoritative_catalog_reader(state, ctx)
         .await?
@@ -245,6 +278,7 @@ async fn require_catalog_managed_delta_table(
     Ok(DeltaTarget {
         paths,
         log_storage: analytical.unwrap_or_else(|| storage.clone()),
+        new_format_permit,
     })
 }
 
@@ -272,28 +306,28 @@ fn validate_version_range(
     start_version: Option<i64>,
     end_version: Option<i64>,
 ) -> UnityCatalogResult<()> {
-    if let Some(start_version) = start_version {
-        if start_version < 0 {
-            return Err(UnityCatalogError::BadRequest {
-                message: "start_version must be >= 0".to_string(),
-            });
-        }
+    if let Some(start_version) = start_version
+        && start_version < 0
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "start_version must be >= 0".to_string(),
+        });
     }
 
-    if let Some(end_version) = end_version {
-        if end_version < 0 {
-            return Err(UnityCatalogError::BadRequest {
-                message: "end_version must be >= 0".to_string(),
-            });
-        }
+    if let Some(end_version) = end_version
+        && end_version < 0
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "end_version must be >= 0".to_string(),
+        });
     }
 
-    if let (Some(start_version), Some(end_version)) = (start_version, end_version) {
-        if start_version > end_version {
-            return Err(UnityCatalogError::BadRequest {
-                message: "start_version must be <= end_version".to_string(),
-            });
-        }
+    if let (Some(start_version), Some(end_version)) = (start_version, end_version)
+        && start_version > end_version
+    {
+        return Err(UnityCatalogError::BadRequest {
+            message: "start_version must be <= end_version".to_string(),
+        });
     }
 
     Ok(())
@@ -612,10 +646,10 @@ fn ensure_table_uri_matches(
     requested_table_uri: &str,
     expected_table_uri: Option<&str>,
 ) -> UnityCatalogResult<()> {
-    if let Some(expected_table_uri) = expected_table_uri {
-        if requested_table_uri != expected_table_uri {
-            return Err(table_uri_mismatch_error(table_id));
-        }
+    if let Some(expected_table_uri) = expected_table_uri
+        && requested_table_uri != expected_table_uri
+    {
+        return Err(table_uri_mismatch_error(table_id));
     }
 
     Ok(())
@@ -731,7 +765,7 @@ pub(crate) async fn get_delta_preview_commits(
         Privilege::Select,
     )
     .await?;
-    let coordinator = target.coordinator(&storage);
+    let coordinator = target.coordinator(&storage)?;
     let finalized = preview_finalized_version(&coordinator, &target).await?;
     let backfill_state = load_backfill_state(&storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {
@@ -789,7 +823,7 @@ async fn handle_commit_registration(
             })?;
     validate_idempotency_key(&idempotency_key)?;
 
-    let coordinator = target.coordinator(storage);
+    let coordinator = target.coordinator(storage)?;
     let finalized = preview_finalized_version(&coordinator, target).await?;
     let backfill_state = load_backfill_state(storage, table_id).await?;
     let expected_uri = backfill_state
@@ -879,7 +913,7 @@ async fn handle_backfill_registration(
     }
 
     let table_id = target.paths.table_id();
-    let coordinator = target.coordinator(storage);
+    let coordinator = target.coordinator(storage)?;
     let finalized = preview_finalized_version(&coordinator, target).await?;
     let backfill_state = load_backfill_state(storage, table_id).await?;
     if finalized.is_none() && backfill_state.is_none() {

@@ -2835,17 +2835,16 @@ impl StorageBackend for CacheRaceBackend {
             self.storage_governance_heads.fetch_add(1, Ordering::SeqCst);
             self.storage_governance_head_notify.notify_waiters();
         }
-        if let Some(meta) = meta.as_mut() {
-            if let Some(identity) = self
+        if let Some(meta) = meta.as_mut()
+            && let Some(identity) = self
                 .pinned_identities
                 .lock()
                 .expect("pinned identity lock")
                 .get(path)
-            {
-                meta.size = identity.size;
-                meta.version.clone_from(&identity.version);
-                meta.etag.clone_from(&identity.etag);
-            }
+        {
+            meta.size = identity.size;
+            meta.version.clone_from(&identity.version);
+            meta.etag.clone_from(&identity.etag);
         }
         Ok(meta)
     }

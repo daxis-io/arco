@@ -64,6 +64,7 @@ worker-written object path.
 | Task becomes dispatchable | Control plane | `DispatchRequested`; `dispatch_outbox` |
 | Queue accepts dispatch | Dispatch adapter | `DispatchEnqueued`; `dispatch_outbox` |
 | Worker reports callback facts | Worker callback API | `TaskStarted`, optional `TaskHeartbeat`, and `TaskFinished`; `tasks` |
+| Owner verifies a published output | Worker callback API and storage owner | `TaskOutputVisibilityChanged`; `tasks`, and under the verified-output rule `dep_satisfaction` and `partition_status` |
 | Retry wait or timeout is scheduled | Timer controller | `TimerRequested`, `TimerEnqueued`, `TimerFired`; `timers` |
 | Schedule tick is evaluated | Schedule controller | `ScheduleTicked`; `schedule_ticks` and `schedule_state` |
 | Sensor is evaluated | Sensor controller | `SensorEvaluated`; `sensor_state` and `sensor_evals` |
@@ -80,19 +81,21 @@ published projection evidence, OpenAPI/proto contracts, or a runnable test.
 A workspace manifest deployer may declare an asset with
 `publishes_output=False`. Manual, scheduled, sensor, and backfill runs and
 reruns freeze this choice in their accepted plans and may complete it without
-a verified output. Dependencies are released on computation success for every
-upstream task, including tasks that publish output; downstream execution does not
-wait for publication verification. Computation-only partitions update
-`last_materialization_*` and appear materialized even though no verified data
-version is created. Assets publish output by default.
+a verified output. A computation-only upstream releases its dependents as soon
+as its computation succeeds. An upstream that publishes output releases them
+only once that output is verified; see [Dependency release](#dependency-release).
+Computation-only partitions update `last_materialization_*` on computation
+success and appear materialized even though no verified data version is
+created. Assets publish output by default.
 
 Automation binds the currently deployed workspace manifest when a run is
 accepted. Its frozen plan contains the manifest checksum, task declarations,
 and dependency graph; recovery uses that plan rather than current definitions.
-Missing or unreadable manifest data prevents acceptance and can be retried.
+Unavailable manifest storage prevents acceptance and can be retried. Backfill
+creation rejects malformed or mismatched manifest metadata with HTTP 400.
 Backfill chunks group work for progress tracking; each partition key has a
-separate run. A partition key is applied to every selected task, matching the
-current manual-run planner. Range and filter backfills bind the manifest used
+separate run. Each run's key is scoped to its tasks as described in
+[Partition scope](#partition-scope). Range and filter backfills bind the manifest used
 to resolve their partition list when the backfill is accepted; each resulting
 run separately binds the deployed manifest when that run is accepted. Range
 selection supports a single static or time dimension. Multi-asset backfills
@@ -102,12 +105,218 @@ assets are not added. Select every desired asset in a schedule. Automation is
 unsupported by the worker-pull pilot. Chunk `runKey` is a versioned prefix for
 new chunks, `runId` is omitted, and `partitionRuns` lists each partition run.
 Month and year windows use the start date (`d:YYYY-MM-01` and `d:YYYY-01-01`).
+A partition planning rejection fails its chunk and causes the backfill to fail
+once its chunks have settled. If a redeploy removes the selected asset or makes
+the pinned range or filter incompatible with its partitioning, planning fails
+the entire backfill once instead of rejecting each partition.
 
-Pre-upgrade backfills with legacy chunks or unpinned range/filter selectors finish
-in-flight runs, then fail once with a reason and must be recreated. The API
-provides create, list, get, resume and chunks routes; it has no pause or cancel
-routes. Terminal states remain terminal. Projection merges select the greatest
-state version and then row version.
+Operators control a backfill with `POST /api/v1/workspaces/{workspace_id}/backfills/{backfill_id}/pause`,
+`/resume`, and `/cancel`. Pause stops new chunks and child-run admissions. In-flight
+runs continue. Resume continues planning from the existing chunks. Cancel makes
+the backfill `CANCELLED` immediately and requests cancellation of each child
+whose execution is still non-terminal, using the same operation as cancelling
+that run directly. Children that have finished computing may finish publishing
+required outputs. Their chunks settle normally and the parent stays cancelled.
+A cancelled child's chunk shows `FAILED`. A requested chunk whose children never
+started stays `PLANNED`. A multi-partition chunk whose children were partly
+started and cancelled and partly never started stays `RUNNING`: a chunk settles
+only once every partition has a run, and its never-started partitions get none
+after the cancel. A child that only awaits publication is not cancelled, even
+when its last task finishes while the cancel is in progress (see
+[Dependency release](#dependency-release)). Repeating pause or cancel returns the
+current backfill.
+If a child cancellation request fails, cancel returns HTTP 503 with the parent
+already `CANCELLED`. A repeat cancel or an automation activation retries
+outstanding requests.
+
+The first terminal transition folded wins. Invalid transitions return HTTP 409.
+A missing backfill or a foreign workspace returns HTTP 404. Pre-upgrade backfills
+with legacy chunks or unpinned range/filter selectors can be cancelled. If left
+running, they finish in-flight runs and then fail with a reason. Resuming one
+requires recreation. Failed backfills, chunks, and partition runs can expose
+a `failureReason`. Projection merges select the greatest state version and then
+row version.
+
+## Partition scope
+
+A run selects at most one partition key. Manual runs, schedules, sensors and
+backfills plan through one shared manifest planner, which scopes that key to
+each planned task:
+
+- When a key is selected, every selected root asset must be partitioned and
+  the roots must share identical partitioning.
+- A task for a partitioned asset carries the key, normalized by that asset's
+  own partition declaration. Every partitioned asset in the plan, including
+  upstreams and downstreams added by `includeUpstream` or
+  `includeDownstream`, must accept the key. Otherwise the run is rejected:
+  `400` for a manual run, `RunRequestRejected` for automation. Partition
+  mappings between differently partitioned assets are not defined, and the
+  manifest's per-dependency `mapping` field is not read.
+- A task for an unpartitioned asset carries no key, even in a partitioned run.
+  Its dispatch envelope has no `partitionKey`, and the run's selected key
+  creates no `partition_status` row for it. A row can still appear if the
+  worker reports a physical Delta partition (`deltaPartition`) in the task's
+  output. Such a row records what the worker wrote and is keyed by the
+  reported value, not by the run's key.
+- A rerun keeps the parent run's frozen task graph and inherits each task's
+  key, validated against that task's partition declaration frozen in the
+  parent's accepted plan:
+  - A task whose asset is unpartitioned runs without a key.
+  - A partitioned asset must accept the inherited key with the same
+    dimension, type and value checks as a new run. The only relaxation is
+    the time-string cutoff: a key accepted with a time string before the
+    cutoff stays valid and keeps its accepted spelling.
+  - When the parent's task payload froze no declaration, the declaration is
+    recovered from the parent plan's frozen manifest, read by identity and
+    checksum.
+  - A rerun with an inherited key that its asset does not accept, or whose
+    declaration cannot be recovered, is rejected with `400`.
+  - A retried rerun request whose run key is already reserved, with a
+    matching fingerprint, returns that rerun and recovers its frozen plan
+    before any of these checks run.
+- Accepted plans are frozen. Runs and reruns accepted before this scoping,
+  whose plans carry the key on unpartitioned upstream tasks, recover, replay
+  and fold with the keys they were accepted with, including their
+  `partition_status` rows.
+
+## Dependency release
+
+New runs are bound to the verified-output dependency-release rule when their
+plan is frozen. That covers manual runs, reruns, and runs created by schedules,
+sensors and backfills, which freeze their plans through the same path. Before
+the first bound run in a workspace, the writer establishes the shared
+fold-capability barrier for `dependency_release.verified_output.v1` (see
+[Fold-capability rollout](#fold-capability-rollout)). The binding is
+server-authored: it is recorded on the frozen run and plan events, the run row
+and every task row of the plan, and no run label or other client input selects
+it. Because the plan carries it too, the rule holds in any fold order, including
+a replay that folds a task's completion before the run's own trigger event.
+Under this rule:
+
+- A downstream task becomes `READY` only when every upstream that requires a
+  visible output has `SUCCEEDED` and its output is owner-verified (`Visible`),
+  and every computation-only upstream has `SUCCEEDED`.
+- An output that is verified later releases its dependents in the fold that
+  records the verification. This covers a completion replay that binds the
+  attempt's publication after the computation succeeded.
+- An upstream output that definitively fails verification (`Failed`) fails the
+  upstream task. This covers a forged claim, an object missing from storage, and
+  a corrupt object. Its dependents are `SKIPPED` with an error message that
+  starts with `upstream_output_unverified`, and the run ends `FAILED` in the
+  public state, the run projection and the catalog run index. The failed
+  verification is final for that attempt; rerun-from-failure plans the task
+  again together with its skipped dependents.
+- Owner I/O that fails transiently or times out is not a verdict. The output
+  stays `Pending` and the completion callback returns a retryable error, so the
+  worker replays the same claim and verification runs again.
+- While a required verification is pending, dependents wait and the run stays
+  `RUNNING`.
+- Cancelling stops execution. A run whose tasks have all finished, and that is
+  held `RUNNING` only by a pending verification, has nothing left to stop, so
+  it is not cancellable. `POST .../runs/{run_id}/cancel` returns `409` with code
+  `run_awaiting_publication` and records nothing, and a `RunCancelRequested`
+  event for such a run folds as a no-op, as it does for a finished run. The
+  verification settles the run: `SUCCEEDED` once every required output is
+  `Visible`, or `FAILED` on a definitive rejection. A run with a task that is
+  still waiting, queued or executing stays cancellable. Callers that cancel
+  many runs, such as a backfill cancel, skip such a run as they skip a finished
+  one.
+- Once a run is `SUCCEEDED`, `FAILED` or `CANCELLED`, a later verification
+  never changes its state.
+- Only a `Visible` output records `last_materialization_*` and its data version
+  in `partition_status`, timed by its publication, with the code version its
+  successful completion reported (the run's code version, which partition
+  freshness compares). A computation-only task keeps the behaviour described
+  above.
+- A `SUCCEEDED` run finishes at the latest of its tasks' completion times and
+  its verified outputs' publication times. A `FAILED` or `CANCELLED` run
+  finishes at its latest task completion; a publication verified after that
+  does not move it, and a task cancelled with its run records the cancel time.
+- These records are the same in any fold order: in the order compaction
+  accepted the facts, in a ledger rebuild that folds them by event ID, and in a
+  replay that folds the run's own trigger event last. The server mints each
+  verdict and late claim with an event ID strictly after the completion or
+  claim it follows and the latest facts it had observed for the task and run,
+  drawing fresh random bits so two callbacks never mint the same ID; if the
+  ledger still reports an ID as taken, the fact is minted again. A verdict or
+  claim that still folds before its attempt's completion is held on the task
+  row and applied when that completion folds. Only facts for the attempt in
+  flight and the next one are held, and they are discarded when that attempt
+  ends without success, its lease expires or the run is cancelled.
+- `partition_status` orders attempts and materializations independently for
+  every fact of a bound run, and for any fact on a row that already records a
+  materialization version. A later attempt on the partition, even a failed
+  one, owns `last_attempt_*` but does not supersede a materialization; only a
+  later materialization does, whether recorded at completion or after
+  verification. Rows touched only by runs without the binding keep the single
+  ordering they always had. A definitive rejection records the attempt it judges
+  as failed even when its event ID sorts below that attempt's completion.
+
+In the worker-pull pilot, native Delta publication records the output as
+`Visible` together with the completion, so it releases dependents in the same
+fold.
+
+Runs accepted before this rule existed keep releasing dependencies on
+computation success, so their histories fold unchanged. So do:
+
+- runs whose writer could not establish the barrier, for example because the
+  workspace's compactor does not implement the capability;
+- plans an operator freezes without the binding.
+
+`AcceptedRunPlan::with_verified_output_release` binds the rule for
+operator-built plans.
+
+Known gap (backlog): there is no publication deadline yet. A required output
+that is never published stays `Pending`. While it has dependents still waiting,
+the run can be cancelled, which cancels them. Once every task has finished, the
+run is awaiting publication and cannot be cancelled, so it stays `RUNNING`.
+Projection retention expires only terminal runs, so such a run is also
+retained. The planned publication deadline is the follow-up that bounds these
+runs: it would fail an output that is not verified in time, which settles the
+run.
+
+## Fold-capability rollout
+
+Fold changes that an older compactor would apply incorrectly are gated by named
+fold capabilities. `docs/adr/adr-046-flow-acceptance-frontier.md` ("Fold
+capability barrier") describes the mechanism and its rollout procedure.
+Two capabilities exist, `lease_expiry.v1` (checked lease expiry) and
+`dependency_release.verified_output.v1` (the rule above), and they share one
+barrier:
+
+- The selected orchestration manifest lists its enabled capabilities in
+  `fold_capabilities`. Enabling the first one raises the manifest to a schema
+  version that older compactors refuse on every compaction and rebuild path.
+- Writers enable new semantics for new work only when the selected manifest
+  supports the capability.
+- The barrier is published before the first capability-dependent work.
+  Only compactors configured as ready first publish `lease_expiry.v1`. While
+  the marker is absent, any other compactor refuses a compaction request naming
+  it (400). Once the marker is present, a readiness-off compactor accepts such a
+  request and keeps the marker. The writer
+  that binds the first run publishes `dependency_release.verified_output.v1`
+  through the fenced compaction path and checks that it is visible. If it
+  cannot, the work keeps the old rules.
+- A published capability is never removed.
+- In a workspace with any capability enabled, projection deltas keep the order
+  in which the compactor accepted their facts. A late publication claim
+  therefore stays bound across a reload even if its event ID sorts below the
+  completion it follows.
+
+Upgrade every state reader and every compactor before any workspace gets a
+capability marker, in this order:
+
+1. compactors, with `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` off;
+2. the other state readers: dispatcher, sweeper and other controllers;
+3. the writers that bind runs: the API and the automation reconciler.
+
+Enable lease-expiry readiness only after that. ADR-046 ("Deployment order")
+explains why. Rolling a compactor back after a barrier exists halts compaction
+for that workspace until the compactor is upgraded again. It never folds
+capability-dependent work under the old rules. Once any workspace carries a
+marker, never roll a reader back to a release before #548. Such a reader loads
+the projection without validating its schema, so it would merge
+acceptance-ordered deltas by event ID.
 
 ## Run Code Version
 

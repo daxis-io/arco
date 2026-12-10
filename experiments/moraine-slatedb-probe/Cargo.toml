@@ -1,0 +1,69 @@
+# Opt-in experiment: hot-cell SlateDB read projection of one Arco catalog
+# table-name lookup. This is a separate, nested Cargo workspace with its own
+# lockfile. It is not a member of the root workspace, nothing in the root
+# workspace depends on it, and root CI does not build it. See README.md.
+[package]
+name = "moraine-slatedb-probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+description = "Opt-in probe: SlateDB read projection of an Arco catalog table-name lookup"
+
+# An empty [workspace] table makes this manifest its own workspace root, so
+# Cargo never treats it as an undeclared member of the root workspace.
+[workspace]
+
+[dependencies]
+arco-catalog = { path = "../../crates/arco-catalog" }
+arco-core = { path = "../../crates/arco-core" }
+# Pinned exactly. No default features: no cloud object-store providers, no
+# foyer/moka caches, no compression. The probe uses SlateDB's re-exported
+# `object_store` in-memory store only.
+#
+# The requested 0.18.1 does not build on the repository toolchain (1.88),
+# and neither does 0.17.0 (E0658 on both; no SlateDB release declares
+# `rust-version`, so the MSRV-aware resolver cannot avoid them):
+# - slatedb-common 0.18.1 src/vfs.rs: `std::fs::TryLockError` and
+#   `File::try_lock` (`file_lock`, stable from Rust 1.89);
+# - slatedb 0.17.0 src/config.rs:1458: `Duration::from_mins`
+#   (`duration_constructors`, stable from Rust 1.91).
+# 0.16.0 is the newest release that builds on 1.88. It has the same
+# object_store 0.14 line and the Db/DbSnapshot/WriteBatch API the probe uses
+# (`Db::snapshot` is async there). See README.md "Toolchain and SlateDB
+# version".
+slatedb = { version = "=0.16.0", default-features = false }
+async-trait = "0.1.91"
+bytes = "1.12"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+# Root-workspace security patches, reapplied because [patch] tables do not
+# cross workspace boundaries. Only the patched packages that occur in this
+# graph are listed: the root's object_store 0.11.2 patch is omitted because
+# nothing here depends on object_store 0.11 (SlateDB uses 0.14, and Cargo
+# warns about unused patches). Keep in sync with the root [patch.crates-io].
+[patch.crates-io]
+thrift = { path = "../../vendor/thrift-0.17.1" }
+arrow-data-54 = { package = "arrow-data", path = "../../vendor/arrow-data-54.3.1" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stdout = "warn"
+
+# The benchmark is an `#[ignore]` integration test run with `--release`.
+# Plain release settings (no LTO) keep the opt-in build bounded; the root
+# workspace's thin-LTO release profile does not apply to this workspace.
+[profile.release]
+debug = "line-tables-only"

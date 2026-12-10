@@ -73,10 +73,26 @@ pub mod names {
     pub const ORCH_CALLBACKS_TOTAL: &str = "arco_orch_callbacks_total";
     /// Counter: Total orchestration callback errors.
     pub const ORCH_CALLBACK_ERRORS_TOTAL: &str = "arco_orch_callback_errors_total";
+    /// Counter: Task input reads refused because the shared transfer pool was full.
+    pub const TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL: &str =
+        "arco_flow_task_input_capacity_exhausted_total";
     /// Histogram: Orchestration callback latency in seconds.
     pub const ORCH_CALLBACK_DURATION_SECONDS: &str = "arco_orch_callback_duration_seconds";
     /// Counter: Orchestration controller actions emitted.
     pub const ORCH_CONTROLLER_ACTIONS_TOTAL: &str = "arco_orch_controller_actions_total";
+    /// Counter: Worker dispatch candidates that failed before enqueue.
+    pub const DISPATCH_PREPARATION_FAILED_TOTAL: &str =
+        "arco_flow_dispatch_preparation_failed_total";
+    /// Counter: Lease expiry proposals that did not apply.
+    pub const LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL: &str =
+        "arco_flow_lease_expiry_precondition_failed_total";
+    /// Counter: Lease expiry proposals deferred by the activation limit.
+    pub const LEASE_EXPIRY_LIMIT_TOTAL: &str = "arco_flow_lease_expiry_limit_total";
+    /// Counter: Capability refresh failures and missing markers.
+    pub const LEASE_EXPIRY_REFRESH_FAILED_TOTAL: &str =
+        "arco_flow_lease_expiry_refresh_failed_total";
+    /// Counter: Unknown orchestration event folds by event type.
+    pub const UNKNOWN_EVENT_FOLDS_TOTAL: &str = "arco_flow_unknown_event_folds_total";
     /// Histogram: Orchestration controller reconcile duration in seconds.
     pub const ORCH_CONTROLLER_RECONCILE_SECONDS: &str = "arco_orch_controller_reconcile_seconds";
     /// Gauge: Orchestration backlog depth by lane.
@@ -230,6 +246,10 @@ pub fn register_metrics() {
         names::ORCH_CALLBACK_ERRORS_TOTAL,
         "Total orchestration callback errors"
     );
+    describe_counter!(
+        names::TASK_INPUT_CAPACITY_EXHAUSTED_TOTAL,
+        "Task input reads refused because the shared transfer pool was full"
+    );
     describe_histogram!(
         names::ORCH_CALLBACK_DURATION_SECONDS,
         "Orchestration callback latency in seconds"
@@ -237,6 +257,26 @@ pub fn register_metrics() {
     describe_counter!(
         names::ORCH_CONTROLLER_ACTIONS_TOTAL,
         "Orchestration controller actions emitted"
+    );
+    describe_counter!(
+        names::DISPATCH_PREPARATION_FAILED_TOTAL,
+        "Worker dispatch candidates that failed before enqueue"
+    );
+    describe_counter!(
+        names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL,
+        "Lease expiry proposals that did not apply"
+    );
+    describe_counter!(
+        names::LEASE_EXPIRY_LIMIT_TOTAL,
+        "Lease expiry proposals deferred by the activation limit"
+    );
+    describe_counter!(
+        names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL,
+        "Lease expiry capability refresh failures and missing markers"
+    );
+    describe_counter!(
+        names::UNKNOWN_EVENT_FOLDS_TOTAL,
+        "Unknown orchestration event folds by event type"
     );
     describe_histogram!(
         names::ORCH_CONTROLLER_RECONCILE_SECONDS,

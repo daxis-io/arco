@@ -7,9 +7,8 @@
 //! In cloud deployments, this is done via the `arco-flow-compactor` Cloud Run service.
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-use arco_core::orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse,
-};
+use arco_core::orchestration_compaction::OrchestrationCompactRequest;
+use arco_core::orchestration_compaction::OrchestrationCompactionResponse;
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 use std::sync::OnceLock;
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
@@ -23,6 +22,41 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+pub(crate) async fn refresh_remote_capability(url: &str) -> Result<()> {
+    let client = shared_http_client()?;
+    let (compact_endpoint, bearer_token) = build_compactor_endpoint(url)?;
+    let auth = build_auth_header(client, &compact_endpoint, bearer_token, METADATA_TIMEOUT).await?;
+    let endpoint = format!(
+        "{}/internal/refresh-fold-capability",
+        compact_endpoint
+            .strip_suffix("/compact")
+            .unwrap_or(&compact_endpoint)
+    );
+    let mut request = client.post(endpoint).timeout(REQUEST_TIMEOUT);
+    if let Some(auth) = auth {
+        request = request.header(reqwest::header::AUTHORIZATION, auth);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Error::dispatch(format!("capability refresh request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(Error::dispatch(format!(
+            "capability refresh returned {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn refresh_remote_capability(_url: &str) -> Result<()> {
+    Err(Error::configuration(
+        "orchestration compaction requires an HTTP client feature",
+    ))
+}
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 /// Request orchestration compaction using caller-held fencing data.
@@ -42,7 +76,37 @@ pub async fn compact_orchestration_events_fenced(
     lock_path: &str,
     request_id: Option<&str>,
 ) -> Result<OrchestrationCompactionResponse> {
-    if event_paths.is_empty() {
+    compact_orchestration_events_fenced_requiring(
+        url,
+        event_paths,
+        fencing_token,
+        lock_path,
+        request_id,
+        &std::collections::BTreeSet::new(),
+    )
+    .await
+}
+
+/// Requests fenced orchestration compaction of events that depend on fold capabilities.
+///
+/// A non-empty `required_fold_capabilities` is sent with the request. A
+/// compactor that predates the field rejects the request instead of folding the
+/// events, and a newer compactor rejects capabilities it does not implement.
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request fails, the service returns a non-success
+/// status, or the response cannot be decoded.
+pub async fn compact_orchestration_events_fenced_requiring(
+    url: &str,
+    event_paths: Vec<String>,
+    fencing_token: u64,
+    lock_path: &str,
+    request_id: Option<&str>,
+    required_fold_capabilities: &std::collections::BTreeSet<String>,
+) -> Result<OrchestrationCompactionResponse> {
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    if event_paths.is_empty() && required_fold_capabilities.is_empty() {
         return Ok(OrchestrationCompactionResponse {
             events_processed: 0,
             delta_id: None,
@@ -54,23 +118,25 @@ pub async fn compact_orchestration_events_fenced(
         });
     }
 
-    compact_orchestration_events_fenced_impl(
+    publish_fenced_compaction(
         url,
         &event_paths,
         fencing_token,
         lock_path,
         request_id,
+        required_fold_capabilities,
     )
     .await
 }
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
-async fn compact_orchestration_events_fenced_impl(
+pub(crate) async fn publish_fenced_compaction(
     url: &str,
     event_paths: &[String],
     fencing_token: u64,
     lock_path: &str,
     request_id: Option<&str>,
+    required_fold_capabilities: &std::collections::BTreeSet<String>,
 ) -> Result<OrchestrationCompactionResponse> {
     const MAX_ATTEMPTS: usize = 3;
     let client = shared_http_client()?;
@@ -91,6 +157,7 @@ async fn compact_orchestration_events_fenced_impl(
                 fencing_token,
                 lock_path: lock_path.to_string(),
                 request_id: request_id.map(str::to_string),
+                required_fold_capabilities: required_fold_capabilities.iter().cloned().collect(),
             })
             .timeout(REQUEST_TIMEOUT);
 
@@ -188,6 +255,26 @@ fn map_http_error(status: reqwest::StatusCode, body: &str) -> Error {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn refresh_uses_compactor_base_path_and_bearer_auth() {
+        use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/compactor/compact/internal/refresh-fold-capability",
+            axum::routing::post(|headers: HeaderMap| async move {
+                assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer token");
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        refresh_remote_capability(&format!("http://bearer:token@{address}/compactor/compact/"))
+            .await
+            .expect("refresh preserves the base path and removes only the appended /compact");
+        server.abort();
+    }
+
     #[test]
     fn request_timeout_allows_cloud_run_compactions_over_three_seconds_but_fails_fast() {
         assert!(REQUEST_TIMEOUT > Duration::from_secs(3));
@@ -197,12 +284,11 @@ mod tests {
 
 #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
 fn extract_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
-        if let Some(message) = value.get("error").and_then(serde_json::Value::as_str) {
-            if !message.trim().is_empty() {
-                return message.trim().to_string();
-            }
-        }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(message) = value.get("error").and_then(serde_json::Value::as_str)
+        && !message.trim().is_empty()
+    {
+        return message.trim().to_string();
     }
 
     let trimmed = body.trim();
@@ -332,7 +418,21 @@ pub async fn compact_orchestration_events_fenced(
     _fencing_token: u64,
     _lock_path: &str,
     _request_id: Option<&str>,
-) -> Result<arco_core::OrchestrationCompactionResponse> {
+) -> Result<OrchestrationCompactionResponse> {
+    Err(Error::configuration(
+        "orchestration compaction requires the 'gcp', 'test-utils', or 'http-client' feature",
+    ))
+}
+
+#[cfg(not(any(feature = "gcp", feature = "test-utils", feature = "http-client")))]
+pub(crate) async fn publish_fenced_compaction(
+    _url: &str,
+    _event_paths: &[String],
+    _fencing_token: u64,
+    _lock_path: &str,
+    _request_id: Option<&str>,
+    _required_fold_capabilities: &std::collections::BTreeSet<String>,
+) -> Result<OrchestrationCompactionResponse> {
     Err(Error::configuration(
         "orchestration compaction requires the 'gcp', 'test-utils', or 'http-client' feature",
     ))

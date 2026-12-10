@@ -1,6 +1,7 @@
 //! Event fold logic for compacting orchestration events into Parquet state.
 //!
-//! The fold processes events in ULID order and builds up the state tables:
+//! The fold processes accepted batches in manifest order, with events sorted
+//! by ULID within each batch, and builds up the state tables:
 //! - `runs`: Run state and counters
 //! - `tasks`: Task state machine with dependencies
 //! - `dep_satisfaction`: Per-edge dependency facts
@@ -12,17 +13,19 @@
 //! - State transitions are monotonic (can't go backward)
 //! - Duplicate events are no-ops
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use arco_core::Redacted;
 use chrono::{DateTime, Utc};
 use metrics::counter;
+use sha2::Digest as _;
 use ulid::Ulid;
 
 use crate::metrics::{labels as metrics_labels, names as metrics_names};
 use crate::orchestration::callbacks::{
     TaskError as CallbackTaskError, TaskOutput as CallbackTaskOutput,
 };
+use crate::orchestration::dependency_release;
 use crate::orchestration::events::{
     BackfillState, ChunkState, OrchestrationEvent, OrchestrationEventData, OutputVisibilityState,
     PartitionSelector, RunRequest, SensorEvalStatus, SensorStatus, SourceRef, TaskDef, TaskOutcome,
@@ -413,6 +416,41 @@ pub struct TaskRow {
     /// Whether this task requires visible output before the run is publicly successful.
     #[serde(default)]
     pub requires_visible_output: bool,
+    /// Server-authored fold capabilities its run's frozen `PlanCreated` event
+    /// carried.
+    ///
+    /// The plan binds the run's dependency-release rule as its run event does,
+    /// so a task event that folds before its run's `RunTriggered` still
+    /// follows that rule. Plans without the binding carry none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fold_capabilities: BTreeSet<String>,
+    /// Code version the materialization of this task's output records once
+    /// the output is verified: the one its successful completion reported.
+    ///
+    /// Set only while a required output awaits verification under the
+    /// verified-output rule, so the deferred materialization records the same
+    /// fact whether or not its run's `RunTriggered` has folded yet. A
+    /// materialization recorded at completion reads the completion directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_code_version: Option<String>,
+    /// Event ID of the completion whose materialization awaits verification.
+    ///
+    /// Set with [`Self::materialization_code_version`]. The deferred
+    /// materialization is versioned by this completion, not by the verdict, so
+    /// a verdict whose event ID sorts below its completion still records it,
+    /// and only a later completion's materialization supersedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization_event_id: Option<String>,
+    /// Visibility facts for an attempt of this task whose completion has not
+    /// folded yet, in event-ID order.
+    ///
+    /// A replay sorted by event ID can fold a verdict or a late claim before
+    /// the completion it follows. For a task under the verified-output rule
+    /// the fold holds such a fact here and applies it when that attempt's
+    /// successful completion folds, so the result matches acceptance order.
+    /// Facts for an attempt that does not succeed are discarded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_output_visibility: Vec<HeldOutputVisibility>,
     /// Materialization identifier from worker output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialization_id: Option<String>,
@@ -471,6 +509,68 @@ pub struct DepSatisfactionRow {
     pub row_version: String,
 }
 
+/// Whether a partition-row update orders attempts and materializations
+/// independently.
+///
+/// It does for every fact of a run bound to the verified-output rule, and for
+/// any fact on a row that already records a materialization version. Rows
+/// touched only by facts of runs without the binding keep the single ordering
+/// by `row_version` and never record a materialization version, so they
+/// serialize exactly as before. Under independent ordering every
+/// materialization, at completion or deferred, is ordered only against the
+/// latest materialization and records its own version, and an attempt that
+/// moves the row's version past a materialization first records that
+/// materialization's version.
+fn orders_independently(row: &PartitionStatusRow, bound: bool) -> bool {
+    bound || row.last_materialization_version.is_some()
+}
+
+/// Most visibility facts a task row holds: a late claim and a verdict for the
+/// attempt in flight and for the next one.
+const MAX_HELD_OUTPUT_VISIBILITY: usize = 4;
+
+/// Holds `held` on `task` until its attempt's completion folds, in event-ID
+/// order. Returns whether the fact was new.
+fn hold_output_visibility(task: &mut TaskRow, held: HeldOutputVisibility) -> bool {
+    if task.held_output_visibility.len() >= MAX_HELD_OUTPUT_VISIBILITY
+        || task
+            .held_output_visibility
+            .iter()
+            .any(|existing| existing.event_id == held.event_id)
+    {
+        return false;
+    }
+    task.held_output_visibility.push(held);
+    task.held_output_visibility
+        .sort_by(|left, right| left.event_id.cmp(&right.event_id));
+    true
+}
+
+/// A visibility fact held until its attempt's completion folds (see
+/// [`TaskRow::held_output_visibility`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutputVisibility {
+    /// Attempt the fact is about.
+    pub attempt: u32,
+    /// Attempt identifier the fact is about.
+    pub attempt_id: String,
+    /// Reported visibility state.
+    pub visibility_state: OutputVisibilityState,
+    /// Publication time, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<DateTime<Utc>>,
+    /// Publication error, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_error: Option<String>,
+    /// Publication claim, when the fact carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<arco_worker_contract::PublicationDescriptor>,
+    /// Event ID of the fact.
+    pub event_id: String,
+    /// Event timestamp of the fact.
+    pub timestamp: DateTime<Utc>,
+}
+
 /// Run row in the fold state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRow {
@@ -489,6 +589,9 @@ pub struct RunRow {
     /// Code version for this run (e.g., deployment version or git SHA).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_version: Option<String>,
+    /// Server-authored fold capabilities bound when the run was accepted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fold_capabilities: BTreeSet<String>,
     /// Whether cancellation has been requested.
     #[serde(default)]
     pub cancel_requested: bool,
@@ -903,6 +1006,17 @@ pub struct PartitionStatusRow {
     /// Code version used (success only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_materialization_code_version: Option<String>,
+    /// Version of the latest materialization when it differs from the row's:
+    /// the event ID of the completion whose output was verified after it.
+    ///
+    /// Attempts and materializations are ordered independently. A
+    /// materialization recorded at its completion shares the row's version
+    /// and leaves this `None`, so rows written without deferred
+    /// materializations serialize as before. A deferred materialization keeps
+    /// its completion's ID here, so a later attempt on the partition, even a
+    /// failed one, does not supersede it; only a later materialization does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_materialization_version: Option<String>,
     /// Most recent attempt run (any outcome).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_attempt_run_id: Option<String>,
@@ -1241,6 +1355,9 @@ pub struct FoldState {
     /// Idempotency key index keyed by `idempotency_key`.
     pub idempotency_keys: HashMap<String, IdempotencyKeyRow>,
 
+    // Derived from persisted idempotency rows when a projection is loaded.
+    expired_attempt_versions: HashSet<String>,
+
     // ========================================================================
     // Configuration
     // ========================================================================
@@ -1260,6 +1377,15 @@ impl FoldState {
     ///
     /// Used after loading state from Parquet where graphs are not persisted.
     pub fn rebuild_dependency_graph(&mut self) {
+        self.expired_attempt_versions = self
+            .idempotency_keys
+            .values()
+            .filter(|row| {
+                row.event_type == "TaskLeaseExpired"
+                    && row.idempotency_key.starts_with("lease_expired:")
+            })
+            .map(|row| row.event_id.clone())
+            .collect();
         self.task_dependencies.clear();
         self.task_dependents.clear();
 
@@ -1297,6 +1423,14 @@ impl FoldState {
         event: &OrchestrationEvent,
         rivers_retry: bool,
     ) {
+        if matches!(event.data, OrchestrationEventData::Unknown) {
+            let event_type = match event.event_type.as_str() {
+                "TaskLeaseExpired" => "TaskLeaseExpired",
+                _ => "other",
+            };
+            counter!(metrics_names::UNKNOWN_EVENT_FOLDS_TOTAL, "event_type" => event_type)
+                .increment(1);
+        }
         if matches!(
             event.data,
             OrchestrationEventData::BackfillStateChanged { .. }
@@ -1318,6 +1452,9 @@ impl FoldState {
             .idempotency_keys
             .contains_key(event.idempotency_key.as_str())
         {
+            if matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }) {
+                counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
+            }
             return;
         }
         let applied: bool;
@@ -1336,6 +1473,7 @@ impl FoldState {
                     run_key.clone(),
                     labels.clone(),
                     code_version.clone(),
+                    &event.fold_capabilities,
                     &event.event_id,
                     event.timestamp,
                 );
@@ -1350,8 +1488,13 @@ impl FoldState {
                 }
             }
             OrchestrationEventData::PlanCreated { run_id, tasks, .. } => {
-                let changed =
-                    self.fold_plan_created(run_id, tasks, &event.event_id, event.timestamp);
+                let changed = self.fold_plan_created(
+                    run_id,
+                    tasks,
+                    &event.fold_capabilities,
+                    &event.event_id,
+                    event.timestamp,
+                );
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -1397,14 +1540,8 @@ impl FoldState {
             } => {
                 // heartbeat_at is optional; use event timestamp as fallback
                 let ts = heartbeat_at.unwrap_or(event.timestamp);
-                let changed = self.fold_task_heartbeat(
-                    run_id,
-                    task_key,
-                    *attempt,
-                    attempt_id,
-                    ts,
-                    &event.event_id,
-                );
+                let changed =
+                    self.fold_task_heartbeat(run_id, task_key, *attempt, attempt_id, ts, event);
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -1414,6 +1551,9 @@ impl FoldState {
                         event.timestamp,
                     );
                 }
+            }
+            OrchestrationEventData::TaskLeaseExpired { .. } => {
+                applied = self.fold_task_lease_expired(event, rivers_retry);
             }
             OrchestrationEventData::TaskFinished {
                 run_id,
@@ -1449,6 +1589,17 @@ impl FoldState {
                     &event.workspace_id,
                     false,
                 );
+                if changed {
+                    self.apply_held_output_visibility(
+                        run_id,
+                        task_key,
+                        *attempt,
+                        attempt_id,
+                        *outcome == TaskOutcome::Succeeded,
+                        &event.tenant_id,
+                        &event.workspace_id,
+                    );
+                }
                 applied = changed;
                 if changed {
                     self.refresh_catalog_run_index_for_run(
@@ -1508,11 +1659,24 @@ impl FoldState {
                             update.publication.as_ref(),
                             &event.event_id,
                             event.timestamp,
+                            &event.tenant_id,
+                            &event.workspace_id,
                         )
                     })
                 } else {
                     false
                 };
+                if completion_applied {
+                    self.apply_held_output_visibility(
+                        run_id,
+                        task_key,
+                        *attempt,
+                        attempt_id,
+                        *outcome == TaskOutcome::Succeeded,
+                        &event.tenant_id,
+                        &event.workspace_id,
+                    );
+                }
                 applied = completion_applied || visibility_applied;
                 if completion_applied || visibility_applied {
                     self.refresh_catalog_run_index_for_run(
@@ -1544,6 +1708,8 @@ impl FoldState {
                     publication.as_ref(),
                     &event.event_id,
                     event.timestamp,
+                    &event.tenant_id,
+                    &event.workspace_id,
                 );
                 applied = changed;
                 if changed {
@@ -1971,10 +2137,10 @@ impl FoldState {
 
         if applied {
             self.record_idempotency_key(event);
-            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data {
-                if let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key) {
-                    row.event_type = format!("RunRequestRejected:{reason}");
-                }
+            if let OrchestrationEventData::RunRequestRejected { reason, .. } = &event.data
+                && let Some(row) = self.idempotency_keys.get_mut(&event.idempotency_key)
+            {
+                row.event_type = format!("RunRequestRejected:{reason}");
             }
             let chunk_id = match &event.data {
                 OrchestrationEventData::RunRequestRejected { run_key, .. } => {
@@ -2031,6 +2197,141 @@ impl FoldState {
         } else {
             Some(run.state)
         }
+    }
+
+    /// Applies the visibility facts held for `attempt` once its completion has
+    /// folded, in event-ID order, and discards facts for that attempt or
+    /// earlier ones. A completion that did not succeed discards them all.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_held_output_visibility(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        attempt: u32,
+        attempt_id: &str,
+        succeeded: bool,
+        tenant_id: &str,
+        workspace_id: &str,
+    ) -> bool {
+        let key = (run_id.to_string(), task_key.to_string());
+        let Some(task) = self.tasks.get_mut(&key) else {
+            return false;
+        };
+        if task.held_output_visibility.is_empty() {
+            return false;
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut task.held_output_visibility)
+            .into_iter()
+            .partition(|held| held.attempt <= attempt);
+        task.held_output_visibility = later;
+        if succeeded {
+            for held in due
+                .into_iter()
+                .filter(|held| held.attempt == attempt && held.attempt_id == attempt_id)
+            {
+                self.fold_task_output_visibility_changed(
+                    run_id,
+                    task_key,
+                    held.attempt,
+                    &held.attempt_id,
+                    held.visibility_state,
+                    held.published_at,
+                    held.publish_error.as_deref(),
+                    held.publication.as_ref(),
+                    &held.event_id,
+                    held.timestamp,
+                    tenant_id,
+                    workspace_id,
+                );
+            }
+        }
+        true
+    }
+
+    /// Returns whether a run is held open only by owner verification of its
+    /// outputs: it is bound to the verified-output rule, every task is
+    /// terminal, and a successful task's required output is not yet
+    /// `Visible`.
+    ///
+    /// Such a run has stopped executing, so it is not cancellable: the
+    /// verification settles it. Runs without the binding never qualify.
+    #[must_use]
+    pub fn run_awaits_publication(&self, run_id: &str) -> bool {
+        let Some(run) = self.runs.get(run_id) else {
+            return false;
+        };
+        dependency_release::releases_on_verified_output(run)
+            && !run.state.is_terminal()
+            && run.tasks_total > 0
+            && run.tasks_completed == run.tasks_total
+            && self.has_unverified_required_output(run_id)
+    }
+
+    /// Returns whether a successful task of the run still awaits owner
+    /// verification of a required output.
+    fn has_unverified_required_output(&self, run_id: &str) -> bool {
+        self.tasks.values().any(|task| {
+            task.run_id == run_id
+                && task.requires_visible_output
+                && task.state == TaskState::Succeeded
+                && task.output_visibility_state != Some(OutputVisibilityState::Visible)
+        })
+    }
+
+    /// The state a run's task counters settle it to: `Triggered` before it has
+    /// a plan, `Running` while a task is unfinished, then `Cancelled`, `Failed`
+    /// or `Succeeded`. A run bound to the verified-output rule whose tasks have
+    /// all finished stays `Running` while a successful task's required output
+    /// is not yet `Visible`.
+    ///
+    /// Rebuilding a run from task rows that folded before its `RunTriggered`
+    /// and settling a bound run both derive the state here, so they cannot
+    /// disagree.
+    fn settled_run_state(&self, run: &RunRow) -> RunState {
+        if run.tasks_total == 0 {
+            RunState::Triggered
+        } else if run.tasks_completed < run.tasks_total {
+            RunState::Running
+        } else if run.tasks_cancelled > 0 {
+            RunState::Cancelled
+        } else if run.tasks_failed > 0 {
+            RunState::Failed
+        } else if dependency_release::releases_on_verified_output(run)
+            && self.has_unverified_required_output(&run.run_id)
+        {
+            RunState::Running
+        } else {
+            RunState::Succeeded
+        }
+    }
+
+    /// When a run bound to the verified-output rule finished, given the
+    /// terminal state it settles to: the latest of its tasks' completion
+    /// times and, only for a `Succeeded` run, its verified required outputs'
+    /// publication times. A `Failed` or `Cancelled` run finished when its last
+    /// task did; a publication verified after that does not move it.
+    ///
+    /// Settling the run, cancelling it and rebuilding it from task rows all use
+    /// this, so its completion time does not depend on fold order.
+    fn verified_output_run_completed_at(
+        &self,
+        run_id: &str,
+        state: RunState,
+    ) -> Option<DateTime<Utc>> {
+        self.tasks
+            .values()
+            .filter(|task| task.run_id == run_id)
+            .flat_map(|task| {
+                let published = (state == RunState::Succeeded
+                    && task.requires_visible_output
+                    && task.state == TaskState::Succeeded
+                    && task.output_visibility_state == Some(OutputVisibilityState::Visible))
+                .then_some(task.published_at)
+                .flatten();
+                [task.completed_at, published]
+            })
+            .flatten()
+            .max()
     }
 
     fn refresh_partitioned_backfill_chunk(&mut self, chunk_id: &str, event_id: &str) {
@@ -2120,18 +2421,20 @@ impl FoldState {
     ) -> bool {
         // Check if run exists and is not already terminal
         let run_is_terminal = self.runs.get(run_id).is_some_and(|r| r.state.is_terminal());
-        if run_is_terminal {
+        // A bound run that only awaits owner verification has stopped
+        // executing: like a terminal run, it is not cancelled.
+        if run_is_terminal || self.run_awaits_publication(run_id) {
             return false;
         }
 
-        let mut changed = false;
-
         // Set cancel_requested flag on run
-        if let Some(run) = self.runs.get_mut(run_id) {
+        let mut changed = if let Some(run) = self.runs.get_mut(run_id) {
             run.cancel_requested = true;
             run.row_version = event_id.to_string();
-            changed = true;
-        }
+            true
+        } else {
+            false
+        };
 
         // Collect task keys to cancel (non-terminal, non-running)
         // Running tasks will check cancel_requested on heartbeat and be signaled by workers
@@ -2144,10 +2447,19 @@ impl FoldState {
             .map(|(key, _)| key.clone())
             .collect();
 
+        // Under the verified-output rule a cancelled task records when it was
+        // cancelled, so the run's completion time, derived from its tasks, is
+        // the same whether the cancel folds before or after other facts.
+        let verified_output_release = self.releases_on_verified_output(run_id);
+
         // Cancel each task and update run counters
         for task_key in tasks_to_cancel {
             if let Some(task) = self.tasks.get_mut(&task_key) {
                 task.state = TaskState::Cancelled;
+                task.held_output_visibility.clear();
+                if verified_output_release {
+                    task.completed_at = Some(timestamp);
+                }
                 task.row_version = event_id.to_string();
                 changed = true;
             }
@@ -2160,13 +2472,19 @@ impl FoldState {
         }
 
         // Check if run is now complete (all tasks terminal)
-        if let Some(run) = self.runs.get_mut(run_id) {
-            if run.tasks_completed == run.tasks_total {
-                run.state = RunState::Cancelled;
-                run.completed_at = Some(timestamp);
-                run.row_version = event_id.to_string();
-                changed = true;
-            }
+        let completed_at = if verified_output_release {
+            self.verified_output_run_completed_at(run_id, RunState::Cancelled)
+                .unwrap_or(timestamp)
+        } else {
+            timestamp
+        };
+        if let Some(run) = self.runs.get_mut(run_id)
+            && run.tasks_completed == run.tasks_total
+        {
+            run.state = RunState::Cancelled;
+            run.completed_at = Some(completed_at);
+            run.row_version = event_id.to_string();
+            changed = true;
         }
 
         changed
@@ -2180,6 +2498,7 @@ impl FoldState {
         run_key: Option<String>,
         labels: HashMap<String, String>,
         code_version: Option<String>,
+        fold_capabilities: &BTreeSet<String>,
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) -> bool {
@@ -2213,41 +2532,38 @@ impl FoldState {
             }
         }
 
-        let state = if tasks_total == 0 {
-            RunState::Triggered
-        } else if tasks_completed == tasks_total {
-            if tasks_cancelled > 0 {
-                RunState::Cancelled
-            } else if tasks_failed > 0 {
-                RunState::Failed
-            } else {
-                RunState::Succeeded
-            }
-        } else {
-            RunState::Running
+        // Task rows can fold before their run when the trigger's event ID
+        // sorts after them. The run's state then follows from those rows,
+        // under the same settlement rule as every later event: a bound run
+        // whose required output is not yet verified is not finished.
+        let mut run = RunRow {
+            run_id: run_id.to_string(),
+            plan_id: plan_id.to_string(),
+            state: RunState::Triggered,
+            run_key,
+            labels,
+            code_version,
+            fold_capabilities: fold_capabilities.clone(),
+            cancel_requested: false,
+            tasks_total,
+            tasks_completed,
+            tasks_succeeded,
+            tasks_failed,
+            tasks_skipped,
+            tasks_cancelled,
+            triggered_at: timestamp,
+            completed_at: None,
+            row_version: event_id.to_string(),
         };
-
-        self.runs.insert(
-            run_id.to_string(),
-            RunRow {
-                run_id: run_id.to_string(),
-                plan_id: plan_id.to_string(),
-                state,
-                run_key,
-                labels,
-                code_version,
-                cancel_requested: false,
-                tasks_total,
-                tasks_completed,
-                tasks_succeeded,
-                tasks_failed,
-                tasks_skipped,
-                tasks_cancelled,
-                triggered_at: timestamp,
-                completed_at: state.is_terminal().then_some(completed_at).flatten(),
-                row_version: event_id.to_string(),
-            },
-        );
+        run.state = self.settled_run_state(&run);
+        if run.state.is_terminal() {
+            run.completed_at = if dependency_release::releases_on_verified_output(&run) {
+                self.verified_output_run_completed_at(run_id, run.state)
+            } else {
+                completed_at
+            };
+        }
+        self.runs.insert(run_id.to_string(), run);
         true
     }
 
@@ -2255,20 +2571,22 @@ impl FoldState {
         &mut self,
         run_id: &str,
         task_defs: &[TaskDef],
+        fold_capabilities: &BTreeSet<String>,
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) -> bool {
         if self.tasks.keys().any(|(r, _)| r == run_id) {
             return false;
         }
-        let mut changed = false;
         // Update run with task count
-        if let Some(run) = self.runs.get_mut(run_id) {
+        let mut changed = if let Some(run) = self.runs.get_mut(run_id) {
             run.tasks_total = u32::try_from(task_defs.len()).unwrap_or(u32::MAX);
             run.state = RunState::Running;
             run.row_version = event_id.to_string();
-            changed = true;
-        }
+            true
+        } else {
+            false
+        };
 
         // Build dependency graph
         for task_def in task_defs {
@@ -2318,6 +2636,10 @@ impl FoldState {
                 asset_key: task_def.asset_key.clone(),
                 partition_key: task_def.partition_key.clone(),
                 requires_visible_output: task_def.requires_visible_output,
+                fold_capabilities: fold_capabilities.clone(),
+                materialization_code_version: None,
+                materialization_event_id: None,
+                held_output_visibility: Vec::new(),
                 materialization_id: None,
                 output_visibility_state: None,
                 published_at: None,
@@ -2357,6 +2679,92 @@ impl FoldState {
         changed
     }
 
+    fn fold_task_lease_expired(&mut self, event: &OrchestrationEvent, rivers_retry: bool) -> bool {
+        let OrchestrationEventData::TaskLeaseExpired {
+            run_id,
+            task_key,
+            attempt,
+            attempt_id,
+            observed_row_version,
+            ..
+        } = &event.data
+        else {
+            return false;
+        };
+        let key = (run_id.clone(), task_key.clone());
+        let matches = self.tasks.get(&key).is_some_and(|task| {
+            task.state == TaskState::Running
+                && task.attempt == *attempt
+                && task.attempt_id.as_deref() == Some(attempt_id.as_str())
+                && task.row_version == *observed_row_version
+        });
+        let applied = matches
+            && self.fold_task_finished(
+                run_id,
+                task_key,
+                *attempt,
+                attempt_id,
+                TaskOutcome::Failed,
+                Some(true),
+                None,
+                Some("lease_expired".to_string()),
+                None,
+                None,
+                None,
+                None,
+                &event.event_id,
+                event.timestamp,
+                &event.tenant_id,
+                &event.workspace_id,
+                rivers_retry,
+            );
+        if applied {
+            if let Some(task) = self.tasks.get_mut(&key)
+                && let Some(deadline) = task.retry_not_before
+            {
+                let anchor =
+                    Self::server_reference_time(&event.event_id).unwrap_or(event.timestamp);
+                let backoff = deadline.signed_duration_since(anchor);
+                let deadline = event
+                    .timestamp
+                    .checked_add_signed(backoff)
+                    .map_or(deadline, |from_observation| deadline.max(from_observation));
+                let width = (backoff.num_seconds() / 4).max(1);
+                let hash = sha2::Sha256::digest(event.event_id.as_bytes());
+                let jitter = 1 + i64::from(hash.first().copied().unwrap_or(0)) % width;
+                task.retry_not_before = deadline
+                    .checked_add_signed(chrono::Duration::seconds(jitter))
+                    .or(Some(deadline));
+            }
+            self.refresh_catalog_run_index_for_run(
+                &event.tenant_id,
+                &event.workspace_id,
+                run_id,
+                event.timestamp,
+            );
+        } else {
+            counter!(metrics_names::LEASE_EXPIRY_PRECONDITION_FAILED_TOTAL).increment(1);
+        }
+        applied
+    }
+
+    fn is_expired_attempt(
+        &self,
+        run_id: &str,
+        task_key: &str,
+        attempt: u32,
+        attempt_id: &str,
+    ) -> bool {
+        self.tasks
+            .get(&(run_id.to_string(), task_key.to_string()))
+            .is_some_and(|task| {
+                task.state == TaskState::RetryWait
+                    && task.attempt == attempt
+                    && task.attempt_id.as_deref() == Some(attempt_id)
+                    && self.expired_attempt_versions.contains(&task.row_version)
+            })
+    }
+
     fn fold_task_started(
         &mut self,
         run_id: &str,
@@ -2366,6 +2774,9 @@ impl FoldState {
         timestamp: DateTime<Utc>,
         event_id: &str,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
 
         if let Some(task) = self.tasks.get_mut(&key) {
@@ -2375,12 +2786,11 @@ impl FoldState {
             // Update if this is a newer or equal attempt (handles retries).
             // A TaskStarted for attempt N should always override attempt < N.
             if attempt >= task.attempt {
-                if attempt == task.attempt {
-                    if let Some(current_attempt_id) = task.attempt_id.as_deref() {
-                        if current_attempt_id != attempt_id {
-                            return false;
-                        }
-                    }
+                if attempt == task.attempt
+                    && let Some(current_attempt_id) = task.attempt_id.as_deref()
+                    && current_attempt_id != attempt_id
+                {
+                    return false;
                 }
                 task.state = TaskState::Running;
                 task.attempt = attempt;
@@ -2401,8 +2811,11 @@ impl FoldState {
         attempt: u32,
         attempt_id: &str,
         heartbeat_at: DateTime<Utc>,
-        event_id: &str,
+        event: &OrchestrationEvent,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
         if let Some(task) = self.tasks.get_mut(&key) {
             if task.state.is_terminal() {
@@ -2410,8 +2823,13 @@ impl FoldState {
             }
             // Only update if attempt_id matches (concurrency guard per ADR-022)
             if task.attempt_id.as_deref() == Some(attempt_id) && task.attempt == attempt {
-                task.last_heartbeat_at = Some(heartbeat_at);
-                task.row_version = event_id.to_string();
+                task.last_heartbeat_at = Some(if event.server_heartbeat_version == Some(2) {
+                    task.last_heartbeat_at
+                        .map_or(heartbeat_at, |previous| previous.max(heartbeat_at))
+                } else {
+                    heartbeat_at
+                });
+                task.row_version.clone_from(&event.event_id);
                 return true;
             }
         }
@@ -2448,10 +2866,9 @@ impl FoldState {
     ///
     /// Returns `None` for ids that are not ULIDs (deterministic test ids,
     /// legacy events) or whose millisecond falls outside the representable
-    /// range; callers fall back to the event timestamp, which is what those
-    /// events have always used. No wall clock is consulted, so replay stays
-    /// byte-stable.
-    fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
+    /// range. Retry scheduling falls back to the event timestamp in that case.
+    /// No wall clock is consulted, so replay stays byte-stable.
+    pub(crate) fn server_reference_time(event_id: &str) -> Option<DateTime<Utc>> {
         let ulid = Ulid::from_string(event_id).ok()?;
         let millis = i64::try_from(ulid.timestamp_ms()).ok()?;
         DateTime::<Utc>::from_timestamp_millis(millis)
@@ -2496,15 +2913,17 @@ impl FoldState {
         workspace_id: &str,
         rivers_retry: bool,
     ) -> bool {
+        if self.is_expired_attempt(run_id, task_key, attempt, attempt_id) {
+            return false;
+        }
         let key = (run_id.to_string(), task_key.to_string());
 
-        if let Some(task) = self.tasks.get(&key) {
-            if (task.state.is_terminal() || (rivers_retry && task.state == TaskState::RetryWait))
-                && task.attempt == attempt
-                && task.attempt_id.as_deref() == Some(attempt_id)
-            {
-                return false;
-            }
+        if let Some(task) = self.tasks.get(&key)
+            && (task.state.is_terminal() || (rivers_retry && task.state == TaskState::RetryWait))
+            && task.attempt == attempt
+            && task.attempt_id.as_deref() == Some(attempt_id)
+        {
+            return false;
         }
 
         // Check if this is a stale attempt event (INV-8)
@@ -2526,6 +2945,7 @@ impl FoldState {
                 .runs
                 .get(run_id)
                 .is_some_and(|run| run.cancel_requested);
+        let verified_output_release = self.releases_on_verified_output(run_id);
         if let Some(task) = self.tasks.get_mut(&key) {
             let rivers_deadline = if rivers_retry
                 && outcome == TaskOutcome::Failed
@@ -2620,45 +3040,70 @@ impl FoldState {
             }
 
             // Update run counters
-            if new_state.is_terminal() {
-                if let Some(run) = self.runs.get_mut(run_id) {
-                    run.tasks_completed += 1;
-                    match new_state {
-                        TaskState::Succeeded => run.tasks_succeeded += 1,
-                        TaskState::Failed => run.tasks_failed += 1,
-                        TaskState::Skipped => run.tasks_skipped += 1,
-                        TaskState::Cancelled => run.tasks_cancelled += 1,
-                        _ => {}
-                    }
-                    run.row_version = event_id.to_string();
+            if new_state.is_terminal()
+                && let Some(run) = self.runs.get_mut(run_id)
+            {
+                run.tasks_completed += 1;
+                match new_state {
+                    TaskState::Succeeded => run.tasks_succeeded += 1,
+                    TaskState::Failed => run.tasks_failed += 1,
+                    TaskState::Skipped => run.tasks_skipped += 1,
+                    TaskState::Cancelled => run.tasks_cancelled += 1,
+                    _ => {}
+                }
+                run.row_version = event_id.to_string();
 
-                    // Check if run is complete
-                    if run.tasks_completed == run.tasks_total {
-                        run.state = if run.tasks_cancelled > 0 {
-                            RunState::Cancelled
-                        } else if run.tasks_failed > 0 {
-                            RunState::Failed
-                        } else {
-                            RunState::Succeeded
-                        };
-                        run.completed_at = Some(timestamp);
-                    }
+                // Check if run is complete. A run bound to the verified-output
+                // rule is settled below instead, so it never enters a terminal
+                // state it would have to leave.
+                if run.tasks_completed == run.tasks_total && !verified_output_release {
+                    run.state = if run.tasks_cancelled > 0 {
+                        RunState::Cancelled
+                    } else if run.tasks_failed > 0 {
+                        RunState::Failed
+                    } else {
+                        RunState::Succeeded
+                    };
+                    run.completed_at = Some(timestamp);
                 }
             }
 
+            // Under the verified-output rule, a required output holds its
+            // dependents and its materialization record until it is Visible.
+            let awaits_verified_output = verified_output_release
+                && task.requires_visible_output
+                && task.output_visibility_state != Some(OutputVisibilityState::Visible);
+            // The deferred materialization records the completion's code
+            // version, as a materialization recorded at completion does.
+            // An attempt that ended without success can no longer be
+            // verified: drop the facts held for it (lease expiry included).
+            if outcome != TaskOutcome::Succeeded {
+                task.held_output_visibility
+                    .retain(|held| held.attempt > attempt);
+            }
+            let defers_materialization =
+                outcome == TaskOutcome::Succeeded && awaits_verified_output;
+            task.materialization_code_version = defers_materialization
+                .then(|| code_version.map(ToString::to_string))
+                .flatten();
+            task.materialization_event_id = defers_materialization.then(|| event_id.to_string());
+
             // Satisfy downstream dependencies (for success)
             if outcome == TaskOutcome::Succeeded {
-                self.satisfy_downstream_edges(
-                    run_id,
-                    task_key,
-                    DepResolution::Success,
-                    attempt,
-                    event_id,
-                    timestamp,
-                );
+                if !awaits_verified_output {
+                    self.satisfy_downstream_edges(
+                        run_id,
+                        task_key,
+                        DepResolution::Success,
+                        attempt,
+                        event_id,
+                        timestamp,
+                    );
+                }
 
                 // Update partition status (P0-5: only on success)
                 if let (Some(asset_key), Some(partition_key)) = (asset_key, effective_partition_key)
+                    && !awaits_verified_output
                 {
                     let lineage_ref =
                         Self::build_execution_lineage_ref(run_id, task_key, attempt, &metadata);
@@ -2675,6 +3120,7 @@ impl FoldState {
                         Some(lineage_ref.as_str()),
                         &timestamp,
                         event_id,
+                        verified_output_release,
                     );
                 }
             } else if outcome == TaskOutcome::Failed && new_state == TaskState::Failed {
@@ -2715,7 +3161,11 @@ impl FoldState {
                     outcome,
                     &timestamp,
                     event_id,
+                    verified_output_release,
                 );
+            }
+            if verified_output_release {
+                self.settle_verified_output_run(run_id, event_id, timestamp);
             }
             return true;
         }
@@ -2735,8 +3185,11 @@ impl FoldState {
         publication: Option<&arco_worker_contract::PublicationDescriptor>,
         event_id: &str,
         timestamp: DateTime<Utc>,
+        tenant_id: &str,
+        workspace_id: &str,
     ) -> bool {
         let key = (run_id.to_string(), task_key.to_string());
+        let verified_output_release = self.releases_on_verified_output(run_id);
 
         let Some(task) = self.tasks.get_mut(&key) else {
             return false;
@@ -2744,6 +3197,28 @@ impl FoldState {
 
         let is_current_attempt =
             task.attempt == attempt && task.attempt_id.as_deref() == Some(attempt_id);
+        // A fact for an attempt whose completion has not folded yet: hold it
+        // under the verified-output rule and apply it after that completion.
+        // Only the attempt in flight and the next one can still complete, so
+        // facts for later attempt numbers are not held.
+        let completion_pending = attempt == task.attempt.saturating_add(1)
+            || (is_current_attempt
+                && matches!(task.state, TaskState::Dispatched | TaskState::Running));
+        if verified_output_release && task.requires_visible_output && completion_pending {
+            return hold_output_visibility(
+                task,
+                HeldOutputVisibility {
+                    attempt,
+                    attempt_id: attempt_id.to_string(),
+                    visibility_state,
+                    published_at,
+                    publish_error: publish_error.map(ToString::to_string),
+                    publication: publication.cloned(),
+                    event_id: event_id.to_string(),
+                    timestamp,
+                },
+            );
+        }
         if !is_current_attempt || task.state != TaskState::Succeeded {
             return false;
         }
@@ -2753,6 +3228,12 @@ impl FoldState {
         {
             return false;
         }
+
+        // Under the verified-output rule a definitive verification failure
+        // fails the task below, so no later visibility event can apply.
+        let gates_dependents = verified_output_release && task.requires_visible_output;
+        let became_visible = visibility_state == OutputVisibilityState::Visible
+            && task.output_visibility_state != Some(OutputVisibilityState::Visible);
 
         if let (Some(existing), Some(incoming)) = (&task.publication, publication)
             && !existing.same_immutable_claim(incoming)
@@ -2786,7 +3267,230 @@ impl FoldState {
                 task.publish_error = publish_error.map(ToString::to_string);
             }
         }
+        if gates_dependents {
+            match visibility_state {
+                OutputVisibilityState::Visible if became_visible => {
+                    self.release_verified_output(
+                        run_id,
+                        task_key,
+                        event_id,
+                        timestamp,
+                        tenant_id,
+                        workspace_id,
+                    );
+                }
+                OutputVisibilityState::Failed => {
+                    self.fail_unverified_output(
+                        run_id,
+                        task_key,
+                        event_id,
+                        timestamp,
+                        tenant_id,
+                        workspace_id,
+                    );
+                }
+                OutputVisibilityState::Pending | OutputVisibilityState::Visible => {}
+            }
+            self.settle_verified_output_run(run_id, event_id, timestamp);
+        }
         true
+    }
+
+    /// Returns whether the run is bound to the verified-output
+    /// dependency-release rule: by its frozen run event, or, while its
+    /// `RunTriggered` has not folded yet, by its frozen plan, which carries the
+    /// same binding. Runs without it fold as before.
+    fn releases_on_verified_output(&self, run_id: &str) -> bool {
+        self.runs.get(run_id).map_or_else(
+            || {
+                self.tasks.values().any(|task| {
+                    task.run_id == run_id
+                        && task
+                            .fold_capabilities
+                            .contains(dependency_release::DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+                })
+            },
+            dependency_release::releases_on_verified_output,
+        )
+    }
+
+    /// Settles the state of a run bound to the verified-output rule.
+    ///
+    /// Such a run is complete only when every task is terminal and no
+    /// successful task still awaits verification of a required output, so the
+    /// run row and the catalog run index agree with the public run state.
+    ///
+    /// A terminal run (`Succeeded`, `Failed` or `Cancelled`) is never moved:
+    /// a late verification cannot change how a finished run ended. The fold
+    /// leaves completion of a bound run to this function, so a bound run only
+    /// becomes terminal here or through cancellation.
+    fn settle_verified_output_run(
+        &mut self,
+        run_id: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+    ) {
+        let Some(run) = self.runs.get(run_id) else {
+            return;
+        };
+        if run.state.is_terminal() || run.tasks_completed < run.tasks_total {
+            return;
+        }
+        let state = self.settled_run_state(run);
+        let completed_at = state.is_terminal().then(|| {
+            self.verified_output_run_completed_at(run_id, state)
+                .unwrap_or(timestamp)
+        });
+        let Some(run) = self.runs.get_mut(run_id) else {
+            return;
+        };
+        if run.state == state {
+            return;
+        }
+        run.state = state;
+        run.completed_at = completed_at;
+        run.row_version = event_id.to_string();
+    }
+
+    /// Fails a successful task whose required output definitively failed owner
+    /// verification, and skips its dependents as after any upstream failure.
+    #[allow(clippy::too_many_arguments)]
+    fn fail_unverified_output(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+        tenant_id: &str,
+        workspace_id: &str,
+    ) {
+        let key = (run_id.to_string(), task_key.to_string());
+        let Some(task) = self.tasks.get_mut(&key) else {
+            return;
+        };
+        task.state = TaskState::Failed;
+        task.error_message = Some(format!(
+            "output verification failed: {}",
+            task.publish_error
+                .as_deref()
+                .unwrap_or("publication rejected")
+        ));
+        task.retry_not_before = None;
+        task.row_version = event_id.to_string();
+        let partition = task.asset_key.clone().zip(task.partition_key.clone());
+        // The verdict judges the attempt its completion recorded, so the
+        // failed outcome replaces that attempt's record, versioned by it.
+        let attempt_version = task
+            .materialization_event_id
+            .clone()
+            .unwrap_or_else(|| event_id.to_string());
+        if let Some(run) = self.runs.get_mut(run_id) {
+            run.tasks_succeeded = run.tasks_succeeded.saturating_sub(1);
+            run.tasks_failed = run.tasks_failed.saturating_add(1);
+            run.row_version = event_id.to_string();
+        }
+        if let Some((asset_key, partition_key)) = partition {
+            self.update_partition_attempt(
+                tenant_id,
+                workspace_id,
+                &asset_key,
+                &partition_key,
+                run_id,
+                TaskOutcome::Failed,
+                &timestamp,
+                &attempt_version,
+                true,
+            );
+        }
+        self.propagate_unverified_output(run_id, task_key, event_id, timestamp);
+    }
+
+    /// Releases the dependents of an upstream whose required output has just
+    /// become Visible, and records the verified materialization.
+    fn release_verified_output(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+        tenant_id: &str,
+        workspace_id: &str,
+    ) {
+        let Some(task) = self
+            .tasks
+            .get(&(run_id.to_string(), task_key.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        self.satisfy_downstream_edges(
+            run_id,
+            task_key,
+            DepResolution::Success,
+            task.attempt,
+            event_id,
+            timestamp,
+        );
+        let (Some(asset_key), Some(partition_key)) =
+            (task.asset_key.as_deref(), task.partition_key.as_deref())
+        else {
+            return;
+        };
+        self.update_partition_materialization(
+            tenant_id,
+            workspace_id,
+            asset_key,
+            partition_key,
+            run_id,
+            task.materialization_code_version.as_deref(),
+            task.delta_table.as_deref(),
+            task.delta_version,
+            task.delta_partition.as_deref(),
+            task.execution_lineage_ref.as_deref(),
+            &task.published_at.unwrap_or(timestamp),
+            // Versioned by the completion that produced it.
+            task.materialization_event_id.as_deref().unwrap_or(event_id),
+            true,
+        );
+    }
+
+    /// Treats a failed verification of a required output as an upstream
+    /// failure: dependents are skipped with [`UPSTREAM_OUTPUT_UNVERIFIED`] as
+    /// their reason.
+    ///
+    /// [`UPSTREAM_OUTPUT_UNVERIFIED`]: dependency_release::UPSTREAM_OUTPUT_UNVERIFIED
+    fn propagate_unverified_output(
+        &mut self,
+        run_id: &str,
+        task_key: &str,
+        event_id: &str,
+        timestamp: DateTime<Utc>,
+    ) {
+        self.propagate_failure(run_id, task_key, DepResolution::Failed, event_id, timestamp);
+        let reason = format!(
+            "{}: upstream task {task_key} output failed verification",
+            dependency_release::UPSTREAM_OUTPUT_UNVERIFIED
+        );
+        let mut pending = VecDeque::from([task_key.to_string()]);
+        let mut visited = HashSet::new();
+        while let Some(upstream) = pending.pop_front() {
+            for downstream in self.get_dependents(run_id, &upstream) {
+                if !visited.insert(downstream.clone()) {
+                    continue;
+                }
+                let Some(task) = self
+                    .tasks
+                    .get_mut(&(run_id.to_string(), downstream.clone()))
+                else {
+                    continue;
+                };
+                // Only tasks this propagation skipped carry its row version.
+                if task.state == TaskState::Skipped && task.row_version == event_id {
+                    task.error_message = Some(reason.clone());
+                    pending.push_back(downstream);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2827,27 +3531,26 @@ impl FoldState {
             outbox_attempt_id = Some(existing.attempt_id.clone());
         }
 
-        if let Some(task) = self.tasks.get_mut(&task_lookup_key) {
-            if !task.state.is_terminal()
-                && matches!(
-                    task.state,
-                    TaskState::Ready | TaskState::RetryWait | TaskState::Dispatched
-                )
-                && attempt >= task.attempt
-            {
-                let desired_attempt_id = outbox_attempt_id.as_deref().unwrap_or(attempt_id);
-                let should_update = task.state != TaskState::Dispatched
-                    || task.attempt != attempt
-                    || task.attempt_id.as_deref() != Some(desired_attempt_id);
+        if let Some(task) = self.tasks.get_mut(&task_lookup_key)
+            && !task.state.is_terminal()
+            && matches!(
+                task.state,
+                TaskState::Ready | TaskState::RetryWait | TaskState::Dispatched
+            )
+            && attempt >= task.attempt
+        {
+            let desired_attempt_id = outbox_attempt_id.as_deref().unwrap_or(attempt_id);
+            let should_update = task.state != TaskState::Dispatched
+                || task.attempt != attempt
+                || task.attempt_id.as_deref() != Some(desired_attempt_id);
 
-                if should_update {
-                    task.state = TaskState::Dispatched;
-                    task.attempt = attempt;
-                    task.attempt_id = Some(desired_attempt_id.to_string());
-                    task.retry_not_before = None;
-                    task.row_version = event_id.to_string();
-                    task_changed = true;
-                }
+            if should_update {
+                task.state = TaskState::Dispatched;
+                task.attempt = attempt;
+                task.attempt_id = Some(desired_attempt_id.to_string());
+                task.retry_not_before = None;
+                task.row_version = event_id.to_string();
+                task_changed = true;
             }
         }
 
@@ -2887,11 +3590,11 @@ impl FoldState {
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) -> bool {
-        if let (Some(run_id), Some(task_key), Some(attempt)) = (run_id, task_key, attempt) {
-            if self.dispatch_attempt_consumed(run_id, task_key, attempt) {
-                self.prune_dispatch_outbox_row(run_id, task_key, attempt);
-                return false;
-            }
+        if let (Some(run_id), Some(task_key), Some(attempt)) = (run_id, task_key, attempt)
+            && self.dispatch_attempt_consumed(run_id, task_key, attempt)
+        {
+            self.prune_dispatch_outbox_row(run_id, task_key, attempt);
+            return false;
         }
 
         if let Some(existing) = self.dispatch_outbox.get_mut(dispatch_id) {
@@ -3015,6 +3718,13 @@ impl FoldState {
             return false;
         };
         let key = (run_id.to_string(), task_key.to_string());
+        if self.tasks.get(&key).is_some_and(|task| {
+            task.attempt_id.as_deref().is_some_and(|attempt_id| {
+                self.is_expired_attempt(run_id, task_key, attempt, attempt_id)
+            })
+        }) {
+            return false;
+        }
         let Some(task) = self.tasks.get_mut(&key) else {
             return false;
         };
@@ -3157,10 +3867,10 @@ impl FoldState {
             .get(schedule_id)
             .map_or(timestamp, |row| row.created_at);
 
-        if let Some(existing) = self.schedule_definitions.get(schedule_id) {
-            if event_id <= existing.row_version.as_str() {
-                return false;
-            }
+        if let Some(existing) = self.schedule_definitions.get(schedule_id)
+            && event_id <= existing.row_version.as_str()
+        {
+            return false;
         }
 
         self.schedule_definitions.insert(
@@ -3380,10 +4090,10 @@ impl FoldState {
     }
 
     fn upsert_sensor_eval(&mut self, row: SensorEvalRow) -> bool {
-        if let Some(existing) = self.sensor_evals.get(row.eval_id.as_str()) {
-            if row.row_version <= existing.row_version {
-                return false;
-            }
+        if let Some(existing) = self.sensor_evals.get(row.eval_id.as_str())
+            && row.row_version <= existing.row_version
+        {
+            return false;
         }
         self.sensor_evals.insert(row.eval_id.clone(), row);
         true
@@ -3478,10 +4188,10 @@ impl FoldState {
                 }
             }
             SourceRef::Backfill { chunk_id, .. } => {
-                if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id) {
-                    if !chunk.is_partitioned_run_format() {
-                        chunk.run_id = Some(run_id.to_string());
-                    }
+                if let Some(chunk) = self.backfill_chunks.get_mut(chunk_id)
+                    && !chunk.is_partitioned_run_format()
+                {
+                    chunk.run_id = Some(run_id.to_string());
                 }
             }
             SourceRef::Sensor { eval_id, .. } => {
@@ -3597,10 +4307,10 @@ impl FoldState {
             .get(chunk_id)
             .and_then(|row| row.run_id.clone());
 
-        if let Some(existing) = self.backfill_chunks.get(chunk_id) {
-            if event_id <= existing.row_version.as_str() {
-                return false;
-            }
+        if let Some(existing) = self.backfill_chunks.get(chunk_id)
+            && event_id <= existing.row_version.as_str()
+        {
+            return false;
         }
 
         self.backfill_chunks.insert(
@@ -3768,7 +4478,8 @@ impl FoldState {
         delta_partition: Option<&str>,
         execution_lineage_ref: Option<&str>,
         materialized_at: &DateTime<Utc>,
-        event_id: &str,
+        version: &str,
+        bound: bool,
     ) {
         let key = (asset_key.to_string(), partition_key.to_string());
 
@@ -3781,6 +4492,7 @@ impl FoldState {
                 last_materialization_run_id: None,
                 last_materialization_at: None,
                 last_materialization_code_version: None,
+                last_materialization_version: None,
                 last_attempt_run_id: None,
                 last_attempt_at: None,
                 last_attempt_outcome: None,
@@ -3796,10 +4508,29 @@ impl FoldState {
             }
         });
 
-        // Only update if this event is newer (ULID comparison - lexicographic)
-        // Use < (not <=) because the same event may update both materialization and attempt fields
-        if event_id < row.row_version.as_str() {
-            return;
+        if orders_independently(row, bound) {
+            // Only a later materialization supersedes this one. A
+            // materialization recorded without its own version is as new as
+            // the row, as the single ordering recorded it.
+            let latest_materialization = row.last_materialization_run_id.is_some().then(|| {
+                row.last_materialization_version
+                    .as_deref()
+                    .unwrap_or(row.row_version.as_str())
+            });
+            if latest_materialization.is_some_and(|latest| version < latest) {
+                return;
+            }
+            row.last_materialization_version = Some(version.to_string());
+            if version > row.row_version.as_str() {
+                row.row_version = version.to_string();
+            }
+        } else {
+            // Only update if this event is newer (ULID comparison - lexicographic)
+            // Use < (not <=) because the same event may update both materialization and attempt fields
+            if version < row.row_version.as_str() {
+                return;
+            }
+            row.row_version = version.to_string();
         }
 
         // Update materialization fields (success only - P0-5)
@@ -3813,7 +4544,6 @@ impl FoldState {
         // Clear staleness since we just materialized
         row.stale_since = None;
         row.stale_reason_code = None;
-        row.row_version = event_id.to_string();
     }
 
     /// Update partition attempt status on any task completion.
@@ -3829,6 +4559,7 @@ impl FoldState {
         outcome: TaskOutcome,
         attempted_at: &DateTime<Utc>,
         event_id: &str,
+        bound: bool,
     ) {
         let key = (asset_key.to_string(), partition_key.to_string());
 
@@ -3841,6 +4572,7 @@ impl FoldState {
                 last_materialization_run_id: None,
                 last_materialization_at: None,
                 last_materialization_code_version: None,
+                last_materialization_version: None,
                 last_attempt_run_id: None,
                 last_attempt_at: None,
                 last_attempt_outcome: None,
@@ -3861,6 +4593,15 @@ impl FoldState {
         if event_id < row.row_version.as_str() {
             return;
         }
+        // Before attempt ordering moves past a materialization that shares the
+        // row's version, record that version as the materialization's own.
+        if orders_independently(row, bound)
+            && row.last_materialization_version.is_none()
+            && row.last_materialization_run_id.is_some()
+            && event_id > row.row_version.as_str()
+        {
+            row.last_materialization_version = Some(row.row_version.clone());
+        }
 
         // Update attempt fields (every attempt - P0-5)
         row.last_attempt_run_id = Some(run_id.to_string());
@@ -3870,6 +4611,11 @@ impl FoldState {
     }
 
     fn record_idempotency_key(&mut self, event: &OrchestrationEvent) {
+        if event.event_type == "TaskLeaseExpired"
+            && event.idempotency_key.starts_with("lease_expired:")
+        {
+            self.expired_attempt_versions.insert(event.event_id.clone());
+        }
         self.idempotency_keys
             .entry(event.idempotency_key.clone())
             .or_insert_with(|| IdempotencyKeyRow {
@@ -4055,6 +4801,9 @@ impl FoldState {
         event_id: &str,
         timestamp: DateTime<Utc>,
     ) {
+        // A run bound to the verified-output rule is completed by
+        // `settle_verified_output_run`, which every caller runs afterwards.
+        let verified_output_release = self.releases_on_verified_output(run_id);
         // Queue of (upstream_key, resolution_for_this_edge)
         // The first task uses the initial resolution (FAILED/SKIPPED/CANCELLED)
         // Transitive resolution depends on the initial outcome.
@@ -4093,40 +4842,40 @@ impl FoldState {
 
                 // Skip/cancel downstream if not already terminal
                 let task_key = (run_id.to_string(), downstream_key.clone());
-                if let Some(downstream_task) = self.tasks.get_mut(&task_key) {
-                    if !downstream_task.state.is_terminal() {
-                        let (new_state, next_resolution) = match edge_resolution {
-                            DepResolution::Cancelled => {
-                                (TaskState::Cancelled, DepResolution::Cancelled)
-                            }
-                            _ => (TaskState::Skipped, DepResolution::Skipped),
-                        };
+                if let Some(downstream_task) = self.tasks.get_mut(&task_key)
+                    && !downstream_task.state.is_terminal()
+                {
+                    let (new_state, next_resolution) = match edge_resolution {
+                        DepResolution::Cancelled => {
+                            (TaskState::Cancelled, DepResolution::Cancelled)
+                        }
+                        _ => (TaskState::Skipped, DepResolution::Skipped),
+                    };
 
-                        downstream_task.state = new_state;
-                        downstream_task.row_version = event_id.to_string();
-                        to_propagate.push_back((downstream_key, next_resolution));
+                    downstream_task.state = new_state;
+                    downstream_task.row_version = event_id.to_string();
+                    to_propagate.push_back((downstream_key, next_resolution));
 
-                        // Update run counters
-                        if let Some(run) = self.runs.get_mut(run_id) {
-                            run.tasks_completed += 1;
-                            match new_state {
-                                TaskState::Skipped => run.tasks_skipped += 1,
-                                TaskState::Cancelled => run.tasks_cancelled += 1,
-                                _ => {}
-                            }
-                            run.row_version = event_id.to_string();
+                    // Update run counters
+                    if let Some(run) = self.runs.get_mut(run_id) {
+                        run.tasks_completed += 1;
+                        match new_state {
+                            TaskState::Skipped => run.tasks_skipped += 1,
+                            TaskState::Cancelled => run.tasks_cancelled += 1,
+                            _ => {}
+                        }
+                        run.row_version = event_id.to_string();
 
-                            // Check if run is complete
-                            if run.tasks_completed == run.tasks_total {
-                                run.state = if run.tasks_cancelled > 0 {
-                                    RunState::Cancelled
-                                } else if run.tasks_failed > 0 {
-                                    RunState::Failed
-                                } else {
-                                    RunState::Succeeded
-                                };
-                                run.completed_at = Some(timestamp);
-                            }
+                        // Check if run is complete
+                        if run.tasks_completed == run.tasks_total && !verified_output_release {
+                            run.state = if run.tasks_cancelled > 0 {
+                                RunState::Cancelled
+                            } else if run.tasks_failed > 0 {
+                                RunState::Failed
+                            } else {
+                                RunState::Succeeded
+                            };
+                            run.completed_at = Some(timestamp);
                         }
                     }
                 }
@@ -4355,6 +5104,11 @@ pub fn merge_backfill_chunk_rows(rows: Vec<BackfillChunkRow>) -> Option<Backfill
 }
 
 #[cfg(test)]
+// Advisory lint scope for test code (#331), as for `tests` below.
+#[allow(clippy::cognitive_complexity)]
+mod dependency_release_tests;
+
+#[cfg(test)]
 // Advisory lint scope for test code (#331): the allowed pedantic/nursery
 // lints conflict with test ergonomics here; production code keeps them active.
 #[allow(clippy::cognitive_complexity, clippy::manual_let_else)]
@@ -4523,6 +5277,416 @@ mod tests {
             progress_pct: Some(50),
             message: Some("halfway".to_string()),
         })
+    }
+
+    #[test]
+    fn heartbeat_timestamps_do_not_move_backwards() {
+        let newer = Utc::now();
+        let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", newer);
+        let mut second = task_heartbeat_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            newer - chrono::Duration::seconds(10),
+        );
+        first.server_heartbeat_version = Some(2);
+        second.server_heartbeat_version = Some(2);
+        let events = vec![
+            run_triggered_event("run1"),
+            plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ),
+            task_started_event("run1", "extract", 1, "attempt1"),
+            first,
+            second,
+        ];
+        assert!(
+            events
+                .iter()
+                .filter(|event| matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }))
+                .all(|event| event.server_heartbeat_version == Some(2))
+        );
+        let stored = serde_json::to_string(&events).unwrap();
+        let replayed: Vec<OrchestrationEvent> = serde_json::from_str(&stored).unwrap();
+        let mut state = FoldState::new();
+        for event in &replayed {
+            state.fold_event(event);
+        }
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .last_heartbeat_at,
+            Some(newer)
+        );
+    }
+
+    #[test]
+    fn lease_expiry_consumes_the_running_attempt_once() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+            "type": "task_lease_expired", "run_id": "run1", "task_key": "extract",
+            "attempt": 1, "attempt_id": "attempt1", "observed_row_version": row.row_version,
+            "observed_last_heartbeat_at": row.last_heartbeat_at, "heartbeat_timeout_sec": 300
+        }))
+        .unwrap();
+        let expiry = make_event(data);
+        assert_eq!(expiry.event_type, "TaskLeaseExpired");
+        assert_eq!(
+            expiry.idempotency_key,
+            format!("lease_expired:run1:extract:1:attempt1:{}", row.row_version)
+        );
+        let unknown = OrchestrationEvent::new_with_idempotency_key(
+            "tenant-test",
+            "workspace-test",
+            OrchestrationEventData::Unknown,
+            expiry.idempotency_key.clone(),
+        );
+        state.fold_event(&unknown);
+        assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+        let mut replay = state.clone();
+        replay.fold_event(&expiry);
+        state.fold_event(&expiry);
+        let duplicate = make_event(expiry.data.clone());
+        assert_ne!(duplicate.event_id, expiry.event_id);
+        assert_eq!(duplicate.idempotency_key, expiry.idempotency_key);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || state.fold_event(&duplicate));
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_lease_expiry_precondition_failed_total 1")
+        );
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert_eq!(task.attempt, 1);
+        assert_eq!(task.row_version, expiry.event_id);
+        assert!(
+            task.retry_not_before
+                > FoldState::retry_deadline(&expiry.event_id, expiry.timestamp, 1)
+        );
+        assert_eq!(
+            task.retry_not_before,
+            replay
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .retry_not_before
+        );
+        let deadline = task.retry_not_before;
+        state.fold_event(&make_event(OrchestrationEventData::TimerRequested {
+            timer_id: "late-retry-timer".into(),
+            timer_type: EventTimerType::Retry,
+            run_id: Some("run1".into()),
+            task_key: Some("extract".into()),
+            attempt: Some(1),
+            fire_at: Utc::now() - chrono::Duration::seconds(1),
+        }));
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.retry_not_before, deadline);
+        assert_eq!(task.row_version, expiry.event_id);
+        state.fold_event(&task_heartbeat_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            Utc::now(),
+        ));
+        state.fold_event(&task_finished_event(
+            "run1",
+            "extract",
+            1,
+            "attempt1",
+            TaskOutcome::Succeeded,
+        ));
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert_eq!(task.row_version, expiry.event_id);
+        state.idempotency_keys.remove("started:run1:extract:1");
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .state,
+            TaskState::RetryWait
+        );
+    }
+
+    #[test]
+    fn lease_expiry_rechecks_the_observed_row_after_heartbeat_or_completion() {
+        for completed in [false, true] {
+            let mut state = FoldState::new();
+            state.fold_event(&run_triggered_event("run1"));
+            state.fold_event(&plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ));
+            state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+            let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+            let data: OrchestrationEventData = serde_json::from_value(serde_json::json!({
+                "type": "task_lease_expired", "run_id": "run1", "task_key": "extract",
+                "attempt": 1, "attempt_id": "attempt1", "observed_row_version": row.row_version,
+                "observed_last_heartbeat_at": row.last_heartbeat_at, "heartbeat_timeout_sec": 300
+            }))
+            .unwrap();
+            let expiry = make_event(data);
+            let intervening = if completed {
+                task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Succeeded)
+            } else {
+                task_heartbeat_event("run1", "extract", 1, "attempt1", Utc::now())
+            };
+            state.fold_event(&intervening);
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            metrics::with_local_recorder(&recorder, || state.fold_event(&expiry));
+            assert!(
+                handle
+                    .render()
+                    .contains("arco_flow_lease_expiry_precondition_failed_total 1")
+            );
+            let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+            assert_eq!(
+                row.state,
+                if completed {
+                    TaskState::Succeeded
+                } else {
+                    TaskState::Running
+                }
+            );
+            assert_eq!(row.row_version, intervening.event_id);
+            assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+        }
+    }
+
+    #[test]
+    fn unknown_event_does_not_consume_expiry_idempotency_key() {
+        let mut state = FoldState::new();
+        let mut event = OrchestrationEvent::new_with_idempotency_key(
+            "tenant-test",
+            "workspace-test",
+            OrchestrationEventData::Unknown,
+            "lease_expired:run1:extract:1:attempt1:version1",
+        );
+        event.event_type = "FutureExpiry".into();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || state.fold_event(&event));
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_unknown_event_folds_total{event_type=\"other\"} 1")
+        );
+        assert!(!state.idempotency_keys.contains_key(&event.idempotency_key));
+    }
+
+    #[test]
+    fn lease_expiry_for_a_stale_attempt_is_ignored() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 2, "attempt2"));
+        let row = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        let data = OrchestrationEventData::TaskLeaseExpired {
+            run_id: "run1".into(),
+            task_key: "extract".into(),
+            attempt: 1,
+            attempt_id: "attempt1".into(),
+            observed_row_version: row.row_version.clone(),
+            observed_last_heartbeat_at: row.last_heartbeat_at,
+            heartbeat_timeout_sec: 300,
+        };
+        let expiry = make_event(data);
+        state.fold_event(&expiry);
+        let task = state.tasks.get(&("run1".into(), "extract".into())).unwrap();
+        assert_eq!(task.state, TaskState::Running);
+        assert_eq!(task.attempt, 2);
+        assert!(!state.idempotency_keys.contains_key(&expiry.idempotency_key));
+    }
+
+    #[test]
+    fn base_fold_golden_history_replays_identically() {
+        // Expected rows were captured by replaying these same events on 7185fa02.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/lease_expiry_base_replay.json"
+        ))
+        .unwrap();
+        let events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["events"].clone()).unwrap();
+        let (failure, before_failure) = events.split_last().unwrap();
+        let mut state = FoldState::new();
+        for event in before_failure {
+            state.fold_event(event);
+        }
+        let key = ("run1".into(), "extract".into());
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task_before_failure"]
+        );
+
+        state.fold_event(failure);
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&key]).unwrap(),
+            fixture["task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.runs["run1"]).unwrap(),
+            fixture["run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["idempotency_keys"]
+        );
+
+        let terminal_events: Vec<OrchestrationEvent> =
+            serde_json::from_value(fixture["terminal_events"].clone()).unwrap();
+        for event in &terminal_events {
+            state.fold_event(event);
+        }
+        assert_eq!(
+            serde_json::to_value(&state.runs["run-terminal"]).unwrap(),
+            fixture["terminal_run"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.tasks[&("run-terminal".into(), "extract".into())]).unwrap(),
+            fixture["terminal_task"]
+        );
+        assert_eq!(
+            serde_json::to_value(&state.idempotency_keys).unwrap(),
+            fixture["terminal_idempotency_keys"]
+        );
+    }
+
+    #[test]
+    fn existing_shape_task_history_replays_identically() {
+        let heartbeat = Utc::now();
+        let older = heartbeat - chrono::Duration::seconds(10);
+        let mut triggered = run_triggered_event("run1");
+        if let OrchestrationEventData::RunTriggered { labels, .. } = &mut triggered.data {
+            labels.insert("fold_capabilities".into(), "lease_expiry.v1".into());
+        }
+        let mut first = task_heartbeat_event("run1", "extract", 1, "attempt1", heartbeat);
+        let mut second = task_heartbeat_event("run1", "extract", 1, "attempt1", older);
+        first.event_version = 1;
+        second.event_version = 2; // Historical clients could set the envelope version.
+        let events = vec![
+            triggered,
+            plan_created_event(
+                "run1",
+                vec![TaskDef {
+                    key: "extract".into(),
+                    depends_on: vec![],
+                    asset_key: None,
+                    partition_key: None,
+                    max_attempts: 3,
+                    heartbeat_timeout_sec: 300,
+                    requires_visible_output: false,
+                }],
+            ),
+            task_started_event("run1", "extract", 1, "attempt1"),
+            first,
+            second,
+            task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Succeeded),
+        ];
+        let stored = serde_json::to_string(&events).unwrap();
+        let replayed: Vec<OrchestrationEvent> = serde_json::from_str(&stored).unwrap();
+        let mut original = FoldState::new();
+        let mut replay = FoldState::new();
+        for event in &events {
+            original.fold_event(event);
+        }
+        for event in &replayed {
+            replay.fold_event(event);
+        }
+        assert_eq!(original.tasks, replay.tasks);
+        let task = replay
+            .tasks
+            .get(&("run1".into(), "extract".into()))
+            .unwrap();
+        assert_eq!(task.state, TaskState::Succeeded);
+        assert_eq!(task.last_heartbeat_at, Some(older));
+    }
+
+    #[test]
+    fn legacy_failure_message_does_not_claim_expiry_semantics() {
+        let mut state = FoldState::new();
+        state.fold_event(&run_triggered_event("run1"));
+        state.fold_event(&plan_created_event(
+            "run1",
+            vec![TaskDef {
+                key: "extract".into(),
+                depends_on: vec![],
+                asset_key: None,
+                partition_key: None,
+                max_attempts: 3,
+                heartbeat_timeout_sec: 300,
+                requires_visible_output: false,
+            }],
+        ));
+        state.fold_event(&task_started_event("run1", "extract", 1, "attempt1"));
+        let mut failure =
+            task_finished_event("run1", "extract", 1, "attempt1", TaskOutcome::Failed);
+        if let OrchestrationEventData::TaskFinished { error_message, .. } = &mut failure.data {
+            *error_message = Some("lease_expired".into());
+        }
+        state.fold_event(&failure);
+        let heartbeat = task_heartbeat_event("run1", "extract", 1, "attempt1", Utc::now());
+        state.fold_event(&heartbeat);
+        assert_eq!(
+            state
+                .tasks
+                .get(&("run1".into(), "extract".into()))
+                .unwrap()
+                .row_version,
+            heartbeat.event_id
+        );
     }
 
     fn task_finished_success_with_materialization(
@@ -5616,6 +6780,10 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, row_version: &str) -> TaskRow {
         TaskRow {
+            fold_capabilities: BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run1".into(),
             task_key: task_key.into(),
             state,

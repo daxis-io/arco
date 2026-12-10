@@ -107,7 +107,7 @@ fn parity_m2_schedule_reconcile_emits_tick_and_run_requested_in_same_batch() {
     let last = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
     let now = Utc.with_ymd_and_hms(2025, 1, 1, 0, 1, 30).unwrap();
 
-    let events = controller.reconcile(&[def.clone()], &[schedule_state(last)], now);
+    let events = controller.reconcile(std::slice::from_ref(&def), &[schedule_state(last)], now);
 
     let tick = events
         .iter()

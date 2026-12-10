@@ -62,7 +62,7 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 180;
 const VERIFY_POLL_SECS: u64 = 5;
 /// Timeout for each API request the worker makes, including the callbacks.
 /// It bounds the dispatch critical section, which the drain never cancels.
-const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone)]
 struct AppState {
@@ -1168,6 +1168,7 @@ mod tests {
             partition_key: None,
             heartbeat_timeout_sec: Some(300),
             requires_visible_output: None,
+            inputs: None,
             worker_queue: "default-queue".to_string(),
             callback_base_url: "https://api.example".to_string(),
             task_token: "token".to_string(),

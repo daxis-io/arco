@@ -679,7 +679,7 @@ fi
 set -eu
 printf '%s\n' "rustc $*" >> "{log}"
 if [ "$#" -ge 1 ] && [ "$1" = "--version" ]; then
-  printf 'rustc 1.88.0 (fake 2025-01-01)\n'
+  printf 'rustc 1.95.0 (fake 2025-01-01)\n'
 fi
 "#,
                 log = log_path.display()

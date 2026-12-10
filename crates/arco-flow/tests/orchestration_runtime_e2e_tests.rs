@@ -422,6 +422,7 @@ async fn run_request_processor_rejects_existing_run_without_frozen_proof() {
     state.runs.insert(
         run_id.to_string(),
         RunRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
             run_id: run_id.to_string(),
             plan_id: "plan_existing".to_string(),
             state: RunState::Running,

@@ -49,6 +49,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::storage_governance::create_managed_root,
         crate::routes::storage_governance::revoke_managed_root,
         crate::routes::orchestration::trigger_run,
+        crate::routes::orchestration::preview_selection,
         crate::routes::orchestration::list_runs,
         crate::routes::orchestration::get_run,
         crate::routes::orchestration::rerun_run,
@@ -69,6 +70,8 @@ use utoipa::{Modify, OpenApi};
         crate::routes::orchestration::create_backfill,
         crate::routes::orchestration::list_backfills,
         crate::routes::orchestration::get_backfill,
+        crate::routes::orchestration::pause_backfill,
+        crate::routes::orchestration::cancel_backfill,
         crate::routes::orchestration::resume_backfill,
         crate::routes::orchestration::list_backfill_chunks,
         crate::routes::orchestration::list_partitions,
@@ -81,6 +84,8 @@ use utoipa::{Modify, OpenApi};
         crate::routes::tasks::task_completed,
         crate::routes::tasks::inspect_publication,
         crate::routes::tasks::upload_task_output,
+        crate::routes::tasks::read_task_input_route,
+        crate::routes::tasks::upload_task_logs,
     ),
     components(
         schemas(
@@ -133,7 +138,6 @@ use utoipa::{Modify, OpenApi};
             crate::routes::orchestration::RunListItem,
             crate::routes::orchestration::CancelRunRequest,
             crate::routes::orchestration::CancelRunResponse,
-            crate::routes::orchestration::RunLogsRequest,
             crate::routes::orchestration::RunLogsResponse,
             crate::routes::orchestration::RunLogsQuery,
             crate::routes::orchestration::ManualSensorEvaluateRequest,

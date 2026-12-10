@@ -13,7 +13,8 @@
 //!
 //! The cases drive the public API router, the packaged dispatcher and sweeper
 //! routes, and the automation controllers against one in-memory object store.
-//! The harness composes controllers itself and does not run the reconciler binary.
+//! The harness composes the controllers itself. The packaged reconciler also sweeps
+//! cancelled backfills for executing children and rechecks admissions under the append lock.
 //! A deterministic in-process worker receives dispatch envelopes from the
 //! queue seam, records the definition identity and code entry point named by
 //! each envelope's payload into its Parquet output, and answers through the
@@ -29,6 +30,10 @@
 //!   representative workflow; the case states the required behaviour;
 //! - `G0 proposed requirement <id> (owner decision pending)`: behaviour no
 //!   current contract establishes, recorded for a contract decision.
+//!
+//! An adopted proposal becomes an ordinary case: `G0-PUB-GATE` (downstream
+//! dispatch waits for owner-verified upstream output) was adopted by owner
+//! decision on 2026-11-30 and runs by default.
 //!
 //! Run them with `--ignored` to reproduce the observations recorded in
 //! `docs/reports/2026-11-30-flow-engine-adoption-baseline.md`.
@@ -607,11 +612,9 @@ impl Harness {
         state.delivered[before..].to_vec()
     }
 
-    /// One automation activation. The automation reconciler's request handler
-    /// is private to its binary, so this composes the same controllers and
-    /// shared manifest resolver against one loaded state: schedules, backfills, then run
-    /// requests. Sensors are omitted (every packaged evaluator is a no-op) and
-    /// no timers fire in these cases.
+    /// Drives schedules, backfills and run requests against one snapshot using the
+    /// shared manifest resolver. The reconciler binary tests cover the child-cancel
+    /// sweep and the admission recheck, both outside this controller harness.
     async fn automation_activation(&self) -> usize {
         let compactor = MicroCompactor::new(self.storage.clone());
         let (manifest, fold) = compactor.load_state().await.expect("load state");
@@ -753,7 +756,7 @@ impl Harness {
         panic!("workflow did not quiesce within 16 dispatch rounds");
     }
 
-    async fn execute(&self, envelope: &WorkerDispatchEnvelope, behavior: Behavior) {
+    async fn start(&self, envelope: &WorkerDispatchEnvelope) {
         let auth = [("Authorization", format!("Bearer {}", envelope.task_token))];
         let started = TaskStartedRequest {
             attempt: envelope.attempt,
@@ -771,7 +774,11 @@ impl Harness {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "started callback: {body}");
+    }
 
+    async fn execute(&self, envelope: &WorkerDispatchEnvelope, behavior: Behavior) {
+        self.start(envelope).await;
+        let auth = [("Authorization", format!("Bearer {}", envelope.task_token))];
         // The worker executes the entry point its payload names, under the
         // definition identity its payload names, and records both.
         let (manifest_id, entrypoint) = payload_identity(&envelope.payload);
@@ -1546,11 +1553,11 @@ async fn g0_b_one_run_selects_the_partition_set() {
     );
 }
 
-/// Proposed: unpartitioned upstream assets are planned, dispatched and
-/// recorded without the downstream partition key. No current contract
-/// defines how a selected partition applies to unpartitioned upstreams.
+/// Unpartitioned upstream assets are planned, dispatched and recorded without
+/// the downstream partition key. Adopted by owner decision as
+/// `G0-PROPOSED-UPSTREAM-PARTITION`: a selected partition key reaches only
+/// partitioned assets that accept it.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-UPSTREAM-PARTITION (owner decision pending): the selected partition key is stamped on unpartitioned upstream tasks"]
 async fn g0_b_unpartitioned_upstreams_carry_no_partition_key() {
     let h = Harness::new();
     h.deploy(Definition::A, false).await;
@@ -1576,12 +1583,25 @@ async fn g0_b_unpartitioned_upstreams_carry_no_partition_key() {
         .filter(|(asset_key, _)| asset_key != TOTALS)
         .cloned()
         .collect();
+    // Every upstream is planned and delivered, each without a key.
+    let expected: BTreeMap<String, Option<String>> = [SRC_A, SRC_B, JOINED]
+        .into_iter()
+        .map(|task| (task.to_string(), None))
+        .collect();
+    // The partitioned aggregate keeps the selected key.
+    let aggregate = fold
+        .tasks
+        .values()
+        .find(|task| task.run_id == run_id && task.task_key == TOTALS)
+        .and_then(|task| task.partition_key.clone());
     assert!(
-        stamped.values().all(Option::is_none)
-            && envelope_keys.values().all(Option::is_none)
-            && partition_rows.is_empty(),
+        stamped == expected
+            && envelope_keys == expected
+            && partition_rows.is_empty()
+            && aggregate == Some(partition_key("east")),
         "observed: planned upstream keys {stamped:?}; envelope keys {envelope_keys:?}; \
-         partition-status rows for unpartitioned assets {partition_rows:?}"
+         partition-status rows for unpartitioned assets {partition_rows:?}; \
+         aggregate key {aggregate:?}"
     );
 }
 
@@ -1904,6 +1924,103 @@ async fn g0_e_missing_publication_cannot_complete_run() {
     );
 }
 
+/// Cancellation stops computation but allows an already computed partition to publish.
+#[tokio::test]
+async fn g0_backfill_cancel_while_one_child_is_awaiting_publication() {
+    let h = Harness::new();
+    h.deploy(Definition::A, false).await;
+    let (status, body) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills"),
+            Some(json!({
+                "assetSelection": [TOTALS], "partitionSelector": {"type": "explicit",
+                    "partitions": REGIONS.map(partition_key)},
+                "chunkSize": 1, "maxConcurrentRuns": 2, "clientRequestId": "cancel-children",
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["backfillId"].as_str().unwrap();
+    h.automation_activation().await;
+    h.automation_activation().await;
+    let envelopes = h.dispatch_pass().await;
+    let [executing, publishing] = envelopes.as_slice() else {
+        panic!(
+            "expected two admitted partition runs, got {}",
+            envelopes.len()
+        );
+    };
+    h.start(executing).await;
+    h.start(publishing).await;
+    let (status, row) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills/{id}/pause"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["state"], "PAUSED");
+    assert!(
+        h.fold()
+            .await
+            .runs
+            .values()
+            .all(|run| !run.cancel_requested)
+    );
+    let mut output = h.publish(publishing, false).await;
+    let publication = output.publication.take().unwrap();
+    let completion_path = format!("/api/v1/tasks/{}/completed", publishing.task_id);
+    let auth = [("Authorization", format!("Bearer {}", publishing.task_token))];
+    let mut completion = json!({"attempt":publishing.attempt, "attemptId":publishing.attempt_id,
+        "outcome":"SUCCEEDED", "workerId":"g0-worker", "output":output});
+    let (status, body) = h
+        .request(
+            Method::POST,
+            &completion_path,
+            Some(completion.clone()),
+            &auth,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending = h.api_run(&publishing.run_id).await;
+    assert_eq!(pending["state"], "RUNNING");
+    assert_eq!(api_task(&pending, TOTALS)["state"], "SUCCEEDED");
+
+    let (status, row) = h
+        .request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{WORKSPACE}/backfills/{id}/cancel"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(row["state"], "CANCELLED");
+    let fold = h.fold().await;
+    assert!(fold.runs[&executing.run_id].cancel_requested);
+    assert!(!fold.runs[&publishing.run_id].cancel_requested);
+
+    completion["output"]["publication"] = json!(publication);
+    let (status, body) = h
+        .request(Method::POST, &completion_path, Some(completion), &auth)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(h.api_run(&publishing.run_id).await["state"], "SUCCEEDED");
+    assert_eq!(h.automation_activation().await, 0);
+    let fold = h.fold().await;
+    assert_eq!(
+        fold.backfills[id].state,
+        arco_flow::orchestration::events::BackfillState::Cancelled
+    );
+    assert_eq!(fold.backfills[id].completed_chunks, 1);
+    assert_eq!(fold.backfill_chunks.len(), 2);
+    assert_eq!(fold.runs.len(), 2);
+}
+
 /// A forged publication claim is rejected by owner verification and cannot
 /// complete the run.
 #[tokio::test]
@@ -1945,11 +2062,11 @@ async fn upstream_publication_probe(
     (dispatched_keys(&h.delivered()), h.api_run(&run_id).await)
 }
 
-/// Proposed: a forged upstream publication holds downstream dispatch. The
-/// publication contract separates computation from readable publication but
-/// does not define downstream scheduling.
+/// `G0-PUB-GATE` (adopted by owner decision): a forged upstream publication
+/// fails owner verification. That failure propagates like an upstream
+/// failure: downstream tasks are never dispatched and are skipped, and the
+/// run fails.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a forged upstream publication does not hold downstream dispatch"]
 async fn g0_e_forged_upstream_publication_holds_downstream() {
     let (dispatched, run) =
         upstream_publication_probe(Behavior::SucceedWithForgedPublication, "g0-e-gate-forged")
@@ -1962,11 +2079,35 @@ async fn g0_e_forged_upstream_publication_holds_downstream() {
         api_task(&run, SRC_B)["outputVisibilityState"],
         run["state"],
     );
+    assert_eq!(
+        api_task(&run, SRC_A)["outputVisibilityState"],
+        "FAILED",
+        "{run}"
+    );
+    assert_eq!(api_task(&run, SRC_A)["state"], "FAILED", "{run}");
+    for downstream in [JOINED, TOTALS] {
+        let task = api_task(&run, downstream);
+        assert_eq!(task["state"], "SKIPPED", "{run}");
+        assert!(
+            task["errorMessage"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("upstream_output_unverified")),
+            "{task}"
+        );
+    }
+    assert_eq!(run["state"], "FAILED", "{run}");
+    println!(
+        "observed: dispatched {dispatched:?}; joined {} ({}); run {}",
+        api_task(&run, JOINED)["state"],
+        api_task(&run, JOINED)["errorMessage"],
+        run["state"]
+    );
 }
 
-/// Proposed: a missing upstream publication holds downstream dispatch.
+/// `G0-PUB-GATE` (adopted by owner decision): a missing upstream publication
+/// stays pending, so downstream tasks wait and the run stays running. No
+/// publication deadline exists yet.
 #[tokio::test]
-#[ignore = "G0 proposed requirement G0-PROPOSED-PUB-GATE (owner decision pending): a missing upstream publication does not hold downstream dispatch"]
 async fn g0_e_missing_upstream_publication_holds_downstream() {
     let (dispatched, run) =
         upstream_publication_probe(Behavior::SucceedWithoutPublication, "g0-e-gate-missing").await;
@@ -1977,6 +2118,19 @@ async fn g0_e_missing_upstream_publication_holds_downstream() {
         api_task(&run, SRC_A)["outputVisibilityState"],
         api_task(&run, SRC_B)["outputVisibilityState"],
         run["state"],
+    );
+    assert_eq!(
+        api_task(&run, SRC_A)["outputVisibilityState"],
+        "PENDING",
+        "{run}"
+    );
+    assert_eq!(api_task(&run, JOINED)["state"], "PENDING", "{run}");
+    assert_eq!(api_task(&run, TOTALS)["state"], "PENDING", "{run}");
+    assert_eq!(run["state"], "RUNNING", "{run}");
+    println!(
+        "observed: dispatched {dispatched:?}; joined {}; run {}",
+        api_task(&run, JOINED)["state"],
+        run["state"]
     );
 }
 

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use arco_worker_contract::{
     CallbackErrorResponse, HeartbeatRequest, HeartbeatResponse, PublicationDescriptor,
-    TaskCompletedRequest, TaskOutputUploadQuery, TaskOutputUploadResponse, TaskStartedRequest,
-    WorkerDispatchEnvelope, callback_task_id, deterministic_attempt_id, parse_callback_task_id,
+    TASK_INPUTS_VERSION, TaskCompletedRequest, TaskInputBinding, TaskInputReadQuery, TaskInputs,
+    TaskOutputUploadQuery, TaskOutputUploadResponse, TaskStartedRequest, WorkerDispatchEnvelope,
+    callback_task_id, deterministic_attempt_id, parse_callback_task_id,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -42,6 +43,73 @@ fn canonical_worker_dispatch_envelope_matches_fixture() {
     let parsed: WorkerDispatchEnvelope =
         serde_json::from_value(fixture_value("worker_dispatch_envelope.json")).expect("fixture");
     assert_eq!(parsed.requires_visible_output, Some(true));
+    let inputs = parsed.inputs.expect("fixture binds inputs");
+    assert_eq!(inputs.version, TASK_INPUTS_VERSION);
+    assert_eq!(
+        inputs.binding("raw.events"),
+        Some(&TaskInputBinding {
+            name: "raw.events".to_string(),
+            asset_key: "raw.events".to_string(),
+            task_key: "raw.events".to_string(),
+        })
+    );
+    assert_eq!(inputs.binding("raw.missing"), None);
+}
+
+#[test]
+fn task_inputs_wire_types_use_camel_case_and_are_optional() {
+    let inputs: TaskInputs = serde_json::from_value(json!({
+        "version": 1,
+        "bindings": [{"name": "raw.a", "asset_key": "raw.a", "task_key": "raw.a"}],
+    }))
+    .expect("snake_case binding aliases");
+    assert_eq!(inputs.bindings[0].asset_key, "raw.a");
+    let wire = serde_json::to_value(&inputs).expect("serialize inputs");
+    assert_eq!(wire["bindings"][0]["assetKey"], "raw.a");
+    assert_eq!(wire["bindings"][0]["taskKey"], "raw.a");
+
+    let empty: TaskInputs = serde_json::from_value(json!({"version": 1})).expect("no bindings");
+    assert!(empty.bindings.is_empty());
+
+    let mut legacy = fixture_value("worker_dispatch_envelope.json");
+    legacy.as_object_mut().expect("object").remove("inputs");
+    let parsed: WorkerDispatchEnvelope = serde_json::from_value(legacy).expect("older envelope");
+    assert_eq!(parsed.inputs, None);
+    assert!(
+        serde_json::to_value(parsed)
+            .expect("serialize")
+            .get("inputs")
+            .is_none()
+    );
+
+    let query: TaskInputReadQuery =
+        serde_json::from_value(json!({"attempt": 3, "attemptId": "att-3"})).expect("query");
+    let alias: TaskInputReadQuery =
+        serde_json::from_value(json!({"attempt": 3, "attempt_id": "att-3"})).expect("alias");
+    assert_eq!(query, alias);
+    assert_eq!(query.attempt_id, "att-3");
+}
+
+#[test]
+fn future_input_versions_roundtrip_without_interpreting_their_bindings() {
+    for future in [
+        json!({"version": 2, "bindings": {"layout": "future"}, "newField": [1, 2]}),
+        json!({"version": 2}),
+    ] {
+        let mut envelope = fixture_value("worker_dispatch_envelope.json");
+        envelope["inputs"] = future;
+        let parsed: WorkerDispatchEnvelope =
+            serde_json::from_value(envelope.clone()).expect("opaque inputs");
+        assert!(
+            parsed
+                .inputs
+                .as_ref()
+                .expect("future inputs")
+                .binding("raw.events")
+                .is_none()
+        );
+        assert_eq!(serde_json::to_value(parsed).expect("roundtrip"), envelope);
+    }
 }
 
 #[test]

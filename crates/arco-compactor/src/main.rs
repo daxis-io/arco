@@ -148,7 +148,7 @@ impl Default for RepairAutomationConfig {
             // ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce to enable
             // enforcement deliberately (#357).
             mode: RepairAutomationMode::DryRun,
-            interval: Duration::from_secs(300),
+            interval: Duration::from_mins(5),
             scope: RepairScope::Full,
             domains: vec![
                 CatalogDomain::Catalog,
@@ -2390,7 +2390,7 @@ mod tests {
             RepairAutomationMode::DryRun,
             "destructive repair enforcement must be explicit opt-in (#357)"
         );
-        assert_eq!(config.interval, Duration::from_secs(300));
+        assert_eq!(config.interval, Duration::from_mins(5));
         assert_eq!(config.scope, RepairScope::Full);
         assert_eq!(
             config.domains,
@@ -2827,7 +2827,7 @@ mod tests {
         let shutdown = Shutdown::new();
         let handle = tokio::spawn(run_compaction_loop(
             Arc::clone(&state),
-            Duration::from_secs(3600),
+            Duration::from_hours(1),
             shutdown.clone(),
         ));
         // The startup cycle runs, then the loop waits a full interval.

@@ -31,13 +31,13 @@ pub use gcs::{GcsCredentialConfig, GcsCredentialProvider};
 use std::time::Duration;
 
 /// Default credential TTL (1 hour).
-pub const DEFAULT_CREDENTIAL_TTL: Duration = Duration::from_secs(3600);
+pub const DEFAULT_CREDENTIAL_TTL: Duration = Duration::from_hours(1);
 
 /// Minimum credential TTL (1 minute).
-pub const MIN_CREDENTIAL_TTL: Duration = Duration::from_secs(60);
+pub const MIN_CREDENTIAL_TTL: Duration = Duration::from_mins(1);
 
 /// Maximum credential TTL (1 hour for security).
-pub const MAX_CREDENTIAL_TTL: Duration = Duration::from_secs(3600);
+pub const MAX_CREDENTIAL_TTL: Duration = Duration::from_hours(1);
 
 /// Clamps a TTL to the allowed range.
 #[must_use]

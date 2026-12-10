@@ -55,7 +55,7 @@ const WATERMARK_PENDING: &str = "metastore latest watermark update is pending";
 /// Once the pending watermark covers a slot, only the writer's single-attempt
 /// event write can still be in flight, and every authorized request in the
 /// workspace denies closed until the slot settles, so this bound is short.
-pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(60);
+pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(1);
 
 /// How long a reservation that the pending watermark does not cover may lack
 /// its event before settlement presumes the append abandoned.
@@ -63,7 +63,7 @@ pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(60);
 /// Such a reservation blocks only writers at its sequence. The bound matches
 /// the idempotency marker stale timeout and covers the retried reads an
 /// append makes before it raises the pending watermark.
-pub const RESERVED_APPEND_ABANDON_AFTER: Duration = Duration::from_secs(300);
+pub const RESERVED_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(5);
 
 /// Widest span of slots that a reader, or a writer whose sequence is taken,
 /// settles in one call while the latest watermark marker exists.
@@ -175,6 +175,13 @@ impl MetastoreLedger {
     /// the latest watermark from covering the event.
     pub async fn append_event(&self, event: &MetastoreEvent) -> Result<()> {
         self.validate_event_scope(event)?;
+        // The production activation check (ADR-045 section 14.3): a scope
+        // whose marker this binary cannot write refuses governance appends.
+        crate::authz::formats::load_format_gate(
+            &self.storage,
+            crate::authz::formats::FormatAccess::Write,
+        )
+        .await?;
         let path = event_path(&event.event_id);
         let sequence_path = sequence_path(event.sequence);
         let candidate = Bytes::from(serde_json::to_vec_pretty(event).map_err(|err| {
@@ -559,10 +566,10 @@ impl MetastoreLedger {
         if let Some(pending) = pending.as_ref() {
             upper_bound = upper_bound.max(pending.watermark.sequence);
         }
-        if latest.is_none() {
-            if let Some(discovered) = self.latest_watermark_from_sequence_markers().await? {
-                upper_bound = upper_bound.max(discovered.sequence);
-            }
+        if latest.is_none()
+            && let Some(discovered) = self.latest_watermark_from_sequence_markers().await?
+        {
+            upper_bound = upper_bound.max(discovered.sequence);
         }
         if upper_bound <= current_sequence {
             return Ok(());
@@ -848,6 +855,79 @@ fn reserved_sequence_from_path(path: &str) -> Option<u64> {
         .strip_suffix(".event_id")?
         .parse::<u64>()
         .ok()
+}
+
+#[cfg(test)]
+mod adr045_gate_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use arco_core::ControlPlaneScope;
+    use arco_core::storage::MemoryBackend;
+
+    use super::*;
+    use crate::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, minimums_above_this_writer,
+        publish_format_marker,
+    };
+    use crate::metastore::events::{
+        LifecycleState, MetastoreMutation, PrincipalKind, PrincipalRecord,
+    };
+
+    fn principal_event(scope: &ControlPlaneScope, sequence: u64) -> MetastoreEvent {
+        MetastoreEvent::new_scoped(
+            scope,
+            format!("evt-{sequence}"),
+            sequence,
+            MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: "alice".into(),
+                name: "alice".into(),
+                principal_kind: PrincipalKind::User,
+                owner: "admin".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }),
+        )
+    }
+
+    /// ADR-045 P2 review (blocker 1): a scope whose marker requires a writer
+    /// level above this binary's refuses its governance appends.
+    #[tokio::test]
+    async fn a_marker_above_this_writer_refuses_governance_appends() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics")
+            .expect("storage");
+        let scope = ControlPlaneScope::workspace_alias("acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        ledger
+            .append_event(&principal_event(&scope, 1))
+            .await
+            .expect("append before the marker");
+        let mut marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = minimums_above_this_writer();
+        publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+        let error = ledger
+            .append_event(&principal_event(&scope, 2))
+            .await
+            .expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains("format_writer_capability_insufficient"),
+            "{error}"
+        );
+        assert_eq!(ledger.load_events().await.expect("events").len(), 1);
+    }
 }
 
 #[cfg(test)]

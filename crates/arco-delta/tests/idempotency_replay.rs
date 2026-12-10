@@ -10,6 +10,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arco_catalog::authz::formats::{
+    FormatCapabilityMarkerV1, MarkerAttestation, publish_format_marker, require_new_format_writes,
+};
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
 };
@@ -905,5 +908,290 @@ async fn recover_retry_replays_after_transient_idempotency_write_failure() {
     assert!(matches!(
         coordinator.pinned_log_digests(0).await,
         Err(DeltaError::Conflict { message }) if message == "delta_read_commit_identity_unavailable"
+    ));
+}
+
+/// ADR-045 P2b review (receipt evidence): a receipt records the request's
+/// fingerprint (idempotency key, read version, staged path and staged object
+/// version), so a retry of the committed request replays from durable
+/// evidence after its staged object is deleted or recreated. A different
+/// request under the key is not answered. Legacy receipts need the staged payload
+/// only when their request hash is a payload hash.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_receipt_replays_its_request_without_the_staged_payload() {
+    let table_id = Uuid::now_v7();
+    let storage =
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), TENANT, WORKSPACE).expect("scope");
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&storage, &marker)
+        .await
+        .expect("publish marker");
+    let permit = require_new_format_writes(&storage).await.expect("permit");
+    let coordinator = DeltaCommitCoordinator::new(storage.clone(), table_id)
+        .with_new_format_permit(&permit)
+        .expect("matching scope");
+    let staged = coordinator
+        .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":1}}\n"))
+        .await
+        .expect("stage");
+    let request = CommitDeltaRequest {
+        read_version: -1,
+        staged_path: staged.staged_path.clone(),
+        staged_version: staged.staged_version.clone(),
+        idempotency_key: Uuid::now_v7().to_string(),
+    };
+    let committed = coordinator
+        .commit(request.clone(), Utc::now())
+        .await
+        .expect("commit");
+    let receipt_path = idempotency_record_relative_path(table_id, &request.idempotency_key);
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(&receipt_path).await.expect("receipt"))
+            .expect("receipt json");
+    assert!(receipt["request_fingerprint"].is_string(), "{receipt}");
+
+    storage
+        .delete(&request.staged_path)
+        .await
+        .expect("delete the staged object");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("replay without the staged object"),
+        Some(committed.clone())
+    );
+    storage
+        .put_raw(
+            &request.staged_path,
+            Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":2}}\n"),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("recreate the staged object");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("replay with a recreated staged object"),
+        Some(committed.clone())
+    );
+
+    let other = CommitDeltaRequest {
+        staged_version: "another-staged-version".into(),
+        ..request.clone()
+    };
+    assert!(
+        coordinator.replay_committed(&other).await.is_err(),
+        "another request under the key is never answered by the receipt"
+    );
+
+    let mut old = receipt;
+    let fingerprint = old
+        .as_object_mut()
+        .expect("object")
+        .remove("request_fingerprint")
+        .expect("recorded fingerprint");
+    storage
+        .put_raw(
+            &receipt_path,
+            Bytes::from(serde_json::to_vec(&old).expect("encode")),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("an older receipt");
+    assert!(
+        coordinator.replay_committed(&request).await.is_err(),
+        "an older payload-hash receipt needs the original staged payload"
+    );
+    old["request_hash"] = fingerprint;
+    storage
+        .put_raw(
+            &receipt_path,
+            Bytes::from(serde_json::to_vec(&old).expect("encode")),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("an older exact-hash receipt");
+    assert_eq!(
+        coordinator
+            .replay_committed(&request)
+            .await
+            .expect("historical exact hash"),
+        Some(committed)
+    );
+}
+
+/// ADR-045 P2b review (non-blocking): a coordinator accepts a new-format
+/// permit only for its own catalog scope; a permit issued for another scope
+/// is refused, so receipts never record a fingerprint under a foreign permit.
+#[tokio::test]
+async fn a_coordinator_refuses_a_permit_for_another_scope() {
+    let backend: Arc<MemoryBackend> = Arc::new(MemoryBackend::new());
+    let other = ScopedStorage::new(backend.clone(), TENANT, "other").expect("scope");
+    let marker = FormatCapabilityMarkerV1::new(
+        other.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&other, &marker)
+        .await
+        .expect("publish marker");
+    let foreign = require_new_format_writes(&other).await.expect("permit");
+    let storage = ScopedStorage::new(backend, TENANT, WORKSPACE).expect("scope");
+    assert!(matches!(
+        DeltaCommitCoordinator::new(storage, Uuid::now_v7()).with_new_format_permit(&foreign),
+        Err(DeltaError::BadRequest { .. })
+    ));
+    assert!(
+        DeltaCommitCoordinator::new(other, Uuid::now_v7())
+            .with_new_format_permit(&foreign)
+            .is_ok()
+    );
+}
+
+/// ADR-045 P2b review (UC retry): a native client-staged commit records its
+/// exact fingerprint with its reservation. When it crashes after its Delta
+/// log write but before its receipt, a server-staged (UC preview)
+/// coordinator that recovers the in-flight writes the receipt with that
+/// native fingerprint, so the native retry settles without its staged
+/// object; the server-staged coordinator's own commit records no exact
+/// fingerprint; and a present native fingerprint still refuses another
+/// staged version under the same key.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_server_staged_coordinator_recovers_a_native_inflight_with_its_fingerprint() {
+    let backend = Arc::new(FailOnceBackend::new());
+    let storage = ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scope");
+    let table_id = Uuid::now_v7();
+    let marker = FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    publish_format_marker(&storage, &marker)
+        .await
+        .expect("publish marker");
+    let permit = require_new_format_writes(&storage).await.expect("permit");
+    let native = DeltaCommitCoordinator::new(storage.clone(), table_id)
+        .with_new_format_permit(&permit)
+        .expect("native coordinator");
+    let server_staged = DeltaCommitCoordinator::new(storage.clone(), table_id)
+        .with_server_managed_staging()
+        .with_new_format_permit(&permit)
+        .expect("server-staged coordinator");
+
+    let staged = native
+        .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":1}}\n"))
+        .await
+        .expect("stage");
+    let request = CommitDeltaRequest {
+        read_version: -1,
+        staged_path: staged.staged_path.clone(),
+        staged_version: staged.staged_version.clone(),
+        idempotency_key: Uuid::now_v7().to_string(),
+    };
+    let receipt_path = idempotency_record_relative_path(table_id, &request.idempotency_key);
+    backend.fail_next_put_on_exact_path(&scoped_path(&receipt_path));
+    assert!(
+        native.commit(request.clone(), Utc::now()).await.is_err(),
+        "the receipt write fails after the Delta log write"
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw(&coordinator_state_relative_path(table_id))
+            .await
+            .expect("state"),
+    )
+    .expect("state json");
+    assert!(
+        state["inflight_request_fingerprint"].is_string(),
+        "the reservation records the native fingerprint: {state}"
+    );
+
+    // The server-staged coordinator's own commit recovers the native
+    // in-flight first (recovery verifies the log against the in-flight's
+    // staged payload).
+    let own = server_staged
+        .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":2}}\n"))
+        .await
+        .expect("stage");
+    let own_request = CommitDeltaRequest {
+        read_version: 0,
+        staged_path: own.staged_path.clone(),
+        staged_version: own.staged_version.clone(),
+        idempotency_key: Uuid::now_v7().to_string(),
+    };
+    let own_committed = server_staged
+        .commit(own_request.clone(), Utc::now())
+        .await
+        .expect("server-staged commit after recovering the native in-flight");
+    assert_eq!(own_committed.version, 1);
+
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&storage.get_raw(&receipt_path).await.expect("receipt"))
+            .expect("receipt json");
+    assert_eq!(
+        receipt["request_fingerprint"], state["inflight_request_fingerprint"],
+        "the recovered receipt carries the native fingerprint: {receipt}"
+    );
+    let own_receipt: serde_json::Value = serde_json::from_slice(
+        &storage
+            .get_raw(&idempotency_record_relative_path(
+                table_id,
+                &own_request.idempotency_key,
+            ))
+            .await
+            .expect("own receipt"),
+    )
+    .expect("own receipt json");
+    assert!(
+        own_receipt.get("request_fingerprint").is_none(),
+        "a server-staged commit records no exact fingerprint: {own_receipt}"
+    );
+
+    // The native retry settles from the receipt without its staged object.
+    storage
+        .delete(&request.staged_path)
+        .await
+        .expect("delete the native staged object");
+    let replayed = native
+        .replay_committed(&request)
+        .await
+        .expect("native retry without the staged object")
+        .expect("committed");
+    assert_eq!(replayed.version, 0);
+
+    // A present native fingerprint refuses another staged version under the
+    // same key, even with the same bytes staged again.
+    let restaged = native
+        .stage_commit_payload(Bytes::from_static(b"{\"commitInfo\":{\"timestamp\":1}}\n"))
+        .await
+        .expect("restage");
+    let other = CommitDeltaRequest {
+        staged_path: restaged.staged_path,
+        staged_version: restaged.staged_version,
+        ..request.clone()
+    };
+    assert!(matches!(
+        native.replay_committed(&other).await,
+        Err(DeltaError::Conflict { .. })
     ));
 }

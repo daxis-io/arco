@@ -828,7 +828,11 @@ mod tests {
             new: vec![leaf(1), leaf(2)],
         };
         let inserted = dir
-            .update(&empty, &[edit.clone()], &mut ReadBudget::default())
+            .update(
+                &empty,
+                std::slice::from_ref(&edit),
+                &mut ReadBudget::default(),
+            )
             .await
             .unwrap();
         assert_eq!(

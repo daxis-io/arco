@@ -77,11 +77,27 @@ async fn migrate_root(
     catalog_authority::reject_table_commit_for_control_v1(&state, &ctx)?;
     let storage = ctx.scoped_storage(state.storage_backend()?)?;
     let owner = super::owner_api(&state, &ctx, &storage, table_id).await?;
-    let authority = catalog_authority::resolve_read(&state, &ctx)?;
+    // The production activation check (ADR-045 section 14.3): an applying
+    // migration writes coordinator state, so it needs write capability before
+    // any durable effect; a dry run needs only read capability. An applying
+    // migration can also recover a native client commit left in flight, and
+    // after the scope's marker that commit's receipt records the in-flight's
+    // own request fingerprint, under the permit the write check issues.
+    let permit = if request.apply {
+        arco_catalog::authz::formats::new_format_permit_if_active(&storage)
+            .await
+            .map_err(ApiError::from)?
+    } else {
+        None
+    };
+    let authority = catalog_authority::resolve_read(&state, &ctx).await?;
     let table = super::resolve_delta_table(&authority, table_id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("table not found: {table_id}")))?;
-    let bound = super::bind_delta_table(&state, &ctx, storage, &table, table_id).await?;
+    let mut bound = super::bind_delta_table(&state, &ctx, storage, &table, table_id).await?;
+    if let Some(permit) = &permit {
+        bound.coordinator = bound.coordinator.with_new_format_permit(permit)?;
+    }
     // Event-stream and Usage owners always commit at `tables/{table_id}` in
     // catalog storage, and a bound root never changes, so binding any other
     // root would lock the owner out of its table.

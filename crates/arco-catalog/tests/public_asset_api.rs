@@ -44,6 +44,7 @@ fn prelude_asset_exports_and_namespace_alias_remain_public() {
         storage_root: None,
         created_at: 1,
         updated_at: 2,
+        owner_principal_id: None,
     };
     let schema: Schema = namespace;
 

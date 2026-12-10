@@ -19,14 +19,18 @@ use futures::{FutureExt as _, stream::BoxStream};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
-    DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
-    PutMultipartOpts, PutOptions, PutPayload, PutResult,
+    DynObjectStore, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMode,
+    PutMultipartOpts, PutOptions, PutPayload, PutResult, UpdateVersion,
 };
 
 #[derive(Debug, Default)]
 struct TestStore {
     inner: InMemory,
     reject_writes: bool,
+    /// Answers every compare-and-swap write as the vendored clients surface
+    /// an HTTP 409 Conflict, without applying it.
+    conflict_updates: bool,
+    writes: Mutex<Vec<PutMode>>,
     reads: Mutex<Vec<GetOptions>>,
     extra_range_body: Option<Bytes>,
     range_size_override: Option<usize>,
@@ -46,10 +50,17 @@ impl ObjectStore for TestStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.writes.lock().unwrap().push(options.mode.clone());
         if self.reject_writes {
             return Err(object_store::Error::NotFound {
                 path: location.to_string(),
                 source: Box::new(io::Error::new(io::ErrorKind::NotFound, "missing root")),
+            });
+        }
+        if self.conflict_updates && matches!(options.mode, PutMode::Update(_)) {
+            return Err(object_store::Error::AlreadyExists {
+                path: location.to_string(),
+                source: Box::new(io::Error::other("409 ConditionalRequestConflict")),
             });
         }
         self.inner.put_opts(location, payload, options).await
@@ -72,23 +83,21 @@ impl ObjectStore for TestStore {
         let requested = options.range.clone();
         let range = requested.is_some();
         let mut result = self.inner.get_opts(location, options).await?;
-        if range {
-            if let Some(extra) = &self.extra_range_body {
-                let bytes = result.bytes().await?;
-                result = self.inner.get_opts(location, GetOptions::default()).await?;
-                result.range = 0..bytes.len();
-                result.payload =
-                    object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
-                        Ok(bytes),
-                        Ok(extra.clone()),
-                    ])));
-            }
+        if range && let Some(extra) = &self.extra_range_body {
+            let bytes = result.bytes().await?;
+            result = self.inner.get_opts(location, GetOptions::default()).await?;
+            result.range = 0..bytes.len();
+            result.payload =
+                object_store::GetResultPayload::Stream(Box::pin(futures::stream::iter([
+                    Ok(bytes),
+                    Ok(extra.clone()),
+                ])));
         }
-        if let Some(size) = self.range_size_override {
-            if let Some(object_store::GetRange::Bounded(range)) = requested {
-                result.meta.size = size;
-                result.range = range.start..range.end.min(size);
-            }
+        if let Some(size) = self.range_size_override
+            && let Some(object_store::GetRange::Bounded(range)) = requested
+        {
+            result.meta.size = size;
+            result.range = range.start..range.end.min(size);
         }
         Ok(result)
     }
@@ -294,6 +303,186 @@ async fn non_cas_not_found_writes_remain_operational_errors() {
             "NotFound must not become a CAS loser: {write:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn conflicting_compare_and_swap_is_a_typed_loser_with_the_current_version() {
+    let store = Arc::new(TestStore {
+        conflict_updates: true,
+        ..Default::default()
+    });
+    let backend = ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store, None)
+        .with_conditional_request_conflicts();
+    let WriteResult::Success { version } = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v1"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("seed write must succeed");
+    };
+
+    // The provider refused every racer, so the loser reads back the version
+    // it holds and can retry.
+    let refused = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v2"),
+            WritePrecondition::MatchesVersion(version.clone()),
+        )
+        .await
+        .expect("a 409 on a compare-and-swap write is a typed result");
+    assert!(
+        matches!(
+            &refused,
+            WriteResult::PreconditionFailed { current_version } if *current_version == version
+        ),
+        "{refused:?}"
+    );
+
+    // A delete that won the race leaves no version to read back.
+    let deleted = backend
+        .put(
+            "authority/deleted.json",
+            Bytes::from_static(b"v2"),
+            WritePrecondition::MatchesVersion(version),
+        )
+        .await
+        .expect("a 409 on a compare-and-swap write is a typed result");
+    assert!(
+        matches!(
+            &deleted,
+            WriteResult::PreconditionFailed { current_version } if current_version.is_empty()
+        ),
+        "{deleted:?}"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_compare_and_swap_stays_an_error_without_the_opt_in() {
+    let store = Arc::new(TestStore {
+        conflict_updates: true,
+        ..Default::default()
+    });
+    let backend =
+        ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store.clone(), None);
+    let WriteResult::Success { version } = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v1"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("seed write must succeed");
+    };
+    store.reads.lock().unwrap().clear();
+
+    // Outside S3, a 409 on a compare-and-swap write is not a lost race: Azure
+    // sends it when the blob refuses writes. It stays a storage error.
+    let write = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v2"),
+            WritePrecondition::MatchesVersion(version.clone()),
+        )
+        .await;
+    assert!(write.is_err(), "{write:?}");
+    let reads = store.reads.lock().unwrap().len();
+    assert_eq!(reads, 0, "nothing is read back after a storage error");
+
+    // Create-if-absent still reports an existing object as a loser.
+    let duplicate = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"duplicate"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &duplicate,
+            WriteResult::PreconditionFailed { current_version } if *current_version == version
+        ),
+        "{duplicate:?}"
+    );
+}
+
+/// Sends one compare-and-swap write and returns its result with the write
+/// modes that reached the store.
+async fn compare_and_swap(
+    backend: &ObjectStoreBackend,
+    store: &TestStore,
+    token: &str,
+) -> (WriteResult, Vec<PutMode>) {
+    let result = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"candidate"),
+            WritePrecondition::MatchesVersion(token.to_string()),
+        )
+        .await
+        .expect("compare-and-swap is a typed result");
+    (result, std::mem::take(&mut *store.writes.lock().unwrap()))
+}
+
+#[tokio::test]
+async fn generation_preconditions_send_only_tokens_with_a_generation() {
+    let store = Arc::new(TestStore::default());
+    let backend =
+        ObjectStoreBackend::new_with_conditional_write_store(store.clone(), store.clone(), None);
+    let generations = backend.clone().with_generation_preconditions();
+    let WriteResult::Success { version: current } = backend
+        .put(
+            "authority/head.json",
+            Bytes::from_static(b"v1"),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("seed write must succeed");
+    };
+    store.writes.lock().unwrap().clear();
+    let lost_to_current = |result: &WriteResult| match result {
+        WriteResult::PreconditionFailed { current_version } => *current_version == current,
+        WriteResult::Success { .. } => false,
+    };
+
+    // The in-memory store issues ETag-only tokens, which carry no generation.
+    for token in [
+        "not-a-backend-version-token",
+        "",
+        "0",
+        "-42",
+        "042",
+        current.as_str(),
+    ] {
+        let (result, sent) = compare_and_swap(&generations, &store, token).await;
+        assert!(lost_to_current(&result), "{token:?}: {result:?}");
+        assert!(sent.is_empty(), "{token:?} must not be sent: {sent:?}");
+    }
+
+    // A generation is sent; this store then refuses it for lacking an ETag.
+    let (result, sent) = compare_and_swap(&generations, &store, "42").await;
+    assert!(lost_to_current(&result), "{result:?}");
+    assert_eq!(
+        sent,
+        [PutMode::Update(UpdateVersion {
+            e_tag: None,
+            version: Some("42".to_string()),
+        })]
+    );
+
+    // Without generation preconditions every token stays opaque and is sent.
+    let (result, sent) = compare_and_swap(&backend, &store, "not-a-backend-version-token").await;
+    assert!(lost_to_current(&result), "{result:?}");
+    assert_eq!(sent.len(), 1, "{sent:?}");
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 Lakehouse catalog and orchestration built on object storage.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 
 Arco manages table metadata, tracks lineage, and schedules data pipelines.
 It publishes catalog and run metadata as Parquet files for your query engine.
@@ -21,7 +21,7 @@ You supply the query engine and task workers.
 
 ## Getting started
 
-You need Rust 1.88+ and the Protocol Buffers compiler (`protoc`).
+You need Rust 1.95+ and the Protocol Buffers compiler (`protoc`).
 
 Clone, build, and test:
 
@@ -35,6 +35,18 @@ cargo test --workspace
 
 Follow the [quick start](docs/guide/src/getting-started/quickstart.md) to run a
 local pipeline that registers tables, commits Delta data, and executes a task.
+
+To run a Flow DAG end to end on one machine, start the
+[local dogfood stack](docs/runbooks/local-dogfood.md):
+
+```bash
+uv run scripts/flow_dogfood_stack.py --run-dag
+```
+
+The stack is **local only**. Its resident driver polls the Flow controllers, so
+it is **not zero-idle** and **not a durable wake**. Production wake-up belongs
+to the stage 2 and 3 activation design (durable wake obligations, managed
+delivery and an independent repair sweep), not to this driver.
 
 ## Documentation
 

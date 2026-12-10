@@ -148,7 +148,7 @@ impl WorkerPull {
         }
 
         let mut dispatches: Vec<_> = Self::dispatch_due(fold, now).collect();
-        dispatches.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+        dispatches.sort_by_key(|(ka, _)| *ka);
         for (_, dispatch) in dispatches.into_iter().take(MAX_ADVANCE_ITEMS - advanced) {
             events.push(self.event(dispatch, now));
             advanced += 1;

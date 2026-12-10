@@ -240,6 +240,7 @@ fn test_partition_status_row_schema() {
         last_materialization_run_id: Some("run_01HQ123".into()),
         last_materialization_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap()),
         last_materialization_code_version: Some("v1.2.3".into()),
+        last_materialization_version: None,
         last_attempt_run_id: Some("run_01HQ123".into()),
         last_attempt_at: Some(Utc.with_ymd_and_hms(2025, 1, 15, 10, 0, 0).unwrap()),
         last_attempt_outcome: Some(TaskOutcome::Succeeded),

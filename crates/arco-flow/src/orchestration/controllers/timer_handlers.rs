@@ -7,15 +7,9 @@
 //!
 //! ## Watermark Freshness Guard
 //!
-//! All timer handlers check watermark freshness before making decisions.
-//! This is critical because:
-//!
-//! 1. If compaction is behind, the Parquet state may not reflect recent events
-//! 2. A heartbeat check might see stale `last_heartbeat_at` and incorrectly fail a healthy task
-//! 3. A retry timer might fire "early" if the task actually succeeded but compaction hasn't caught up
-//!
-//! The freshness guard ensures timers reschedule when compaction is lagging,
-//! preventing incorrect decisions based on stale state.
+//! Legacy heartbeat failures and retry actions retain their freshness guards.
+//! A heartbeat expiry may bypass the guard once readers can check its observed
+//! task row when folding the proposal.
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -106,6 +100,18 @@ impl HeartbeatHandler {
         task: &TaskRow,
         now: DateTime<Utc>,
     ) -> HeartbeatAction {
+        self.check_with_lease_expiry(watermarks, task, now, false)
+    }
+
+    /// Checks a heartbeat with the conditional expiry rollout gate.
+    #[must_use]
+    pub fn check_with_lease_expiry(
+        &self,
+        watermarks: &Watermarks,
+        task: &TaskRow,
+        now: DateTime<Utc>,
+        lease_expiry_supported: bool,
+    ) -> HeartbeatAction {
         // Check if task is still running
         if task.state.is_terminal() {
             return HeartbeatAction::NoOp {
@@ -119,9 +125,9 @@ impl HeartbeatHandler {
             };
         }
 
-        // Check watermark freshness - critical guard!
+        // Legacy failures remain guarded until conditional expiry is supported.
         let compaction_lag = now - watermarks.last_processed_at;
-        if compaction_lag > self.max_compaction_lag {
+        if !lease_expiry_supported && compaction_lag > self.max_compaction_lag {
             return HeartbeatAction::Reschedule {
                 delay: Duration::seconds(10),
                 reason: format!(
@@ -133,7 +139,7 @@ impl HeartbeatHandler {
         }
 
         // Check actual heartbeat freshness
-        let Some(last_heartbeat) = task.last_heartbeat_at else {
+        let Some(last_heartbeat) = task.last_heartbeat_at.max(task.started_at) else {
             // No heartbeat received yet - reschedule with longer delay
             return HeartbeatAction::Reschedule {
                 delay: Duration::seconds(30),
@@ -272,6 +278,15 @@ impl RetryHandler {
             };
         }
 
+        if let Some(deadline) = task.retry_not_before
+            && now < deadline
+        {
+            return RetryAction::Reschedule {
+                delay: deadline - now,
+                reason: "retry_not_before".to_string(),
+            };
+        }
+
         // Check if we have retries left
         if task.attempt >= task.max_attempts {
             return RetryAction::NoOp {
@@ -307,6 +322,10 @@ mod tests {
         last_heartbeat: Option<DateTime<Utc>>,
     ) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run1".to_string(),
             task_key: "extract".to_string(),
             state,
@@ -361,6 +380,32 @@ mod tests {
     // ========================================================================
     // Heartbeat Handler Tests
     // ========================================================================
+
+    #[test]
+    fn heartbeat_timer_expires_attempt_that_never_heartbeats() {
+        let now = Utc::now();
+        let mut task = make_task_row(TaskState::Running, 1, None);
+        task.started_at = Some(now - Duration::seconds(120));
+        assert!(matches!(
+            HeartbeatHandler::with_defaults().check(&fresh_watermarks(now), &task, now),
+            HeartbeatAction::FailTask { .. }
+        ));
+    }
+
+    #[test]
+    fn heartbeat_timer_bypasses_lag_only_with_expiry_reader_marker() {
+        let now = Utc::now();
+        let task = make_task_row(TaskState::Running, 1, Some(now - Duration::seconds(120)));
+        let handler = HeartbeatHandler::with_defaults();
+        assert!(matches!(
+            handler.check_with_lease_expiry(&stale_watermarks(now), &task, now, false),
+            HeartbeatAction::Reschedule { .. }
+        ));
+        assert!(matches!(
+            handler.check_with_lease_expiry(&stale_watermarks(now), &task, now, true),
+            HeartbeatAction::FailTask { .. }
+        ));
+    }
 
     #[test]
     fn test_heartbeat_check_guards_against_compaction_lag() {
@@ -465,6 +510,18 @@ mod tests {
     // ========================================================================
     // Retry Handler Tests
     // ========================================================================
+
+    #[test]
+    fn retry_timer_never_dispatches_before_persisted_deadline() {
+        let now = Utc::now();
+        let mut task = make_task_row(TaskState::RetryWait, 1, None);
+        task.retry_not_before = Some(now + Duration::seconds(30));
+        let action = RetryHandler::with_defaults().fire(&fresh_watermarks(now), &task, now);
+        assert!(matches!(action, RetryAction::Reschedule { .. }));
+        let due = now + Duration::seconds(30);
+        let action = RetryHandler::with_defaults().fire(&fresh_watermarks(due), &task, due);
+        assert!(matches!(action, RetryAction::IncrementAttempt { .. }));
+    }
 
     #[test]
     fn test_retry_timer_respects_watermark_freshness() {

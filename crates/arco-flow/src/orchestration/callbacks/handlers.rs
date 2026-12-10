@@ -5,7 +5,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
@@ -30,7 +29,6 @@ use crate::orchestration::events::{
 /// because a worker's clock drifted — but they are recorded as skew and never
 /// become the event's time.
 const MAX_WORKER_CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(5);
-const PUBLICATION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns the server receipt time for a callback and records observed skew.
 ///
@@ -159,7 +157,7 @@ impl TaskState {
 /// facts it causally follows makes the two orders agree for it, even when this
 /// replica's clock lags the one that minted those facts. IDs that are not
 /// ULIDs set no floor.
-fn mint_after(event: &mut OrchestrationEvent, after: &[String]) {
+pub(in crate::orchestration) fn mint_after(event: &mut OrchestrationEvent, after: &[String]) {
     let Some(floor) = after
         .iter()
         .filter_map(|id| ulid::Ulid::from_string(id).ok())
@@ -532,50 +530,6 @@ async fn write_callback<T, W: OrchestrationLedgerWriter, L: TaskStateLookup>(
         Err(error) => CallbackResult::InternalError(error),
     };
     Some(finish_callback(handler, failure))
-}
-
-async fn verify_publication<W, V>(
-    ctx: &CallbackContext<W, V>,
-    descriptor: &mut PublicationDescriptor,
-) -> Result<(), super::PublicationVerificationError>
-where
-    W: OrchestrationLedgerWriter,
-    V: TaskTokenValidator,
-{
-    use super::PublicationVerificationError::Unavailable;
-    descriptor.owner_evidence = None;
-    let verifier = ctx
-        .publication_verifier
-        .as_ref()
-        .ok_or_else(|| Unavailable("publication owner verifier is unavailable".to_string()))?;
-    let evidence = tokio::time::timeout(
-        PUBLICATION_VERIFICATION_TIMEOUT,
-        verifier.verify(descriptor),
-    )
-    .await
-    .map_err(|_| Unavailable("publication owner verification timed out".to_string()))??;
-    descriptor.owner_evidence = Some(evidence);
-    Ok(())
-}
-
-/// Maps an owner-verification outcome to the visibility fact it records.
-///
-/// `None` means verification could not judge the claim: no fact is recorded,
-/// the output stays `Pending`, and the caller asks the worker to replay the
-/// completion so the same immutable claim is verified again.
-/// Visibility state, publication time and publish error recorded for a claim.
-type VerificationFact = (OutputVisibilityState, Option<DateTime<Utc>>, Option<String>);
-
-fn verification_fact(
-    outcome: Result<(), super::PublicationVerificationError>,
-) -> Result<VerificationFact, String> {
-    match outcome {
-        Ok(()) => Ok((OutputVisibilityState::Visible, Some(Utc::now()), None)),
-        Err(super::PublicationVerificationError::Rejected(error)) => {
-            Ok((OutputVisibilityState::Failed, None, Some(error)))
-        }
-        Err(super::PublicationVerificationError::Unavailable(error)) => Err(error),
-    }
 }
 
 fn bound_claim_conflict<T>() -> CallbackResult<T> {
@@ -986,25 +940,20 @@ async fn reconcile_publication<
             return rejection;
         }
     }
-    let (visibility_state, published_at, publish_error) =
-        match verification_fact(verify_publication(ctx, publication).await) {
-            Ok(fact) => fact,
-            Err(error) => return verification_unavailable(&error),
-        };
-    let mut event = OrchestrationEvent::new(
-        &ctx.tenant_id,
-        &ctx.workspace_id,
-        OrchestrationEventData::TaskOutputVisibilityChanged {
-            run_id: state.run_id.clone(),
-            task_key: state.task_key.clone(),
-            attempt: state.attempt,
-            attempt_id: state.attempt_id.clone(),
-            visibility_state,
-            published_at,
-            publish_error,
-            publication: Some(publication.clone()),
-        },
-    );
+    let verdict = match super::publication_verdict(
+        ctx.publication_verifier.as_deref(),
+        &state.run_id,
+        &state.task_key,
+        state.attempt,
+        &state.attempt_id,
+        publication.clone(),
+    )
+    .await
+    {
+        Ok(verdict) => verdict,
+        Err(error) => return verification_unavailable(&error),
+    };
+    let mut event = OrchestrationEvent::new(&ctx.tenant_id, &ctx.workspace_id, verdict);
     if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut event, &after).await {
         return finish_callback(
             "task_completed",
@@ -1279,36 +1228,32 @@ where
     }
 
     if outcome == TaskOutcome::Succeeded
-        && let Some(mut publication) = publication
+        && let Some(publication) = publication
     {
         // A concurrent completion of this attempt may have bound another
         // claim first; only the bound claim is verified or acknowledged.
         if let Some(rejection) = confirm_bound_claim(lookup, task_id, &publication).await {
             return rejection;
         }
-        let (visibility_state, published_at, publish_error) =
-            match verification_fact(verify_publication(ctx, &mut publication).await) {
-                Ok(fact) => fact,
-                Err(error) => return verification_unavailable(&error),
-            };
+        let verdict = match super::publication_verdict(
+            ctx.publication_verifier.as_deref(),
+            &state.run_id,
+            &state.task_key,
+            attempt,
+            &state.attempt_id,
+            publication,
+        )
+        .await
+        {
+            Ok(verdict) => verdict,
+            Err(error) => return verification_unavailable(&error),
+        };
         let floor = match lookup.causal_floor(task_id).await {
             Ok(floor) => floor,
             Err(error) => return lookup_error("task_completed", task_id, error),
         };
-        let mut visibility_event = OrchestrationEvent::new(
-            &ctx.tenant_id,
-            &ctx.workspace_id,
-            OrchestrationEventData::TaskOutputVisibilityChanged {
-                run_id: state.run_id.clone(),
-                task_key: state.task_key.clone(),
-                attempt,
-                attempt_id: state.attempt_id.clone(),
-                visibility_state,
-                published_at,
-                publish_error,
-                publication: Some(publication),
-            },
-        );
+        let mut visibility_event =
+            OrchestrationEvent::new(&ctx.tenant_id, &ctx.workspace_id, verdict);
         let mut after = floor.into_iter().collect::<Vec<_>>();
         after.push(event.event_id.clone());
         if let Err(error) = write_minted(ctx.ledger.as_ref(), &mut visibility_event, &after).await {

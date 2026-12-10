@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::orchestration::events::{OrchestrationEventData, OutputVisibilityState};
 use chrono::Utc;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaDataReader;
@@ -66,6 +67,42 @@ pub trait PublicationVerifier: Send + Sync {
         &'a self,
         descriptor: &'a PublicationDescriptor,
     ) -> Pin<Box<dyn Future<Output = VerificationResult<PublicationOwnerEvidence>> + Send + 'a>>;
+}
+
+/// Verifies a bound claim. Unavailable owner I/O leaves it pending.
+pub(in crate::orchestration) async fn publication_verdict(
+    verifier: Option<&dyn PublicationVerifier>,
+    run_id: &str,
+    task_key: &str,
+    attempt: u32,
+    attempt_id: &str,
+    mut claim: PublicationDescriptor,
+) -> Result<OrchestrationEventData, String> {
+    claim.owner_evidence = None;
+    let verifier = verifier.ok_or("publication owner verifier is unavailable")?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), verifier.verify(&claim))
+        .await
+        .map_err(|_| "publication owner verification timed out")?;
+    let (visibility_state, published_at, publish_error) = match result {
+        Ok(evidence) => {
+            claim.owner_evidence = Some(evidence);
+            (OutputVisibilityState::Visible, Some(Utc::now()), None)
+        }
+        Err(PublicationVerificationError::Rejected(error)) => {
+            (OutputVisibilityState::Failed, None, Some(error))
+        }
+        Err(PublicationVerificationError::Unavailable(error)) => return Err(error),
+    };
+    Ok(OrchestrationEventData::TaskOutputVisibilityChanged {
+        run_id: run_id.to_owned(),
+        task_key: task_key.to_owned(),
+        attempt,
+        attempt_id: attempt_id.to_owned(),
+        visibility_state,
+        published_at,
+        publish_error,
+        publication: Some(claim),
+    })
 }
 
 /// Publication verifier rooted at the authenticated workspace storage scope.

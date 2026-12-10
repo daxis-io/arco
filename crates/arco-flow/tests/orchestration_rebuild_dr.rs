@@ -1,4 +1,4 @@
-//! DR regression tests for orchestration rebuild from ledger manifests.
+//! Disaster recovery from retained publication cuts and legacy ledger manifests.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{Duration, TimeZone, Utc};
 
+use arco_core::DistributedLock;
 use arco_core::ScopedStorage;
 use arco_core::storage::{
     MemoryBackend, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
@@ -22,6 +23,11 @@ use arco_flow::orchestration::events::{
     OrchestrationEvent, OrchestrationEventData, TaskDef, TaskOutcome, TriggerInfo,
 };
 use arco_flow::orchestration::ledger::LedgerWriter;
+use arco_flow::orchestration_compaction_lock_path;
+#[cfg(feature = "test-utils")]
+use proptest::prelude::*;
+#[cfg(feature = "test-utils")]
+use ulid::Ulid;
 
 const TENANT: &str = "tenant";
 const WORKSPACE: &str = "workspace";
@@ -74,10 +80,10 @@ impl StorageBackend for ListTrackingBackend {
     }
 
     async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
-        if prefix.contains("ledger/") {
-            self.list_calls.fetch_add(1, Ordering::Relaxed);
-        }
-        self.inner.list(prefix).await
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        Err(arco_core::Error::storage(format!(
+            "LIST denied for exact-replay test: {prefix}"
+        )))
     }
 
     async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
@@ -165,6 +171,49 @@ fn task_finished(event_id: &str, run_id: &str, attempt_id: &str) -> Orchestratio
     event
 }
 
+#[cfg(feature = "test-utils")]
+fn task_heartbeat(
+    event_id: &str,
+    run_id: &str,
+    attempt_id: &str,
+    second: u32,
+) -> OrchestrationEvent {
+    let mut event = OrchestrationEvent::new_with_timestamp(
+        TENANT,
+        WORKSPACE,
+        OrchestrationEventData::TaskHeartbeat {
+            run_id: run_id.to_string(),
+            task_key: "extract".to_string(),
+            attempt: 1,
+            attempt_id: attempt_id.to_string(),
+            worker_id: "worker-dr".to_string(),
+            heartbeat_at: Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, second).unwrap()),
+            progress_pct: Some(50),
+            message: None,
+        },
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, second).unwrap(),
+    );
+    event.event_id = event_id.to_string();
+    event.server_heartbeat_version = Some(2);
+    event
+}
+
+#[cfg(feature = "test-utils")]
+fn run_cancel_requested(event_id: &str, run_id: &str) -> OrchestrationEvent {
+    let mut event = OrchestrationEvent::new_with_timestamp(
+        TENANT,
+        WORKSPACE,
+        OrchestrationEventData::RunCancelRequested {
+            run_id: run_id.to_string(),
+            reason: Some("generated client cancel".to_string()),
+            requested_by: "dr-property-client".to_string(),
+        },
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 1, 0).unwrap(),
+    );
+    event.event_id = event_id.to_string();
+    event
+}
+
 async fn write_event(storage: &ScopedStorage, event: &OrchestrationEvent) -> Result<String> {
     let path = LedgerWriter::event_path(event);
     storage
@@ -196,7 +245,7 @@ async fn write_raw_event_json(
 }
 
 #[tokio::test]
-async fn rebuild_from_ledger_manifest_reproduces_equivalent_projection_state() -> Result<()> {
+async fn salvage_from_ledger_manifest_reproduces_equivalent_projection_state() -> Result<()> {
     let baseline_backend = Arc::new(MemoryBackend::new());
     let baseline_storage = ScopedStorage::new(baseline_backend, TENANT, WORKSPACE)?;
     let baseline_compactor = MicroCompactor::new(baseline_storage.clone());
@@ -234,7 +283,7 @@ async fn rebuild_from_ledger_manifest_reproduces_equivalent_projection_state() -
         ],
     };
     rebuild_compactor
-        .rebuild_from_ledger_manifest(rebuild_manifest)
+        .salvage_from_ledger_manifest(rebuild_manifest)
         .await?;
 
     let (baseline_manifest, baseline_state) = baseline_compactor.load_state().await?;
@@ -258,6 +307,294 @@ async fn rebuild_from_ledger_manifest_reproduces_equivalent_projection_state() -
     Ok(())
 }
 
+/// A selected cut retains publication boundaries.  This deliberately uses IDs
+/// that are reverse ordered across batches, which a global ledger sort cannot
+/// reproduce after the first batch has changed state.
+#[tokio::test]
+async fn exact_restore_replays_selected_batches_and_preserves_every_fold_row() -> Result<()> {
+    let source_backend = Arc::new(MemoryBackend::new());
+    let source_storage = ScopedStorage::new(source_backend, TENANT, WORKSPACE)?;
+    let source = MicroCompactor::new(source_storage.clone());
+
+    let run_id = "run-exact-selected-history";
+    let plan_id = "plan-exact-selected-history";
+    let events = [
+        run_triggered("01J1DRREPLAY00000000000003", run_id, plan_id),
+        plan_created("01J1DRREPLAY00000000000001", run_id, plan_id),
+        task_finished(
+            "01J1DRREPLAY00000000000002",
+            run_id,
+            "attempt-exact-selected-history",
+        ),
+    ];
+    let paths = futures::future::try_join_all(
+        events
+            .iter()
+            .map(|event| write_event(&source_storage, event)),
+    )
+    .await?;
+
+    // The publication order is the acceptance order.  Each event is a distinct
+    // selected batch even though their IDs do not form that order.
+    for path in &paths {
+        source.compact_events(vec![path.clone()]).await?;
+    }
+    let cut = source.export_selected_cut().await?;
+    let (source_manifest, source_state) = source.load_state().await?;
+
+    let destination_backend = Arc::new(MemoryBackend::new());
+    let destination_storage = ScopedStorage::new(destination_backend.clone(), TENANT, WORKSPACE)?;
+    let destination = MicroCompactor::new(destination_storage);
+    let lock_path = orchestration_compaction_lock_path();
+    let lock = DistributedLock::new(destination_backend, lock_path);
+    let guard = lock.acquire(std::time::Duration::from_mins(1), 0).await?;
+
+    destination
+        .restore_selected_cut(&cut, None, guard.fencing_token().sequence(), lock_path)
+        .await?;
+    let (destination_manifest, destination_state) = destination.load_state().await?;
+
+    // FoldState equality covers every persisted row collection, derived
+    // indexes, idempotency records, and retention frontier inputs.
+    assert_eq!(source_state, destination_state);
+    assert_eq!(
+        serde_json::to_value(&source_manifest.watermarks).expect("serialize source watermarks"),
+        serde_json::to_value(&destination_manifest.watermarks)
+            .expect("serialize destination watermarks"),
+        "restore must preserve logical watermarks at the selected cut"
+    );
+    assert_eq!(
+        source_manifest.publication_witness, destination_manifest.publication_witness,
+        "restore must retain the original receipt identity"
+    );
+    assert_eq!(
+        source_manifest.manifest_id,
+        destination_manifest.manifest_id
+    );
+    assert_eq!(
+        source_manifest.revision_ulid, destination_manifest.revision_ulid,
+        "restore must preserve the selected immutable snapshot identity"
+    );
+
+    // The legacy salvage path globally sorts the same event inventory.  It is
+    // intentionally a negative control: inventory equality alone does not
+    // establish the accepted publication order.
+    let salvage_backend = Arc::new(MemoryBackend::new());
+    let salvage_storage = ScopedStorage::new(salvage_backend, TENANT, WORKSPACE)?;
+    let salvage = MicroCompactor::new(salvage_storage.clone());
+    let salvage_paths = futures::future::try_join_all(
+        events
+            .iter()
+            .map(|event| write_event(&salvage_storage, event)),
+    )
+    .await?;
+    salvage
+        .salvage_from_ledger_manifest(LedgerRebuildManifest {
+            event_paths: salvage_paths,
+        })
+        .await?;
+    let (_, salvage_state) = salvage.load_state().await?;
+    assert_ne!(
+        source_state, salvage_state,
+        "the global-sort salvage path must remain distinguishable from exact replay"
+    );
+
+    Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+fn shuffle_inventory(cut: &[u8]) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Shuffled {
+        #[serde(flatten)]
+        metadata: serde_json::Map<String, serde_json::Value>,
+        // RandomState gives the same retained bytes a different enumeration order.
+        objects: std::collections::HashMap<String, String>,
+    }
+    let mut metadata: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(cut).unwrap();
+    let objects = serde_json::from_value(metadata.remove("objects").unwrap()).unwrap();
+    serde_json::to_vec(&Shuffled { metadata, objects }).unwrap()
+}
+
+#[cfg(feature = "test-utils")]
+#[allow(clippy::indexing_slicing)]
+fn generated_events(id_seeds: &[u32], clock_skew: &[u16]) -> Vec<OrchestrationEvent> {
+    let primary_run = "run-generated-primary";
+    let attempt = "attempt-generated-primary";
+    let mut events = vec![
+        run_triggered("placeholder", primary_run, "plan-generated-primary"),
+        plan_created("placeholder", primary_run, "plan-generated-primary"),
+        OrchestrationEvent::new_with_timestamp(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskStarted {
+                run_id: primary_run.to_string(),
+                task_key: "extract".to_string(),
+                attempt: 1,
+                attempt_id: attempt.to_string(),
+                worker_id: "worker-dr".to_string(),
+            },
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        ),
+    ];
+    events
+        .extend((1..=12).map(|second| task_heartbeat("placeholder", primary_run, attempt, second)));
+    events.extend([
+        run_triggered(
+            "placeholder",
+            GENERATED_CANCELLED_RUN,
+            "plan-generated-cancelled",
+        ),
+        plan_created(
+            "placeholder",
+            GENERATED_CANCELLED_RUN,
+            "plan-generated-cancelled",
+        ),
+        run_cancel_requested("placeholder", GENERATED_CANCELLED_RUN),
+    ]);
+    let now = Utc::now().timestamp_millis().unsigned_abs();
+    let last = events.len() - 1;
+    for (index, event) in events.iter_mut().enumerate() {
+        let entropy = (u64::from(id_seeds[index]) << 5) | u64::try_from(index).unwrap();
+        let ms = match index {
+            0 | 1 => now,
+            _ if index == last => now,
+            _ => now - u64::from(clock_skew[index]) * 1_000,
+        };
+        event.event_id = Ulid::from_parts(ms, u128::from(entropy)).to_string();
+        if index == last {
+            event.timestamp =
+                chrono::DateTime::from_timestamp_millis(i64::try_from(ms).unwrap()).unwrap();
+        }
+    }
+    events
+}
+
+#[cfg(feature = "test-utils")]
+const GENERATED_CANCELLED_RUN: &str = "run-generated-cancelled";
+
+#[cfg(feature = "test-utils")]
+#[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+async fn check_generated_history(
+    id_seeds: &[u32],
+    clock_skew: &[u16],
+    batch_breaks: &[bool],
+) -> Result<()> {
+    let source_backend = Arc::new(MemoryBackend::new());
+    let source_storage = ScopedStorage::new(source_backend.clone(), TENANT, WORKSPACE)?;
+    let source = MicroCompactor::new(source_storage.clone()).with_lease_expiry_fold_support(false);
+    let events = generated_events(id_seeds, clock_skew);
+    let mut write_order = (0..events.len()).collect::<Vec<_>>();
+    write_order.sort_unstable_by_key(|index| id_seeds[*index]);
+    let mut paths = vec![String::new(); events.len()];
+    for index in write_order {
+        paths[index] = write_event(&source_storage, &events[index]).await?;
+    }
+
+    // The capability-only boundary is selected before any dependent facts.
+    let source = source.with_lease_expiry_fold_support(true);
+    let mut batches = vec![Vec::new()];
+    batches.extend(paths[..12].iter().map(|p| vec![p.clone()]));
+    batches.push(Vec::new());
+    let mut suffix = vec![paths[0].clone()];
+    for (index, path) in paths[12..].iter().enumerate() {
+        suffix.push(path.clone());
+        if batch_breaks[index] || index >= 2 {
+            batches.push(std::mem::take(&mut suffix));
+        }
+    }
+    let lock_path = orchestration_compaction_lock_path();
+    let source_lock = DistributedLock::new(source_backend, lock_path);
+    let source_guard = source_lock
+        .acquire(std::time::Duration::from_mins(1), 0)
+        .await?;
+    let mut accepted = Vec::new();
+    for (index, batch) in batches.into_iter().enumerate() {
+        let result = if index == 0 {
+            source.compact_events(Vec::new()).await?
+        } else {
+            source
+                .compact_events_fenced(
+                    batch.clone(),
+                    source_guard.fencing_token().sequence(),
+                    lock_path,
+                )
+                .await?
+        };
+        // A retry can return the current head without selecting another occurrence.
+        if accepted
+            .last()
+            .is_none_or(|(id, _)| id != &result.manifest_id)
+        {
+            let mut witness_paths = batch;
+            witness_paths.sort();
+            accepted.push((result.manifest_id, witness_paths));
+        }
+        if index == 3 {
+            source.compact_events(vec![paths[2].clone()]).await?;
+        }
+    }
+    source_guard.release().await?;
+    let cut = shuffle_inventory(&source.export_selected_cut().await?);
+    let (source_manifest, source_state) = MicroCompactor::new(source_storage).load_state().await?;
+    assert!(source_manifest.base_snapshot.snapshot_id.is_some());
+    assert!(source_state.runs[GENERATED_CANCELLED_RUN].cancel_requested);
+    let destination_backend = Arc::new(ListTrackingBackend::new());
+    let destination_storage = ScopedStorage::new(destination_backend.clone(), TENANT, WORKSPACE)?;
+    let destination = MicroCompactor::new(destination_storage.clone());
+    let lock = DistributedLock::new(destination_backend.clone(), lock_path);
+    let guard = lock.acquire(std::time::Duration::from_mins(1), 0).await?;
+    destination
+        .restore_selected_cut(&cut, None, guard.fencing_token().sequence(), lock_path)
+        .await?;
+    let (destination_manifest, destination_state) = destination.load_state().await?;
+    assert_eq!(source_state, destination_state);
+    assert_eq!(
+        serde_json::to_value(&source_manifest).unwrap(),
+        serde_json::to_value(&destination_manifest).unwrap()
+    );
+    let mut revision = destination_manifest.clone();
+    for (id, paths) in accepted.iter().rev() {
+        assert_eq!(&revision.manifest_id, id);
+        let witness = revision.publication_witness.as_ref().unwrap();
+        assert_eq!(
+            witness.events.iter().map(|e| &e.path).collect::<Vec<_>>(),
+            paths.iter().collect::<Vec<_>>()
+        );
+        if let Some(parent) = &revision.previous_manifest_path {
+            revision = serde_json::from_slice(&destination_storage.get_raw(parent).await?).unwrap();
+        }
+    }
+    assert_eq!(
+        destination_backend.list_calls(),
+        0,
+        "restore must not enumerate storage"
+    );
+    let (_, reloaded) = MicroCompactor::new(destination_storage)
+        .load_state()
+        .await?;
+    assert_eq!(
+        destination_state, reloaded,
+        "cold reload must preserve the restored projection"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+    #[test]
+    fn generated_accepted_history_restores_the_full_projection(
+        id_seeds in prop::collection::vec(any::<u32>(), 18),
+        clock_skew in prop::collection::vec(0_u16..3600,18),
+        batch_breaks in prop::collection::vec(any::<bool>(), 6),
+    ) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(check_generated_history(&id_seeds,&clock_skew,&batch_breaks)).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn rebuild_orders_replay_by_event_id_when_event_timestamps_are_skewed() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
@@ -277,7 +614,7 @@ async fn rebuild_orders_replay_by_event_id_when_event_timestamps_are_skewed() ->
     let plan_path = write_event(&storage, &plan_created).await?;
 
     compactor
-        .rebuild_from_ledger_manifest(LedgerRebuildManifest {
+        .salvage_from_ledger_manifest(LedgerRebuildManifest {
             event_paths: vec![plan_path, run_path],
         })
         .await?;
@@ -368,7 +705,7 @@ async fn rebuild_accepts_legacy_task_finished_json_with_internal_partial_progres
     ];
 
     rebuild_compactor
-        .rebuild_from_ledger_manifest(LedgerRebuildManifest {
+        .salvage_from_ledger_manifest(LedgerRebuildManifest {
             event_paths: rebuild_paths,
         })
         .await?;
@@ -440,7 +777,7 @@ async fn rebuild_remains_correct_with_stale_watermark_and_without_ledger_listing
         event_paths: vec![first_path.clone(), second_path.clone(), third_path.clone()],
     };
     compactor
-        .rebuild_from_ledger_manifest(rebuild_manifest)
+        .salvage_from_ledger_manifest(rebuild_manifest)
         .await?;
 
     assert_eq!(backend.list_calls(), 0, "rebuild must not list ledger");
@@ -467,7 +804,7 @@ async fn rebuild_rejects_invalid_event_paths_as_invalid_input() {
     let compactor = MicroCompactor::new(storage);
 
     let error = compactor
-        .rebuild_from_ledger_manifest(LedgerRebuildManifest {
+        .salvage_from_ledger_manifest(LedgerRebuildManifest {
             event_paths: vec!["ledger/orchestration/2026-02-21/".to_string()],
         })
         .await
@@ -496,7 +833,7 @@ async fn rebuild_manifest_parse_error_is_invalid_input() {
         .expect("write malformed rebuild manifest");
 
     let error = compactor
-        .rebuild_from_ledger_manifest_path(rebuild_manifest_path)
+        .salvage_from_ledger_manifest_path(rebuild_manifest_path)
         .await
         .expect_err("invalid manifest payload must be rejected");
 

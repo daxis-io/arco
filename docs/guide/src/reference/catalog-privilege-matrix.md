@@ -1,11 +1,12 @@
 # Catalog Privilege Matrix
 
 This page is the catalog product privilege contract. It names the operations
-that code and tests must enforce. The first compiled grants subsystem exists
-for generic securable fixtures and UC permission adapter responses. Full
-writer-backed grant persistence, route-wide enforcement, audit, and
-domain-specific storage or credential checks remain planned unless a row below
-states otherwise.
+that code and tests must enforce. Compiled grants (the metastore ledger
+replayed through the grant compiler) authorize catalog DDL, lineage writes,
+and browser URL minting on the native API and the Unity Catalog facade; see
+[Enforced catalog routes](#enforced-catalog-routes). Writer-backed grant
+persistence, read and list filtering, audit, and domain-specific storage or
+credential checks remain planned unless a row below states otherwise.
 
 ## Principles
 
@@ -50,12 +51,14 @@ access.
 
 | Object | Operation | Required Privilege | Status |
 |---|---|---|---|
-| Catalog | create catalog | metastore admin or catalog create | Implemented for catalog DDL path; grant enforcement planned |
+| Catalog | create catalog | metastore admin (`CREATE_CATALOG` is not modeled) | Enforced on native and UC routes |
 | Catalog | read/list | browse or ownership/inherited read | Partial: generic compiled grants support inheritance; route enforcement planned |
-| Catalog | update/delete | owner or manage | Partial: owner/manage compiler semantics exist; route enforcement planned |
-| Schema | create schema | catalog owner or schema create on parent catalog | Implemented for DDL path; grant enforcement planned |
-| Schema | read/list/update/delete | owner or inherited manage/read | Partial: generic compiled grants support inheritance; route enforcement planned |
-| Table | create table | schema owner or table create on parent schema | Implemented for DDL path; grant enforcement planned |
+| Catalog | update/delete | owner or manage | Enforced on UC routes (the native API has no catalog update/delete) |
+| Schema | create schema | catalog owner or manage (`CREATE_SCHEMA` is not modeled) | Enforced on native and UC routes |
+| Schema | update/delete | `USE_CATALOG` plus schema owner or manage | Enforced on native (namespace delete) and UC routes |
+| Schema | read/list | owner or inherited manage/read | Partial: generic compiled grants support inheritance; route enforcement planned |
+| Table | create table | `USE_CATALOG`, `USE_SCHEMA`, and `CREATE_TABLE` on the parent schema (or schema owner) | Enforced on native and UC routes |
+| Table | update/rename/drop | `USE_CATALOG`, `USE_SCHEMA`, and table owner or manage | Enforced on native and UC routes |
 | Table | read metadata | select, browse, owner, or inherited read | Partial: generic compiled grants and UC permission adapter visibility exist |
 | Table | write data/commit | modify or owner plus storage authorization | Planned |
 | View | create/read/update/delete | table-like privileges on parent schema and referenced objects | Planned |
@@ -72,6 +75,55 @@ access.
 | Share | create/read/update/delete | metastore admin, share manage, or owner | Planned |
 | Provider / recipient | create/read/update/delete | metastore admin, sharing manage, or owner | Planned |
 | Data product / business domain | create/read/update/delete | governance manage, domain owner, or metastore admin | Planned |
+
+## Enforced catalog routes
+
+These routes evaluate the request scope's compiled permission view before any
+state change or disclosure and return `403` when a requirement is unmet. The
+view is compiled from the scope's metastore ledger, so an unavailable or stale
+view also returns `403`.
+
+Securables use these keys: the metastore is the scope's metastore ID, a
+catalog is its name, a schema is `catalog.schema`, and a table is its stable
+table ID. A native namespace `ns` is the schema `default.ns`. The compiled
+hierarchy is flat, so a catalog grant does not imply privileges on its schemas
+or tables. An owner holds `MANAGE`, and `MANAGE` implies every privilege on
+the same object.
+
+| Route | Requirement |
+|---|---|
+| Native `POST /api/v1/catalogs`, UC `POST /catalogs`, `applyCatalogDdl` create catalog | `MANAGE` on the metastore |
+| Native `POST /api/v1/catalogs/{c}/schemas`, `POST /api/v1/namespaces`, UC `POST /schemas`, `applyCatalogDdl` create schema | `MANAGE` on the catalog |
+| UC `PATCH`/`DELETE /catalogs/{c}` | `MANAGE` on the catalog |
+| Native `DELETE /api/v1/namespaces/{ns}`, UC `PATCH`/`DELETE /schemas/{c.s}` | `USE_CATALOG` on the catalog and `MANAGE` on the schema |
+| Native table registration (both paths), UC `POST /tables`, `applyCatalogDdl` register table | `USE_CATALOG`, `USE_SCHEMA`, and `CREATE_TABLE` on the schema |
+| Native `PUT`/`DELETE /api/v1/namespaces/{ns}/tables/{t}`, UC `DELETE /tables/{c.s.t}`, `applyCatalogDdl` update/rename/drop table | `USE_CATALOG`, `USE_SCHEMA`, and `MANAGE` on the table |
+| `POST /api/v1/lineage/edges`, metastore participants of `commitRootTransaction` | `MANAGE` on the metastore |
+| `POST /api/v1/browser/urls` | `SELECT` on the metastore, because every mintable artifact is a workspace-wide snapshot |
+
+A metastore administrator (`MANAGE` on the metastore) meets every DDL
+requirement above. Catalog participants of `commitRootTransaction` require
+what the matching `applyCatalogDdl` operation requires. When a table named by
+an update or drop does not resolve, the request is authorized as a schema
+update instead, so a not-found answer only reaches principals who could
+manage the schema.
+
+### Granting access
+
+Grants are records in the scope's metastore ledger. To authorize a principal:
+
+1. Record the principal as an active principal.
+2. For anything other than the metastore, record the securable as a catalog
+   object whose ID uses the keys above and whose owner is the owning
+   principal. A grant only compiles onto a recorded securable.
+3. Record a grant of the required privilege on that securable, or a `MANAGE`
+   grant on the metastore for an administrator.
+
+UC `PUT`/`DELETE /extensions/table-select-grants/{table_id}/{principal_id}`
+lets a principal with `MANAGE` on a table grant or revoke `SELECT` on it.
+Catalog objects created through the routes above do not yet record their
+creator as owner, and group membership does not yet expand grants, so grant
+to user principals directly.
 
 Arco does not host SQL system tables. An integrating engine owns its table
 names and query authorization over artifacts Arco permits it to read.

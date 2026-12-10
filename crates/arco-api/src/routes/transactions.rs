@@ -10,14 +10,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use prost::Message;
 
+use arco_proto::arco::catalog::v1::{
+    CatalogDdlOperation, DropTableOp, RenameTableOp, UpdateTableOp, catalog_ddl_operation,
+};
 use arco_proto::arco::controlplane::v1::{
     ApplyCatalogDdlRequest, CommitOrchestrationBatchRequest, CommitRootTransactionRequest,
     GetCatalogTransactionRequest, GetOrchestrationTransactionRequest, GetRootTransactionRequest,
+    domain_mutation,
 };
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::control_plane_transactions::ControlPlaneTransactionService;
 use crate::error::ApiError;
+use crate::routes::{catalog_authority, catalog_authz};
 use crate::server::AppState;
 
 const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
@@ -64,9 +70,10 @@ async fn apply_catalog_ddl(
     ctx: RequestContext,
     request: Request<Body>,
 ) -> Result<Response, ApiError> {
-    let service = ControlPlaneTransactionService::new(state.as_ref(), ctx)?;
     let request =
         decode_protobuf::<ApplyCatalogDdlRequest>(request, APPLY_CATALOG_DDL_REQUEST_PROTO).await?;
+    authorize_catalog_ddl(&state, &ctx, request.ddl.as_ref()).await?;
+    let service = ControlPlaneTransactionService::new(state.as_ref(), ctx)?;
     let response = service.apply_catalog_ddl(request).await?;
     Ok(encode_protobuf_response(&response))
 }
@@ -121,12 +128,13 @@ async fn commit_root_transaction(
     ctx: RequestContext,
     request: Request<Body>,
 ) -> Result<Response, ApiError> {
-    let service = ControlPlaneTransactionService::new(state.as_ref(), ctx)?;
     let request = decode_protobuf::<CommitRootTransactionRequest>(
         request,
         COMMIT_ROOT_TRANSACTION_REQUEST_PROTO,
     )
     .await?;
+    authorize_root_mutations(&state, &ctx, &request).await?;
+    let service = ControlPlaneTransactionService::new(state.as_ref(), ctx)?;
     let response = service.commit_root_transaction(request).await?;
     Ok(encode_protobuf_response(&response))
 }
@@ -142,6 +150,89 @@ async fn get_root_transaction(
             .await?;
     let response = service.get_root_transaction(request).await?;
     Ok(encode_protobuf_response(&response))
+}
+
+/// Authorizes one catalog DDL operation before the transaction service claims
+/// an idempotency key or touches catalog state.
+///
+/// Each operation requires exactly what its REST equivalent requires (see
+/// [`arco_uc::catalog_access`]). A missing or unknown operation is restricted
+/// to metastore administrators, so a request the service would reject can
+/// never be used to probe it.
+async fn authorize_catalog_ddl(
+    state: &AppState,
+    ctx: &RequestContext,
+    ddl: Option<&CatalogDdlOperation>,
+) -> Result<(), ApiError> {
+    use catalog_ddl_operation::Op;
+
+    let access = match ddl.and_then(|ddl| ddl.op.as_ref()) {
+        Some(Op::CreateCatalog(_)) => CatalogAccess::create_catalog(),
+        Some(Op::CreateSchema(op)) => CatalogAccess::create_schema(&op.catalog),
+        Some(Op::RegisterTable(op)) => CatalogAccess::create_table(&op.catalog, &op.schema),
+        Some(
+            Op::UpdateTable(UpdateTableOp {
+                catalog,
+                schema,
+                table,
+                ..
+            })
+            | Op::DropTable(DropTableOp {
+                catalog,
+                schema,
+                table,
+            })
+            | Op::RenameTable(RenameTableOp {
+                catalog,
+                schema,
+                table,
+                ..
+            }),
+        ) => {
+            catalog_authz::table_access(
+                &catalog_authority::resolve_read(state, ctx).await?,
+                catalog,
+                schema,
+                table,
+            )
+            .await?
+        }
+        None => CatalogAccess::metastore_admin(),
+    };
+    catalog_authz::require(state, ctx, &access, "catalog_ddl_denied").await
+}
+
+/// Authorizes every catalog and metastore participant of a root transaction.
+///
+/// Catalog participants are authorized like `applyCatalogDdl`. Metastore
+/// participants (grants, principals, storage governance) are
+/// metastore-admin-only. Orchestration participants carry no catalog
+/// privilege requirement.
+async fn authorize_root_mutations(
+    state: &AppState,
+    ctx: &RequestContext,
+    request: &CommitRootTransactionRequest,
+) -> Result<(), ApiError> {
+    for mutation in &request.mutations {
+        match mutation.kind.as_ref() {
+            Some(domain_mutation::Kind::Catalog(ddl)) => {
+                authorize_catalog_ddl(state, ctx, Some(ddl)).await?;
+            }
+            Some(
+                domain_mutation::Kind::Metastore(_) | domain_mutation::Kind::ScopedMetastore(_),
+            ) => {
+                catalog_authz::require(
+                    state,
+                    ctx,
+                    &CatalogAccess::metastore_admin(),
+                    "metastore_mutation_denied",
+                )
+                .await?;
+            }
+            Some(domain_mutation::Kind::Orchestration(_)) | None => {}
+        }
+    }
+    Ok(())
 }
 
 async fn decode_protobuf<T>(

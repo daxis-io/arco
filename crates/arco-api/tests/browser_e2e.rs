@@ -39,6 +39,17 @@ use arco_test_utils::http_signed_url::HttpSignedUrlBackend;
 // Test Config Helper
 // ============================================================================
 
+/// Principal the test requests carry; registered as a metastore
+/// administrator so catalog DDL and URL minting are authorized.
+const TEST_ADMIN: &str = "test-admin";
+
+#[allow(clippy::expect_used, reason = "the fixture scope is a valid constant")]
+async fn seed_admin(inner: &Arc<MemoryBackend>) {
+    let storage = arco_core::ScopedStorage::new(inner.clone(), "test-tenant", "test-workspace")
+        .expect("scope");
+    arco_test_utils::seed_metastore_admin(&storage, TEST_ADMIN).await;
+}
+
 fn test_config() -> Config {
     Config {
         http_port: 0,
@@ -125,6 +136,7 @@ fn is_local_bind_not_permitted(err: &arco_core::Error) -> bool {
 
 async fn test_router() -> Result<axum::Router> {
     let inner = Arc::new(MemoryBackend::new());
+    seed_admin(&inner).await;
     let backend: Arc<dyn StorageBackend> = match HttpSignedUrlBackend::new(inner.clone()).await {
         Ok(backend) => Arc::new(backend),
         Err(err) if is_local_bind_not_permitted(&err) => {
@@ -140,6 +152,7 @@ async fn test_router() -> Result<axum::Router> {
 /// when the environment forbids binding a local listener.
 async fn test_router_with_fallback_storage() -> Result<(axum::Router, Arc<MemoryBackend>)> {
     let inner = Arc::new(MemoryBackend::new());
+    seed_admin(&inner).await;
     let backend: Arc<dyn StorageBackend> = match HttpSignedUrlBackend::new(inner.clone()).await {
         Ok(backend) => Arc::new(backend),
         Err(err) if is_local_bind_not_permitted(&err) => {
@@ -155,6 +168,7 @@ async fn test_router_with_fallback_storage() -> Result<(axum::Router, Arc<Memory
 
 async fn test_router_with_storage() -> Result<Option<(axum::Router, Arc<MemoryBackend>)>> {
     let inner = Arc::new(MemoryBackend::new());
+    seed_admin(&inner).await;
     let backend = match HttpSignedUrlBackend::new(inner.clone()).await {
         Ok(backend) => Arc::new(backend),
         Err(err) if is_local_bind_not_permitted(&err) => {
@@ -167,15 +181,15 @@ async fn test_router_with_storage() -> Result<Option<(axum::Router, Arc<MemoryBa
     Ok(Some((router, inner)))
 }
 
-fn dummy_router_with_storage() -> (
+async fn dummy_router_with_storage() -> (
     axum::Router,
     Arc<MemoryBackend>,
     Arc<DummyHttpSignedUrlBackend>,
 ) {
-    dummy_router_with_config(test_config())
+    dummy_router_with_config(test_config()).await
 }
 
-fn dummy_router_with_config(
+async fn dummy_router_with_config(
     config: Config,
 ) -> (
     axum::Router,
@@ -183,6 +197,7 @@ fn dummy_router_with_config(
     Arc<DummyHttpSignedUrlBackend>,
 ) {
     let inner = Arc::new(MemoryBackend::new());
+    seed_admin(&inner).await;
     let signer = Arc::new(DummyHttpSignedUrlBackend::new(inner.clone()));
     let backend: Arc<dyn StorageBackend> = signer.clone();
     let router = Server::with_storage_backend(config, backend).test_router();
@@ -259,6 +274,7 @@ async fn post_json(
         .method(Method::POST)
         .uri(uri)
         .header("X-Tenant-Id", "test-tenant")
+        .header("X-User-Id", TEST_ADMIN)
         .header("X-Workspace-Id", "test-workspace")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body_bytes))
@@ -609,7 +625,7 @@ mod signed_url_security {
         use arco_catalog::CatalogReader;
         use arco_core::{CatalogDomain, ScopedStorage};
 
-        let (router, inner, signer) = dummy_router_with_storage();
+        let (router, inner, signer) = dummy_router_with_storage().await;
         let create_ns = CreateNamespaceRequest {
             name: "dedup_test_ns".to_string(),
             description: None,
@@ -651,7 +667,7 @@ mod signed_url_security {
         use arco_catalog::CatalogReader;
         use arco_core::{CatalogDomain, ScopedStorage};
 
-        let (router, inner, signer) = dummy_router_with_storage();
+        let (router, inner, signer) = dummy_router_with_storage().await;
         let create_ns = CreateNamespaceRequest {
             name: "cap_test_ns".to_string(),
             description: None,
@@ -687,7 +703,7 @@ mod signed_url_security {
         let mut config = test_config();
         config.rate_limit.url_minting_requests_per_minute = 100;
         config.rate_limit.burst_size = 8;
-        let (router, inner, _signer) = dummy_router_with_config(config);
+        let (router, inner, _signer) = dummy_router_with_config(config).await;
 
         let create_ns = CreateNamespaceRequest {
             name: "weighted_limit_test_ns".to_string(),
@@ -934,6 +950,7 @@ mod signed_url_security {
             .method(Method::POST)
             .uri("/api/v1/browser/urls")
             .header("X-Tenant-Id", "test-tenant")
+            .header("X-User-Id", TEST_ADMIN)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body_bytes))
             .context("build request")?;
@@ -1007,6 +1024,7 @@ mod cors {
             .uri("/api/v1/namespaces")
             .header("Origin", "http://localhost:3000")
             .header("X-Tenant-Id", "test-tenant")
+            .header("X-User-Id", TEST_ADMIN)
             .header("X-Workspace-Id", "test-workspace")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body_bytes))

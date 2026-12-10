@@ -29,8 +29,10 @@ use utoipa::ToSchema;
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
+use crate::routes::catalog_authz;
 use crate::server::AppState;
 use arco_catalog::Tier1Compactor;
+use arco_uc::catalog_access::CatalogAccess;
 
 /// Request to add lineage edge(s).
 #[derive(Debug, Deserialize, ToSchema)]
@@ -242,6 +244,17 @@ pub(crate) async fn add_edges(
         edge_count = req.edges.len(),
         "Adding lineage edges"
     );
+
+    // Edges are unvalidated workspace-wide assertions between arbitrary
+    // object IDs, so no single object grant can authorize them: lineage
+    // writes are metastore-admin-only.
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::metastore_admin(),
+        "lineage_write_denied",
+    )
+    .await?;
 
     validate_edges(&req.edges)?;
 

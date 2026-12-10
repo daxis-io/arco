@@ -99,16 +99,33 @@ async fn seed_create_table_authority(
     ] {
         ledger.append_event(&event).await.expect("seed authority");
     }
+    // Catalog and schema DDL authorize against compiled grants: the smoke
+    // principal administers the scope's metastore.
+    let storage = ScopedStorage::new(Arc::clone(backend), tenant, workspace)
+        .expect("scoped metastore storage");
+    arco_test_utils::seed_grant(
+        &storage,
+        scope.metastore_id(),
+        "METASTORE",
+        SMOKE_PRINCIPAL,
+        "MANAGE",
+    )
+    .await;
 }
 
 async fn seed_delta_preview_grants(storage: &ScopedStorage, table_id: &str, qualified_name: &str) {
     let scope = ControlPlaneScope::workspace_alias(storage.tenant_id(), storage.workspace_id())
         .expect("control scope");
     let ledger = MetastoreLedger::new(storage.clone()).expect("metastore ledger");
+    let base = ledger
+        .latest_watermark()
+        .await
+        .expect("metastore watermark")
+        .map_or(0, |watermark| watermark.sequence);
     let table = MetastoreEvent::new_scoped(
         &scope,
         "event_engine_smoke_table",
-        4,
+        base + 1,
         MetastoreMutation::CatalogObjectUpserted(CatalogObjectRecord {
             object_id: table_id.to_string(),
             object_type: "TABLE".to_string(),
@@ -123,7 +140,7 @@ async fn seed_delta_preview_grants(storage: &ScopedStorage, table_id: &str, qual
         .append_event(&table)
         .await
         .expect("seed table authority");
-    for (sequence, privilege) in [(5, "SELECT"), (6, "MODIFY")] {
+    for (sequence, privilege) in [(base + 2, "SELECT"), (base + 3, "MODIFY")] {
         let grant_id = format!("grant_engine_smoke_{}", privilege.to_ascii_lowercase());
         let event = MetastoreEvent::new_scoped(
             &scope,

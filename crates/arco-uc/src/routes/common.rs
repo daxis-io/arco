@@ -277,36 +277,14 @@ pub(crate) async fn resolve_compiled_permissions(
     ctx: &UnityCatalogRequestContext,
 ) -> Option<Arc<CompiledPermissionSet>> {
     if let Some(source) = state.permission_source.as_ref() {
-        return match source
-            .compiled_permissions(ctx.tenant.as_str(), ctx.workspace.as_str())
-            .await
-        {
-            Ok(permissions) => {
-                let required = source.requires_tenant_identity_cut(&ctx.tenant, &ctx.workspace);
-                if permissions.admits_tenant_identity_cut(&ctx.tenant, required) {
-                    Some(permissions)
-                } else {
-                    tracing::warn!(
-                        request_id = %ctx.request_id,
-                        "invalid tenant identity cut on a compiled permission view"
-                    );
-                    None
-                }
-            }
-            Err(error) => {
-                let reason = permission_view_failure_reason(&error);
-                arco_catalog::metrics::record_permission_view_unavailable("uc", reason);
-                tracing::warn!(
-                    internal_error = %error,
-                    reason,
-                    tenant = %ctx.tenant,
-                    workspace = %ctx.workspace,
-                    request_id = %ctx.request_id,
-                    "compiled permission view unavailable; denying closed"
-                );
-                None
-            }
-        };
+        return crate::permissions::resolve_admitted_permissions(
+            source.as_ref(),
+            "uc",
+            ctx.tenant.as_str(),
+            ctx.workspace.as_str(),
+            ctx.request_id.as_str(),
+        )
+        .await;
     }
     let compiled = state.compiled_permissions.as_ref()?;
     let guard = compiled.read().ok()?;
@@ -314,20 +292,6 @@ pub(crate) async fn resolve_compiled_permissions(
         .tenant_identity_cut()
         .is_none()
         .then(|| Arc::clone(&guard))
-}
-
-/// Stable metric and log label for why a compiled permission view could not
-/// be resolved.
-fn permission_view_failure_reason(error: &CatalogError) -> &'static str {
-    match error {
-        CatalogError::InvariantViolation { .. } => "invariant_violation",
-        CatalogError::Storage { .. } => "storage",
-        CatalogError::Serialization { .. } => "serialization",
-        CatalogError::RequestFailed {
-            http_status: 403, ..
-        } => "denied",
-        _ => "other",
-    }
 }
 
 pub(crate) fn authz_context_denial_reason_for_watermark(
@@ -414,6 +378,42 @@ pub(crate) async fn require_authz(
         });
     }
     Ok(())
+}
+
+/// Authorizes a catalog DDL or snapshot-disclosure operation against the
+/// request scope's compiled permission view.
+///
+/// Every requirement of `access` must be met (see
+/// [`crate::catalog_access`]); a missing principal, an unavailable or stale
+/// view, or any unmet requirement returns `403` before the caller touches
+/// catalog state.
+pub(crate) async fn require_catalog_access(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    access: &crate::catalog_access::CatalogAccess,
+    message_prefix: &str,
+) -> Result<(), UnityCatalogError> {
+    let permissions = resolve_compiled_permissions(state, ctx).await;
+    let denied = |reason: String| UnityCatalogError::Forbidden {
+        message: format!("{message_prefix}:{reason}"),
+    };
+    if let Some(reason) =
+        authz_context_denial_reason_for_watermark(permissions.as_deref(), ctx, None)
+    {
+        return Err(denied(reason));
+    }
+    let (Some(permissions), Some(principal_id)) = (permissions, ctx.user_id.as_deref()) else {
+        return Err(denied("permissions_unavailable".to_string()));
+    };
+    let scope = control_plane_scope(ctx)?;
+    access
+        .evaluate(
+            &permissions,
+            principal_id,
+            scope.metastore_id(),
+            &ctx.request_id,
+        )
+        .map_err(|denial| denied(denial.reason()))
 }
 
 /// Refuses a request in a scope whose format-capability marker this binary
@@ -600,7 +600,11 @@ mod tests {
                 "other",
             ),
         ] {
-            assert_eq!(permission_view_failure_reason(&error), reason, "{error:?}");
+            assert_eq!(
+                crate::permissions::permission_view_failure_reason(&error),
+                reason,
+                "{error:?}"
+            );
         }
     }
 }

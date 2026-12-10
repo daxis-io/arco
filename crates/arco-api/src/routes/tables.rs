@@ -23,12 +23,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use arco_catalog::CatalogAuthorityKind;
+use arco_uc::catalog_access::CatalogAccess;
 
 use crate::context::RequestContext;
 use crate::error::ApiError;
 use crate::error::ApiErrorBody;
-use crate::routes::catalog_authority;
 use crate::routes::pagination::{ListPageQuery, catalog_list_request, page_by_key};
+use crate::routes::{catalog_authority, catalog_authz};
 use crate::server::AppState;
 use arco_core::TableFormat;
 
@@ -170,6 +171,14 @@ pub(crate) async fn register_table(
         table = %req.name,
         "Registering table"
     );
+
+    catalog_authz::require(
+        &state,
+        &ctx,
+        &CatalogAccess::create_table(catalog_authz::NATIVE_CATALOG, &namespace),
+        "create_table_denied",
+    )
+    .await?;
 
     let requested_format = normalize_requested_format(req.format.as_deref())?;
 
@@ -442,6 +451,15 @@ pub(crate) async fn update_table(
         "Updating table"
     );
 
+    let access = catalog_authz::table_access(
+        &catalog_authority::resolve_read(&state, &ctx).await?,
+        catalog_authz::NATIVE_CATALOG,
+        &namespace,
+        &name,
+    )
+    .await?;
+    catalog_authz::require(&state, &ctx, &access, "update_table_denied").await?;
+
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))
         .with_request_id(&ctx.request_id);
@@ -525,6 +543,15 @@ pub(crate) async fn drop_table(
         table = %name,
         "Dropping table"
     );
+
+    let access = catalog_authz::table_access(
+        &catalog_authority::resolve_read(&state, &ctx).await?,
+        catalog_authz::NATIVE_CATALOG,
+        &namespace,
+        &name,
+    )
+    .await?;
+    catalog_authz::require(&state, &ctx, &access, "drop_table_denied").await?;
 
     let options = crate::context::catalog_write_options(&state, &ctx)
         .with_actor(format!("api:{}", ctx.tenant))

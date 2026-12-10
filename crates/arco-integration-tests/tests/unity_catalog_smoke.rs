@@ -20,7 +20,17 @@ fn uc_enabled_config() -> Config {
 
 #[tokio::test]
 async fn mount_path_auth_and_fallback_semantics() {
-    let server = ServerBuilder::new().config(uc_enabled_config()).build();
+    // Catalog creation is metastore-admin-only, so the smoke scope registers
+    // an administrator in its authoritative permission ledger.
+    let backend: std::sync::Arc<dyn arco_core::storage::StorageBackend> =
+        std::sync::Arc::new(arco_core::storage::MemoryBackend::new());
+    let storage = arco_core::ScopedStorage::new(backend.clone(), "acme", "analytics")
+        .expect("scoped storage");
+    arco_test_utils::seed_metastore_admin(&storage, "smoke_admin").await;
+    let server = ServerBuilder::new()
+        .config(uc_enabled_config())
+        .storage_backend(backend)
+        .build();
     let router = server.test_router();
 
     let openapi = Request::builder()
@@ -42,15 +52,28 @@ async fn mount_path_auth_and_fallback_semantics() {
         .expect("response");
     assert_eq!(unauthorized_response.status(), StatusCode::UNAUTHORIZED);
 
-    let known_path = Request::builder()
-        .method("POST")
-        .uri("/api/2.1/unity-catalog/catalogs")
-        .header("content-type", "application/json")
-        .header("X-Tenant-Id", "acme")
-        .header("X-Workspace-Id", "analytics")
-        .body(Body::from(r#"{"name":"smoke_catalog"}"#))
-        .expect("request");
-    let known_response = router.clone().oneshot(known_path).await.expect("response");
+    let known_path = |principal: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/2.1/unity-catalog/catalogs")
+            .header("content-type", "application/json")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .header("X-User-Id", principal)
+            .body(Body::from(r#"{"name":"smoke_catalog"}"#))
+            .expect("request")
+    };
+    let ungranted_response = router
+        .clone()
+        .oneshot(known_path("smoke_reader"))
+        .await
+        .expect("response");
+    assert_eq!(ungranted_response.status(), StatusCode::FORBIDDEN);
+    let known_response = router
+        .clone()
+        .oneshot(known_path("smoke_admin"))
+        .await
+        .expect("response");
     assert_eq!(known_response.status(), StatusCode::OK);
 
     let planned_path = Request::builder()

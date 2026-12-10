@@ -75,6 +75,66 @@ pub trait CompiledPermissionSource: Send + Sync + 'static {
     ) -> Result<Arc<CompiledPermissionSet>>;
 }
 
+/// Resolves and admits a source's compiled permission view for one request
+/// scope.
+///
+/// This is the single admission rule shared by the UC facade and the native
+/// `/api/v1` routes. A view is admitted only when its tenant identity binding
+/// matches the source's declared requirement: an identity-bound source must
+/// return a view carrying a non-empty `TenantIdentity`/`principals` cut for
+/// this tenant, and a workspace-only source must return a view with no cut.
+/// Resolution errors and binding mismatches return `None`, which every caller
+/// treats as a denial, so an unreadable or unexpected view is fail-closed.
+pub async fn resolve_admitted_permissions(
+    source: &dyn CompiledPermissionSource,
+    surface: &'static str,
+    tenant: &str,
+    workspace: &str,
+    request_id: &str,
+) -> Option<Arc<CompiledPermissionSet>> {
+    match source.compiled_permissions(tenant, workspace).await {
+        Ok(permissions) => {
+            let required = source.requires_tenant_identity_cut(tenant, workspace);
+            if permissions.admits_tenant_identity_cut(tenant, required) {
+                Some(permissions)
+            } else {
+                tracing::warn!(
+                    request_id = %request_id,
+                    "invalid tenant identity cut on a compiled permission view"
+                );
+                None
+            }
+        }
+        Err(error) => {
+            let reason = permission_view_failure_reason(&error);
+            arco_catalog::metrics::record_permission_view_unavailable(surface, reason);
+            tracing::warn!(
+                internal_error = %error,
+                reason,
+                tenant,
+                workspace,
+                request_id = %request_id,
+                "compiled permission view unavailable; denying closed"
+            );
+            None
+        }
+    }
+}
+
+/// Stable metric and log label for why a compiled permission view could not
+/// be resolved.
+pub(crate) fn permission_view_failure_reason(error: &CatalogError) -> &'static str {
+    match error {
+        CatalogError::InvariantViolation { .. } => "invariant_violation",
+        CatalogError::Storage { .. } => "storage",
+        CatalogError::Serialization { .. } => "serialization",
+        CatalogError::RequestFailed {
+            http_status: 403, ..
+        } => "denied",
+        _ => "other",
+    }
+}
+
 /// Production [`CompiledPermissionSource`] backed by the metastore ledger.
 ///
 /// Compiles ownership and grants from the replayed authoritative metastore

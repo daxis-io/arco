@@ -12,6 +12,8 @@ use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+const CATALOG_ADMIN: &str = "catalog_admin";
+
 #[derive(Debug, serde::Deserialize)]
 struct CatalogResponse {
     id: String,
@@ -33,18 +35,28 @@ struct TableResponse {
     name: String,
 }
 
-fn make_test_state() -> Arc<AppState> {
+/// Catalog DDL authorizes against compiled grants, so the fixture registers
+/// its principal as a metastore administrator of the test scope.
+async fn make_test_state() -> Arc<AppState> {
     let config = Config {
         debug: true,
         posture: Posture::Dev,
         ..Config::default()
     };
-    Arc::new(AppState::with_memory_storage(config))
+    let state = Arc::new(AppState::with_memory_storage(config));
+    let storage = arco_core::ScopedStorage::new(
+        state.storage_backend().expect("storage backend"),
+        "acme",
+        "analytics",
+    )
+    .expect("scoped storage");
+    arco_test_utils::seed_metastore_admin(&storage, CATALOG_ADMIN).await;
+    state
 }
 
 #[tokio::test]
 async fn create_catalog_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -63,6 +75,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key.clone())
         .body(Body::from(body.clone()))
         .unwrap();
@@ -80,6 +93,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(body))
         .unwrap();
@@ -95,7 +109,7 @@ async fn create_catalog_is_idempotent_with_idempotency_key() {
 
 #[tokio::test]
 async fn create_schema_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -107,6 +121,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({ "name": "analytics" })).unwrap(),
         ))
@@ -127,6 +142,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key.clone())
         .body(Body::from(body.clone()))
         .unwrap();
@@ -145,6 +161,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(body))
         .unwrap();
@@ -161,7 +178,7 @@ async fn create_schema_is_idempotent_with_idempotency_key() {
 
 #[tokio::test]
 async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
-    let state = make_test_state();
+    let state = make_test_state().await;
     let app = routes::api_v1_routes().with_state(Arc::clone(&state));
 
     let tenant = "acme";
@@ -173,6 +190,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({ "name": "analytics" })).unwrap(),
         ))
@@ -186,6 +204,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({ "name": "sales" })).unwrap(),
         ))
@@ -209,6 +228,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key.clone())
         .body(Body::from(body.clone()))
         .unwrap();
@@ -228,6 +248,7 @@ async fn register_table_in_schema_is_idempotent_with_idempotency_key() {
         .header(header::CONTENT_TYPE, "application/json")
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", CATALOG_ADMIN)
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(body))
         .unwrap();

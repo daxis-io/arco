@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -278,6 +279,16 @@ pub(crate) async fn post_catalogs(
         "unity catalog create catalog on authoritative catalog state"
     );
 
+    // CREATE_CATALOG is not modeled: catalog creation is metastore-admin-only.
+    // Authorize before the authority is opened, because opening a legacy
+    // authority may initialize catalog storage.
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::create_catalog(),
+        "create_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let catalog = authority
         .create_catalog_with_metadata(
@@ -388,6 +399,13 @@ pub(crate) async fn update_catalog(
         "unity catalog update catalog on authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_catalog(&name),
+        "update_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let catalog = authority
         .patch_catalog(
@@ -443,6 +461,13 @@ pub(crate) async fn delete_catalog(
         "unity catalog delete catalog from authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_catalog(&name),
+        "delete_catalog_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     if !force {
         let schemas = authority

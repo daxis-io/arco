@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -288,6 +289,15 @@ pub(crate) async fn post_schemas(
         "unity catalog create schema on authoritative catalog state"
     );
 
+    // CREATE_SCHEMA is not modeled: schema creation requires MANAGE
+    // (ownership) on the parent catalog.
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::create_schema(&catalog_name),
+        "create_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let schema = authority
         .create_schema_with_metadata(
@@ -404,6 +414,13 @@ pub(crate) async fn update_schema(
         "unity catalog update schema on authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        "update_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     let schema = authority
         .patch_schema(
@@ -461,6 +478,13 @@ pub(crate) async fn delete_schema(
         "unity catalog delete schema from authoritative catalog state"
     );
 
+    common::require_catalog_access(
+        &state,
+        &ctx,
+        &CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        "delete_schema_denied",
+    )
+    .await?;
     let authority = common::catalog_authority(&state, &ctx).await?;
     if !force {
         let tables = authority

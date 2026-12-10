@@ -3,7 +3,7 @@
 //! These handlers expose UC-shaped table operations over Arco's authoritative
 //! catalog ledger and manifest-published snapshot path.
 
-use arco_catalog::authz::privileges::Privilege;
+use arco_catalog::CatalogError;
 use arco_catalog::{ColumnDefinition, RegisterTableInSchemaRequest};
 use arco_core::IcebergPaths;
 use axum::Json;
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use crate::catalog_access::CatalogAccess;
 use crate::context::UnityCatalogRequestContext;
 use crate::error::{UnityCatalogError, UnityCatalogErrorResponse, UnityCatalogResult};
 use crate::routes::{common, preview};
@@ -355,13 +356,12 @@ pub(crate) async fn post_tables(
     // bound path authority — a governance oracle over the workspace's storage
     // layout. An unauthorized principal now receives the same 403 for governed
     // and ungoverned candidates alike, with no catalog, metadata, pointer, or
-    // idempotency mutation.
-    common::require_authz(
+    // idempotency mutation. UC semantics also require parent usage:
+    // USE_CATALOG on the catalog and USE_SCHEMA on the schema.
+    common::require_catalog_access(
         &state,
         &ctx,
-        &format!("{catalog_name}.{schema_name}"),
-        "SCHEMA",
-        Privilege::CreateTable,
+        &CatalogAccess::create_table(&catalog_name, &schema_name),
         "create_table_denied",
     )
     .await?;
@@ -517,14 +517,32 @@ pub(crate) async fn delete_table(
         "unity catalog delete table from authoritative catalog state"
     );
 
+    // Resolve the table read-only so its stable ID can be authorized before
+    // any authority is opened for mutation. A table that does not resolve
+    // (absent, or already dropped by an earlier attempt) is authorized at the
+    // schema instead, so the 404 below is only reachable by a principal that
+    // could have dropped it.
+    let table = match common::authoritative_catalog_reader(&state, &ctx).await? {
+        Some(reader) => match reader
+            .get_table(&catalog_name, &schema_name, &table_name)
+            .await
+        {
+            Ok(table) => table,
+            Err(CatalogError::NotFound { .. }) => None,
+            Err(error) => return Err(common::map_catalog_error(error)),
+        },
+        None => None,
+    };
+    let access = table.as_ref().map_or_else(
+        || CatalogAccess::manage_schema(&catalog_name, &schema_name),
+        |table| CatalogAccess::manage_table(&catalog_name, &schema_name, &table.id),
+    );
+    common::require_catalog_access(&state, &ctx, &access, "delete_table_denied").await?;
+    let table = table.ok_or_else(|| UnityCatalogError::NotFound {
+        message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
+    })?;
+
     let authority = common::catalog_authority(&state, &ctx).await?;
-    let table = authority
-        .get_table(&catalog_name, &schema_name, &table_name)
-        .await
-        .map_err(common::map_catalog_error)?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: format!("table not found: {catalog_name}.{schema_name}.{table_name}"),
-        })?;
     authority
         .drop_table(
             &catalog_name,
@@ -612,6 +630,8 @@ mod tests {
 
     use std::sync::Arc;
 
+    use arco_catalog::authz::compiler::{CompiledPermissionRow, CompiledPermissionSet};
+    use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::write_options::WriteOptions;
     use arco_catalog::{CatalogWriter, Tier1Compactor};
     use arco_core::storage::{MemoryBackend, StorageBackend, WritePrecondition};
@@ -678,19 +698,48 @@ mod tests {
                 .is_some()
         );
 
-        let app = unity_catalog_router(UnityCatalogState::new(storage_backend));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/tables/main.sales.orders")
-                    .header("X-Tenant-Id", "acme")
-                    .header("X-Workspace-Id", "analytics")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+        // The dropping principal owns the table and may use its parents.
+        let owner = |object_id: &str, object_type: &str, privilege| CompiledPermissionRow {
+            principal_id: "user_owner".to_string(),
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            privilege,
+            source: "owner".to_string(),
+            source_grant_id: None,
+            source_principal_id: "user_owner".to_string(),
+            source_object_id: object_id.to_string(),
+            inheritance_path: object_id.to_string(),
+            grant_option: true,
+            group_snapshot_version: "groups".to_string(),
+        };
+        let permissions = CompiledPermissionSet::new(
+            "event_1",
+            "groups",
+            true,
+            vec![
+                owner("main", "CATALOG", Privilege::UseCatalog),
+                owner("main.sales", "SCHEMA", Privilege::UseSchema),
+                owner(&table.id, "TABLE", Privilege::Manage),
+            ],
+        );
+        let app = unity_catalog_router(
+            UnityCatalogState::new(storage_backend).with_compiled_permissions(permissions),
+        );
+        let mut request = Request::builder()
+            .method("DELETE")
+            .uri("/tables/main.sales.orders")
+            .header("X-Tenant-Id", "acme")
+            .header("X-Workspace-Id", "analytics")
+            .body(Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(UnityCatalogRequestContext {
+            tenant: "acme".to_string(),
+            workspace: "analytics".to_string(),
+            request_id: "req_delete".to_string(),
+            user_id: Some("user_owner".to_string()),
+            idempotency_key: None,
+        });
+        let response = app.oneshot(request).await.expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(

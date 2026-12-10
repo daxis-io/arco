@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Enforce object-level authorization on the full application router. Native `/api/v1` catalog DDL (catalog, schema, namespace, and table create, update, and drop; `transactions/applyCatalogDdl`; catalog participants of `transactions/commitRootTransaction`), lineage writes, browser URL minting, and Unity Catalog catalog, schema, and table create, update, and delete now evaluate the scope's compiled grants before any state change or disclosure, and return `403` when the principal lacks the privilege. Requirements follow Unity Catalog semantics as modeled: `USE_CATALOG` and `USE_SCHEMA` on the parents plus `CREATE_TABLE` to create a table, `MANAGE` (ownership) to update or drop an object or to create a schema, and `MANAGE` on the metastore to create a catalog, write lineage, or submit metastore participants. A metastore administrator meets every DDL requirement. Browser URL minting requires `SELECT` on the metastore, because every mintable artifact is a workspace-wide snapshot. UC `POST /tables` now also requires `USE_CATALOG` and `USE_SCHEMA`. The governed-read profile is unchanged.
+- Migration: principals without grants now receive `403` from these routes, so record grants before upgrading. Give administrators a `MANAGE` grant on the scope's `METASTORE` securable in the scope's metastore ledger. For delegated access, record the securable (catalog name, `catalog.schema`, or table ID) with its owner, and the grants listed in `docs/guide/src/reference/catalog-privilege-matrix.md`. Group grants do not expand yet, so grant to user principals.
+
 ### Added
 
 - Flow push workspaces with recorded replay inputs from genesis can export a

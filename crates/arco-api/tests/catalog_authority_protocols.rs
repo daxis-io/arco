@@ -28,6 +28,8 @@ use arco_proto::arco::controlplane::v1::ApplyCatalogDdlRequest;
 
 const TENANT: &str = "pilot-tenant";
 const WORKSPACE: &str = "pilot-workspace";
+/// Metastore administrator of the pilot scope; every fixture request carries it.
+const TEST_ADMIN: &str = "test-admin";
 const LEGACY_WORKSPACE: &str = "legacy-workspace";
 
 #[derive(Clone, Default)]
@@ -69,6 +71,49 @@ impl<'writer> MakeWriter<'writer> for StructuredLogCapture {
     }
 }
 
+/// Builds a standalone UC router the way the server mounts it: compiled
+/// permissions come from the scope's metastore ledger, and the request
+/// principal is injected as trusted context (the server's UC auth middleware
+/// does this from verified identity; the standalone router ignores client
+/// identity headers by design).
+fn trusted_uc_router(
+    backend: Arc<dyn StorageBackend>,
+    bindings: Arc<CatalogAuthorityBindings>,
+) -> Router {
+    let permissions = Arc::new(arco_uc::MetastorePermissionSource::new(Arc::clone(
+        &backend,
+    )));
+    unity_catalog_router(
+        UnityCatalogState::new(backend)
+            .with_catalog_authority_bindings(bindings)
+            .with_permission_source(permissions),
+    )
+    .layer(axum::middleware::from_fn(
+        |mut request: Request<Body>, next: axum::middleware::Next| async move {
+            if let Some(context) = trusted_context(request.headers()) {
+                request.extensions_mut().insert(context);
+            }
+            next.run(request).await
+        },
+    ))
+}
+
+fn trusted_context(headers: &HeaderMap) -> Option<arco_uc::context::UnityCatalogRequestContext> {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    };
+    Some(arco_uc::context::UnityCatalogRequestContext {
+        tenant: header("X-Tenant-Id")?,
+        workspace: header("X-Workspace-Id")?,
+        request_id: header("X-Request-Id").unwrap_or_else(|| "req-uc".to_string()),
+        user_id: header("X-User-Id"),
+        idempotency_key: header("Idempotency-Key"),
+    })
+}
+
 fn request(method: Method, uri: &str, body: Option<Value>) -> Result<Request<Body>> {
     request_in_scope(method, uri, body, TENANT, WORKSPACE, None)
 }
@@ -86,6 +131,7 @@ fn request_in_scope(
         .uri(uri)
         .header("X-Tenant-Id", tenant)
         .header("X-Workspace-Id", workspace)
+        .header("X-User-Id", TEST_ADMIN)
         .header(header::CONTENT_TYPE, "application/json");
     let builder = match idempotency_key {
         Some(key) => builder.header("Idempotency-Key", key),
@@ -177,6 +223,13 @@ fn protocol_bindings(config: &Config) -> Arc<CatalogAuthorityBindings> {
 #[allow(clippy::too_many_lines)]
 async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in [WORKSPACE, LEGACY_WORKSPACE] {
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(backend.clone(), TENANT, workspace).expect("scope"),
+            TEST_ADMIN,
+        )
+        .await;
+    }
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -278,6 +331,7 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
                 .uri("/api/v1/transactions/applyCatalogDdl")
                 .header("X-Tenant-Id", TENANT)
                 .header("X-Workspace-Id", WORKSPACE)
+                .header("X-User-Id", TEST_ADMIN)
                 .header("X-Request-Id", "req-legacy-bypass")
                 .header("Idempotency-Key", "idem-legacy-bypass")
                 .header(
@@ -301,9 +355,7 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
     assert_eq!(status, StatusCode::OK);
     assert!(!String::from_utf8_lossy(&catalogs_body).contains("legacy-bypass"));
 
-    let uc = unity_catalog_router(
-        UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
-    );
+    let uc = trusted_uc_router(backend.clone(), bindings.clone());
     let (status, uc_body) = call(
         uc,
         Method::GET,
@@ -337,6 +389,13 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
 #[allow(clippy::too_many_lines)]
 async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in [WORKSPACE, LEGACY_WORKSPACE] {
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(backend.clone(), TENANT, workspace).expect("scope"),
+            TEST_ADMIN,
+        )
+        .await;
+    }
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -364,9 +423,7 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
         );
     }
 
-    let uc = unity_catalog_router(
-        UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
-    );
+    let uc = trusted_uc_router(backend.clone(), bindings.clone());
     let iceberg = iceberg_router(
         IcebergState::with_config(
             backend,
@@ -490,12 +547,17 @@ async fn iceberg_parent_filtered_pages_retain_the_parent_cut_and_bind_the_filter
 #[allow(clippy::too_many_lines)]
 async fn every_protocol_mutates_one_authority_while_unbound_roots_remain_legacy() -> Result<()> {
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in [WORKSPACE, LEGACY_WORKSPACE] {
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(backend.clone(), TENANT, workspace).expect("scope"),
+            TEST_ADMIN,
+        )
+        .await;
+    }
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
-    let uc = unity_catalog_router(
-        UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
-    );
+    let uc = trusted_uc_router(backend.clone(), bindings.clone());
     let iceberg = iceberg_router(
         IcebergState::with_config(
             backend.clone(),
@@ -848,6 +910,13 @@ async fn internal_state_token_is_absent_from_structured_protocol_logs() -> Resul
     let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
     let backend = Arc::new(MemoryBackend::new());
+    for workspace in [WORKSPACE, LEGACY_WORKSPACE] {
+        arco_test_utils::seed_metastore_admin(
+            &ScopedStorage::new(backend.clone(), TENANT, workspace).expect("scope"),
+            TEST_ADMIN,
+        )
+        .await;
+    }
     let config = pilot_config();
     let bindings = protocol_bindings(&config);
     let native = Server::with_storage_backend(config, backend.clone()).test_router();
@@ -908,9 +977,7 @@ async fn internal_state_token_is_absent_from_structured_protocol_logs() -> Resul
         .as_str()
         .context("catalog pointer manifest id")?;
 
-    let uc = unity_catalog_router(
-        UnityCatalogState::new(backend).with_catalog_authority_bindings(bindings),
-    );
+    let uc = trusted_uc_router(backend, bindings);
     let (status, headers, page_body) = call_request(
         uc.clone(),
         request_in_scope(
@@ -1077,9 +1144,7 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
             arco_api::context::auth_middleware,
         ))
         .with_state(state);
-    let uc = unity_catalog_router(
-        UnityCatalogState::new(backend.clone()).with_catalog_authority_bindings(bindings.clone()),
-    );
+    let uc = trusted_uc_router(backend.clone(), bindings.clone());
     let iceberg = iceberg_router(
         IcebergState::new(backend.clone()).with_catalog_authority_bindings(bindings),
     );

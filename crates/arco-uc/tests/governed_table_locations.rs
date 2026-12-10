@@ -132,33 +132,46 @@ fn router(backend: Arc<dyn StorageBackend>) -> Router {
 
 /// Principal that the harness authorizes for table DDL.
 ///
-/// `POST /tables` requires `CREATE_TABLE` on the target schema, so every
-/// request the harness sends carries a trusted principal and the state carries
-/// a compiled view granting that principal the privilege on the schemas these
-/// tests use. Requests without both are denied 403 — that is the fail-closed
-/// posture under test, not harness noise.
+/// `POST /tables` requires `USE_CATALOG`, `USE_SCHEMA`, and `CREATE_TABLE` on
+/// the target schema, and catalog/schema DDL requires ownership or metastore
+/// administration, so every request the harness sends carries a trusted
+/// principal and the state carries a compiled view granting that principal
+/// those privileges on the objects and scopes these tests use. Requests
+/// without both are denied 403 — that is the fail-closed posture under test,
+/// not harness noise.
 const TEST_PRINCIPAL: &str = "user_test";
 
 fn create_table_permissions() -> CompiledPermissionSet {
     let mut rows = Vec::new();
+    let mut grant = |object_id: String, object_type: &str, privilege: Privilege| {
+        rows.push(CompiledPermissionRow {
+            principal_id: TEST_PRINCIPAL.to_string(),
+            object_id: object_id.clone(),
+            object_type: object_type.to_string(),
+            privilege,
+            source: "grant".to_string(),
+            source_grant_id: Some(format!("grant_{object_type}_{object_id}_{privilege}")),
+            source_principal_id: TEST_PRINCIPAL.to_string(),
+            source_object_id: object_id.clone(),
+            inheritance_path: object_id,
+            grant_option: false,
+            group_snapshot_version: "groups-test".to_string(),
+        });
+    };
     for catalog in ["main", "main2"] {
+        grant(catalog.to_string(), "CATALOG", Privilege::UseCatalog);
         for schema in ["analytics", "default"] {
             let object_id = format!("{catalog}.{schema}");
-            rows.push(CompiledPermissionRow {
-                principal_id: TEST_PRINCIPAL.to_string(),
-                object_id: object_id.clone(),
-                object_type: "SCHEMA".to_string(),
-                privilege: Privilege::CreateTable,
-                source: "grant".to_string(),
-                source_grant_id: Some(format!("grant_{catalog}_{schema}")),
-                source_principal_id: TEST_PRINCIPAL.to_string(),
-                source_object_id: object_id.clone(),
-                inheritance_path: object_id,
-                grant_option: false,
-                group_snapshot_version: "groups-test".to_string(),
-            });
+            grant(object_id.clone(), "SCHEMA", Privilege::UseSchema);
+            grant(object_id, "SCHEMA", Privilege::CreateTable);
         }
     }
+    let scope = ControlPlaneScope::workspace_alias(TENANT, WORKSPACE).expect("fixture scope");
+    grant(
+        scope.metastore_id().to_string(),
+        "METASTORE",
+        Privilege::Manage,
+    );
     CompiledPermissionSet::new("event_test", "groups-test", true, rows)
 }
 

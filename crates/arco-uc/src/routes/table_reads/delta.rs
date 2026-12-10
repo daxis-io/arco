@@ -12,6 +12,7 @@ use arco_core::canonical_json::to_canonical_bytes;
 use arco_core::storage::StorageBackend as _;
 use arco_core::{DeltaPaths, ScopedStorage, TableFormat};
 use arco_delta::coordinator::MAX_PINNED_DELTA_VERSION;
+use arco_delta::coordinator::finalized_log::{MAX_LOG_BYTES, PinnedReadError, read_pinned_bytes};
 use arco_delta::{DeltaCommitCoordinator, DeltaError};
 use arrow::datatypes::DataType;
 use axum::response::Response;
@@ -35,7 +36,6 @@ use crate::routes::credentials::{
 };
 use crate::state::UnityCatalogState;
 
-const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_DATA_FILES: usize = 32;
 const MAX_COLUMNS: usize = 128;
 const MAX_DATA_NAME_STEM_BYTES: usize = 120;
@@ -427,33 +427,25 @@ async fn load_snapshot(
     governance: &DeltaGovernance<'_>,
     version: i64,
 ) -> UnityCatalogResult<Snapshot> {
-    let digests = DeltaCommitCoordinator::with_paths(catalog.clone(), paths.clone())
-        .pinned_log_digests(version)
+    let coordinator = DeltaCommitCoordinator::with_paths(catalog.clone(), paths.clone())
+        .with_log_storage(storage.clone());
+    let entries = coordinator
+        .finalized_log_objects(version)
         .await
         .map_err(coordinator_error)?;
     let mut log = AppendLog::default();
     let mut objects = Vec::new();
     let mut remaining = MAX_TABLE_READ_BYTES;
-    for (index, digest) in (0..=version).zip(digests) {
-        let path = paths
-            .delta_log_json(index)
-            .map_err(|error| table_read_storage_error(&error))?;
-        let relative = path
-            .strip_prefix(paths.table_root())
-            .and_then(|suffix| suffix.strip_prefix('/'))
-            .ok_or_else(path_denied)?;
-        let object = read_object(
-            storage,
-            paths,
-            governance,
-            relative,
-            &digest,
-            remaining.min(MAX_LOG_BYTES),
-        )
-        .await?;
-        log.admit(&object.bytes, index == 0)?;
-        remaining -= object.identity.byte_size;
-        objects.push(object);
+    for (index, entry) in entries.iter().enumerate() {
+        governance.check(entry.relative_path())?;
+        let bytes = entry.read(remaining).await.map_err(pinned_read_error)?;
+        log.admit(&bytes, index == 0)?;
+        remaining -= bytes.len() as u64;
+        objects.push(SnapshotObject::new(
+            entry.relative_path(),
+            entry.digest(),
+            bytes,
+        ));
     }
     let metadata = log.metadata.ok_or_else(unsupported_log)?;
     for (path, file) in log.files {
@@ -487,6 +479,17 @@ struct SnapshotObject {
 }
 
 impl SnapshotObject {
+    fn new(path: &str, sha256: &str, bytes: Bytes) -> Self {
+        Self {
+            identity: ObjectIdentity {
+                path: path.to_owned(),
+                byte_size: bytes.len() as u64,
+                sha256: sha256.to_owned(),
+            },
+            bytes,
+        }
+    }
+
     fn into_wire(self) -> Value {
         json!({
             "path": self.identity.path, "byte_size": self.identity.byte_size,
@@ -506,34 +509,21 @@ async fn read_object(
 ) -> UnityCatalogResult<SnapshotObject> {
     governance.check(relative)?;
     let path = format!("{}/{relative}", paths.table_root());
-    let meta = storage
-        .head_raw(&path)
+    let bytes = read_pinned_bytes(storage, &path, expected_sha256, limit)
         .await
-        .map_err(|error| table_read_storage_error(&error))?
-        .ok_or_else(|| UnityCatalogError::NotFound {
-            message: "delta_read_object_not_found".to_string(),
-        })?;
-    if meta.size > limit {
-        return Err(limit_exceeded());
-    }
-    if meta.size == 0 {
-        return Err(changed_object());
-    }
-    let bytes = storage
-        .get_range(&path, 0..meta.size)
-        .await
-        .map_err(|error| table_read_storage_error(&error))?;
-    if u64::try_from(bytes.len()).ok() != Some(meta.size) || sha256_hex(&bytes) != expected_sha256 {
-        return Err(changed_object());
-    }
-    Ok(SnapshotObject {
-        identity: ObjectIdentity {
-            path: relative.to_string(),
-            byte_size: meta.size,
-            sha256: expected_sha256.to_string(),
+        .map_err(pinned_read_error)?;
+    Ok(SnapshotObject::new(relative, expected_sha256, bytes))
+}
+
+fn pinned_read_error(error: PinnedReadError) -> UnityCatalogError {
+    match error {
+        PinnedReadError::Storage(error) => table_read_storage_error(&error),
+        PinnedReadError::Missing => UnityCatalogError::NotFound {
+            message: "delta_read_object_not_found".to_owned(),
         },
-        bytes,
-    })
+        PinnedReadError::Changed => changed_object(),
+        PinnedReadError::Limit => limit_exceeded(),
+    }
 }
 
 // Admit a subset with no removals or schema changes, so every admitted add is

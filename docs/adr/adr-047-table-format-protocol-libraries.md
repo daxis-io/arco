@@ -142,18 +142,27 @@ attempted version on its own.
   Verify the resolved lockfile before retiring the test-only exceptions.
   [Arco toolchain][arco-rust], [Iceberg 0.8 manifest][iceberg-08],
   [Iceberg 0.9 core manifest][iceberg-09], [Arco test-only bans][arco-bans].
-- Phase 0 still gates Delta Kernel and Lakekeeper. Move Rust from 1.88 to
-  1.95, Arrow and Parquet from 54 to 59 or 60, and `object_store` from 0.11.2
-  to 0.13 or 0.14, using a compatible set. Re-check the vendored
-  `arrow-data` and `object_store` security patches, and the `thrift-0.17.1`
-  backport for GHSA-2f9f-gq7v-9h6m with the Parquet upgrade. A newer version
-  alone does not prove the fixes and provider behavior carry over.
+- Phase 0 still gates production Delta Kernel and Lakekeeper. [#565][pr-565]
+  landed Rust 1.95. At `994001fe` Arco still uses Arrow/Parquet 54.3.1 and
+  patched `object_store` 0.11.2. The next Delta platform PR must move these
+  to the 60.2.0 and 0.14.2 lines tested below and qualify them for production.
+  Re-check the vendored `arrow-data` and `object_store` security patches,
+  and the `thrift-0.17.1` backport for GHSA-2f9f-gq7v-9h6m with the
+  Parquet upgrade. Verify that the fixes and provider behavior carry over.
   [Dependency versions][arco-deps], [Vendor patches][arco-patches].
-- The inspected `deltalake-core` pin aliases `buoyant_kernel` 0.30.x, a
-  different package from the inspected `delta_kernel` 0.31. Phase 0 or D1
-  must select one Kernel package for the reader and writer, and only that
-  one ships. Qualify compatible core and engine dependencies before adopting
-  either path. [delta-rs Kernel dependency declarations][delta-kernel-deps].
+- The isolated D1 test pins the official delta-io crates `delta_kernel` and
+  `delta_kernel_default_engine` at exactly 0.30.1. Both crates.io archives
+  come from [the same upstream commit][d1-release] and declare Rust 1.88.
+  On Arco's Rust 1.95 the engine uses Arrow/Parquet 60.2.0 and
+  `object_store` 0.14.2. The lock resolves `quick-xml` 0.41.0 and the
+  test graph contains one Kernel implementation and no DataFusion.
+- Full delta-rs has a different dependency tree. The inspected
+  [development manifest][delta-d1-deps] aliases the Kernel and engine to
+  the distinct `buoyant_kernel` and `buoyant_kernel_engine` fork on the
+  0.30.x line. Published [`deltalake-core` 1.1.5][delta-core-release]
+  selects the 0.28.x fork, Arrow 59 and `object_store` 0.13.2.
+  Before introducing full delta-rs, qualify its resolved graph against
+  the single upstream Kernel requirement.
 - The inspected Lakekeeper revision needs axum 0.8 and
   `--cfg tracing_unstable`. Its crates are not on crates.io. Its workspace
   relies on three git forks (iceberg-rust, Azure SDK and SQLx, the last for
@@ -187,8 +196,9 @@ regression floor alongside the format and authority checks in each phase.
 [Python Delta fixture][delta-python-check], [Delta smoke harness][delta-smoke-check].
 
 Start I1–I3 in order without waiting for Phase 0. Phase 0 remains a
-prerequisite for the Delta track (D1–D3) and the Lakekeeper spike and
-cutover (I4–I5).
+prerequisite for production Delta adoption (D1–D3) and the Lakekeeper spike
+and cutover (I4–I5). D1 can qualify the verified view in a separate Cargo
+workspace while the platform PR is pending.
 
 - **Phase 0 — Platform uplift.** Adopt Rust 1.95 and the compatible
   Arrow/Parquet and `object_store` versions above. Re-review the security
@@ -244,10 +254,39 @@ cutover (I4–I5).
   filtered discovery, conditional loads and credential vending. Retire
   Arco's replaced handlers after parity. Roll back only where the old
   reader and writer are qualified for the persisted formats.
-- **D1 — Shadow replay.** Compare Kernel with Arco's current replay over
-  digest-pinned, finalized logs. Compare schema, protocol, active files and
-  governed output. Test missing or changed objects and an unfinalized next
-  version. Keep the current reader if Kernel cannot use the verified view.
+- **D1 — Qualify Kernel over the finalized log view.** Kernel determines
+  snapshot version, protocol, schema and active files. Test those results
+  against the fixture history. Record differences from legacy replay as
+  diagnostics. Agreement with legacy replay is never a cutover requirement.
+  Arco must independently enforce root, version, digest, byte, path, feature
+  and disclosure bounds. Reject missing or changed objects and exclude
+  unfinalized objects from discovery. A converted path fails closed on
+  unsupported history or a Kernel error, without legacy replay.
+  The [isolated Rust test][delta-d1-test] builds Kernel snapshots from the
+  same coordinator-pinned objects consumed by governed reads. It replays a
+  delta-rs-generated removal and excludes the next valid removal until
+  finalized. Each log read consumes the remaining prefix byte budget.
+  Production still admits only its append-only read profile and runs its
+  existing replay.
+
+  Supply the private in-memory store to the engine itself. Its JSON handler
+  reads directly from that store. The storage and Parquet handlers can also
+  fetch presigned URLs via HTTP. This qualification uses a fixed `memory:///`
+  root, copies only numbered JSON commits and stops at scan metadata. Data
+  paths are outputs. The test never sends them to a file reader. Checkpoints,
+  sidecars and data-file execution remain outside this cutover gate. D2
+  must qualify any additional I/O path against the same authorization,
+  digest and aggregate byte bounds before admitting it.
+  [Engine construction][d1-engine], [JSON reads][d1-json],
+  [Storage reads][d1-storage], [Parquet reads][d1-parquet].
+
+  The [D1 workflow][d1-workflow] runs this suite when its inputs change.
+  To reproduce it from the root, run
+
+  ```sh
+  cargo test --locked --manifest-path experiments/delta-kernel-read/Cargo.toml --test finalized_snapshot
+  ```
+
 - **D2 — Reader cutover.** Replace Arco's reader and local schema and protocol
   decoding. Keep the finalized-version, digest, path, limit and disclosure
   checks and the Python delta-rs interoperability fixture.
@@ -401,9 +440,18 @@ runtime test.
 [arco-rust]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/rust-toolchain.toml#L1-L4
 [arco-staged-create]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-iceberg/src/routes/tables.rs#L230-L237
 [arco-updates]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-iceberg/src/types/commit.rs#L16-L203
+[d1-workflow]: ../../.github/workflows/delta-kernel-read.yml
+[d1-release]: https://github.com/delta-io/delta-kernel-rs/tree/89bb0848322b2ccf868954ab2f9446e5f2ddfe22
+[d1-engine]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/lib.rs#L312-L339
+[d1-json]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/json.rs#L212-L226
+[d1-storage]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/filesystem.rs#L97-L125
+[d1-parquet]: https://github.com/delta-io/delta-kernel-rs/blob/89bb0848322b2ccf868954ab2f9446e5f2ddfe22/default-engine/src/parquet.rs#L285-L310
+[delta-d1-test]: ../../experiments/delta-kernel-read/tests/finalized_snapshot.rs
+[delta-d1-deps]: https://github.com/delta-io/delta-rs/blob/0a8c4492998b5c064f65089f00aeb27612b71804/Cargo.toml#L23-L47
+[delta-core-release]: https://github.com/delta-io/delta-rs/blob/a034fe030d65baddf2c412330374953295672498/Cargo.toml#L23-L47
+[pr-565]: https://github.com/daxis-io/arco/pull/565
 [delta-conflict]: https://github.com/delta-io/delta-rs/blob/b01ecf3136b05ec1648b45d55f67c7576d4baa46/crates/core/src/kernel/transaction/conflict_checker.rs#L532-L586
 [delta-digests]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-delta/src/coordinator.rs#L124-L156
-[delta-kernel-deps]: https://github.com/delta-io/delta-rs/blob/b01ecf3136b05ec1648b45d55f67c7576d4baa46/Cargo.toml#L23-L32
 [delta-python-check]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-api/tests/fixtures/read_native_delta_snapshot.py
 [delta-replay]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-uc/src/routes/table_reads/delta.rs#L542-L731
 [delta-smoke-check]: https://github.com/daxis-io/arco/blob/3400e18d7df141be9f43412c3ef1a9eaa07c7bce/crates/arco-integration-tests/tests/delta_engine_smoke.rs#L498-L511

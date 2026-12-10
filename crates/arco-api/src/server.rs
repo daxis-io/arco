@@ -44,7 +44,7 @@ use crate::error::ApiError;
 use crate::grpc_transactions;
 use crate::rate_limit::{RateLimitResult, RateLimitState};
 use arco_catalog::{CatalogAuthorityBindings, SyncCompactor};
-use arco_core::audit::AuditEmitter;
+use arco_core::audit::{AuditEmitter, DurableAuditSink};
 use arco_core::lifecycle::{AbortOnDrop, Lifecycle, Shutdown, incoming_until_shutdown};
 use arco_core::{Redacted, Result};
 
@@ -149,9 +149,15 @@ pub struct AppState {
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     /// Audit event emitter for security decision logging.
     audit: Arc<AuditEmitter>,
+    /// Durable decision-audit sink for future authorization consumers.
+    durable_audit: Arc<DurableAuditSink>,
     /// Exact-root catalog authority bindings; unlisted roots remain legacy.
     catalog_authority_bindings: Arc<CatalogAuthorityBindings>,
     worker_pull_pilot: Option<Arc<crate::worker_pull_pilot::WorkerPullPilot>>,
+    /// Permits for concurrent task output uploads and task input reads in
+    /// this process, which buffer task data in memory.
+    task_transfer_permits: Arc<tokio::sync::Semaphore>,
+    task_log_upload_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -168,8 +174,17 @@ impl std::fmt::Debug for AppState {
             .field("sync_compactor", &self.sync_compactor.is_some())
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit", &self.audit)
+            .field("durable_audit", &"<DurableAuditSink>")
             .field("catalog_authority_bindings", &"<exact-root bindings>")
             .field("worker_pull_pilot", &self.worker_pull_pilot.is_some())
+            .field(
+                "task_transfer_permits",
+                &self.task_transfer_permits.available_permits(),
+            )
+            .field(
+                "task_log_upload_permits",
+                &self.task_log_upload_permits.available_permits(),
+            )
             .finish()
     }
 }
@@ -218,6 +233,13 @@ impl AppState {
             client
         });
         let audit = audit_emitter.unwrap_or_else(|| Arc::new(AuditEmitter::with_tracing()));
+        let task_transfer_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.task_output_max_concurrent_uploads(),
+        ));
+        let task_log_upload_permits = Arc::new(tokio::sync::Semaphore::new(
+            config.task_log_max_concurrent_uploads(),
+        ));
+        let durable_audit = Arc::new(DurableAuditSink::new(Arc::clone(&storage)));
         Self {
             config,
             catalog_permissions: Arc::new(MetastorePermissionSource::new(Arc::clone(&storage))),
@@ -227,9 +249,23 @@ impl AppState {
             sync_compactor,
             sensor_evaluator,
             audit,
+            durable_audit,
             catalog_authority_bindings: Arc::new(CatalogAuthorityBindings::default()),
             worker_pull_pilot: None,
+            task_transfer_permits,
+            task_log_upload_permits,
         }
+    }
+
+    /// Returns the permits that bound concurrent task output uploads and task
+    /// input reads.
+    pub(crate) fn task_transfer_permits(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.task_transfer_permits)
+    }
+
+    /// Returns the independent per-process task log upload pool.
+    pub(crate) fn task_log_upload_permits(&self) -> &tokio::sync::Semaphore {
+        &self.task_log_upload_permits
     }
 
     /// Creates new application state with in-memory storage (for testing).
@@ -286,6 +322,19 @@ impl AppState {
     #[must_use]
     pub fn audit(&self) -> &AuditEmitter {
         &self.audit
+    }
+
+    /// Returns the durable decision-audit sink.
+    #[must_use]
+    pub fn durable_audit(&self) -> &DurableAuditSink {
+        &self.durable_audit
+    }
+
+    /// Returns the decision sink for the best-effort shadow records of
+    /// catalog writes (ADR-045 section 15.3, class D).
+    #[must_use]
+    pub fn catalog_decision_sink(&self) -> arco_catalog::write_options::DecisionSink {
+        arco_catalog::write_options::DecisionSink::new(Arc::clone(&self.durable_audit))
     }
 
     /// Returns the validated exact-root catalog authority registry.
@@ -453,6 +502,7 @@ async fn iceberg_auth_middleware(
         workspace: ctx.workspace.clone(),
         request_id: ctx.request_id.clone(),
         idempotency_key: ctx.idempotency_key.clone(),
+        user_id: ctx.user_id.clone(),
     };
     parts.extensions.insert(iceberg_ctx);
 
@@ -617,12 +667,12 @@ fn api_error_to_iceberg_response(err: &ApiError) -> Response {
     };
 
     let mut response = iceberg_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }
@@ -650,12 +700,12 @@ fn api_error_to_unity_catalog_response(
     };
 
     let mut response = uc_error.into_response();
-    if let Some(request_id) = request_id {
-        if let Ok(value) = HeaderValue::from_str(&request_id) {
-            response
-                .headers_mut()
-                .insert(header::HeaderName::from_static("x-request-id"), value);
-        }
+    if let Some(request_id) = request_id
+        && let Ok(value) = HeaderValue::from_str(&request_id)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), value);
     }
     response
 }
@@ -782,6 +832,7 @@ pub struct Server {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for Server {
@@ -791,6 +842,10 @@ impl std::fmt::Debug for Server {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -806,6 +861,7 @@ impl Server {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -820,6 +876,7 @@ impl Server {
             storage,
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 
@@ -855,18 +912,21 @@ impl Server {
             self.audit_emitter.clone(),
         )
         .with_catalog_authority_bindings(Arc::new(bindings));
-        state.managed_delta_storage = self
-            .config
-            .storage
-            .managed_delta_root
-            .as_deref()
-            .map(|root| {
-                arco_catalog::managed_delta::ManagedDeltaStorage::open(
-                    root,
-                    arco_storage::from_bucket,
-                )
-            })
-            .transpose()?;
+        state.managed_delta_storage = match self.managed_delta_storage.clone() {
+            Some(storage) => Some(storage),
+            None => self
+                .config
+                .storage
+                .managed_delta_root
+                .as_deref()
+                .map(|root| {
+                    arco_catalog::managed_delta::ManagedDeltaStorage::open(
+                        root,
+                        arco_storage::from_bucket,
+                    )
+                })
+                .transpose()?,
+        };
         state.worker_pull_pilot = worker_pull_pilot;
         Ok(Arc::new(state))
     }
@@ -916,6 +976,7 @@ impl Server {
         let uc = UnityCatalogState::with_config(Arc::clone(&state.storage), config)
             .with_catalog_authority_bindings(state.catalog_authority_bindings())
             .with_audit_emitter(state.audit().clone())
+            .with_decision_sink(state.catalog_decision_sink())
             .with_managed_delta_storage(state.managed_delta_storage.clone())
             .with_permission_source(Arc::clone(&state.catalog_permissions));
         if let Some(pilot) = &state.worker_pull_pilot
@@ -1062,7 +1123,9 @@ impl Server {
             }
 
             // Wire audit emitter for security event logging
-            iceberg_state = iceberg_state.with_audit_emitter(state.audit().clone());
+            iceberg_state = iceberg_state
+                .with_audit_emitter(state.audit().clone())
+                .with_decision_sink(state.catalog_decision_sink());
 
             let iceberg_service = ServiceBuilder::new()
                 .layer(middleware::from_fn_with_state(
@@ -1747,6 +1810,7 @@ pub struct ServerBuilder {
     storage: Arc<dyn arco_core::storage::StorageBackend>,
     sensor_evaluator: Arc<dyn SensorEvaluator>,
     audit_emitter: Option<Arc<AuditEmitter>>,
+    managed_delta_storage: Option<arco_catalog::managed_delta::ManagedDeltaStorage>,
 }
 
 impl std::fmt::Debug for ServerBuilder {
@@ -1756,6 +1820,10 @@ impl std::fmt::Debug for ServerBuilder {
             .field("storage", &"<StorageBackend>")
             .field("sensor_evaluator", &"<SensorEvaluator>")
             .field("audit_emitter", &self.audit_emitter.is_some())
+            .field(
+                "managed_delta_storage",
+                &self.managed_delta_storage.is_some(),
+            )
             .finish()
     }
 }
@@ -1767,6 +1835,7 @@ impl Default for ServerBuilder {
             storage: Arc::new(arco_core::storage::MemoryBackend::new()),
             sensor_evaluator: Arc::new(NoopSensorEvaluator),
             audit_emitter: None,
+            managed_delta_storage: None,
         }
     }
 }
@@ -1826,6 +1895,21 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the approved managed Delta analytical store.
+    ///
+    /// By default the server opens `storage.managed_delta_root` from its
+    /// configuration. An embedder (or a test) that already holds the store
+    /// supplies it here instead, as it supplies the catalog storage through
+    /// [`Self::storage_backend`].
+    #[must_use]
+    pub fn managed_delta_storage(
+        mut self,
+        storage: arco_catalog::managed_delta::ManagedDeltaStorage,
+    ) -> Self {
+        self.managed_delta_storage = Some(storage);
+        self
+    }
+
     /// Sets the sensor evaluator used for manual sensor evaluate.
     #[must_use]
     pub fn sensor_evaluator(mut self, evaluator: Arc<dyn SensorEvaluator>) -> Self {
@@ -1855,6 +1939,7 @@ impl ServerBuilder {
             storage: self.storage,
             sensor_evaluator: self.sensor_evaluator,
             audit_emitter: self.audit_emitter,
+            managed_delta_storage: self.managed_delta_storage,
         }
     }
 }
@@ -1872,6 +1957,25 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::Posture;
+
+    #[tokio::test]
+    async fn durable_audit_is_wired_to_server_storage() -> Result<()> {
+        let storage = Arc::new(arco_core::storage::MemoryBackend::new());
+        let state = AppState::new(Config::default(), storage.clone());
+        state
+            .durable_audit()
+            .probe(&arco_core::audit::DecisionAuditScope::new(
+                &arco_core::AuthorityScope::workspace("tenant", "workspace")?,
+            ))
+            .await?;
+        let objects = arco_core::storage::StorageBackend::list(
+            &*storage,
+            "tenant=tenant/workspace=workspace/decision-audit/v1/probes/",
+        )
+        .await?;
+        assert_eq!(objects.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_posture_allows_debug_in_dev() -> Result<()> {

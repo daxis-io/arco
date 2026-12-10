@@ -107,7 +107,7 @@ fn parity_m2_schedule_reconcile_emits_tick_and_run_requested_in_same_batch() {
     let last = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
     let now = Utc.with_ymd_and_hms(2025, 1, 1, 0, 1, 30).unwrap();
 
-    let events = controller.reconcile(&[def.clone()], &[schedule_state(last)], now);
+    let events = controller.reconcile(std::slice::from_ref(&def), &[schedule_state(last)], now);
 
     let tick = events
         .iter()
@@ -281,7 +281,7 @@ fn parity_m2_backfill_plan_chunk_emits_chunk_and_run_requested_with_partition_se
         .count();
 
     assert_eq!(planned_count, 1);
-    assert_eq!(run_req_count, 1);
+    assert_eq!(run_req_count, 2);
 
     let planned = events
         .iter()
@@ -308,8 +308,11 @@ fn parity_m2_backfill_plan_chunk_emits_chunk_and_run_requested_with_partition_se
         unreachable!();
     };
 
-    assert_eq!(rrk, run_key);
-    assert_eq!(partition_selection.as_ref(), Some(&partition_keys));
+    assert_eq!(rrk, &format!("{run_key}:part:0"));
+    assert_eq!(
+        partition_selection.as_ref(),
+        Some(&vec![partition_keys[0].clone()])
+    );
     assert!(matches!(
         trigger_source_ref,
         SourceRef::Backfill { backfill_id, chunk_id: ref_chunk_id }

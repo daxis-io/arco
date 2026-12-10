@@ -6,4 +6,6 @@ Arco uses the original `should_retry` and `compute_delay` functions also used by
 
 The package is a temporary extraction until a supported upstream library surface exists. Updating the pin requires copying the exact source and notices, updating hashes and the accepted retry profile identity when semantics change, running upstream module tests and Arco recovery tests, and retaining a compatible reader for already accepted plans. Do not silently replace behavior behind an existing profile ID.
 
-Rust 1.88 validation covers these modules only; the full Rivers workspace has its own toolchain requirement.
+The standalone Rust 1.88 validation is historical. The extraction builds as
+a path dependency in Arco's Rust 1.95 workspace, which passes its Clippy
+gate. This does not qualify the full Rivers workspace.

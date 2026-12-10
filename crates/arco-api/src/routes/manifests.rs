@@ -125,9 +125,22 @@ pub struct AssetEntry {
     /// I/O configuration.
     #[serde(default)]
     pub io: serde_json::Value,
+    /// Whether an Arco-verified output is required. Applies only to manual runs and reruns; defaults to true.
+    #[schema(default = true)]
+    #[serde(default = "default_publishes_output", skip_serializing_if = "is_true")]
+    pub publishes_output: bool,
     /// Transform fingerprint for change detection.
     #[serde(default)]
     pub transform_fingerprint: String,
+}
+
+fn default_publishes_output() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes a reference.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Asset key (namespace + name).
@@ -282,6 +295,7 @@ fn ensure_workspace(ctx: &RequestContext, workspace_id: &str) -> Result<(), ApiE
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_manifest(request: &DeployManifestRequest) -> Result<(), ApiError> {
     if request.manifest_version.trim().is_empty() {
         return Err(ApiError::bad_request("manifestVersion is required"));
@@ -304,6 +318,11 @@ fn validate_manifest(request: &DeployManifestRequest) -> Result<(), ApiError> {
         }
         if asset.id.trim().is_empty() {
             return Err(ApiError::bad_request("asset id is required"));
+        }
+        if !asset.publishes_output && crate::worker_pull_pilot::is_native_destination(&asset.io)? {
+            return Err(ApiError::bad_request(
+                "publishesOutput=false conflicts with a native publication destination",
+            ));
         }
 
         let canonical = arco_flow::orchestration::canonicalize_asset_key(&format!(
@@ -580,7 +599,11 @@ pub(crate) async fn deploy_manifest(
         }
         for asset in &request.assets {
             crate::worker_pull_pilot::ExecutionLimits::parse(&asset.execution)?;
-            crate::worker_pull_pilot::native_output(&asset.io, pilot.native_delta_table_id)?;
+            crate::worker_pull_pilot::validate_pilot_output(
+                &asset.io,
+                pilot.native_delta_table_id,
+                asset.publishes_output,
+            )?;
         }
     }
 
@@ -590,37 +613,37 @@ pub(crate) async fn deploy_manifest(
     let backend = state.storage_backend()?;
     let storage = ctx.scoped_storage(backend)?;
 
-    if let Some(key) = idempotency_key.as_deref() {
-        if let Some(existing) = load_idempotency_record(&storage, key).await? {
-            if existing.fingerprint == fingerprint {
-                upsert_schedule_definitions(
-                    state.as_ref(),
-                    storage.clone(),
-                    &ctx.tenant,
-                    &workspace_id,
-                    &existing.manifest_id,
-                    &existing.code_version_id,
-                    &request.schedules,
-                )
-                .await?;
+    if let Some(key) = idempotency_key.as_deref()
+        && let Some(existing) = load_idempotency_record(&storage, key).await?
+    {
+        if existing.fingerprint == fingerprint {
+            upsert_schedule_definitions(
+                state.as_ref(),
+                storage.clone(),
+                &ctx.tenant,
+                &workspace_id,
+                &existing.manifest_id,
+                &existing.code_version_id,
+                &request.schedules,
+            )
+            .await?;
 
-                return Ok((
-                    axum::http::StatusCode::OK,
-                    Json(DeployManifestResponse {
-                        manifest_id: existing.manifest_id,
-                        workspace_id: existing.workspace_id,
-                        code_version_id: existing.code_version_id,
-                        fingerprint: existing.fingerprint,
-                        asset_count: existing.asset_count,
-                        deployed_at: existing.deployed_at,
-                    }),
-                ));
-            }
-
-            return Err(ApiError::conflict(
-                "idempotency key already used for a different manifest",
+            return Ok((
+                axum::http::StatusCode::OK,
+                Json(DeployManifestResponse {
+                    manifest_id: existing.manifest_id,
+                    workspace_id: existing.workspace_id,
+                    code_version_id: existing.code_version_id,
+                    fingerprint: existing.fingerprint,
+                    asset_count: existing.asset_count,
+                    deployed_at: existing.deployed_at,
+                }),
             ));
         }
+
+        return Err(ApiError::conflict(
+            "idempotency key already used for a different manifest",
+        ));
     }
 
     // Generate IDs
@@ -842,13 +865,16 @@ pub(crate) async fn list_manifests(
     let mut manifests = Vec::new();
     for entry in entries {
         let path = entry.path.as_str();
-        // Skip non-JSON files and potential index files
+        // Skip non-JSON files, potential index files, and the ADR-045
+        // format-capability marker, which shares the prefix but is no
+        // deploy manifest.
         let is_json = std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
         if !is_json
             || path.ends_with("_index.json")
             || path.starts_with(MANIFEST_IDEMPOTENCY_PREFIX)
+            || path == arco_catalog::authz::formats::FORMAT_MARKER_PATH
         {
             continue;
         }
@@ -890,7 +916,7 @@ pub(crate) async fn list_manifests(
     }
 
     // Sort by deployed_at descending
-    manifests.sort_by(|a, b| b.deployed_at.cmp(&a.deployed_at));
+    manifests.sort_by_key(|manifest| std::cmp::Reverse(manifest.deployed_at));
 
     Ok(Json(ListManifestsResponse { manifests }))
 }
@@ -936,6 +962,34 @@ mod tests {
         assert_eq!(request.assets.len(), 1);
         assert_eq!(request.assets[0].key.namespace, "analytics");
         assert_eq!(request.assets[0].key.name, "users");
+        assert!(request.assets[0].publishes_output);
+        assert_eq!(
+            serde_json::to_string(&request.assets[0]).unwrap(),
+            r#"{"key":{"namespace":"analytics","name":"users"},"id":"01HQXYZ123","description":"User analytics asset","owners":[],"tags":null,"partitioning":null,"dependencies":[],"code":null,"checks":[],"execution":null,"resources":null,"io":null,"transformFingerprint":""}"#
+        );
+        assert!(
+            serde_json::to_value(&request.assets[0])
+                .unwrap()
+                .get("publishesOutput")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn computation_only_rejects_native_destination() {
+        let request: DeployManifestRequest = serde_json::from_value(serde_json::json!({
+            "manifestVersion": "1.0", "codeVersionId": "v1", "assets": [{
+                "key": {"namespace": "analytics", "name": "users"}, "id": "asset1",
+                "publishesOutput": false,
+                "io": {"format": "delta", "tableId": "00000000-0000-4000-8000-000000000001"}
+            }]
+        }))
+        .unwrap();
+        let err = validate_manifest(&request).expect_err("conflicting output");
+        assert!(err.message().contains("publishesOutput=false"));
+        let mut malformed = request;
+        malformed.assets[0].io["extra"] = serde_json::json!(true);
+        assert!(validate_manifest(&malformed).is_err());
     }
 
     #[test]

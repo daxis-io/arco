@@ -15,7 +15,9 @@ pub mod coordinator;
 pub mod error;
 pub mod types;
 
-pub use coordinator::{DeltaCommitCoordinator, DeltaCommitCoordinatorConfig};
+pub use coordinator::{
+    DeltaCommitCoordinator, DeltaCommitCoordinatorConfig, MAX_OWNER_APPEND_EVENTS,
+};
 pub use error::{DeltaError, Result};
 pub use types::{
     CommitDeltaRequest, CommitDeltaResponse, DeltaCoordinatorState, InflightCommit, StagedCommit,

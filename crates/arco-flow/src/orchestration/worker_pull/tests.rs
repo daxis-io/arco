@@ -182,6 +182,29 @@ fn native_plan(run: &str, table: &str) -> AcceptedRunPlan {
     accepted.with_rivers_retry_policy().unwrap()
 }
 
+#[tokio::test]
+async fn native_output_plan_accepts_computation_only_upstream() {
+    let table = "00000000-0000-4000-8000-000000000010";
+    let mut accepted = native_plan("mixed", table);
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    let mut upstream = tasks[0].clone();
+    upstream.key = "upstream".into();
+    upstream.asset_key = Some("upstream".into());
+    upstream.requires_visible_output = false;
+    tasks[0].depends_on.push(upstream.key.clone());
+    tasks.push(upstream);
+    accepted
+        .task_payloads
+        .insert("upstream".into(), serde_json::json!({"work":"upstream"}));
+    WorkerPull::validate_plan(&accepted).unwrap();
+    let host = WorkerPull::new(storage(), config())
+        .unwrap()
+        .with_native_delta_table(table.into());
+    host.accept_plan(&accepted).await.unwrap();
+}
+
 async fn select_replacement_native_intent(
     host: &WorkerPull,
     clock: &ManualClock,
@@ -1501,6 +1524,151 @@ async fn accepted_plan_v1_reader_preserves_legacy_run_labels() {
         arco_core::canonical_json::to_canonical_bytes(&stored).unwrap(),
         arco_core::canonical_json::to_canonical_bytes(&legacy).unwrap()
     );
+}
+
+#[tokio::test]
+async fn historical_client_labels_never_bind_fold_capabilities() {
+    let storage = storage();
+    let mut legacy = plan("legacy", 1);
+    // A label clients could submit before the binding existed.
+    run_labels(&mut legacy).insert(
+        "arco.dependency_release".into(),
+        "verified-output-v1".into(),
+    );
+    let hash = legacy
+        .persist(&storage, "legacy", "plan-legacy")
+        .await
+        .unwrap();
+    let stored = load_accepted_run_plan(&storage, "legacy", "plan-legacy", &hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        arco_core::canonical_json::to_canonical_bytes(&stored).unwrap(),
+        arco_core::canonical_json::to_canonical_bytes(&legacy).unwrap()
+    );
+    let mut fold = FoldState::new();
+    for event in stored.publication_events(&hash) {
+        assert!(event.fold_capabilities.is_empty());
+        fold.fold_event(&event);
+    }
+    assert!(
+        !crate::orchestration::dependency_release::releases_on_verified_output(
+            &fold.runs["legacy"]
+        )
+    );
+}
+
+#[tokio::test]
+async fn accepted_plan_refuses_unsupported_fold_capabilities() {
+    let storage = storage();
+    let mut future = plan("future", 1);
+    future.events[0]
+        .fold_capabilities
+        .insert("future_area.feature.v9".into());
+    let hash = future
+        .persist(&storage, "future", "plan-future")
+        .await
+        .unwrap_err();
+    assert!(
+        hash.to_string().contains("future_area.feature.v9"),
+        "{hash}"
+    );
+}
+
+#[tokio::test]
+async fn verified_output_release_binding_is_frozen_once_and_composes_with_rivers() {
+    use crate::orchestration::compactor::{
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES, MANIFEST_SCHEMA_VERSION_WORKER_PULL,
+    };
+    use crate::orchestration::fold_capabilities::{
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1, manifest_supports,
+    };
+    let bound = plan("run", 1).with_verified_output_release().unwrap();
+    assert_eq!(bound.version, 1);
+    assert!(
+        bound.events[0]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    );
+    // The plan event repeats the binding for task events a replay folds
+    // before the run event.
+    assert!(
+        bound.events[1]
+            .fold_capabilities
+            .contains(DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1)
+    );
+    assert!(bound.clone().with_verified_output_release().is_err());
+    let pilot = bound.with_rivers_retry_policy().unwrap();
+    assert_eq!(pilot.version, 2);
+    // Admission asserts the frozen plan is byte-identical to the bound one.
+    let host = WorkerPull::new(storage(), config()).unwrap();
+    assert_rivers_admission(&host, &pilot).await;
+    let (selected, fold) = host.compactor.load_state().await.unwrap();
+    assert!(
+        crate::orchestration::dependency_release::releases_on_verified_output(&fold.runs["run"])
+    );
+    // The first folded bound run raises the worker-pull manifest to the
+    // fold-capability barrier without losing its worker-pull authority.
+    assert!(manifest_supports(
+        &selected,
+        DEPENDENCY_RELEASE_VERIFIED_OUTPUT_V1
+    ));
+    assert_eq!(
+        selected.schema_version,
+        MANIFEST_SCHEMA_VERSION_FOLD_CAPABILITIES
+    );
+    assert_eq!(
+        selected.fold_capability_base_schema_version,
+        Some(MANIFEST_SCHEMA_VERSION_WORKER_PULL)
+    );
+    assert!(selected.uses_worker_pull());
+    selected.validate_delete_channel().unwrap();
+    let mut supplied = plan("checksum", 1);
+    run_labels(&mut supplied).insert(ACCEPTED_PLAN_SHA256_LABEL.into(), "user".into());
+    assert!(supplied.with_verified_output_release().is_err());
+}
+
+#[tokio::test]
+async fn verified_output_release_lets_a_computation_only_upstream_release_in_the_pilot() {
+    let host = WorkerPull::new(storage(), config()).unwrap();
+    let mut accepted = plan("gated", 2);
+    let OrchestrationEventData::PlanCreated { tasks, .. } = &mut accepted.events[1].data else {
+        panic!("expected plan");
+    };
+    tasks[1].depends_on = vec![tasks[0].key.clone()];
+    host.accept_plan(&accepted.with_verified_output_release().unwrap())
+        .await
+        .unwrap();
+
+    let upstream = grant(host.claim("left", "first").await.unwrap());
+    assert_eq!(upstream.envelope.task_key, "task-000");
+    assert!(matches!(
+        host.claim("right", "early").await.unwrap(),
+        ClaimReply::Busy | ClaimReply::Empty
+    ));
+    for (kind, body) in [
+        (
+            "started",
+            serde_json::to_value(started_request(&upstream, "left")).unwrap(),
+        ),
+        (
+            "completed",
+            serde_json::to_value(completed_request(&upstream, "left")).unwrap(),
+        ),
+    ] {
+        let (status, body) = callback(&host, &upstream, kind, &body).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+    }
+    let (_, fold) = host.compactor.load_state().await.unwrap();
+    assert!(
+        crate::orchestration::dependency_release::releases_on_verified_output(&fold.runs["gated"])
+    );
+    assert_eq!(
+        fold.tasks[&("gated".into(), "task-001".into())].state,
+        TaskState::Ready
+    );
+    let downstream = grant(host.claim("right", "second").await.unwrap());
+    assert_eq!(downstream.envelope.task_key, "task-001");
 }
 
 #[tokio::test]

@@ -26,6 +26,14 @@ pub enum Error {
         message: String,
     },
 
+    /// The durable decision-audit sink did not acknowledge the record.
+    #[error("audit unavailable")]
+    AuditUnavailable,
+
+    /// A different immutable audit record already uses this ID.
+    #[error("audit record ID collision")]
+    AuditRecordCollision,
+
     /// A storage operation failed.
     #[error("storage error: {message}")]
     Storage {

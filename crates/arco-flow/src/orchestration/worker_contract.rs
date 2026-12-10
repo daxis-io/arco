@@ -12,9 +12,10 @@ use crate::orchestration::compactor::fold::TaskRow;
 /// Dispatch producers (the dispatcher and the anti-entropy sweeper) must
 /// build envelopes through [`dispatch_envelope_for_attempt`] so that
 /// execution-scope fields sourced from the planned task row — the partition
-/// key the catalog will record as materialized (issue #339) and the
-/// heartbeat timeout the worker must beat (issue #367) — cannot silently be
-/// dropped at any single construction site.
+/// key the catalog will record as materialized (issue #339), the heartbeat
+/// timeout the worker must beat (issue #367), and whether the attempt must
+/// publish a verified output — cannot silently be dropped at any single
+/// construction site.
 #[derive(Clone)]
 pub struct DispatchEnvelopeSpec {
     /// Tenant identifier.
@@ -60,10 +61,13 @@ impl std::fmt::Debug for DispatchEnvelopeSpec {
 /// `task` is the planned task row for this run/task key. When present, its
 /// `partition_key` is copied verbatim into the envelope so the worker
 /// executes exactly the partition identity the catalog records as
-/// materialized, and its `heartbeat_timeout_sec` tells the worker how often
-/// it must heartbeat before anti-entropy force-fails the attempt. A missing
-/// row (repair paths racing state pruning) degrades to an envelope without
-/// execution scope, matching the legacy wire shape.
+/// materialized, its `heartbeat_timeout_sec` tells the worker how often
+/// it must heartbeat before anti-entropy force-fails the attempt, and its
+/// `requires_visible_output` tells the worker whether success must carry an
+/// owner-verifiable publication. A missing row (repair paths racing state
+/// pruning) degrades to an envelope without execution scope, matching the
+/// legacy wire shape. Input bindings come from the accepted plan and are added
+/// by [`populate_accepted_payload`](super::accepted_plan::populate_accepted_payload).
 #[must_use]
 pub fn dispatch_envelope_for_attempt(
     spec: DispatchEnvelopeSpec,
@@ -81,6 +85,8 @@ pub fn dispatch_envelope_for_attempt(
         execution_location_id: None,
         partition_key: task.and_then(|row| row.partition_key.clone()),
         heartbeat_timeout_sec: task.map(|row| row.heartbeat_timeout_sec),
+        requires_visible_output: task.map(|row| row.requires_visible_output),
+        inputs: None,
         worker_queue: spec.worker_queue,
         callback_base_url: spec.callback_base_url,
         task_token: spec.task_token,
@@ -128,6 +134,10 @@ mod tests {
 
     fn task_row(partition_key: Option<&str>) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run-123".to_string(),
             task_key: "analytics.daily_sales".to_string(),
             state: TaskState::Ready,
@@ -167,6 +177,7 @@ mod tests {
 
         assert_eq!(envelope.partition_key.as_deref(), Some("date=d:2026-01-01"));
         assert_eq!(envelope.heartbeat_timeout_sec, Some(300));
+        assert_eq!(envelope.requires_visible_output, Some(false));
         assert_eq!(envelope.task_key, "analytics.daily_sales");
         assert_eq!(
             envelope.task_id,
@@ -185,10 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn envelope_carries_the_planned_visible_output_requirement() {
+        let mut row = task_row(None);
+        row.requires_visible_output = true;
+
+        let envelope = dispatch_envelope_for_attempt(spec(), Some(&row));
+
+        assert_eq!(envelope.requires_visible_output, Some(true));
+        assert_eq!(
+            serde_json::to_value(&envelope).expect("serialize")["requiresVisibleOutput"],
+            true
+        );
+    }
+
+    #[test]
     fn envelope_degrades_to_legacy_shape_without_task_row() {
         let envelope = dispatch_envelope_for_attempt(spec(), None);
 
         assert_eq!(envelope.partition_key, None);
         assert_eq!(envelope.heartbeat_timeout_sec, None);
+        assert_eq!(envelope.requires_visible_output, None);
     }
 }

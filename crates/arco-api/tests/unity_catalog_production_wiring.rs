@@ -12,6 +12,11 @@
 //! `create_router` path the deployed server uses, including the UC auth
 //! middleware and the mounted UC service) rather than injecting a permission
 //! view into a hand-built `UnityCatalogState`.
+//!
+//! The metastore ledger head tests run the same router over storage that
+//! fails one event write, or reports the head's reservations and pending
+//! watermark as long idle, and check that a failed or abandoned append no
+//! longer wedges authorization or governance writes.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -20,7 +25,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arco_api::config::Config;
@@ -176,6 +181,207 @@ async fn empty_metastore_scope_authorizes_nobody_for_republish() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// One failed governance event write no longer wedges the workspace. The
+/// failed append consumes its sequence with a no-op instead of leaving the
+/// pending watermark ahead, so authorization keeps working and the retried
+/// request commits at the next sequence. Before the fix every authorized
+/// request returned 403 `permissions_unavailable` from then on.
+#[tokio::test]
+async fn failed_governance_event_write_does_not_wedge_workspace_authorization() {
+    let faulty = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let backend: Arc<dyn StorageBackend> = faulty.clone();
+    seed_metastore_admin(&backend).await;
+    let router = production_router(Arc::clone(&backend));
+
+    faulty.fail_next_event_put();
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the failed write fails the request: {payload}"
+    );
+
+    let (status, payload) = list_storage_credentials(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "authorization must survive the failed append: {payload}"
+    );
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the retried request commits: {payload}"
+    );
+
+    let scoped = scoped(&backend);
+    let watermark = MetastoreLedger::new(scoped.clone())
+        .expect("metastore ledger")
+        .latest_watermark()
+        .await
+        .expect("the ledger head settles")
+        .expect("a non-empty ledger");
+    assert_eq!(watermark.sequence, 4);
+    let aborted = slot_object(&scoped, 3).await;
+    assert_eq!(aborted["mutation"]["kind"], "append_aborted", "{aborted}");
+}
+
+/// A governance write whose own event key stays unreadable through the
+/// append's reread fails without wedging the workspace: the writer fences its
+/// own slot, so authorization keeps working and the retried request commits
+/// at the next sequence.
+#[tokio::test]
+async fn unreadable_governance_event_key_does_not_wedge_workspace_authorization() {
+    let faulty = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let backend: Arc<dyn StorageBackend> = faulty.clone();
+    seed_metastore_admin(&backend).await;
+    let router = production_router(Arc::clone(&backend));
+
+    faulty.fail_absent_event_heads(2);
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the unreadable event key fails the request: {payload}"
+    );
+
+    let (status, payload) = list_storage_credentials(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "authorization must survive the failed append: {payload}"
+    );
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the retried request commits: {payload}"
+    );
+
+    let scoped = scoped(&backend);
+    let watermark = MetastoreLedger::new(scoped.clone())
+        .expect("metastore ledger")
+        .latest_watermark()
+        .await
+        .expect("the ledger head settles")
+        .expect("a non-empty ledger");
+    assert_eq!(watermark.sequence, 4);
+    let aborted = slot_object(&scoped, 3).await;
+    assert_eq!(aborted["mutation"]["kind"], "append_aborted", "{aborted}");
+}
+
+/// An append that crashed after its pending marker landed heals through
+/// ordinary authorized requests once the pending bound has passed. Before the
+/// fix every authorized request returned 403 forever.
+#[tokio::test]
+async fn crashed_append_heals_through_authorized_requests_after_the_bound() {
+    let faulty = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let backend: Arc<dyn StorageBackend> = faulty.clone();
+    seed_metastore_admin(&backend).await;
+    let scoped = scoped(&backend);
+    reserve_sequence(&scoped, 3, "event_crashed").await;
+    scoped
+        .put_raw(
+            "ledger/metastore-latest/pending.json",
+            Bytes::from_static(br#"{"event_id":"event_crashed","sequence":3}"#),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("pending marker");
+    faulty.age_ledger_heads();
+    let router = production_router(Arc::clone(&backend));
+
+    let (status, payload) = list_storage_credentials(&router).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(status, StatusCode::CREATED, "{payload}");
+    let aborted = slot_object(&scoped, 3).await;
+    assert_eq!(aborted["mutation"]["kind"], "append_aborted", "{aborted}");
+}
+
+/// A reservation abandoned before its pending marker blocks the next
+/// governance write once, then is settled. Before the fix every governance
+/// write at that sequence returned 409 forever.
+#[tokio::test]
+async fn orphan_reservation_stops_blocking_governance_writes_after_the_bound() {
+    let faulty = Arc::new(LedgerFaultBackend::new(Arc::new(MemoryBackend::new())));
+    let backend: Arc<dyn StorageBackend> = faulty.clone();
+    seed_metastore_admin(&backend).await;
+    let scoped = scoped(&backend);
+    reserve_sequence(&scoped, 3, "event_orphan").await;
+    faulty.age_ledger_heads();
+    let router = production_router(Arc::clone(&backend));
+
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the colliding write loses its sequence: {payload}"
+    );
+    let (status, payload) = create_storage_credential(&router).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the retried write commits after the orphan is settled: {payload}"
+    );
+    let aborted = slot_object(&scoped, 3).await;
+    assert_eq!(aborted["mutation"]["kind"], "append_aborted", "{aborted}");
+}
+
+async fn create_storage_credential(router: &Router) -> (StatusCode, serde_json::Value) {
+    uc_request(
+        router,
+        ADMIN,
+        "POST",
+        "/api/2.1/unity-catalog/storage-credentials",
+        serde_json::json!({
+            "credential_id": "cred_01",
+            "name": "lakehouse-prod",
+            "cloud": "gcs",
+            "owner": "owner"
+        }),
+    )
+    .await
+}
+
+async fn list_storage_credentials(router: &Router) -> (StatusCode, serde_json::Value) {
+    uc_request(
+        router,
+        ADMIN,
+        "GET",
+        "/api/2.1/unity-catalog/storage-credentials",
+        serde_json::Value::Null,
+    )
+    .await
+}
+
+async fn reserve_sequence(scoped: &ScopedStorage, sequence: u64, event_id: &str) {
+    scoped
+        .put_raw(
+            &format!("ledger/metastore-sequences/{sequence:020}.event_id"),
+            Bytes::copy_from_slice(event_id.as_bytes()),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("sequence reservation");
+}
+
+/// Reads the ledger object that occupies one sequence slot.
+async fn slot_object(scoped: &ScopedStorage, sequence: u64) -> serde_json::Value {
+    let owner = scoped
+        .get_raw(&format!(
+            "ledger/metastore-sequences/{sequence:020}.event_id"
+        ))
+        .await
+        .expect("slot reservation");
+    let owner = String::from_utf8(owner.to_vec()).expect("event ID");
+    let bytes = scoped
+        .get_raw(&format!("ledger/metastore/{owner}.json"))
+        .await
+        .expect("slot object");
+    serde_json::from_slice(&bytes).expect("slot object JSON")
+}
+
 fn production_router(backend: Arc<dyn StorageBackend>) -> Router {
     let mut config = Config {
         debug: true,
@@ -278,6 +484,120 @@ async fn uc_request(
         serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
     };
     (status, payload)
+}
+
+/// Backend that fails the next metastore event write once, fails a number of
+/// reads of metastore event keys that hold no object, and can report the
+/// ledger head's reservations and pending marker as idle for an hour.
+struct LedgerFaultBackend {
+    inner: Arc<dyn StorageBackend>,
+    fail_next_event_put: AtomicBool,
+    failing_absent_event_heads: AtomicUsize,
+    age_ledger_heads: AtomicBool,
+}
+
+impl std::fmt::Debug for LedgerFaultBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LedgerFaultBackend").finish()
+    }
+}
+
+impl LedgerFaultBackend {
+    fn new(inner: Arc<dyn StorageBackend>) -> Self {
+        Self {
+            inner,
+            fail_next_event_put: AtomicBool::new(false),
+            failing_absent_event_heads: AtomicUsize::new(0),
+            age_ledger_heads: AtomicBool::new(false),
+        }
+    }
+
+    fn fail_next_event_put(&self) {
+        self.fail_next_event_put.store(true, Ordering::SeqCst);
+    }
+
+    /// Fails the next `count` HEADs of metastore event keys that hold no
+    /// object. An append reads its own event key before it writes it, while
+    /// the hot latest-watermark path reads only an event key that exists.
+    fn fail_absent_event_heads(&self, count: usize) {
+        self.failing_absent_event_heads
+            .store(count, Ordering::SeqCst);
+    }
+
+    fn age_ledger_heads(&self) {
+        self.age_ledger_heads.store(true, Ordering::SeqCst);
+    }
+
+    fn is_ledger_head(path: &str) -> bool {
+        path.contains("/ledger/metastore-sequences/")
+            || path.ends_with("/ledger/metastore-latest/pending.json")
+    }
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for LedgerFaultBackend {
+    async fn get(&self, path: &str) -> CoreResult<Bytes> {
+        self.inner.get(path).await
+    }
+
+    async fn get_range(&self, path: &str, range: Range<u64>) -> CoreResult<Bytes> {
+        self.inner.get_range(path, range).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        data: Bytes,
+        precondition: WritePrecondition,
+    ) -> CoreResult<WriteResult> {
+        // Only event objects live under `ledger/metastore/`.
+        if path.contains("/ledger/metastore/")
+            && self.fail_next_event_put.swap(false, Ordering::SeqCst)
+        {
+            return Err(arco_core::Error::Storage {
+                message: format!("injected metastore event write failure: {path}"),
+                source: None,
+            });
+        }
+        self.inner.put(path, data, precondition).await
+    }
+
+    async fn delete(&self, path: &str) -> CoreResult<()> {
+        self.inner.delete(path).await
+    }
+
+    async fn list(&self, prefix: &str) -> CoreResult<Vec<ObjectMeta>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn head(&self, path: &str) -> CoreResult<Option<ObjectMeta>> {
+        let mut meta = self.inner.head(path).await?;
+        if meta.is_none()
+            && path.contains("/ledger/metastore/")
+            && self
+                .failing_absent_event_heads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(arco_core::Error::Storage {
+                message: format!("injected metastore event read failure: {path}"),
+                source: None,
+            });
+        }
+        if self.age_ledger_heads.load(Ordering::SeqCst)
+            && Self::is_ledger_head(path)
+            && let Some(meta) = meta.as_mut()
+        {
+            meta.last_modified = Some(chrono::Utc::now() - chrono::Duration::hours(1));
+        }
+        Ok(meta)
+    }
+
+    async fn signed_url(&self, path: &str, expiry: Duration) -> CoreResult<String> {
+        self.inner.signed_url(path, expiry).await
+    }
 }
 
 /// Backend that fails writes to projection publication paths on demand.

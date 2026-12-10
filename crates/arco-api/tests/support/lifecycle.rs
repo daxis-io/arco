@@ -133,7 +133,7 @@ impl StorageBackend for GatedBackend {
 pub fn lifecycle(shutdown_timeout: Duration, ops: bool) -> Lifecycle {
     Lifecycle::new(LifecycleConfig {
         shutdown_timeout,
-        critical_grace: Duration::from_secs(60),
+        critical_grace: Duration::from_mins(1),
         metrics_addr: ops.then(|| SocketAddr::from(([127, 0, 0, 1], 0))),
     })
 }

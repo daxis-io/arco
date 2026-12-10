@@ -11,6 +11,8 @@ from arco_flow._internal.frozen import FrozenDict
 from arco_flow.types.partition import PartitionStrategy
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from arco_flow.types.check import Check
     from arco_flow.types.ids import AssetId
 
@@ -59,17 +61,23 @@ class AssetKey:
 
 
 class AssetIn(Generic[T]):
-    """Type hint for asset inputs (dependencies).
+    """An upstream asset input, declared as a parameter type hint.
 
     Usage:
         >>> def my_asset(
         ...     ctx: AssetContext,
         ...     upstream: AssetIn["raw.events"],
-        ... ) -> AssetOut:
-        ...     data = upstream.read()
+        ... ) -> pa.Table:
+        ...     events = upstream.read()
         ...     ...
 
-    The string in brackets is the upstream asset's key (namespace.name).
+    The string in brackets is the upstream asset's key (namespace.name). The
+    manifest records it as a dependency of the asset. When ``arco-flow worker``
+    runs the asset, it passes one lazy ``AssetIn`` per such parameter;
+    ``read()`` fetches the upstream's verified output from Arco as a
+    ``pyarrow.Table`` (install ``arco-flow[parquet]``), once, on first use.
+    The worker holds no storage credentials: it reads through the API with
+    the task's token.
 
     Implementation: __class_getitem__ returns a dynamically created subclass
     with __asset_key__ as a class attribute. This ensures:
@@ -81,11 +89,17 @@ class AssetIn(Generic[T]):
     __asset_key__: ClassVar[str] = ""
     _cache: ClassVar[dict[str, type[AssetIn[Any]]]] = {}
 
+    _reader: Callable[[], Any]
+    _value: Any
+    _loaded: bool
+
     def __init__(self) -> None:
         """Should not be instantiated directly."""
         raise TypeError(
             "AssetIn should not be instantiated directly. "
-            "Use as type hint: AssetIn['namespace.name']"
+            "Use as type hint: AssetIn['namespace.name']; the worker passes the "
+            "input when it runs the asset. In tests, use "
+            "AssetIn['namespace.name'].from_table(table)."
         )
 
     def __class_getitem__(cls, key: str) -> type[AssetIn[Any]]:
@@ -133,6 +147,65 @@ class AssetIn(Generic[T]):
             )
             raise ValueError(msg)
         return AssetKey.parse(cls.__asset_key__)
+
+    @classmethod
+    def bind(cls, reader: Callable[[], Any]) -> AssetIn[Any]:
+        """Create a lazy input whose ``read()`` calls ``reader`` once.
+
+        The worker binds each declared input this way; ``reader`` fetches the
+        upstream output only when the asset first calls ``read()``.
+
+        Args:
+            reader: Returns the input's data.
+
+        Returns:
+            An input of this asset key.
+        """
+        cls.get_asset_key()
+        instance = object.__new__(cls)
+        instance._reader = reader
+        instance._value = None
+        instance._loaded = False
+        return instance
+
+    @classmethod
+    def from_table(cls, table: object) -> AssetIn[Any]:
+        """Create an input that reads ``table``, for testing an asset locally.
+
+        Args:
+            table: The data ``read()`` returns, typically a ``pyarrow.Table``.
+
+        Returns:
+            An input of this asset key.
+        """
+        return cls.bind(lambda: table)
+
+    @property
+    def asset_key(self) -> AssetKey:
+        """The upstream asset's key."""
+        return type(self).get_asset_key()
+
+    def read(self) -> Any:  # noqa: ANN401 - a pyarrow.Table; pyarrow is optional
+        """Return the upstream asset's output, fetching it on first use.
+
+        Returns:
+            The upstream output as a ``pyarrow.Table``.
+
+        Raises:
+            RuntimeError: If the input was not bound by the worker or a test.
+        """
+        if not hasattr(self, "_reader"):
+            msg = f"AssetIn[{self.asset_key}] is not bound; only the worker or from_table binds it"
+            raise RuntimeError(msg)
+        if not self._loaded:
+            self._value = self._reader()
+            self._loaded = True
+        return self._value
+
+    def __repr__(self) -> str:
+        """Return the input's asset key and whether it was read."""
+        state = "read" if getattr(self, "_loaded", False) else "unread"
+        return f"<AssetIn {type(self).__asset_key__ or '?'} ({state})>"
 
 
 class AssetOut:
@@ -253,6 +326,7 @@ class AssetDefinition:
     io: IoConfig = field(default_factory=IoConfig)  # Output configuration
 
     transform_fingerprint: str = ""
+    publishes_output: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "owners", tuple(self.owners))

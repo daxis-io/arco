@@ -8,7 +8,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use arco_proto::arco::orchestration::v1::WorkerDispatchEnvelope as ProtoWorkerDispatchEnvelope;
+use arco_proto::arco::orchestration::v1::{
+    WorkerDispatchEnvelope as ProtoWorkerDispatchEnvelope, WorkerTaskInputBinding, WorkerTaskInputs,
+};
 use arco_worker_contract::WorkerDispatchEnvelope as JsonWorkerDispatchEnvelope;
 use chrono::DateTime;
 use prost_types::{Struct, Timestamp, Value, value};
@@ -68,6 +70,22 @@ fn canonical_dispatch_fixture_maps_to_generated_proto_shape() {
         execution_location_id: json_contract.execution_location_id.clone(),
         partition_key: json_contract.partition_key.clone(),
         heartbeat_timeout_sec: json_contract.heartbeat_timeout_sec,
+        requires_visible_output: json_contract.requires_visible_output,
+        inputs: json_contract
+            .inputs
+            .as_ref()
+            .map(|inputs| WorkerTaskInputs {
+                version: inputs.version,
+                bindings: inputs
+                    .bindings
+                    .iter()
+                    .map(|binding| WorkerTaskInputBinding {
+                        name: binding.name.clone(),
+                        asset_key: binding.asset_key.clone(),
+                        task_key: binding.task_key.clone(),
+                    })
+                    .collect(),
+            }),
         worker_queue: json_contract.worker_queue.clone(),
         callback_base_url: json_contract.callback_base_url.clone(),
         task_token: json_contract.task_token.clone(),
@@ -81,6 +99,13 @@ fn canonical_dispatch_fixture_maps_to_generated_proto_shape() {
     assert_eq!(proto.execution_location_id.as_deref(), Some("local-dev"));
     assert_eq!(proto.partition_key.as_deref(), Some("date=d:2026-01-01"));
     assert_eq!(proto.heartbeat_timeout_sec, Some(300));
+    assert_eq!(proto.requires_visible_output, Some(true));
+    let inputs = proto.inputs.as_ref().expect("inputs");
+    assert_eq!(inputs.version, 1);
+    assert_eq!(inputs.bindings.len(), 1);
+    assert_eq!(inputs.bindings[0].name, "raw.events");
+    assert_eq!(inputs.bindings[0].asset_key, "raw.events");
+    assert_eq!(inputs.bindings[0].task_key, "raw.events");
     assert!(
         proto
             .payload

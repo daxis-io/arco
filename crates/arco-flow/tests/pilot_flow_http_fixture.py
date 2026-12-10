@@ -53,6 +53,13 @@ def pending_task_path(task_id):
                  if json.loads(json.loads(path.read_text())['body'])['taskId'] == task_id), None)
 
 
+def settle_pending(task_id):
+    pending = pending_task_path(task_id)
+    if pending is not None:
+        os.link(pending, DONE / pending.name)
+        os.unlink(pending)
+
+
 class CallbackAcknowledgmentDiscarded(Exception):
     pass
 
@@ -124,13 +131,15 @@ class Handler(BaseHTTPRequestHandler):
                 with urlopen(request, timeout=NETWORK_TIMEOUT) as response:
                     assert response.status == 200
             except HTTPError as error:
-                if replay.get('changeImmutableField'):
-                    return self.respond(200, {'replayed': False, 'status': error.code})
-                raise
-            pending = pending_task_path(task_id)
-            if pending is not None:
-                os.link(pending, DONE / pending.name)
-                os.unlink(pending)
+                # Report the API's refusal to the proof. Raising here would end
+                # this request without a response and hide the refusal.
+                refusal = json.loads(error.read() or b'{}')
+                if refusal.get('error') == 'task_already_terminal':
+                    # The attempt is settled; a worker acknowledges its queue message.
+                    settle_pending(task_id)
+                return self.respond(200, {'replayed': False, 'status': error.code,
+                                          'error': refusal.get('error')})
+            settle_pending(task_id)
             return self.respond(200, {'replayed': True})
         if self.path == '/accept':
             if self.headers.get('Authorization') != 'Bearer ingress-secret':

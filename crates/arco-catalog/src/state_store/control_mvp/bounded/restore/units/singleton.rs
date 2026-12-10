@@ -534,13 +534,12 @@ async fn candidate(
     };
     authenticate_boundary(io, route, &position, sequence).await?;
     drop(decode_with_reservation(io, route, Some(64 * 1024), || {
-        if let Some(p) = position.value() {
-            if matches!(cursor, SideCursor::End)
+        if let Some(p) = position.value()
+            && (matches!(cursor, SideCursor::End)
                 || global.is_some_and(|g| p.leaf.first.as_slice() <= g)
-                    && !matches!(cursor, SideCursor::After { position, .. } if position.leaf.digest == format!("sha256:{}", hex::encode(p.leaf.digest)) && global.is_some_and(|g| p.leaf.last.as_slice() > g))
-            {
-                return Err(invariant_violation("singleton cursor omits rooted input"));
-            }
+                    && !matches!(cursor, SideCursor::After { position, .. } if position.leaf.digest == format!("sha256:{}", hex::encode(p.leaf.digest)) && global.is_some_and(|g| p.leaf.last.as_slice() > g)))
+        {
+            return Err(invariant_violation("singleton cursor omits rooted input"));
         }
         Ok(())
     })?);

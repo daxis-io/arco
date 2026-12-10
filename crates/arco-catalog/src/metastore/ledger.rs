@@ -1,7 +1,28 @@
 //! Native metastore ledger persistence.
+//!
+//! An append reserves its sequence with a create-if-absent marker, raises the
+//! pending watermark, writes its event create-if-absent at the event key and
+//! then advances the latest watermark. Each step is one conditional write, so
+//! a storage error or a dropped request can stop an append between any two of
+//! them.
+//!
+//! The event key decides each reserved slot. The writer's event and the
+//! [`AppendAborted`](super::events::MetastoreMutation::AppendAborted) no-op
+//! that settlement writes race for the same create-if-absent key, so exactly
+//! one object ever occupies a slot, whatever the timing. Once the pending
+//! watermark may cover a slot, nothing is deleted or rewound: settlement
+//! observes the event, or fences an append whose event stayed absent past its
+//! bound, and then moves the latest watermark forward over the settled
+//! prefix. The bounds decide only when an absent event is presumed abandoned;
+//! safety does not depend on them.
+
+mod head;
+
+use std::time::Duration;
 
 use arco_core::AuthorityRoot;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use arco_core::Error;
@@ -9,14 +30,47 @@ use arco_core::ScopedStorage;
 use arco_core::storage::{WritePrecondition, WriteResult};
 
 use crate::error::{CatalogError, Result};
+use crate::metrics;
 
 use super::events::MetastoreEvent;
 use super::replay::{MetastoreState, replay_events};
+
+pub use head::{
+    MetastoreLedgerBlockReason, MetastoreLedgerHead, MetastoreLedgerHeadStatus,
+    MetastoreLedgerPending, MetastoreLedgerRepair, MetastoreLedgerRepairAction,
+    MetastoreLedgerRepairKind, MetastoreLedgerSlot, MetastoreLedgerSlotState,
+};
+use head::{OwnSlot, Trigger, Walk};
 
 const METASTORE_LEDGER_PREFIX: &str = "ledger/metastore/";
 const METASTORE_LEDGER_SEQUENCE_PREFIX: &str = "ledger/metastore-sequences/";
 const METASTORE_LEDGER_LATEST_WATERMARK: &str = "ledger/metastore-latest/watermark.json";
 const METASTORE_LEDGER_PENDING_WATERMARK: &str = "ledger/metastore-latest/pending.json";
+
+const WATERMARK_PENDING: &str = "metastore latest watermark update is pending";
+
+/// How long a slot that the pending watermark covers may lack its event
+/// before settlement presumes the append abandoned.
+///
+/// Once the pending watermark covers a slot, only the writer's single-attempt
+/// event write can still be in flight, and every authorized request in the
+/// workspace denies closed until the slot settles, so this bound is short.
+pub const PENDING_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(1);
+
+/// How long a reservation that the pending watermark does not cover may lack
+/// its event before settlement presumes the append abandoned.
+///
+/// Such a reservation blocks only writers at its sequence. The bound matches
+/// the idempotency marker stale timeout and covers the retried reads an
+/// append makes before it raises the pending watermark.
+pub const RESERVED_APPEND_ABANDON_AFTER: Duration = Duration::from_mins(5);
+
+/// Widest span of slots that a reader, or a writer whose sequence is taken,
+/// settles in one call while the latest watermark marker exists.
+///
+/// The bootstrap walk of a ledger without that marker, a writer settling up
+/// to its own event and operator repair are not capped.
+pub const MAX_AUTOMATIC_SETTLE_SLOTS: u64 = 1024;
 
 /// Latest persisted metastore ledger watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,12 +85,32 @@ pub struct MetastoreLedgerWatermark {
 struct LatestWatermarkMarker {
     watermark: MetastoreLedgerWatermark,
     version: String,
+    last_modified: Option<DateTime<Utc>>,
+}
+
+/// Idle time after which an absent event is presumed abandoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AbandonBounds {
+    /// For a slot the pending watermark covers.
+    pending: Duration,
+    /// For a reservation the pending watermark does not cover.
+    reserved: Duration,
+}
+
+impl Default for AbandonBounds {
+    fn default() -> Self {
+        Self {
+            pending: PENDING_APPEND_ABANDON_AFTER,
+            reserved: RESERVED_APPEND_ABANDON_AFTER,
+        }
+    }
 }
 
 /// Append-only native metastore ledger.
 #[derive(Clone)]
 pub struct MetastoreLedger {
     storage: ScopedStorage,
+    abandon: AbandonBounds,
 }
 
 impl MetastoreLedger {
@@ -58,138 +132,242 @@ impl MetastoreLedger {
                 message: "metastore ledger requires a workspace or metastore authority root".into(),
             });
         }
-        Ok(Self { storage })
+        Ok(Self {
+            storage,
+            abandon: AbandonBounds::default(),
+        })
+    }
+
+    /// Presumes an absent event abandoned once its slot has been idle for
+    /// `after`, overriding both [`PENDING_APPEND_ABANDON_AFTER`] and
+    /// [`RESERVED_APPEND_ABANDON_AFTER`].
+    ///
+    /// A zero bound presumes every absent event abandoned at once, whatever
+    /// the clocks say. Settlement stays safe at any bound, because a fenced
+    /// writer's own create-if-absent event write then fails, but a bound
+    /// shorter than a live append fails that append.
+    #[must_use]
+    pub fn with_abandon_after(mut self, after: Duration) -> Self {
+        self.abandon = AbandonBounds {
+            pending: after,
+            reserved: after,
+        };
+        self
     }
 
     /// Appends a metastore event at a deterministic event path.
     ///
-    /// Duplicate event IDs are treated as idempotent delivery.
+    /// Duplicate event IDs are treated as idempotent delivery: an append whose
+    /// byte-identical event already occupies its slot succeeds.
+    ///
+    /// A failed append does not leave the ledger head unsettled. When a
+    /// storage error hides the outcome of its own writes, the append decides
+    /// its slot: it commits if its event landed, and otherwise fences the slot
+    /// with a no-op that consumes the sequence. Retry a failed append with a
+    /// new event at the next sequence.
     ///
     /// # Errors
     ///
     /// Returns an error if the event is unscoped, serialization or storage
-    /// fails, the same event ID already exists with different content, or the
-    /// replay sequence is already reserved for a different event.
-    #[allow(clippy::too_many_lines)]
+    /// fails, the same event ID already exists with different content, the
+    /// replay sequence is already reserved for a different event, the append
+    /// was aborted before its event landed, or an unsettled lower slot keeps
+    /// the latest watermark from covering the event.
     pub async fn append_event(&self, event: &MetastoreEvent) -> Result<()> {
         self.validate_event_scope(event)?;
+        // The production activation check (ADR-045 section 14.3): a scope
+        // whose marker this binary cannot write refuses governance appends.
+        crate::authz::formats::load_format_gate(
+            &self.storage,
+            crate::authz::formats::FormatAccess::Write,
+        )
+        .await?;
         let path = event_path(&event.event_id);
         let sequence_path = sequence_path(event.sequence);
-        let bytes =
-            serde_json::to_vec_pretty(event).map_err(|err| CatalogError::Serialization {
+        let candidate = Bytes::from(serde_json::to_vec_pretty(event).map_err(|err| {
+            CatalogError::Serialization {
                 message: format!("failed to serialize metastore event: {err}"),
-            })?;
+            }
+        })?);
 
-        let mut reserved_sequence = false;
-        let sequence_result = self
-            .storage
-            .put_raw(
-                &sequence_path,
-                Bytes::copy_from_slice(event.event_id.as_bytes()),
-                WritePrecondition::DoesNotExist,
-            )
-            .await
-            .map_err(CatalogError::from)?;
-        match sequence_result {
-            WriteResult::Success { .. } => {
-                reserved_sequence = true;
-            }
-            WriteResult::PreconditionFailed { .. } => {
-                let existing_event_id = self
-                    .storage
-                    .get_raw(&sequence_path)
-                    .await
-                    .map_err(CatalogError::from)?;
-                if existing_event_id.as_ref() != event.event_id.as_bytes() {
-                    return Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "metastore replay sequence {} is already reserved",
-                            event.sequence
-                        ),
-                    });
-                }
-            }
-        }
+        let reserved_here = self.reserve_sequence(event, &sequence_path).await?;
 
-        let candidate =
-            serde_json::to_vec_pretty(event).map_err(|err| CatalogError::Serialization {
-                message: format!("failed to serialize metastore event: {err}"),
-            })?;
-        if self
-            .storage
-            .head_raw(&path)
-            .await
-            .map_err(CatalogError::from)?
-            .is_some()
-        {
-            let existing = self
-                .storage
-                .get_raw(&path)
-                .await
-                .map_err(CatalogError::from)?;
-            if existing.as_ref() == candidate.as_slice() {
-                return self.update_latest_watermark(event).await;
+        let existing = match self.read_own_event_key(&path).await {
+            Ok(existing) => existing,
+            Err(error @ CatalogError::Storage { .. }) => {
+                return Box::pin(self.decide_own_slot(event, &candidate, error)).await;
             }
-            if reserved_sequence {
+            Err(error) => return Err(error),
+        };
+        if let Some(existing) = existing {
+            if existing == candidate {
+                return Box::pin(self.update_latest_watermark(event)).await;
+            }
+            let rejection = head::occupied_slot_rejection(event, &existing);
+            if reserved_here && !rejection.decides_slot {
+                // The event ID already names another slot, so this fresh
+                // reservation can never commit. It is released before this
+                // append raises the pending watermark, and a slot with no
+                // reservation and no event is a gap that settlement skips.
                 self.storage
                     .delete(&sequence_path)
                     .await
                     .map_err(CatalogError::from)?;
             }
-            return Err(CatalogError::PreconditionFailed {
-                message: format!(
-                    "metastore event '{}' already exists with different content",
-                    event.event_id
-                ),
-            });
+            metrics::record_metastore_ledger_rejection("append", rejection.reason);
+            return Err(rejection.error);
         }
 
-        self.update_pending_watermark(event).await?;
-        let result = match self
+        match self.update_pending_watermark(event).await {
+            Ok(()) => {}
+            Err(error @ CatalogError::Storage { .. }) => {
+                return Box::pin(self.decide_own_slot(event, &candidate, error)).await;
+            }
+            Err(error) => return Err(error),
+        }
+        match self
             .storage
-            .put_raw(&path, Bytes::from(bytes), WritePrecondition::DoesNotExist)
+            .put_raw(&path, candidate.clone(), WritePrecondition::DoesNotExist)
             .await
         {
-            Ok(result) => result,
-            Err(err) => {
-                if reserved_sequence {
-                    self.storage
-                        .delete(&sequence_path)
-                        .await
-                        .map_err(CatalogError::from)?;
-                }
-                return Err(CatalogError::from(err));
-            }
-        };
-
-        match result {
-            WriteResult::Success { .. } => Ok(()),
-            WriteResult::PreconditionFailed { .. } => {
+            Ok(WriteResult::Success { .. }) => {}
+            Ok(WriteResult::PreconditionFailed { .. }) => {
                 let existing = self
                     .storage
                     .get_raw(&path)
                     .await
                     .map_err(CatalogError::from)?;
-                if existing.as_ref() == candidate.as_slice() {
-                    Ok(())
-                } else {
-                    if reserved_sequence {
-                        self.storage
-                            .delete(&sequence_path)
-                            .await
-                            .map_err(CatalogError::from)?;
-                    }
-                    Err(CatalogError::PreconditionFailed {
-                        message: format!(
-                            "metastore event '{}' already exists with different content",
-                            event.event_id
-                        ),
-                    })
+                if existing != candidate {
+                    // The pending watermark may cover this slot now, so its
+                    // reservation stays: the occupant decides the slot.
+                    let rejection = head::occupied_slot_rejection(event, &existing);
+                    metrics::record_metastore_ledger_rejection("append", rejection.reason);
+                    return Err(rejection.error);
                 }
             }
-        }?;
+            Err(error) => {
+                return Box::pin(self.decide_own_slot(
+                    event,
+                    &candidate,
+                    CatalogError::from(error),
+                ))
+                .await;
+            }
+        }
 
-        self.update_latest_watermark(event).await
+        // Settlement futures are boxed so every caller's append future stays small.
+        Box::pin(self.update_latest_watermark(event)).await
+    }
+
+    /// Reserves the event's sequence. Returns whether this call created the
+    /// reservation.
+    async fn reserve_sequence(&self, event: &MetastoreEvent, sequence_path: &str) -> Result<bool> {
+        let owner = Bytes::copy_from_slice(event.event_id.as_bytes());
+        match self
+            .storage
+            .put_raw(sequence_path, owner, WritePrecondition::DoesNotExist)
+            .await
+        {
+            Ok(WriteResult::Success { .. }) => Ok(true),
+            Ok(WriteResult::PreconditionFailed { .. }) => {
+                let existing_event_id = self
+                    .storage
+                    .get_raw(sequence_path)
+                    .await
+                    .map_err(CatalogError::from)?;
+                if existing_event_id.as_ref() == event.event_id.as_bytes() {
+                    return Ok(false);
+                }
+                Box::pin(self.settle_taken_sequence(event.sequence)).await;
+                metrics::record_metastore_ledger_rejection("append", "sequence_reserved");
+                Err(CatalogError::PreconditionFailed {
+                    message: format!(
+                        "metastore replay sequence {} is already reserved",
+                        event.sequence
+                    ),
+                })
+            }
+            Err(error) => {
+                // A lost response can hide a reservation that landed. It is
+                // treated as held, but not as created by this call.
+                match self.storage.get_raw(sequence_path).await {
+                    Ok(existing) if existing.as_ref() == event.event_id.as_bytes() => Ok(false),
+                    _ => {
+                        metrics::record_metastore_ledger_rejection("append", "storage_error");
+                        Err(CatalogError::from(error))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the object at this append's event key before the append raises
+    /// the pending watermark, reading once more after a storage error.
+    ///
+    /// Deciding the slot after an unreadable key raises the pending watermark
+    /// over it, and from then on only the key's occupant can settle the slot.
+    /// If the key already holds another slot's event, as it does for an event
+    /// ID reused at a new sequence, no read could then settle the slot. The
+    /// reread lets such an append be rejected, and its fresh reservation
+    /// released, while the pending watermark is still untouched.
+    async fn read_own_event_key(&self, path: &str) -> Result<Option<Bytes>> {
+        match self.read_event_object(path).await {
+            Err(CatalogError::Storage { .. }) => self.read_event_object(path).await,
+            read => read,
+        }
+    }
+
+    /// Reads the object at an event key, if any.
+    async fn read_event_object(&self, path: &str) -> Result<Option<Bytes>> {
+        if self
+            .storage
+            .head_raw(path)
+            .await
+            .map_err(CatalogError::from)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        match self.storage.get_raw(path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(CatalogError::from(error)),
+        }
+    }
+
+    /// Decides this writer's own slot after a storage error hid the outcome of
+    /// its writes, or hid its event key through a reread, then returns the
+    /// result the append reports.
+    async fn decide_own_slot(
+        &self,
+        event: &MetastoreEvent,
+        candidate: &Bytes,
+        error: CatalogError,
+    ) -> Result<()> {
+        match self.abort_own_append(event, candidate).await {
+            Ok(OwnSlot::Landed) => Box::pin(self.update_latest_watermark(event)).await,
+            Ok(OwnSlot::Fenced) => {
+                metrics::record_metastore_ledger_rejection("append", "append_aborted");
+                Err(error)
+            }
+            Ok(OwnSlot::Rejected(rejection)) => {
+                metrics::record_metastore_ledger_rejection("append", rejection.reason);
+                Err(rejection.error)
+            }
+            Err(abort_error) => {
+                tracing::warn!(
+                    internal_error = %error,
+                    abort_error = %abort_error,
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    event_id = %event.event_id,
+                    sequence = event.sequence,
+                    "metastore append failed and its slot is not settled yet"
+                );
+                metrics::record_metastore_ledger_rejection("append", "storage_error");
+                Err(error)
+            }
+        }
     }
 
     /// Loads metastore events from the append-only ledger.
@@ -262,48 +440,104 @@ impl MetastoreLedger {
     /// Returns the latest persisted metastore event that published projections
     /// must include, or `None` when the ledger is empty.
     ///
+    /// While the pending watermark is not ahead of the latest watermark this
+    /// reads only the two watermark markers and checks the latest event
+    /// exists. Otherwise it settles the head first: a landed event is rolled
+    /// forward at once, and an event still absent once its slot has been idle
+    /// for [`PENDING_APPEND_ABANDON_AFTER`] is fenced with a no-op. Until then
+    /// the call fails closed.
+    ///
     /// # Errors
     ///
-    /// Returns an error if sequence-marker listing or validation fails.
+    /// Returns an error if marker reads fail, an append is still in flight, a
+    /// slot cannot be settled automatically, or the latest watermark
+    /// conflicts with the settled ledger.
     pub async fn latest_watermark(&self) -> Result<Option<MetastoreLedgerWatermark>> {
         let pending = self
             .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
             .await?;
-        if let Some(marker) = self.read_latest_watermark_marker().await? {
-            if pending
-                .as_ref()
-                .is_some_and(|pending| pending.watermark.sequence > marker.watermark.sequence)
-            {
-                return Err(CatalogError::InvariantViolation {
-                    message: "metastore latest watermark update is pending".to_string(),
-                });
+        let latest = self.read_latest_watermark_marker().await?;
+        let pending_ahead = pending
+            .as_ref()
+            .filter(|pending| {
+                latest
+                    .as_ref()
+                    .is_none_or(|marker| pending.watermark.sequence > marker.watermark.sequence)
+            })
+            .map(|pending| pending.watermark.sequence);
+        match (pending_ahead, latest) {
+            // The settlement future is boxed so the fast path stays small.
+            (Some(target), latest) => {
+                Box::pin(self.settle_for_reader(latest, pending, target)).await
             }
-            if self
-                .storage
-                .head_raw(&event_path(&marker.watermark.event_id))
-                .await
-                .map_err(CatalogError::from)?
-                .is_some()
-            {
-                return Ok(Some(marker.watermark));
+            (None, Some(marker)) => self.verified_latest_watermark(marker.watermark).await,
+            (None, None) => self.latest_watermark_from_sequence_markers().await,
+        }
+    }
+
+    async fn verified_latest_watermark(
+        &self,
+        watermark: MetastoreLedgerWatermark,
+    ) -> Result<Option<MetastoreLedgerWatermark>> {
+        if self
+            .storage
+            .head_raw(&event_path(&watermark.event_id))
+            .await
+            .map_err(CatalogError::from)?
+            .is_some()
+        {
+            return Ok(Some(watermark));
+        }
+        // The event ID is internal ledger state; correlate it in logs
+        // rather than returning it in an error that reaches clients.
+        tracing::error!(
+            event_id = %watermark.event_id,
+            sequence = watermark.sequence,
+            "latest metastore watermark points at a missing event"
+        );
+        Err(CatalogError::InvariantViolation {
+            message: "metastore_latest_watermark_missing_event".to_string(),
+        })
+    }
+
+    async fn settle_for_reader(
+        &self,
+        latest: Option<LatestWatermarkMarker>,
+        pending: Option<LatestWatermarkMarker>,
+        target: u64,
+    ) -> Result<Option<MetastoreLedgerWatermark>> {
+        let walk = Walk {
+            trigger: Trigger::Reader,
+            own_sequence: None,
+            capped: true,
+        };
+        match self.settle_head(latest, pending, target, walk).await {
+            Ok(settlement) => match settlement.blocked {
+                None => Ok(settlement.watermark),
+                Some(blocked) => {
+                    metrics::record_metastore_ledger_rejection(
+                        "latest_watermark",
+                        blocked.reason.as_str(),
+                    );
+                    self.log_blocked("latest_watermark", &blocked);
+                    Err(watermark_pending())
+                }
+            },
+            Err(error) => {
+                metrics::record_metastore_ledger_rejection(
+                    "latest_watermark",
+                    settle_failure_reason(&error),
+                );
+                tracing::warn!(
+                    internal_error = %error,
+                    tenant = self.storage.tenant_id(),
+                    workspace = self.storage.workspace_id(),
+                    authority = %self.storage.scope().prefix(),
+                    "metastore ledger head could not be settled"
+                );
+                Err(error)
             }
-            // The event ID is internal ledger state; correlate it in logs
-            // rather than returning it in an error that reaches clients.
-            tracing::error!(
-                event_id = %marker.watermark.event_id,
-                sequence = marker.watermark.sequence,
-                "latest metastore watermark points at a missing event"
-            );
-            return Err(CatalogError::InvariantViolation {
-                message: "metastore_latest_watermark_missing_event".to_string(),
-            });
         }
-        if pending.is_some() {
-            return Err(CatalogError::InvariantViolation {
-                message: "metastore latest watermark update is pending".to_string(),
-            });
-        }
-        self.latest_watermark_from_sequence_markers().await
     }
 
     async fn update_pending_watermark(&self, event: &MetastoreEvent) -> Result<()> {
@@ -317,79 +551,44 @@ impl MetastoreLedger {
         .await
     }
 
+    /// Moves the latest watermark over every settled slot up to this event,
+    /// the pending watermark and, without a latest watermark marker, the
+    /// highest landed reservation.
     async fn update_latest_watermark(&self, event: &MetastoreEvent) -> Result<()> {
-        let current = self.read_latest_watermark_marker().await?;
-        let current_sequence = current
+        let pending = self
+            .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
+            .await?;
+        let latest = self.read_latest_watermark_marker().await?;
+        let current_sequence = latest
             .as_ref()
             .map_or(0, |current| current.watermark.sequence);
         let mut upper_bound = event.sequence;
-        if let Some(pending) = self
-            .read_watermark_marker(METASTORE_LEDGER_PENDING_WATERMARK)
-            .await?
-        {
+        if let Some(pending) = pending.as_ref() {
             upper_bound = upper_bound.max(pending.watermark.sequence);
         }
-        if current.is_none() {
-            if let Some(discovered) = self.latest_watermark_from_sequence_markers().await? {
-                upper_bound = upper_bound.max(discovered.sequence);
-            }
+        if latest.is_none()
+            && let Some(discovered) = self.latest_watermark_from_sequence_markers().await?
+        {
+            upper_bound = upper_bound.max(discovered.sequence);
         }
         if upper_bound <= current_sequence {
             return Ok(());
         }
 
-        let Some(candidate) = self
-            .contiguous_durable_watermark_after(current_sequence, upper_bound)
-            .await?
-        else {
-            return Err(CatalogError::InvariantViolation {
-                message: "metastore latest watermark update is pending".to_string(),
-            });
+        let walk = Walk {
+            trigger: Trigger::Writer,
+            own_sequence: Some(event.sequence),
+            capped: false,
         };
-
-        if candidate.sequence < upper_bound {
-            self.update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, candidate)
-                .await?;
-            return Err(CatalogError::InvariantViolation {
-                message: "metastore latest watermark update is pending".to_string(),
-            });
+        let settlement = self.settle_head(latest, pending, upper_bound, walk).await?;
+        if settlement.covers(event.sequence) {
+            return Ok(());
         }
-
-        self.update_watermark_marker(METASTORE_LEDGER_LATEST_WATERMARK, candidate)
-            .await
-    }
-
-    async fn contiguous_durable_watermark_after(
-        &self,
-        current_sequence: u64,
-        upper_bound: u64,
-    ) -> Result<Option<MetastoreLedgerWatermark>> {
-        let mut latest = None;
-        for sequence in current_sequence.saturating_add(1)..=upper_bound {
-            let event_id_bytes = match self.storage.get_raw(&sequence_path(sequence)).await {
-                Ok(bytes) => bytes,
-                Err(Error::NotFound(_)) => continue,
-                Err(err) => return Err(CatalogError::from(err)),
-            };
-            let event_id = String::from_utf8(event_id_bytes.to_vec()).map_err(|err| {
-                CatalogError::Serialization {
-                    message: format!(
-                        "failed to deserialize metastore sequence marker {sequence}: {err}"
-                    ),
-                }
-            })?;
-            if self
-                .storage
-                .head_raw(&event_path(&event_id))
-                .await
-                .map_err(CatalogError::from)?
-                .is_none()
-            {
-                break;
-            }
-            latest = Some(MetastoreLedgerWatermark { event_id, sequence });
+        metrics::record_metastore_ledger_rejection("append", "watermark_pending");
+        if let Some(blocked) = settlement.blocked.as_ref() {
+            self.log_blocked("append", blocked);
         }
-        Ok(latest)
+        Err(watermark_pending())
     }
 
     async fn update_watermark_marker(
@@ -522,6 +721,7 @@ impl MetastoreLedger {
         Ok(Some(LatestWatermarkMarker {
             watermark,
             version: meta.version,
+            last_modified: meta.last_modified,
         }))
     }
 
@@ -623,6 +823,25 @@ impl MetastoreLedger {
     }
 }
 
+fn watermark_pending() -> CatalogError {
+    CatalogError::InvariantViolation {
+        message: WATERMARK_PENDING.to_string(),
+    }
+}
+
+/// Rejection label for a read whose settlement of the head failed.
+fn settle_failure_reason(error: &CatalogError) -> &'static str {
+    match error {
+        CatalogError::Storage { .. } => "storage_error",
+        // A concurrent writer or settler changed a slot or a watermark marker
+        // under this settlement; the next read settles again.
+        CatalogError::CasFailed { .. } => "settle_race",
+        // A marker that does not parse, or a latest watermark that conflicts
+        // with the settled ledger.
+        _ => "integrity_error",
+    }
+}
+
 fn event_path(event_id: &str) -> String {
     format!("{METASTORE_LEDGER_PREFIX}{event_id}.json")
 }
@@ -636,4 +855,123 @@ fn reserved_sequence_from_path(path: &str) -> Option<u64> {
         .strip_suffix(".event_id")?
         .parse::<u64>()
         .ok()
+}
+
+#[cfg(test)]
+mod adr045_gate_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use arco_core::ControlPlaneScope;
+    use arco_core::storage::MemoryBackend;
+
+    use super::*;
+    use crate::authz::formats::{
+        FormatCapabilityMarkerV1, MarkerAttestation, minimums_above_this_writer,
+        publish_format_marker,
+    };
+    use crate::metastore::events::{
+        LifecycleState, MetastoreMutation, PrincipalKind, PrincipalRecord,
+    };
+
+    fn principal_event(scope: &ControlPlaneScope, sequence: u64) -> MetastoreEvent {
+        MetastoreEvent::new_scoped(
+            scope,
+            format!("evt-{sequence}"),
+            sequence,
+            MetastoreMutation::PrincipalUpserted(PrincipalRecord {
+                principal_id: "alice".into(),
+                name: "alice".into(),
+                principal_kind: PrincipalKind::User,
+                owner: "admin".into(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 1,
+                properties: BTreeMap::new(),
+            }),
+        )
+    }
+
+    /// ADR-045 P2 review (blocker 1): a scope whose marker requires a writer
+    /// level above this binary's refuses its governance appends.
+    #[tokio::test]
+    async fn a_marker_above_this_writer_refuses_governance_appends() {
+        let storage = ScopedStorage::new(Arc::new(MemoryBackend::new()), "acme", "analytics")
+            .expect("storage");
+        let scope = ControlPlaneScope::workspace_alias("acme", "analytics").expect("scope");
+        let ledger = MetastoreLedger::new(storage.clone()).expect("ledger");
+        ledger
+            .append_event(&principal_event(&scope, 1))
+            .await
+            .expect("append before the marker");
+        let mut marker = FormatCapabilityMarkerV1::new(
+            storage.scope(),
+            MarkerAttestation {
+                attested_by: "operator".into(),
+                drain_attestation: "drained".into(),
+                attested_at_ms: 1,
+            },
+        )
+        .expect("marker");
+        marker.minimum = minimums_above_this_writer();
+        publish_format_marker(&storage, &marker)
+            .await
+            .expect("publish");
+        let error = ledger
+            .append_event(&principal_event(&scope, 2))
+            .await
+            .expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains("format_writer_capability_insufficient"),
+            "{error}"
+        );
+        assert_eq!(ledger.load_events().await.expect("events").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Readers label a failed settlement by whether storage failed, a
+    /// concurrent change raced it, or the ledger head is inconsistent.
+    #[test]
+    fn settle_failure_reasons_are_stable() {
+        let cases = [
+            (
+                CatalogError::Storage {
+                    message: "unavailable".into(),
+                },
+                "storage_error",
+            ),
+            (
+                CatalogError::CasFailed {
+                    message: "metastore event slot changed while settling".into(),
+                },
+                "settle_race",
+            ),
+            (
+                CatalogError::InvariantViolation {
+                    message: "metastore_latest_watermark_conflict".into(),
+                },
+                "integrity_error",
+            ),
+            (
+                CatalogError::Serialization {
+                    message: "failed to deserialize metastore watermark marker".into(),
+                },
+                "integrity_error",
+            ),
+            (
+                CatalogError::PreconditionFailed {
+                    message: "metastore latest watermark sequence 2 already points at 'x'".into(),
+                },
+                "integrity_error",
+            ),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(settle_failure_reason(&error), reason, "{error:?}");
+        }
+    }
 }

@@ -36,13 +36,14 @@ pub fn api_v1_routes() -> Router<Arc<AppState>> {
         .merge(manifests::routes())
 }
 
-/// Operator-only `/internal` routes (authenticated, default off).
+/// Operator-only `/internal` routes (authenticated, default off): the
+/// control-store operations and the Delta coordinator root migration.
 ///
 /// Mounted by the server only when
 /// [`crate::config::Config::control_store_operator_endpoints`] is enabled, so
 /// the routes do not exist — and requests 404 — in the default posture.
 pub fn internal_operator_routes() -> Router<Arc<AppState>> {
-    control_store::routes()
+    control_store::routes().merge(delta::root_migration::routes())
 }
 
 /// `/api/v1` task callback routes (task-authenticated).

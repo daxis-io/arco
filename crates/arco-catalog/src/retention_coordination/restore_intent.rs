@@ -46,12 +46,12 @@ impl ArmedRestorePublicationIntent {
                 "restore publication intent owner or prepared path differs",
             ));
         }
-        if let RetainedPointerIntentPrecondition::MatchesVersion { version } = &self.precondition {
-            if version.is_empty() || version.len() > 4096 || version.chars().any(char::is_control) {
-                return Err(validation(
-                    "restore publication intent requires a bounded HEAD version",
-                ));
-            }
+        if let RetainedPointerIntentPrecondition::MatchesVersion { version } = &self.precondition
+            && (version.is_empty() || version.len() > 4096 || version.chars().any(char::is_control))
+        {
+            return Err(validation(
+                "restore publication intent requires a bounded HEAD version",
+            ));
         }
         Ok(())
     }

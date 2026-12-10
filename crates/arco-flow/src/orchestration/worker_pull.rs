@@ -1013,6 +1013,16 @@ impl WorkerPull {
         self.validate_authority(&fold, &authority)?;
         let now = (self.clock)();
         let mut decision = decide(&fold, &mut authority, now, fence)?;
+        if crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1,
+        ) {
+            for event in &mut decision.events {
+                if matches!(event.data, OrchestrationEventData::TaskHeartbeat { .. }) {
+                    event.server_heartbeat_version = Some(2);
+                }
+            }
+        }
         if !decision.changed && manifest.uses_worker_pull() {
             return Ok(SelectedPull {
                 value: decision.value,

@@ -604,6 +604,12 @@ impl ClientOptions {
 
     pub(crate) fn client(&self) -> Result<Client> {
         let mut builder = ClientBuilder::new();
+        #[cfg(feature = "qualification-http-observer")]
+        if crate::QUALIFICATION_HTTP_OBSERVER.get().is_some() {
+            builder = builder
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+        }
         if self.no_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }

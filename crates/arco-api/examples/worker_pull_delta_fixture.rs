@@ -1,4 +1,4 @@
-//! Seeds a managed Delta table in disposable loopback `MinIO`.
+//! Seeds disposable managed Delta test data or scoped Ohio qualification grants.
 
 use std::{collections::BTreeMap, error::Error, io::Write, path::Path, sync::Arc};
 
@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 const BUCKET: &str = "s3://arco-pull-versioned";
 const ANALYTICAL_ROOT: &str = "s3://arco-pull-analytical/approved/managed";
+const OHIO_BUCKET: &str = "s3://arco-030-q-452456948477-20261024";
 const TENANT: &str = "proof";
 const WORKSPACE: &str = "wake";
 const PRINCIPAL: &str = "worker-pull-proof";
@@ -42,29 +43,27 @@ struct SeededTable {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let endpoint = std::env::var("AWS_ENDPOINT")?.parse::<axum::http::Uri>()?;
-    if endpoint.scheme_str() != Some("http")
-        || endpoint.host() != Some("127.0.0.1")
-        || endpoint.port_u16().is_none()
-        || std::env::var("AWS_EC2_METADATA_DISABLED")?.as_str() != "true"
-    {
-        return Err("the fixture requires a disposable loopback MinIO bucket".into());
-    }
-    let configured_root = std::env::var("ARCO_MANAGED_DELTA_ROOT").ok();
-    if configured_root
-        .as_deref()
-        .is_some_and(|root| root != ANALYTICAL_ROOT)
-    {
-        return Err("the fixture requires its dedicated analytical MinIO bucket".into());
-    }
     let mut args = std::env::args().skip(1);
     let artifact_dir = args.next().ok_or("fixture directory is required")?;
-    let storage = ScopedStorage::new(arco_storage::from_bucket(BUCKET)?, TENANT, WORKSPACE)?;
-    if let Some(mode) = args.next() {
-        if configured_root.as_deref() != Some(ANALYTICAL_ROOT) {
-            return Err("native API fixture requires the dedicated analytical MinIO root".into());
+    let mode = args.next();
+    let table_id = args.next();
+    let extra = args.next();
+    let configured_root = std::env::var("ARCO_MANAGED_DELTA_ROOT").ok();
+    let hosted_prefix = std::env::var("ARCO_NATIVE_DELTA_QUALIFICATION_PREFIX").ok();
+    let storage = if let Some(prefix) = hosted_prefix {
+        if !matches!(
+            (mode.as_deref(), table_id.as_deref(), extra.as_deref()),
+            (Some("--prepare-native-authorization"), None, None)
+                | (Some("--grant-native-table"), Some(_), None)
+        ) {
+            return Err("Ohio fixtures may only seed native authorization".into());
         }
-        return match (mode.as_str(), args.next(), args.next()) {
+        ohio_storage(&prefix, configured_root.as_deref())?
+    } else {
+        minio_storage(configured_root.as_deref(), mode.is_some())?
+    };
+    if let Some(mode) = mode {
+        return match (mode.as_str(), table_id, extra) {
             ("--prepare-native-authorization", None, None) => {
                 prepare_native_authorization(&storage, Path::new(&artifact_dir)).await
             }
@@ -106,6 +105,101 @@ async fn main() -> Result<(), Box<dyn Error>> {
                          "location":table.location,"managedRootId":table.root_id});
     writeln!(std::io::stdout().lock(), "{fixture}")?;
     Ok(())
+}
+
+fn minio_storage(
+    configured_root: Option<&str>,
+    native: bool,
+) -> Result<ScopedStorage, Box<dyn Error>> {
+    let endpoint = std::env::var("AWS_ENDPOINT")?.parse::<axum::http::Uri>()?;
+    if endpoint.scheme_str() != Some("http")
+        || endpoint.host() != Some("127.0.0.1")
+        || endpoint.port_u16().is_none()
+        || std::env::var("AWS_EC2_METADATA_DISABLED")?.as_str() != "true"
+    {
+        return Err("the fixture requires a disposable loopback MinIO bucket".into());
+    }
+    if configured_root.is_some_and(|root| root != ANALYTICAL_ROOT)
+        || (native && configured_root.is_none())
+    {
+        return Err("the fixture requires its dedicated analytical MinIO root".into());
+    }
+    Ok(ScopedStorage::new(
+        arco_storage::from_bucket(BUCKET)?,
+        TENANT,
+        WORKSPACE,
+    )?)
+}
+
+fn ohio_storage(
+    prefix: &str,
+    configured_root: Option<&str>,
+) -> Result<ScopedStorage, Box<dyn Error>> {
+    let authorized_root = format!("{OHIO_BUCKET}/{prefix}/analytical");
+    if !valid_ohio_prefix(prefix)
+        || configured_root != Some(authorized_root.as_str())
+        || std::env::var("AWS_REGION").ok().as_deref() != Some("us-east-2")
+        || std::env::var("AWS_EC2_METADATA_DISABLED").ok().as_deref() != Some("true")
+        || !std::env::var("AWS_ACCESS_KEY_ID").is_ok_and(|id| id.starts_with("ASIA"))
+        || !std::env::var("AWS_SESSION_TOKEN").is_ok_and(|token| !token.is_empty())
+        || [
+            "AWS_ENDPOINT",
+            "AWS_ENDPOINT_URL",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_PROFILE",
+        ]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("expected a scoped Ohio fixture and temporary credentials".into());
+    }
+    Ok(
+        ScopedStorage::new(arco_storage::from_bucket(OHIO_BUCKET)?, TENANT, WORKSPACE)?
+            .with_storage_prefix(prefix)?,
+    )
+}
+
+fn valid_ohio_prefix(prefix: &str) -> bool {
+    let Some((time, nonce)) = prefix
+        .strip_prefix("conformance/s3/flow-worker-pull-")
+        .and_then(|value| value.split_once('-'))
+    else {
+        return false;
+    };
+    let Some((date, clock)) = time
+        .strip_suffix('z')
+        .and_then(|value| value.split_once('t'))
+    else {
+        return false;
+    };
+    date.len() == 8
+        && clock.len() == 6
+        && date
+            .bytes()
+            .chain(clock.bytes())
+            .all(|b| b.is_ascii_digit())
+        && nonce.len() == 8
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ohio_fixture_requires_one_exact_run_prefix() {
+        let run = "conformance/s3/flow-worker-pull-20260101t000000z-deadbeef";
+        assert!(super::valid_ohio_prefix(run));
+        for prefix in [
+            "conformance/s3/",
+            "conformance/s3/flow-worker-pull-20260101t000000z-DEADBEEF",
+            "conformance/s3/flow-worker-pull-20260101t000000z-deadbeef/analytical",
+            "conformance/s3/flow-worker-pull-20260101T000000Z-deadbeef",
+            "staging/s3/flow-worker-pull-20260101t000000z-deadbeef",
+        ] {
+            assert!(!super::valid_ohio_prefix(prefix), "{prefix}");
+        }
+    }
 }
 
 async fn prepare_native_authorization(

@@ -433,7 +433,11 @@ UUIDv7, and UTC epoch milliseconds. Arco derives the Workspace from the
 authenticated scope.
 
 The `200` receipt contains `sourceEventId` and `commitVersion`. Arco
-returns it after the Delta version finalizes. Repeat the same event after an
+groups up to eight appends to the same stream in one server process. It
+collects ready requests after reading the first request's authorization.
+The events share one Delta log publication, with
+one immutable Parquet file and receipt per event. Arco returns receipts after
+the Delta version finalizes. Repeat the same event after an
 uncertain response or a retryable `503`. Replaying its canonical body returns
 the original receipt. A different body under the same ID in the same stream
 returns `409`. Each stream gets its own idempotency scope. The first append
@@ -442,13 +446,28 @@ protects the pinned table from raw Delta commit routes across restarts and
 binding changes. Apply the same bindings on every replica. A new schema or
 table incarnation uses a new stream ID.
 
+Send `POST /api/v1/event-streams/{streamId}/events/batch` with an `events`
+array of one to eight events when the producer has several ready. A `200`
+response contains `results` in input order. Each result is a finalized
+receipt or contains `sourceEventId`, `status`, and `error`. Events may
+receive different commit versions under concurrent load. The tenant's HTTP
+quota counts a batch as one request. Retry an item
+with its original body and ID after an uncertain response or retryable
+`503`.
+
 `GET` returns `events` in descending commit order, `publishedVersion`, and
 `nextBeforeVersion`. Each row contains `workspaceId`, `commitVersion`, and the
 accepted `event`. Arco verifies the committed log and data file before returning
-a row. The optional `limit` defaults to 25 and ranges from 1 to 50. To continue
-a page, pass its `publishedVersion` and use `nextBeforeVersion` as
-`beforeVersion`. Version 0 represents an empty stream. The watermark measures
-finalized Arco commits. The current write profile commits one event at a time.
+a row. The optional `limit` counts Delta versions, defaults to 25, and ranges
+from 1 to 50. A page includes all events in each selected version, so several
+rows can share a `commitVersion`. To continue a page, pass its
+`publishedVersion` and use `nextBeforeVersion` as `beforeVersion`.
+Version 0 represents an empty stream. The watermark measures finalized Arco
+commits.
+
+Switch a stream's read and write traffic to batch-capable Arco replicas
+together. Older Arco builds expect one event per Delta log. Once a stream
+contains grouped commits, use a batch-capable build for rollback as well.
 
 ### Pin a stream for a Flow run
 

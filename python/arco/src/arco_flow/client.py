@@ -3,21 +3,68 @@
 from __future__ import annotations
 
 import json
+import time
+import warnings
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from arco_flow import __version__
 from arco_flow.cli.config import ArcoFlowConfig
 
+PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
+TASK_INPUT_CHECKSUM_HEADER = "x-arco-input-checksum-sha256"
+_TASK_LOG_MAX_BYTES = 2 * 1024 * 1024
+_TASK_LOG_UPLOAD_ATTEMPTS = 3
+_TASK_LOG_RETRY_STATUSES = frozenset({429, 503})
+_TASK_LOG_RETRY_WAIT_SECONDS = 15.0
+_LOG_TRUNCATION_MARKER = b"[... log truncated ...]\n"
+
+
+def _log_tail(data: bytes, budget: int) -> bytes:
+    if len(data) <= budget:
+        return data
+    start = len(data) - (budget - len(_LOG_TRUNCATION_MARKER))
+    # Move past a partial UTF-8 code point at the cut.
+    while data[start] in range(0x80, 0xC0):
+        start += 1
+    return _LOG_TRUNCATION_MARKER + data[start:]
+
+
+def _task_log_retry_delay(retry_after: str) -> float:
+    try:
+        delay = float(retry_after)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(retry_after)
+        except ValueError:
+            return 1.0
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0.0, retry_at.timestamp() - time.time())
+    return delay if delay >= 0 else 1.0
+
 
 class ApiError(RuntimeError):
     """HTTP API error."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        body: dict[str, Any] | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.body = body
+        """Parsed JSON error object, when the response carried one."""
+        self.retry_after = retry_after
+        """Seconds from a numeric ``Retry-After`` header, when present."""
 
 
 @dataclass
@@ -25,6 +72,16 @@ class ApiResponse:
     """Lightweight wrapper for API responses."""
 
     payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TaskInputData:
+    """The bytes of one upstream input, as served by Arco."""
+
+    data: bytes
+    """One Parquet file."""
+    checksum_sha256: str | None
+    """Lowercase hex SHA-256 Arco sent for the bytes, when it sent one."""
 
 
 def _resolve_callback_task_id(
@@ -138,12 +195,24 @@ class ArcoFlowApiClient:
         if response.is_success:
             return
         message = response.text
+        body: dict[str, Any] | None = None
         try:
             data = response.json()
-            message = data.get("message") or data.get("error") or data.get("detail") or message
         except json.JSONDecodeError:
-            pass
-        raise ApiError(response.status_code, f"{response.status_code}: {message}")
+            data = None
+        if isinstance(data, dict):
+            body = data
+            message = data.get("message") or data.get("error") or data.get("detail") or message
+        retry_after: float | None = None
+        try:
+            retry_after = float(response.headers.get("Retry-After", ""))
+        except ValueError:
+            retry_after = None
+        if retry_after is not None and retry_after < 0:
+            retry_after = None
+        raise ApiError(
+            response.status_code, f"{response.status_code}: {message}", body, retry_after
+        )
 
     def deploy_manifest(
         self,
@@ -287,6 +356,13 @@ class ArcoFlowApiClient:
         task_token: str | None = None,
         callback_base_url: str | None = None,
     ) -> ApiResponse:
+        """Upload logs to a legacy server that still accepts workspace uploads."""
+        warnings.warn(
+            "upload_logs is deprecated. New servers return 410. Use upload_task_logs "
+            "with the dispatched attempt's task token before completing the task.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         headers = self._build_headers(workspace_id=workspace_id, task_token=task_token)
         payload = {
             "taskKey": task_key,
@@ -302,6 +378,51 @@ class ArcoFlowApiClient:
             base_url=callback_base_url,
         )
         return ApiResponse(payload=response)
+
+    def upload_task_logs(
+        self,
+        *,
+        task_id: str,
+        attempt: int,
+        attempt_id: str,
+        stdout: str,
+        stderr: str,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> ApiResponse:
+        """Upload captured output using the dispatched attempt's token."""
+        out, err = stdout.encode(errors="replace"), stderr.encode(errors="replace")
+        if len(out) + len(err) > _TASK_LOG_MAX_BYTES:
+            half = _TASK_LOG_MAX_BYTES // 2
+            out_budget = _TASK_LOG_MAX_BYTES - min(len(err), half)
+            err_budget = _TASK_LOG_MAX_BYTES - min(len(out), half)
+            out, err = _log_tail(out, out_budget), _log_tail(err, err_budget)
+        headers = self._build_headers(task_token=task_token)
+        headers["Content-Type"] = "application/octet-stream"
+        url = self._url(f"/tasks/{task_id}/logs", base_url=callback_base_url)
+        content = b"".join((len(out).to_bytes(4, "big"), out, err))
+        remaining_wait = _TASK_LOG_RETRY_WAIT_SECONDS
+        for upload_attempt in range(1, _TASK_LOG_UPLOAD_ATTEMPTS + 1):
+            response = self._client.request(
+                "POST",
+                url,
+                params={"attempt": attempt, "attemptId": attempt_id},
+                content=content,
+                headers=headers,
+            )
+            if (
+                response.status_code not in _TASK_LOG_RETRY_STATUSES
+                or upload_attempt == _TASK_LOG_UPLOAD_ATTEMPTS
+            ):
+                break
+            delay = _task_log_retry_delay(response.headers.get("Retry-After", ""))
+            # Give up rather than retry before the server's requested time.
+            if delay > remaining_wait:
+                break
+            time.sleep(delay)
+            remaining_wait -= delay
+        self._raise_for_status(response)
+        return ApiResponse(payload=response.json())
 
     def get_logs(
         self,
@@ -401,6 +522,95 @@ class ArcoFlowApiClient:
                 },
             )
         return ApiResponse(payload=response.json())
+
+    def upload_task_output(
+        self,
+        *,
+        task_key: str | None = None,
+        task_id: str | None = None,
+        attempt: int,
+        attempt_id: str,
+        data: bytes,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> ApiResponse:
+        """Upload one attempt's Parquet output through the task-token route.
+
+        Arco chooses the storage key from the attempt scope, writes the bytes
+        create-only, and answers with the unverified publication descriptor
+        to send in the completion callback. No storage credentials are used.
+
+        Args:
+            task_key: Legacy task key, used only when ``task_id`` is absent.
+            task_id: Opaque callback task id from the dispatch envelope.
+            attempt: Current one-indexed attempt number.
+            attempt_id: Current attempt identifier.
+            data: The bytes of exactly one Parquet file.
+            task_token: Task-scoped bearer token from the dispatch envelope.
+            callback_base_url: API base URL from the dispatch envelope.
+
+        Returns:
+            The ``{"created": bool, "publication": {...}}`` response.
+        """
+        callback_task_id = _resolve_callback_task_id(task_id=task_id, task_key=task_key)
+        headers = self._build_headers(task_token=task_token)
+        headers["Content-Type"] = PARQUET_CONTENT_TYPE
+        response = self._client.request(
+            "PUT",
+            self._url(f"/tasks/{callback_task_id}/output", base_url=callback_base_url),
+            params={"attempt": attempt, "attemptId": attempt_id},
+            content=data,
+            headers=headers,
+        )
+        self._raise_for_status(response)
+        return ApiResponse(payload=response.json())
+
+    def read_task_input(
+        self,
+        *,
+        task_key: str | None = None,
+        task_id: str | None = None,
+        input_name: str,
+        attempt: int,
+        attempt_id: str,
+        task_token: str,
+        callback_base_url: str | None = None,
+    ) -> TaskInputData:
+        """Read one verified upstream input through the task-token route.
+
+        Arco serves the upstream task's owner-verified Parquet output after
+        checking it against its verified descriptor. No storage credentials
+        are used.
+
+        Args:
+            task_key: Legacy task key, used only when ``task_id`` is absent.
+            task_id: Opaque callback task id from the dispatch envelope.
+            input_name: Input name from the envelope's ``inputs`` bindings.
+            attempt: Current one-indexed attempt number.
+            attempt_id: Current attempt identifier.
+            task_token: Task-scoped bearer token from the dispatch envelope.
+            callback_base_url: API base URL from the dispatch envelope.
+
+        Returns:
+            The Parquet bytes and the checksum Arco sent for them.
+        """
+        callback_task_id = _resolve_callback_task_id(task_id=task_id, task_key=task_key)
+        headers = self._build_headers(task_token=task_token)
+        headers["Accept"] = PARQUET_CONTENT_TYPE
+        response = self._client.request(
+            "GET",
+            self._url(
+                f"/tasks/{callback_task_id}/inputs/{quote(input_name, safe='')}",
+                base_url=callback_base_url,
+            ),
+            params={"attempt": attempt, "attemptId": attempt_id},
+            headers=headers,
+        )
+        self._raise_for_status(response)
+        return TaskInputData(
+            data=response.content,
+            checksum_sha256=response.headers.get(TASK_INPUT_CHECKSUM_HEADER),
+        )
 
     def task_completed(
         self,

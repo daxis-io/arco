@@ -330,6 +330,8 @@ The table-read, event-stream, Usage, activity-event and governed-read surfaces s
 - **Breaking for custom log uploaders:** User-authenticated `POST /api/v1/workspaces/{workspace_id}/runs/{run_id}/logs` returns 410 for all attempts, including terminal attempts. Migrate to `POST /api/v1/tasks/{task_id}/logs` with the active attempt's task token and send logs before completing the task. Python callers of `ArcoFlowApiClient.upload_logs` now get a `DeprecationWarning` and should switch to `upload_task_logs`. The current SDK worker already uses that callback. Existing logs and the GET endpoint are unchanged.
 
 ### Fixed
+
+- Validate Iceberg conditional table loads against the table UUID, effective metadata, and requested snapshot mode. Create returns the same ETag as an ordinary load. Loads requesting vended credentials bypass conditional responses, and create and load responses that vend credentials use `Cache-Control: no-store`.
 - The Flow sweeper retries verification of a successful attempt’s uploaded output
   after storage recovers, so waiting dependents can run without a worker replay.
 - The Python worker no longer sends its task token to the user-authenticated log endpoint, which returned 401. It uploads before completion, keeps the tail of oversized logs, and makes at most three attempts on busy log uploads with at most 15 seconds of retry waiting. Log upload failures remain non-fatal. Deploy the API before upgrading workers to enable log delivery.

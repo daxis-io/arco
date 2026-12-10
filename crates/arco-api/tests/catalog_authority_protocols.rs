@@ -230,13 +230,12 @@ async fn native_uc_and_iceberg_reads_resolve_one_control_v1_authority() -> Resul
     )?)?;
     let mut projection_status = None;
     for _ in 0..50 {
-        if let Some(status) = materializer.status().await? {
-            if status.applied_authority_sequence().is_some()
-                && status.applied_authority_sequence() == status.observed_authority_sequence()
-            {
-                projection_status = Some(status);
-                break;
-            }
+        if let Some(status) = materializer.status().await?
+            && status.applied_authority_sequence().is_some()
+            && status.applied_authority_sequence() == status.observed_authority_sequence()
+        {
+            projection_status = Some(status);
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -1301,3 +1300,10 @@ async fn native_warmth_is_reused_by_first_uc_and_iceberg_requests() -> Result<()
     }
     Ok(())
 }
+
+#[path = "support/table_lookup_benchmark.rs"]
+mod table_lookup_benchmark;
+
+#[cfg(feature = "test-utils")]
+#[path = "support/table_columns_revision.rs"]
+mod table_columns_revision;

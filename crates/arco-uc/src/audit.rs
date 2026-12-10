@@ -2,7 +2,7 @@
 
 use crate::context::UnityCatalogRequestContext;
 use crate::state::UnityCatalogState;
-use arco_catalog::credential_vending::CredentialVendingDecision;
+use arco_catalog::credential_vending::{CredentialDecision, CredentialVendingDecision};
 use arco_core::audit::{AuditAction, AuditEvent};
 use sha2::{Digest, Sha256};
 
@@ -22,18 +22,30 @@ fn actor_from_ctx(ctx: &UnityCatalogRequestContext) -> String {
     )
 }
 
+/// Hashes a denied storage URL so the audit record does not disclose it.
+fn denied_resource(resource: &str) -> String {
+    if resource.contains("://") {
+        format!("path:{}", hex::encode(Sha256::digest(resource)))
+    } else {
+        resource.to_string()
+    }
+}
+
+/// Emits one audit event. `event_id` replaces the generated event ID when the
+/// response returns the decision's ID to the caller.
 fn emit_event(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     action: AuditAction,
     resource: String,
     reason: &str,
+    event_id: Option<&str>,
 ) {
     let Some(emitter) = state.audit_emitter.as_ref() else {
         return;
     };
 
-    if let Ok(event) = AuditEvent::builder()
+    if let Ok(mut event) = AuditEvent::builder()
         .action(action)
         .actor(actor_from_ctx(ctx))
         .tenant_id(&ctx.tenant)
@@ -43,6 +55,9 @@ fn emit_event(
         .request_id(&ctx.request_id)
         .try_build()
     {
+        if let Some(event_id) = event_id {
+            event_id.clone_into(&mut event.event_id);
+        }
         emitter.emit(event);
     }
 }
@@ -60,6 +75,7 @@ pub fn emit_permissions_allow(
         AuditAction::AuthAllow,
         format!("uc_permissions:{securable_type}:{full_name}"),
         REASON_PERMISSIONS_ALLOW,
+        None,
     );
 }
 
@@ -76,11 +92,40 @@ pub fn emit_permissions_deny(
         AuditAction::AuthDeny,
         format!("uc_permissions:{securable_type}:{full_name}"),
         REASON_PERMISSIONS_DENY,
+        None,
     );
 }
 
-/// Emits a credential vending allow event.
-pub fn emit_credentials_allow(
+/// Emits the audit event for a credential vending engine decision.
+///
+/// The event is recorded under the decision's `audit_event_id`: the ID that
+/// the credential response, or the denial message, returns to the caller.
+pub(crate) fn emit_credentials_decision(
+    state: &UnityCatalogState,
+    ctx: &UnityCatalogRequestContext,
+    resource: &str,
+    decision: &CredentialVendingDecision,
+) {
+    let (action, resource) = match decision.decision {
+        CredentialDecision::Allow => (AuditAction::CredVendAllow, resource.to_string()),
+        CredentialDecision::Deny => (AuditAction::CredVendDeny, denied_resource(resource)),
+    };
+    emit_event(
+        state,
+        ctx,
+        action,
+        resource,
+        &decision.reason_code,
+        Some(decision.audit_event_id.as_str()),
+    );
+}
+
+/// Emits a credential vending deny event for a denial made before the
+/// credential vending engine runs.
+///
+/// Such denials return no audit ID to the caller; engine decisions are
+/// recorded through `emit_credentials_decision` instead.
+pub fn emit_credentials_deny(
     state: &UnityCatalogState,
     ctx: &UnityCatalogRequestContext,
     resource: &str,
@@ -89,25 +134,11 @@ pub fn emit_credentials_allow(
     emit_event(
         state,
         ctx,
-        AuditAction::CredVendAllow,
-        resource.to_string(),
+        AuditAction::CredVendDeny,
+        denied_resource(resource),
         reason,
+        None,
     );
-}
-
-/// Emits a credential vending deny event.
-pub fn emit_credentials_deny(
-    state: &UnityCatalogState,
-    ctx: &UnityCatalogRequestContext,
-    resource: &str,
-    reason: &str,
-) {
-    let resource = if resource.contains("://") {
-        format!("path:{}", hex::encode(Sha256::digest(resource)))
-    } else {
-        resource.to_string()
-    };
-    emit_event(state, ctx, AuditAction::CredVendDeny, resource, reason);
 }
 
 pub(crate) fn emit_table_read_allow(

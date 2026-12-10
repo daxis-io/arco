@@ -19,10 +19,13 @@ use std::collections::BTreeMap;
 pub(super) mod restore;
 pub(super) mod update;
 
-const PAGE_MAGIC: &[u8; 8] = b"ARCODIR1";
-const PAGE_MAGIC_V2: &[u8; 8] = b"ARCODIR2";
+// Wide-fence amendment: references inline fences of up to 128 bytes, so pages and
+// roots carry new magics and the 64-byte-fence layout (`ARCODIR1`/`ARCODIR2`/
+// `ARCOROT1`) fails closed as an unknown version. External key objects are unchanged.
+const PAGE_MAGIC: &[u8; 8] = b"ARCODIR3";
+const PAGE_MAGIC_V2: &[u8; 8] = b"ARCODIR4";
 const KEY_MAGIC_V2: &[u8; 8] = b"ARCOKEY2";
-const ROOT_MAGIC: &[u8; 8] = b"ARCOROT1";
+const ROOT_MAGIC: &[u8; 8] = b"ARCOROT2";
 const FANOUT: usize = 128;
 const DEPTH: usize = 8;
 const PAGE_LIMIT: usize = 64 * 1024;
@@ -30,9 +33,21 @@ const HEADER_BYTES: usize = 43;
 const PUBLICATION_SALT_BYTES: usize = 32;
 const KEY_V2_FLAG: u32 = 1 << 31;
 const KEY_V2_HEADER_BYTES: usize = 8 + PUBLICATION_SALT_BYTES;
-const INLINE_KEY_BYTES: usize = 64;
-const NODE_BYTES: usize = 245;
+// Catalog V2 record keys exceed 64 bytes, so 64-byte inline fences pushed almost
+// every fence into its own external object and made narrow commits read thousands
+// of them. 128 bytes keeps measured catalog fences inline; longer keys stay external.
+pub(in super::super) const INLINE_KEY_BYTES: usize = 128;
+// depth u8, byte length u32, row count u64, two fences (digest32, length u32,
+// inline bytes), child digest32.
+const NODE_BYTES: usize = 1 + 4 + 8 + 2 * (32 + 4 + INLINE_KEY_BYTES) + 32;
 const ROOT_BYTES: usize = 40 + NODE_BYTES;
+/// Width of an encoded root in unpadded URL-safe base64, as restore plans carry it.
+pub(in super::super) const ROOT_B64_LEN: usize = (ROOT_BYTES * 4).div_ceil(3);
+/// Per-node charge in restore reservation models; covers the in-memory [`Node`].
+const NODE_RESERVATION_BYTES: usize = 384;
+const _: () = assert!(NODE_BYTES == 373 && ROOT_BYTES == 413 && ROOT_B64_LEN == 551);
+const _: () = assert!(size_of::<Node>() <= NODE_RESERVATION_BYTES);
+const _: () = assert!(HEADER_BYTES + PUBLICATION_SALT_BYTES + FANOUT * NODE_BYTES <= PAGE_LIMIT);
 const OBJECT_LIMIT: usize = 4096;
 const PAGE_PROBE_LIMIT: usize = 4 * 1024 * 1024;
 const KEY_CACHE_ENTRIES: usize = 1024;
@@ -364,7 +379,7 @@ impl GcWalk {
         }
         let leaf = if node.depth > 0 {
             let children = directory
-                .read_page(node, b"", None, None, &mut budget)
+                .read_page(&node, b"", None, None, &mut budget)
                 .await?;
             if self.stack.len() + children.len() > DEPTH * FANOUT {
                 return Err(capacity(
@@ -737,15 +752,16 @@ impl Directory {
                 .cloned()
                 .ok_or_else(|| invariant_violation("captured directory proof is incomplete"))?
         } else {
-            self.storage.get_range(&path, 0..probe as u64).await?
+            self.read_memoized(&path, probe).await?
         };
         #[cfg(not(any(test, feature = "test-utils")))]
-        let bytes = self.storage.get_range(&path, 0..probe as u64).await?;
+        let bytes = self.read_memoized(&path, probe).await?;
         if bytes.len() != length || self.digest(kind.as_bytes(), &bytes) != *digest {
             return Err(invariant_violation(
                 "directory object length or digest mismatch",
             ));
         }
+        super::object_memo::retain(&path, &bytes);
         if let Some(paths) = &mut budget.authenticated_paths {
             paths.push(path.clone());
         }
@@ -756,6 +772,14 @@ impl Directory {
                 .or_insert_with(|| Bytes::copy_from_slice(&bytes));
         }
         Ok(bytes)
+    }
+    /// Reads a content-addressed object, or takes the bytes an earlier read in this
+    /// request authenticated; the caller checks length and digest either way.
+    async fn read_memoized(&self, path: &str, probe: usize) -> Result<Bytes> {
+        if let Some(bytes) = super::object_memo::get(path) {
+            return Ok(bytes);
+        }
+        Ok(self.storage.get_range(path, 0..probe as u64).await?)
     }
     async fn read_key(&self, key: KeyRef, budget: &mut ReadBudget<'_>) -> Result<Bytes> {
         validate_key_shape(key)?;
@@ -818,17 +842,19 @@ impl Directory {
             bytes.slice(KEY_V2_HEADER_BYTES..)
         })
     }
+    fn page_needs_split(&self, children: &[Node], next: &Node) -> Result<bool> {
+        let next_bytes = node_probe_bytes(next)?;
+        Ok(!children.is_empty()
+            && (children.len() == FANOUT
+                || page_probe_bytes(children, self.publication_salt.is_some())? + next_bytes
+                    > PAGE_PROBE_LIMIT))
+    }
+
     fn page_node(&self, depth: u8, children: &[Node]) -> Result<(Node, Vec<u8>)> {
         if depth == 0 || depth as usize > DEPTH || children.len() > FANOUT {
             return Err(capacity("directory page fanout or depth exceeded"));
         }
-        if page_probe_bytes(children)?
-            + self
-                .publication_salt
-                .as_ref()
-                .map_or(0, |_| PUBLICATION_SALT_BYTES)
-            > PAGE_PROBE_LIMIT
-        {
+        if page_probe_bytes(children, self.publication_salt.is_some())? > PAGE_PROBE_LIMIT {
             return Err(capacity("directory page fence-probe budget exceeded"));
         }
         let mut rows = 0_u64;
@@ -915,25 +941,18 @@ impl Directory {
     }
     async fn read_page(
         &self,
-        node: Node,
+        node: &Node,
         lower: &[u8],
         upper: Option<&[u8]>,
         after: Option<&[u8]>,
         budget: &mut ReadBudget<'_>,
     ) -> Result<Vec<Node>> {
-        validate_node(&node, true)?;
+        validate_node(node, true)?;
         let bytes = self
             .read_object("pages", &node.digest, node.bytes as usize, budget)
             .await?;
         let children = decode_page(&bytes, &self.scope, node.depth)?;
-        if page_probe_bytes(&children)?
-            + if bytes.starts_with(PAGE_MAGIC_V2) {
-                PUBLICATION_SALT_BYTES
-            } else {
-                0
-            }
-            > PAGE_PROBE_LIMIT
-        {
+        if page_probe_bytes(&children, bytes.starts_with(PAGE_MAGIC_V2))? > PAGE_PROBE_LIMIT {
             return Err(invariant_violation(
                 "directory page fence-probe budget exceeded",
             ));
@@ -992,7 +1011,7 @@ impl Directory {
         validate_node(&root.node, true)?;
         let mut node = root.node;
         while node.depth > 0 {
-            let children = self.read_page(node, b"", None, None, budget).await?;
+            let children = self.read_page(&node, b"", None, None, budget).await?;
             let Some(first) = children.first() else {
                 return Ok(None);
             };
@@ -1025,7 +1044,7 @@ impl Directory {
         }
         let mut node = root.node;
         while node.depth > 0 {
-            let children = self.read_page(node, key, None, None, budget).await?;
+            let children = self.read_page(&node, key, None, None, budget).await?;
             let Some(child) = children.first() else {
                 return Ok(None);
             };
@@ -1067,10 +1086,10 @@ impl Directory {
         {
             return Err(validation_failed("invalid directory scan bounds"));
         }
-        if let Some(c) = cursor {
-            if c.root != *root || c.lower != lower || c.upper.as_deref() != upper {
-                return Err(validation_failed("directory cursor root or query mismatch"));
-            }
+        if let Some(c) = cursor
+            && (c.root != *root || c.lower != lower || c.upper.as_deref() != upper)
+        {
+            return Err(validation_failed("directory cursor root or query mismatch"));
         }
         if upper == Some(lower) {
             return Ok(Page {
@@ -1083,7 +1102,7 @@ impl Directory {
         let mut leaves: Vec<Leaf> = Vec::new();
         while let Some(node) = stack.pop() {
             if node.depth > 0 {
-                let children = self.read_page(node, lower, upper, after, budget).await?;
+                let children = self.read_page(&node, lower, upper, after, budget).await?;
                 stack.extend(children.into_iter().rev());
             } else {
                 if leaves.len() == limit {
@@ -1145,25 +1164,21 @@ impl Builder {
             bytes: leaf.bytes,
             digest: leaf.digest,
         };
-        self.push_node(node).await?;
+        self.push_node(&node).await?;
         self.last = Some(leaf.last);
         self.failed = false;
         Ok(())
     }
-    async fn push_node(&mut self, mut node: Node) -> Result<()> {
+    async fn push_node(&mut self, node: &Node) -> Result<()> {
+        let mut node = *node;
         loop {
             let level = node.depth as usize;
 
-            let added_probe_bytes =
-                page_probe_bytes(std::slice::from_ref(&node))? - HEADER_BYTES - 1;
             let page = self
                 .levels
                 .get_mut(level)
                 .ok_or_else(|| capacity("directory depth exceeded"))?;
-            if !page.is_empty()
-                && (page.len() == FANOUT
-                    || page_probe_bytes(page)? + added_probe_bytes > PAGE_PROBE_LIMIT)
-            {
+            if self.directory.page_needs_split(page, &node)? {
                 let parent = self.directory.write_page(node.depth + 1, page).await?;
                 page.clear();
                 page.push(node);
@@ -1213,7 +1228,7 @@ impl Builder {
                     node,
                 });
             }
-            self.push_node(node).await?;
+            self.push_node(&node).await?;
         }
     }
 }
@@ -1259,17 +1274,22 @@ fn validate_node(node: &Node, empty: bool) -> Result<()> {
     }
     Ok(())
 }
-fn page_probe_bytes(children: &[Node]) -> Result<usize> {
+fn page_probe_bytes(children: &[Node], salted: bool) -> Result<usize> {
     if children.len() > FANOUT {
         return Err(capacity("directory fanout exceeded"));
     }
-    let mut total = HEADER_BYTES + 1 + children.len() * NODE_BYTES;
+    let mut total = HEADER_BYTES + 1 + usize::from(salted) * PUBLICATION_SALT_BYTES;
     for child in children {
-        validate_node(child, false)?;
-        for key in [child.first, child.last] {
-            if key_raw_bytes(key) > INLINE_KEY_BYTES {
-                total += key_object_bytes(key) + 1;
-            }
+        total += node_probe_bytes(child)?;
+    }
+    Ok(total)
+}
+fn node_probe_bytes(node: &Node) -> Result<usize> {
+    validate_node(node, false)?;
+    let mut total = NODE_BYTES;
+    for key in [node.first, node.last] {
+        if key_raw_bytes(key) > INLINE_KEY_BYTES {
+            total += key_object_bytes(key) + 1;
         }
     }
     Ok(total)

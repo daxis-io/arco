@@ -17,29 +17,11 @@
 //!
 //! ## Watermark Freshness Guard
 //!
-//! Like all controllers, the sweeper checks watermark freshness before
-//! creating repair actions. This prevents false positives when compaction
-//! is behind and the Parquet state doesn't reflect recent events.
-//!
-//! The wall-clock watermark (`Watermarks::last_processed_at`) only advances
-//! when a new ledger event is compacted, so an idle-but-healthy workspace
-//! looks identical to a broken compactor. Callers that have checked the ledger
-//! for unprocessed events (see [`LedgerFreshness::Current`]) bypass the
-//! wall-clock guard for **non-destructive** repairs, which keeps dispatch
-//! re-drive reachable in an idle workspace (issue #338): the task-staleness
-//! threshold (300s heartbeat timeout + 30s grace = 330s) is larger than the
-//! 300s compaction-lag guard, and a dead worker stops the event flow that
-//! would keep the watermark fresh.
-//!
-//! That check compares event ids against the fold watermark; it cannot prove
-//! the folded prefix is contiguous, so it is not a warrant for destroying
-//! evidence. `FailStaleRunningTask` therefore still requires the wall-clock
-//! guard — see [`AntiEntropySweeper::scan_with_ledger_freshness`]. Making the
-//! zombie reaper reachable in a genuinely idle workspace needs the compactor
-//! to refresh `last_processed_at` on idle ticks so that "idle" stops looking
-//! like "lagging"; until then a stale-watermark workspace reports
-//! [`Repair::SkippedDueToLag`] for its stale RUNNING tasks instead of
-//! force-failing them on unproven evidence.
+//! The legacy failure event is guarded by watermark and ledger freshness.
+//! When the selected manifest declares lease-expiry fold support, a reaper
+//! proposes the observed row version instead. The fold checks that version at
+//! acceptance, so the proposal can be made even after a long idle period.
+//! Other repairs retain their existing freshness rules.
 
 use chrono::{DateTime, Duration, Utc};
 use metrics::{counter, histogram};
@@ -88,6 +70,12 @@ pub enum Repair {
         attempt: u32,
         /// Current attempt ID.
         attempt_id: String,
+        /// Version observed when deciding to expire the attempt.
+        observed_row_version: String,
+        /// Last heartbeat observed by the scanner.
+        observed_last_heartbeat_at: Option<DateTime<Utc>>,
+        /// Heartbeat timeout observed by the scanner.
+        heartbeat_timeout_sec: u32,
         /// Reason the repair was triggered.
         reason: String,
     },
@@ -105,9 +93,9 @@ pub enum Repair {
 impl Repair {
     /// Whether executing this repair destroys evidence that cannot be recovered.
     ///
-    /// [`Repair::FailStaleRunningTask`] writes a terminal failure over an
-    /// attempt that may still be running, or that may already have completed
-    /// durably without the projection showing it. Nothing undoes that.
+    /// The legacy form of [`Repair::FailStaleRunningTask`] writes an
+    /// unconditional failure. The conditional form carries a row version and
+    /// is checked by the fold.
     ///
     /// The dispatch repairs are re-drives: they route work through
     /// deterministic dispatch ids that the control plane and the worker both
@@ -127,24 +115,26 @@ impl Repair {
 /// reverse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerFreshness {
-    /// No ledger event id exceeds the fold watermark, as far as a bounded scan
-    /// of the ledger's date prefixes can tell.
+    /// No append epoch is open: the orchestration compaction lock is free and
+    /// its fencing sequence equals the epoch of the visible manifest, so no
+    /// acquisition has started since the last publish (see
+    /// [`crate::orchestration::flow_service::orchestration_ledger_freshness`]).
     ///
-    /// This is a maximum-id comparison, **not** a contiguous-frontier proof: an
-    /// event that is durable but unfolded and whose id sits at or below the
-    /// watermark is invisible to it. Non-destructive repairs may run on this
-    /// evidence; destructive ones may not.
+    /// This is an epoch comparison, **not** a contiguous-frontier proof: an
+    /// event that is durable but unfolded because it was appended outside the
+    /// lock protocol, or by an earlier acquisition whose compaction failed
+    /// before a later one published, is invisible to it. Non-destructive
+    /// repairs may run on this evidence; legacy destructive ones may not.
     Current,
-    /// The check ran and did **not** find the ledger current: an appended
-    /// event is missing from the projections, or the scan could not complete.
+    /// The check ran and did **not** find the ledger current: an append epoch
+    /// is open or never published, or the witness could not be read.
     ///
-    /// This is positive evidence that the projection is behind, so it blocks
-    /// destructive repair outright — the stale RUNNING row the sweeper is
-    /// about to overwrite may be contradicted by the very event that has not
-    /// been folded.
+    /// This is treated as positive evidence that the projection may be behind,
+    /// so it blocks legacy destructive repair. A conditional expiry is checked
+    /// against the selected state at acceptance instead.
     Stale,
     /// The caller did not check. Only the wall-clock compaction-lag guard
-    /// applies, which is the behaviour that predates the ledger scan.
+    /// applies, which is the behaviour that predates the freshness check.
     Unchecked,
 }
 
@@ -159,6 +149,7 @@ pub struct AntiEntropySweeper {
     dispatch_timeout: Duration,
     /// Maximum compaction lag before skipping repairs.
     max_compaction_lag: Duration,
+    max_reaps: usize,
 }
 
 const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
@@ -176,12 +167,8 @@ const DEFAULT_MAX_COMPACTION_LAG: Duration = Duration::minutes(5);
 ///   `heartbeat_timeout_sec / 5` seconds, clamped to at most 60s
 ///   (`python/arco/src/arco_flow/worker/server.py`), so several consecutive
 ///   heartbeats must be lost before the window can expire.
-/// - `DEFAULT_MAX_COMPACTION_LAG` (300s) is *smaller* than the 330s force-fail
-///   window, so a workspace whose watermark has gone stale reports
-///   [`Repair::SkippedDueToLag`] for its stale RUNNING tasks.
-///   [`LedgerFreshness::Current`] does not lift that guard for the force-fail,
-///   because a maximum-id ledger scan cannot exclude a durable-but-unfolded
-///   straggler carrying the task's terminal result.
+/// - Legacy unconditioned failures retain the compaction-lag guard. Conditional
+///   expiry uses the observed row version instead.
 pub const RUNNING_TASK_STALENESS_GRACE: Duration = Duration::seconds(30);
 
 impl AntiEntropySweeper {
@@ -196,6 +183,7 @@ impl AntiEntropySweeper {
             ready_timeout,
             dispatch_timeout,
             max_compaction_lag,
+            max_reaps: 100,
         }
     }
 
@@ -212,6 +200,13 @@ impl AntiEntropySweeper {
             Duration::minutes(10),
             DEFAULT_MAX_COMPACTION_LAG,
         )
+    }
+
+    /// Limits lease expiries emitted by one scan.
+    #[must_use]
+    pub const fn with_max_reaps(mut self, max_reaps: usize) -> Self {
+        self.max_reaps = max_reaps;
+        self
     }
 
     /// Scans for stuck work and returns repair actions.
@@ -244,23 +239,23 @@ impl AntiEntropySweeper {
     /// Scans for stuck work with explicit knowledge of ledger freshness.
     ///
     /// When `ledger_freshness` is [`LedgerFreshness::Current`], the caller has
-    /// checked that no ledger event id exceeds the fold watermark, so the
-    /// wall-clock compaction-lag guard is bypassed for **non-destructive**
-    /// repairs. This keeps the dispatch re-drive reachable in an idle
-    /// workspace whose only worker died (issue #338): with no event flow the
-    /// watermark cannot stay fresh, and a redundant re-dispatch is bounded by
+    /// shown that no append epoch is open, so the wall-clock compaction-lag
+    /// guard is bypassed for **non-destructive** repairs. This keeps the
+    /// dispatch re-drive and the retry bootstrap reachable in an idle
+    /// workspace (issues #337 and #338): with no event flow the watermark
+    /// cannot stay fresh, and a redundant re-dispatch is bounded by
     /// deterministic dispatch ids.
     ///
     /// # Why freshness does not authorize destructive repair
     ///
-    /// [`LedgerFreshness::Current`] is a maximum-id comparison, not a proof
-    /// that the ledger prefix is contiguous. A straggler event `E1` that is
-    /// durable but unfolded, and whose id is at or below the watermark
-    /// (because a concurrent writer appended and folded a higher `E2` first),
-    /// is invisible to that check. If `E1` carries the terminal completion or
-    /// a protective heartbeat for a task the projection still shows as
-    /// RUNNING, force-failing that task overwrites durable evidence with a
-    /// fabricated failure.
+    /// [`LedgerFreshness::Current`] is an epoch comparison, not a proof that
+    /// the ledger prefix is contiguous. A straggler event `E1` that is durable
+    /// but unfolded, because it was appended outside the lock protocol or by
+    /// an earlier acquisition whose compaction failed before a later writer
+    /// published, is invisible to that check. If `E1` carries the terminal
+    /// completion or a protective heartbeat for a task the projection still
+    /// shows as RUNNING, force-failing that task overwrites durable evidence
+    /// with a fabricated failure.
     ///
     /// A re-dispatch made on the same incomplete evidence is recoverable; a
     /// force-fail is not. Destructive repairs therefore still require the
@@ -276,6 +271,20 @@ impl AntiEntropySweeper {
         outbox: &[DispatchOutboxRow],
         now: DateTime<Utc>,
     ) -> Vec<Repair> {
+        self.scan_with_lease_expiry(watermarks, ledger_freshness, tasks, outbox, now, false)
+    }
+
+    /// Scans with conditional lease expiry enabled only after reader rollout.
+    #[must_use]
+    pub fn scan_with_lease_expiry(
+        &self,
+        watermarks: &Watermarks,
+        ledger_freshness: LedgerFreshness,
+        tasks: &[TaskRow],
+        outbox: &[DispatchOutboxRow],
+        now: DateTime<Utc>,
+        lease_expiry_supported: bool,
+    ) -> Vec<Repair> {
         let _guard = TimingGuard::new(|duration| {
             histogram!(
                 metrics_names::ORCH_CONTROLLER_RECONCILE_SECONDS,
@@ -284,10 +293,7 @@ impl AntiEntropySweeper {
             .record(duration.as_secs_f64());
         });
 
-        // Check watermark freshness first. A current ledger scan lets
-        // non-destructive repairs proceed despite wall-clock staleness;
-        // destructive ones still need the wall-clock guard, because the scan
-        // cannot prove a lower-id straggler was folded.
+        // The lag and witness guards remain in force for legacy failures.
         let compaction_lag = now - watermarks.last_processed_at;
         let lag_exceeded = compaction_lag > self.max_compaction_lag;
         let skip_for_lag = ledger_freshness != LedgerFreshness::Current && lag_exceeded;
@@ -295,15 +301,21 @@ impl AntiEntropySweeper {
         // positive evidence that the ledger is behind. Freshness can only
         // withhold that permission, never grant it.
         let block_destructive = lag_exceeded || ledger_freshness == LedgerFreshness::Stale;
-        let repairs = if skip_for_lag {
-            // Skip all repairs when compaction is lagging
+        let mut repairs = if skip_for_lag {
+            // Conditional expiry remains safe when the watermark is old.
             tasks
                 .iter()
                 .filter(|t| self.needs_repair(t, now))
-                .map(|t| Repair::SkippedDueToLag {
-                    run_id: t.run_id.clone(),
-                    task_key: t.task_key.clone(),
-                    compaction_lag_secs: compaction_lag.num_seconds(),
+                .filter_map(|t| {
+                    if lease_expiry_supported && t.state == TaskState::Running {
+                        Self::check_running_task(t, now)
+                    } else {
+                        Some(Repair::SkippedDueToLag {
+                            run_id: t.run_id.clone(),
+                            task_key: t.task_key.clone(),
+                            compaction_lag_secs: compaction_lag.num_seconds(),
+                        })
+                    }
                 })
                 .collect()
         } else {
@@ -318,7 +330,7 @@ impl AntiEntropySweeper {
 
             for task in tasks {
                 if let Some(repair) = self.check_task(task, &dispatched_tasks, outbox, now) {
-                    if block_destructive && repair.is_destructive() {
+                    if block_destructive && repair.is_destructive() && !lease_expiry_supported {
                         repairs.push(Repair::SkippedDueToLag {
                             run_id: task.run_id.clone(),
                             task_key: task.task_key.clone(),
@@ -333,6 +345,21 @@ impl AntiEntropySweeper {
             repairs
         };
 
+        let mut reaps = 0;
+        let mut deferred = 0;
+        repairs.retain(|repair| {
+            if matches!(repair, Repair::FailStaleRunningTask { .. }) {
+                if reaps >= self.max_reaps {
+                    deferred += 1;
+                    return false;
+                }
+                reaps += 1;
+            }
+            true
+        });
+        if deferred > 0 {
+            counter!(metrics_names::LEASE_EXPIRY_LIMIT_TOTAL).increment(deferred);
+        }
         let count = u64::try_from(repairs.len()).unwrap_or(0);
         counter!(
             metrics_names::ORCH_CONTROLLER_ACTIONS_TOTAL,
@@ -450,17 +477,7 @@ impl AntiEntropySweeper {
         dispatched_tasks: &HashSet<(String, String, u32)>,
         now: DateTime<Utc>,
     ) -> Option<Repair> {
-        if task.attempt >= task.max_attempts {
-            return None;
-        }
-        // A missing deadline means the task predates the fold-time retry
-        // scheduling introduced for issue #337 (nothing else ever set
-        // `retry_not_before`). Such a task is already wedged, so bootstrap it
-        // immediately; only a deadline still in the future defers the retry.
-        if task.retry_not_before.is_some_and(|deadline| now < deadline) {
-            return None;
-        }
-        let next_attempt = task.attempt + 1;
+        let next_attempt = Self::due_retry_attempt(task, now)?;
         let key = (task.run_id.clone(), task.task_key.clone(), next_attempt);
         if dispatched_tasks.contains(&key) {
             return None;
@@ -473,6 +490,20 @@ impl AntiEntropySweeper {
         })
     }
 
+    pub(crate) fn due_retry_attempt(task: &TaskRow, now: DateTime<Utc>) -> Option<u32> {
+        if task.attempt >= task.max_attempts {
+            return None;
+        }
+        // A missing deadline means the task predates the fold-time retry
+        // scheduling introduced for issue #337 (nothing else ever set
+        // `retry_not_before`). Such a task is already wedged, so bootstrap it
+        // immediately; only a deadline still in the future defers the retry.
+        if task.retry_not_before.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        Some(task.attempt + 1)
+    }
+
     fn check_running_task(task: &TaskRow, now: DateTime<Utc>) -> Option<Repair> {
         if !Self::running_task_is_stale(task, now) {
             return None;
@@ -483,12 +514,15 @@ impl AntiEntropySweeper {
             task_key: task.task_key.clone(),
             attempt: task.attempt,
             attempt_id,
+            observed_row_version: task.row_version.clone(),
+            observed_last_heartbeat_at: task.last_heartbeat_at,
+            heartbeat_timeout_sec: task.heartbeat_timeout_sec,
             reason: "heartbeat_timeout_anti_entropy".to_string(),
         })
     }
 
     fn running_task_is_stale(task: &TaskRow, now: DateTime<Utc>) -> bool {
-        let Some(reference_time) = task.last_heartbeat_at.or(task.started_at) else {
+        let Some(reference_time) = task.last_heartbeat_at.max(task.started_at) else {
             return false;
         };
         let timeout = Duration::seconds(i64::from(task.heartbeat_timeout_sec));
@@ -503,6 +537,10 @@ mod tests {
 
     fn make_task_row(task_key: &str, state: TaskState, ready_at: Option<DateTime<Utc>>) -> TaskRow {
         TaskRow {
+            fold_capabilities: std::collections::BTreeSet::default(),
+            materialization_code_version: None,
+            materialization_event_id: None,
+            held_output_visibility: Vec::new(),
             run_id: "run1".to_string(),
             task_key: task_key.to_string(),
             state,
@@ -888,6 +926,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn idle_running_attempt_is_reaped_after_heartbeat_timeout() {
+        let now = Utc::now();
+        let silence_started = now - Duration::seconds(331);
+        let mut watermarks = fresh_watermarks(now);
+        watermarks.last_processed_at = silence_started;
+        let mut task = make_task_row("extract", TaskState::Running, None);
+        task.heartbeat_timeout_sec = 300;
+        task.last_heartbeat_at = Some(silence_started);
+
+        let repairs = AntiEntropySweeper::with_defaults().scan_with_lease_expiry(
+            &watermarks,
+            LedgerFreshness::Current,
+            &[task],
+            &[],
+            now,
+            true,
+        );
+        assert!(matches!(
+            repairs.as_slice(),
+            [Repair::FailStaleRunningTask { .. }]
+        ));
+    }
+
+    #[test]
+    fn heartbeat_deadline_uses_the_later_of_start_and_heartbeat() {
+        let now = Utc::now();
+        let mut task = make_task_row("extract", TaskState::Running, None);
+        task.started_at = Some(now - Duration::seconds(10));
+        task.last_heartbeat_at = Some(now - Duration::seconds(200));
+        assert!(!AntiEntropySweeper::running_task_is_stale(&task, now));
+        task.started_at = Some(now - Duration::seconds(200));
+        task.last_heartbeat_at = None;
+        assert!(AntiEntropySweeper::running_task_is_stale(&task, now));
+    }
+
+    #[test]
+    fn expiry_burst_is_bounded_per_activation() {
+        let now = Utc::now();
+        let mut watermarks = fresh_watermarks(now);
+        watermarks.last_processed_at = now - Duration::hours(1);
+        let tasks: Vec<_> = (0..101)
+            .map(|index| {
+                let mut task = make_task_row(&format!("task{index}"), TaskState::Running, None);
+                task.started_at = Some(now - Duration::hours(1));
+                task
+            })
+            .collect();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let repairs = metrics::with_local_recorder(&recorder, || {
+            AntiEntropySweeper::with_defaults().scan_with_lease_expiry(
+                &watermarks,
+                LedgerFreshness::Stale,
+                &tasks,
+                &[],
+                now,
+                true,
+            )
+        });
+        assert_eq!(repairs.len(), 100);
+        assert!(
+            handle
+                .render()
+                .contains("arco_flow_lease_expiry_limit_total 1")
+        );
+        let limited = AntiEntropySweeper::with_defaults()
+            .with_max_reaps(2)
+            .scan_with_lease_expiry(&watermarks, LedgerFreshness::Stale, &tasks, &[], now, true);
+        assert_eq!(limited.len(), 2);
+    }
+
     /// Issue #338 regression: at default configuration
     /// (`heartbeat_timeout_sec` = 300 from the planner default, 30s grace,
     /// 5-minute compaction-lag guard) a zombie task in an idle workspace MUST
@@ -918,8 +1028,8 @@ mod tests {
         assert_eq!(unproven.len(), 1);
         assert!(matches!(unproven[0], Repair::SkippedDueToLag { .. }));
 
-        // A current ledger scan is a maximum-id comparison, not a proof that
-        // the folded prefix is contiguous, so it must NOT authorise the
+        // Current freshness is an epoch comparison, not a proof that the
+        // folded prefix is contiguous, so it must NOT authorise the
         // destructive reap while the watermark is stale.
         let with_freshness = sweeper.scan_with_ledger_freshness(
             &watermarks,
@@ -932,7 +1042,7 @@ mod tests {
         assert!(
             matches!(with_freshness[0], Repair::SkippedDueToLag { .. }),
             "ledger freshness must not authorise force-failing a RUNNING task \
-             on evidence that cannot exclude a lower-id straggler: {:?}",
+             on evidence that cannot exclude an unfolded straggler: {:?}",
             with_freshness[0]
         );
 
@@ -957,10 +1067,11 @@ mod tests {
         }
     }
 
-    /// H4: a durable-but-unfolded straggler below the watermark makes the
-    /// projection's RUNNING row untrustworthy. Freshness must not turn that
-    /// row into a fabricated terminal failure, while the non-destructive
-    /// dispatch re-drive that issue #338 needs stays reachable.
+    /// H4: a durable-but-unfolded straggler the freshness witness cannot see
+    /// makes the projection's RUNNING row untrustworthy. Freshness must not
+    /// turn that row into a fabricated terminal failure, while the
+    /// non-destructive dispatch re-drive that issue #338 needs stays
+    /// reachable.
     #[test]
     fn ledger_freshness_bypass_covers_redrive_but_not_force_fail() {
         let now = Utc::now();
@@ -1108,5 +1219,50 @@ mod tests {
 
         // Running tasks are handled by heartbeat, not anti-entropy
         assert!(repairs.is_empty());
+    }
+
+    /// #337: in an idle workspace the watermark is stale only because nothing
+    /// happened. A due retry may bypass the compaction-lag guard on Current
+    /// freshness and on nothing weaker: Stale and Unchecked keep the guard.
+    #[test]
+    fn retry_wait_bootstrap_bypasses_lag_guard_only_on_current_freshness() {
+        let now = Utc::now();
+        let sweeper = AntiEntropySweeper::with_defaults();
+        let watermarks = stale_watermarks(now);
+
+        let mut task = make_task_row("extract", TaskState::RetryWait, None);
+        task.attempt = 1;
+        task.max_attempts = 3;
+        task.retry_not_before = Some(now - Duration::seconds(1));
+
+        let current = sweeper.scan_with_ledger_freshness(
+            &watermarks,
+            LedgerFreshness::Current,
+            std::slice::from_ref(&task),
+            &[],
+            now,
+        );
+        assert!(
+            matches!(
+                current.as_slice(),
+                [Repair::CreateDispatchOutbox { attempt: 2, reason, .. }]
+                    if reason == "retry_wait_bootstrap"
+            ),
+            "Current freshness must bootstrap the due retry: {current:?}"
+        );
+
+        for freshness in [LedgerFreshness::Stale, LedgerFreshness::Unchecked] {
+            let repairs = sweeper.scan_with_ledger_freshness(
+                &watermarks,
+                freshness,
+                std::slice::from_ref(&task),
+                &[],
+                now,
+            );
+            assert!(
+                matches!(repairs.as_slice(), [Repair::SkippedDueToLag { .. }]),
+                "{freshness:?} freshness must keep the compaction-lag guard: {repairs:?}"
+            );
+        }
     }
 }

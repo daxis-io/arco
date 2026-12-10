@@ -91,7 +91,7 @@ Compatibility fallback:
 
 Alerts source of truth:
 
-- `infra/monitoring/alerts.yaml`
+- `monitoring/alerts.yaml`
 
 PI-2 alerts:
 
@@ -103,7 +103,7 @@ PI-2 alerts:
 
 Dashboard:
 
-- `infra/monitoring/dashboard.json`
+- `monitoring/dashboard.json`
 
 PI-2 dashboard panels:
 
@@ -135,10 +135,10 @@ cargo test -p arco-catalog
 cargo test -p arco-compactor
 cargo test -p arco-flow --features test-utils
 cargo test -p arco-api --lib
-promtool check rules infra/monitoring/alerts.yaml
-promtool test rules infra/monitoring/tests/control_plane_repair_alerts.test.yaml
-promtool test rules infra/monitoring/tests/observability_gate4_alert_drill.test.yaml
-promtool test rules infra/monitoring/tests/observability_orch_alert_drill.test.yaml
+promtool check rules monitoring/alerts.yaml
+promtool test rules monitoring/tests/control_plane_repair_alerts.test.yaml
+promtool test rules monitoring/tests/observability_gate4_alert_drill.test.yaml
+promtool test rules monitoring/tests/observability_orch_alert_drill.test.yaml
 ```
 
 Observed results:
@@ -149,10 +149,10 @@ Observed results:
 - `cargo test -p arco-compactor` exited `0`
 - `cargo test -p arco-flow --features test-utils` exited `0`
 - `cargo test -p arco-api --lib` exited `0`
-- `promtool check rules infra/monitoring/alerts.yaml` reported `SUCCESS: 24 rules found`
-- `promtool test rules infra/monitoring/tests/control_plane_repair_alerts.test.yaml` reported `SUCCESS`
-- `promtool test rules infra/monitoring/tests/observability_gate4_alert_drill.test.yaml` reported `SUCCESS`
-- `promtool test rules infra/monitoring/tests/observability_orch_alert_drill.test.yaml` reported `SUCCESS`
+- `promtool check rules monitoring/alerts.yaml` reported `SUCCESS: 24 rules found`
+- `promtool test rules monitoring/tests/control_plane_repair_alerts.test.yaml` reported `SUCCESS`
+- `promtool test rules monitoring/tests/observability_gate4_alert_drill.test.yaml` reported `SUCCESS`
+- `promtool test rules monitoring/tests/observability_orch_alert_drill.test.yaml` reported `SUCCESS`
 
 Verification note:
 

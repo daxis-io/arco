@@ -1,0 +1,74 @@
+# Flow worker-pull local qualification
+
+The pull profile starts from Arco main `3dec5193208433bbd206e2cffacd0b7934be1007` and serves one fresh tenant/workspace. Flow owns admission, cancellation, dispatch identity, attempts, retry timing, and execution authorization. A permit limits current authorizations. Lease expiry cannot stop a process that is already running.
+
+## Manifest migration
+
+Worker-pull pilot operators must redeploy manifests with `publishesOutput: false`
+on every asset without a native Delta `io`. Otherwise deployment and `POST /runs`
+reject the asset with `worker-pull pilot assets without a native Delta output must
+declare publishesOutput: false`. Re-posting an old pilot manifest with the same
+idempotency key returns 400 because validation precedes the idempotency lookup;
+redeploy the corrected manifest with a new idempotency key. Previously accepted runs keep their frozen
+plans and are unaffected. A native Delta destination must retain the default output
+requirement; opted-out upstream assets may run before it.
+
+## Host and worker contract
+
+- Configure `WorkerPull` with one workspace-rooted store, a stable claim key, a callback base URL, an operator credential, distinct worker session credentials, and one to eight permits. The selected manifest binds the claim key, URL, and permit count. Use the profile as the exclusive writer for that workspace.
+- The operator submits the existing `AcceptedRunPlan` through `WorkerPull::accept_plan`. Flow preserves the original plan, execution payload, run key, and accepted event identities. The selected revision admits the plan before the dispatcher can publish a pending outbox row. The operator uses `WorkerPull::cancel_run` to order cancellation with the same authority.
+- The worker posts `{"requestId":"..."}` to `/api/v1/tasks/claim` with its session credential. Generate one stable ID per pull intent. A selected grant binds the ID to that session for the claim lifetime and 24 hours after release. `busy` and `empty` are observations, so the same ID can be retried. A different session cannot replay an accepted ID.
+- The grant includes the existing worker envelope, a permit slot, a generation, the original `startBefore`, and the current `leaseExpiresAt`. The generation identifies the claim within the workspace. Use the envelope's task token on the existing `started`, `heartbeat`, and `completed` paths, and use the authenticated session ID as `workerId`. An active replay preserves the envelope and reports the current lease. A completed replay includes the accepted outcome and time.
+- Start before the 15-second lease expires. Starting changes the lease to the task's heartbeat timeout. Each accepted heartbeat can extend that lease within the capability's 24-hour lifetime. An unstarted expiry can reissue the same logical attempt at a higher generation. A running expiry records a regular Flow completion fact and uses Flow's existing retry policy. Completion and matched permit release are one selected revision.
+
+## Recovery and limits
+
+The existing fenced orchestration manifest pointer selects every pull transition. The new schema records the exact accepted facts inline with each immutable successor and carries live permits and bounded replay history forward. A snapshot prepared before a failed CAS is unreachable from the selected parent chain. The next pull proposal uses its new lock sequence as the canonical numeric manifest ID, so an abandoned snapshot cannot occupy the next candidate slot. The existing reconciler protects selected lineage and its artifacts. Frozen accepted plans remain in their immutable accepted-plan namespace.
+
+Call operator-authenticated `POST /run` on the pull router for one control invocation. The push service keeps its own `POST /run` contract. The pull response reports `observedRevision`, how many dispatches or releases advanced, whether immediate work remains, and the earliest lease or retry deadline. Schedule recurring invocations outside the HTTP or worker process. Use a fixed cadence that can observe new work before an old deadline hint. Storage, lock, or uncertain publication errors return a retryable response.
+
+### Packaged worker
+
+Run `arco_flow_worker pull-once <request-id>` for one managed Delta pilot task. Set `ARCO_FLOW_API_URL` to the Arco HTTP origin, `ARCO_FLOW_TENANT_ID` and `ARCO_FLOW_WORKSPACE_ID` to the pilot scope, and `ARCO_FLOW_WORKER_ID` and `ARCO_FLOW_WORKER_PULL_SESSION_TOKEN` to the configured worker session ID and credential. The pilot's callback base URL is that origin followed by `/worker-pull`.
+
+The worker builds a small sample Parquet file in the managed fixture's `id` and `amount` schema and sends it through the claim-aware stage and commit endpoints. Catalog's commit selects the receipt and Flow releases the permit. A successful invocation prints `published` with the receipt or returns Flow's claim status. Reuse the request ID after an uncertain reply. A `completed` replay returns Flow's selected outcome.
+
+The proof admits up to 128 tasks over the workspace lifetime and retains up to 1,024 claim receipts. One advance processes at most eight changes and selects at most one revision. Conflict retries reload the visible head and re-evaluate. Invocations have a five-second timeout. The work scan follows the scoped selected projection. Capacity checks first recover due current permits from the already selected callback facts.
+
+## Managed Delta root lifecycle
+
+Use `PUT /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to register the workspace location derived from `ARCO_MANAGED_DELTA_ROOT`. Use a canonical UUIDv7 for the root ID. A new root returns `201`, and repeating the same request returns the existing active record with `200`. The UC-compatible PUT invokes the same Arco Catalog operation.
+
+Use `DELETE /api/v1/workspaces/{workspace}/storage-governance/managed-roots/{root_id}` with metastore `MANAGE` permission to revoke a managed root, including when the UC API is disabled. The UC-compatible DELETE invokes the same Arco Catalog operation.
+
+For an allocated pilot table, revocation closes native publication admission in the selected Flow manifest. If an intent is already selected, DELETE returns `409` with `managed_root_native_delta_draining` and leaves the root active. The recurring `/worker-pull/run` wake can complete the selected append and release its permit. Retry DELETE after the drain. A `200` response means the root is revoked, and a repeated DELETE returns the same tombstone.
+
+Use this contract for the configured pilot table and route its managed-root revocation through replicas running the same pilot configuration. The gate orders Delta log publication and root revocation. It does not cover direct writers, other catalog mutations, or intents already stranded by a root revoked before this protocol.
+
+## Reproduce
+
+Run the Rust checks from the isolated checkout.
+
+```sh
+cargo shared test --locked --offline -j 1 -p arco-flow --lib
+cargo shared build --locked --offline -j 1 -p arco-flow --example operator_owned_worker_pull
+```
+
+Copy the example executable from the target directory reported by `cargo shared metadata --locked --offline --format-version 1 --no-deps` into a new evidence directory. Run the supervisor against that copy with a fresh output directory.
+
+```sh
+python3 crates/arco-flow/examples/operator_owned_worker_pull/qualify.py \
+  /path/to/copied/operator_owned_worker_pull /path/to/new/wake-proof
+```
+
+The supervisor invokes the pull router in a fresh process for each request. Each invocation reopens the same local disk fixture. The driver exercises backlog progress across multiple bounded calls, admission with no wake registration, a later deadline hint that would hide newly ready work, and an earlier hint made stale by a committed heartbeat. The file fixture supports sequential process ownership. Provider operation, live rollout, cross-attempt native writes, and native publication receipts remain outside this qualification.
+
+The native lifecycle proof seeds fixture privileges, creates the root and table through Arco HTTP, commits Delta metadata, and exercises Flow recovery and revocation with the UC API disabled. Use copied AWS-feature `arco-api` and `worker_pull_delta_fixture` executables with local versioned MinIO.
+
+```sh
+python3 crates/arco-api/tests/worker_pull_native_delta_recovery_proof.py \
+  /path/to/arco-api /path/to/worker_pull_delta_fixture /path/to/new/lifecycle-proof \
+  --api-sha256 <api-sha256> --seeder-sha256 <seeder-sha256> --native-provision
+```
+
+Add `--worker /path/to/arco_flow_worker --worker-sha256 <worker-sha256>` to run the workload in the packaged worker process. The driver interrupts the API before it returns the publication result, observes the independent wake recover it, and checks the Delta log, worker replay, and the released permit. For the hosted run, use the same options with `--hosted-run <run-id>` and pass the approved Ohio conformance prefix's scoped STS credential document on standard input.

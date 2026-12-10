@@ -1,6 +1,9 @@
 //! Arco Flow orchestration micro-compactor service.
+//!
+//! Drains on `SIGTERM`/`SIGINT` (the repair automation loop finishes its
+//! current pass first), serves `/ready`, and can expose `/metrics` on the
+//! internal `ARCO_METRICS_ADDR` listener (see [`arco_flow::service`]).
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -18,11 +21,14 @@ use chrono::Utc;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
+use arco_core::lifecycle::{Lifecycle, Shutdown};
 use arco_core::observability::{LogFormat, init_logging};
 use arco_core::orchestration_compaction::{
-    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRebuildRequest,
+    OrchestrationCompactRequest, OrchestrationCompactionResponse, OrchestrationRestoreCutRequest,
+    OrchestrationSalvageRebuildRequest,
 };
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::{InternalOidcConfig, InternalOidcError, InternalOidcVerifier, ScopedStorage};
@@ -36,9 +42,11 @@ use arco_flow::orchestration::compactor::{
     CompactionResult, MicroCompactor, OrchestrationReconciler, OrchestrationReconciliationReport,
     OrchestrationRepairResult, OrchestrationRepairScope,
 };
+use arco_flow::service::{FlowService, arm_process_exit, lifecycle_from_env, serve_after_startup};
 use arco_storage::from_bucket;
 
 const REBUILD_MANIFEST_PREFIX: &str = "state/orchestration/rebuilds/";
+const RETAINED_CUT_PREFIX: &str = "state/orchestration/recovery-cuts/";
 const ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV: &str =
     "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE";
 const ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV: &str =
@@ -80,25 +88,34 @@ struct RepairAutomationConfig {
     mode: RepairAutomationMode,
     interval: Duration,
     scope: OrchestrationRepairScope,
+    warn_implicit_disabled: bool,
 }
 
 impl Default for RepairAutomationConfig {
     fn default() -> Self {
         Self {
-            // Destructive automation is opt-in: the default reports findings
-            // without deleting anything. Set
-            // ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce to enable
-            // enforcement deliberately (#357).
-            mode: RepairAutomationMode::DryRun,
-            interval: Duration::from_secs(300),
+            // Zero idle requires explicit opt-in to the resident repair loop.
+            mode: RepairAutomationMode::Disabled,
+            interval: Duration::from_mins(5),
             scope: OrchestrationRepairScope::Full,
+            warn_implicit_disabled: false,
         }
     }
 }
 
 impl RepairAutomationConfig {
+    const fn should_spawn_loop(&self) -> bool {
+        !matches!(self.mode, RepairAutomationMode::Disabled)
+    }
+
     fn from_env() -> Result<Self> {
-        Self::from_env_reader(|key| std::env::var(key).ok())
+        let config = Self::from_env_reader(|key| std::env::var(key).ok())?;
+        if config.warn_implicit_disabled {
+            tracing::warn!(
+                "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS or ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE is set but ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE is unset; the repair loop is disabled"
+            );
+        }
+        Ok(config)
     }
 
     fn from_env_reader<F>(mut read_env: F) -> Result<Self>
@@ -106,11 +123,15 @@ impl RepairAutomationConfig {
         F: FnMut(&str) -> Option<String>,
     {
         let mut config = Self::default();
+        let mode = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV);
+        let interval = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV);
+        let scope = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV);
+        config.warn_implicit_disabled = mode.is_none() && (interval.is_some() || scope.is_some());
 
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV) {
+        if let Some(raw) = mode {
             config.mode = RepairAutomationMode::parse(&raw)?;
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV) {
+        if let Some(raw) = interval {
             let secs = raw.parse::<u64>().map_err(|_| {
                 Error::configuration(format!(
                     "invalid {ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV}: expected u64 seconds"
@@ -118,7 +139,7 @@ impl RepairAutomationConfig {
             })?;
             config.interval = Duration::from_secs(secs.max(1));
         }
-        if let Some(raw) = read_env(ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV) {
+        if let Some(raw) = scope {
             config.scope = match raw.trim().to_ascii_lowercase().as_str() {
                 "current_head_only" => OrchestrationRepairScope::CurrentHeadOnly,
                 "full" => OrchestrationRepairScope::Full,
@@ -258,21 +279,24 @@ async fn metrics_handler() -> impl IntoResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompactorEndpoint {
     Compact,
-    Rebuild,
+    Salvage,
+    Restore,
 }
 
 impl CompactorEndpoint {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Compact => "compact",
-            Self::Rebuild => "rebuild",
+            Self::Salvage => "salvage_rebuild",
+            Self::Restore => "restore",
         }
     }
 
     const fn fenced_contract_message(self) -> &'static str {
         match self {
             Self::Compact => "compact requests must include fencing_token and lock_path",
-            Self::Rebuild => "rebuild requests must include fencing_token and lock_path",
+            Self::Salvage => "salvage rebuild requests must include fencing_token and lock_path",
+            Self::Restore => "restore requests must include fencing_token and lock_path",
         }
     }
 }
@@ -346,6 +370,29 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
+async fn refresh_fold_capability_handler(
+    State(state): State<AppState>,
+) -> std::result::Result<StatusCode, ApiError> {
+    use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+    use arco_flow::orchestration::flow_service::publish_lease_expiry_marker;
+
+    if !state.compactor.lease_expiry_fold_enabled() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let manifest = state.compactor.load_current_manifest_only().await?;
+    if manifest.uses_worker_pull() {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "fold capability refresh is not supported for worker-pull workspaces".into(),
+        });
+    }
+    if !manifest_supports(&manifest, LEASE_EXPIRY_V1) {
+        publish_lease_expiry_marker(&state.storage, &state.compactor).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn compact_handler(
     State(state): State<AppState>,
     Json(raw_request): Json<serde_json::Value>,
@@ -356,6 +403,17 @@ async fn compact_handler(
     );
     let request =
         parse_request::<OrchestrationCompactRequest>(CompactorEndpoint::Compact, raw_request)?;
+    if let Some(capability) = arco_flow::orchestration::fold_capabilities::first_unsupported(
+        &request.required_fold_capabilities,
+    ) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!(
+                "compaction requires fold capability '{capability}', which this compactor does \
+                 not implement"
+            ),
+        });
+    }
 
     let CompactionResult {
         events_processed,
@@ -367,8 +425,9 @@ async fn compact_handler(
         repair_pending,
     } = state
         .compactor
-        .compact_events_fenced(
+        .compact_events_fenced_requiring(
             request.event_paths,
+            &request.required_fold_capabilities.into_iter().collect(),
             request.fencing_token,
             &request.lock_path,
         )
@@ -385,21 +444,23 @@ async fn compact_handler(
     }))
 }
 
-async fn rebuild_handler(
+async fn salvage_rebuild_handler(
     State(state): State<AppState>,
     Json(raw_request): Json<serde_json::Value>,
 ) -> std::result::Result<Json<OrchestrationCompactionResponse>, ApiError> {
     log_compactor_request(
-        CompactorEndpoint::Rebuild,
+        CompactorEndpoint::Salvage,
         request_id_from_raw(&raw_request),
     );
-    let request =
-        parse_request::<OrchestrationRebuildRequest>(CompactorEndpoint::Rebuild, raw_request)?;
-    if !is_valid_rebuild_manifest_path(&request.rebuild_manifest_path) {
+    let request = parse_request::<OrchestrationSalvageRebuildRequest>(
+        CompactorEndpoint::Salvage,
+        raw_request,
+    )?;
+    if !is_valid_rebuild_manifest_path(&request.salvage_manifest_path) {
         return Err(ApiError {
             status: StatusCode::BAD_REQUEST,
             message: format!(
-                "invalid rebuild_manifest_path: expected '{REBUILD_MANIFEST_PREFIX}*.json'"
+                "invalid salvage_manifest_path: expected '{REBUILD_MANIFEST_PREFIX}*.json'"
             ),
         });
     }
@@ -414,8 +475,8 @@ async fn rebuild_handler(
         repair_pending,
     } = state
         .compactor
-        .rebuild_from_ledger_manifest_path_fenced(
-            &request.rebuild_manifest_path,
+        .salvage_from_ledger_manifest_path_fenced(
+            &request.salvage_manifest_path,
             request.fencing_token,
             &request.lock_path,
         )
@@ -430,6 +491,76 @@ async fn rebuild_handler(
         visibility_status: visibility_status.into(),
         repair_pending,
     }))
+}
+
+async fn restore_handler(
+    State(state): State<AppState>,
+    Json(raw_request): Json<serde_json::Value>,
+) -> std::result::Result<Json<OrchestrationCompactionResponse>, ApiError> {
+    log_compactor_request(
+        CompactorEndpoint::Restore,
+        request_id_from_raw(&raw_request),
+    );
+    let request =
+        parse_request::<OrchestrationRestoreCutRequest>(CompactorEndpoint::Restore, raw_request)?;
+    if !is_valid_retained_cut_path(&request.retained_cut_path) {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("invalid retained_cut_path: expected '{RETAINED_CUT_PREFIX}*.json'"),
+        });
+    }
+    let cut = state
+        .storage
+        .get_raw(&request.retained_cut_path)
+        .await
+        .map_err(Error::from)?;
+    let actual_digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
+    if actual_digest != request.retained_cut_sha256 {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            message: "retained cut digest does not match the trusted recovery inventory".into(),
+        });
+    }
+    let CompactionResult {
+        events_processed,
+        delta_id,
+        manifest_id,
+        manifest_revision,
+        pointer_version,
+        visibility_status,
+        repair_pending,
+    } = state
+        .compactor
+        .restore_selected_cut(
+            &cut,
+            request.expected_destination_pointer_version.as_deref(),
+            request.fencing_token,
+            &request.lock_path,
+        )
+        .await?;
+    Ok(Json(OrchestrationCompactionResponse {
+        events_processed,
+        delta_id,
+        manifest_id,
+        manifest_revision,
+        pointer_version,
+        visibility_status: visibility_status.into(),
+        repair_pending,
+    }))
+}
+
+async fn export_handler(State(state): State<AppState>) -> std::result::Result<Response, ApiError> {
+    let cut = state.compactor.export_selected_cut().await?;
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&cut)));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("x-arco-retained-cut-sha256", digest)
+        .body(Body::from(cut))
+        .map_err(|error| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("failed to build retained-cut response: {error}"),
+        })
 }
 
 async fn reconcile_handler(
@@ -624,7 +755,7 @@ async fn run_repair_automation_once(state: &AppState) {
     record_orch_repair_automation_run(mode, scope, status);
 }
 
-async fn run_repair_automation_loop(state: AppState) {
+async fn run_repair_automation_loop(state: AppState, shutdown: Shutdown) {
     if state.repair_automation.mode == RepairAutomationMode::Disabled {
         return;
     }
@@ -640,7 +771,16 @@ async fn run_repair_automation_loop(state: AppState) {
     interval_timer.tick().await;
 
     loop {
-        interval_timer.tick().await;
+        // Shutdown first: a tick that is ready at the same time must not
+        // start another pass.
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => {
+                tracing::info!("orchestration repair automation stopped for shutdown");
+                return;
+            }
+            _ = interval_timer.tick() => {}
+        }
         run_repair_automation_once(&state).await;
     }
 }
@@ -652,6 +792,14 @@ fn required_env(key: &str) -> Result<String> {
 fn is_valid_rebuild_manifest_path(path: &str) -> bool {
     !path.is_empty()
         && path.starts_with(REBUILD_MANIFEST_PREFIX)
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+fn is_valid_retained_cut_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with(RETAINED_CUT_PREFIX)
         && std::path::Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
@@ -689,15 +837,11 @@ fn parse_bool_env(key: &str) -> bool {
 fn load_tenant_secret() -> Result<Vec<u8>> {
     let require_secret = parse_bool_env("ARCO_REQUIRE_TENANT_SECRET");
     let raw = std::env::var("ARCO_TENANT_SECRET_B64").ok();
-    let secret = raw.map_or_else(Vec::new, |value| match STANDARD.decode(value.as_bytes()) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "invalid ARCO_TENANT_SECRET_B64; using empty secret"
-            );
+    let secret = raw.map_or_else(Vec::new, |value| {
+        STANDARD.decode(value.as_bytes()).unwrap_or_else(|_| {
+            tracing::warn!("invalid ARCO_TENANT_SECRET_B64; using empty secret");
             Vec::new()
-        }
+        })
     });
 
     if secret.is_empty() {
@@ -724,7 +868,7 @@ fn build_internal_auth_from_config(
 ) -> Result<Arc<InternalAuthState>> {
     let config = config.ok_or_else(|| {
         Error::configuration(
-            "internal auth is required for /compact, /rebuild, and /internal/reconcile; configure ARCO_INTERNAL_AUTH_ISSUER, ARCO_INTERNAL_AUTH_AUDIENCE, and an allowed principal",
+            "internal auth is required for /compact, /export, /legacy/salvage-rebuild, /restore, and /internal/reconcile; configure ARCO_INTERNAL_AUTH_ISSUER, ARCO_INTERNAL_AUTH_AUDIENCE, and an allowed principal",
         )
     })?;
     if !config.enforce {
@@ -777,7 +921,13 @@ async fn internal_auth_middleware(
 fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Router {
     let mutation_routes = Router::new()
         .route("/compact", post(compact_handler))
-        .route("/rebuild", post(rebuild_handler))
+        .route(
+            "/internal/refresh-fold-capability",
+            post(refresh_fold_capability_handler),
+        )
+        .route("/legacy/salvage-rebuild", post(salvage_rebuild_handler))
+        .route("/restore", post(restore_handler))
+        .route("/export", post(export_handler))
         .route("/internal/reconcile", post(reconcile_handler))
         .route_layer(middleware::from_fn_with_state(
             internal_auth,
@@ -794,7 +944,14 @@ fn build_router(state: AppState, internal_auth: Arc<InternalAuthState>) -> Route
 #[tokio::main]
 async fn main() -> Result<()> {
     init_logging(log_format_from_env());
+    let lifecycle = lifecycle_from_env()?;
+    let exit = arm_process_exit(&lifecycle)?;
+    exit.finish(serve_after_startup(&lifecycle, async { start(&lifecycle) }).await)
+}
 
+/// Builds the service from the environment; `serve_after_startup` abandons
+/// it if a shutdown signal arrives first.
+fn start(lifecycle: &Lifecycle) -> Result<FlowService> {
     let tenant_id = required_env("ARCO_TENANT_ID")?;
     let workspace_id = required_env("ARCO_WORKSPACE_ID")?;
     let bucket = required_env("ARCO_STORAGE_BUCKET")?;
@@ -802,7 +959,7 @@ async fn main() -> Result<()> {
     let tenant_secret = load_tenant_secret()?;
     let internal_auth = build_internal_auth()?;
     let repair_automation = RepairAutomationConfig::from_env()?;
-    init_metrics();
+    let metrics_handle = init_metrics();
     arco_flow::metrics::register_metrics();
 
     let backend = from_bucket(&bucket)?;
@@ -815,26 +972,43 @@ async fn main() -> Result<()> {
         "loaded orchestration compactor production config"
     );
 
+    let mut compactor = MicroCompactor::with_tenant_secret(storage.clone(), tenant_secret);
+    if let Some(raw) = std::env::var_os("ARCO_FLOW_REPLAY_KEYS_B64") {
+        let keys: Vec<String> =
+            serde_json::from_str(raw.to_str().unwrap_or_default()).map_err(|_| {
+                Error::configuration(
+                    "ARCO_FLOW_REPLAY_KEYS_B64 must be a JSON array of base64 keys",
+                )
+            })?;
+        for encoded in keys {
+            let key = STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::configuration("invalid base64 in ARCO_FLOW_REPLAY_KEYS_B64"))?;
+            compactor = compactor.with_historical_replay_key(key);
+        }
+    }
     let state = AppState {
-        compactor: MicroCompactor::with_tenant_secret(storage.clone(), tenant_secret),
+        compactor,
         storage,
         repair_automation: repair_automation.clone(),
         repair_backlog: Arc::new(Mutex::new(RepairBacklogState::default())),
     };
 
     let app = build_router(state.clone(), internal_auth);
-    if repair_automation.mode != RepairAutomationMode::Disabled {
-        tokio::spawn(run_repair_automation_loop(state.clone()));
+    if repair_automation.should_spawn_loop() {
+        // Tracked by the lifecycle: the drain joins it after its current pass.
+        drop(lifecycle.spawn_background(run_repair_automation_loop(
+            state,
+            lifecycle.shutdown().clone(),
+        )));
     }
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::configuration(format!("failed to bind: {e}")))?;
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| Error::configuration(format!("server error: {e}")))
+    Ok(FlowService {
+        name: "arco-flow-compactor",
+        port,
+        app,
+        metrics: Some(metrics_handle),
+    })
 }
 
 #[cfg(test)]
@@ -1063,10 +1237,10 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_request_requires_fencing_token() {
-        let raw = r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json"}"#;
-        let error =
-            serde_json::from_str::<OrchestrationRebuildRequest>(raw).expect_err("must reject");
+    fn salvage_request_requires_fencing_token() {
+        let raw = r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json"}"#;
+        let error = serde_json::from_str::<OrchestrationSalvageRebuildRequest>(raw)
+            .expect_err("must reject");
         assert!(
             error.to_string().contains("fencing_token") || error.to_string().contains("lock_path"),
             "expected missing fenced field error, got {error}"
@@ -1074,13 +1248,13 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_request_rejects_epoch_payload() {
+    fn salvage_request_rejects_epoch_payload() {
         let raw = r#"{
-            "rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json",
+            "salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json",
             "epoch":9
         }"#;
-        let error =
-            serde_json::from_str::<OrchestrationRebuildRequest>(raw).expect_err("must reject");
+        let error = serde_json::from_str::<OrchestrationSalvageRebuildRequest>(raw)
+            .expect_err("must reject");
         assert!(
             error.to_string().contains("epoch"),
             "expected legacy alias error, got {error}"
@@ -1109,17 +1283,18 @@ mod tests {
     }
 
     #[test]
-    fn repair_automation_config_defaults_to_non_destructive_dry_run() {
+    fn repair_automation_config_defaults_to_no_loop() {
         let config =
             RepairAutomationConfig::from_env_reader(|_| None).expect("default repair config");
 
         assert_eq!(
             config.mode,
-            RepairAutomationMode::DryRun,
-            "destructive repair enforcement must be explicit opt-in (#357)"
+            RepairAutomationMode::Disabled,
+            "the default must not spawn the repair loop"
         );
-        assert_eq!(config.interval, std::time::Duration::from_secs(300));
+        assert_eq!(config.interval, std::time::Duration::from_mins(5));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+        assert!(!config.should_spawn_loop());
     }
 
     #[test]
@@ -1133,8 +1308,59 @@ mod tests {
         .expect("parse repair automation config");
 
         assert_eq!(config.mode, RepairAutomationMode::Enforce);
+        assert!(config.should_spawn_loop());
         assert_eq!(config.interval, std::time::Duration::from_secs(42));
         assert_eq!(config.scope, OrchestrationRepairScope::Full);
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_dry_run_spawns_loop() {
+        let config = RepairAutomationConfig::from_env_reader(|key| {
+            (key == "ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE").then(|| "dry_run".to_string())
+        })
+        .expect("parse repair automation config");
+        assert_eq!(config.mode, RepairAutomationMode::DryRun);
+        assert!(config.should_spawn_loop());
+    }
+
+    #[test]
+    fn repair_automation_config_explicit_disabled_does_not_spawn_or_warn() {
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("disabled".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV => Some("full".to_string()),
+            _ => None,
+        })
+        .expect("parse repair automation config");
+        assert!(!config.should_spawn_loop());
+        assert!(!config.warn_implicit_disabled);
+    }
+
+    #[test]
+    fn repair_automation_config_warns_only_for_implicit_disabled_with_loop_settings() {
+        for key in [
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV,
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV,
+        ] {
+            let value = if key == ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_SCOPE_ENV {
+                "full"
+            } else {
+                "300"
+            };
+            let config = RepairAutomationConfig::from_env_reader(|name| {
+                (name == key).then(|| value.to_string())
+            })
+            .expect("parse repair automation config");
+            assert!(config.warn_implicit_disabled);
+        }
+        let config = RepairAutomationConfig::from_env_reader(|_| None).expect("default config");
+        assert!(!config.warn_implicit_disabled);
+        let config = RepairAutomationConfig::from_env_reader(|key| match key {
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_MODE_ENV => Some("dry_run".to_string()),
+            ARCO_FLOW_COMPACTOR_REPAIR_AUTOMATION_INTERVAL_SECS_ENV => Some("300".to_string()),
+            _ => None,
+        })
+        .expect("parse opted-in config");
+        assert!(!config.warn_implicit_disabled);
     }
 
     #[test]
@@ -1310,6 +1536,201 @@ mod tests {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
+    fn refresh_request(authenticated: bool) -> Request<Body> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/internal/refresh-fold-capability");
+        if authenticated {
+            let token = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                &serde_json::json!({
+                    "sub": "svc-flow-compactor",
+                    "iss": "https://accounts.google.com",
+                    "aud": "https://flow-compactor.internal",
+                    "exp": (Utc::now() + Duration::minutes(5)).timestamp(),
+                }),
+                &jsonwebtoken::EncodingKey::from_secret(b"test-secret"),
+            )
+            .expect("sign internal token");
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::empty()).expect("refresh request")
+    }
+
+    async fn assert_refresh_lock_absent(state: &AppState) {
+        assert!(
+            state
+                .storage
+                .backend()
+                .head(arco_flow::orchestration_compaction_lock_path())
+                .await
+                .expect("read lock metadata")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_route_authenticates_and_honors_compactor_flag() {
+        use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+
+        let mut off = test_state();
+        off.compactor = off.compactor.with_lease_expiry_fold_support(false);
+        let _ = off
+            .storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from_static(b"not a manifest"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed unreadable manifest");
+        let router = build_router(off.clone(), test_internal_auth_state());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(refresh_request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            router
+                .oneshot(refresh_request(true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_refresh_lock_absent(&off).await;
+
+        let mut on = test_state();
+        on.compactor = on.compactor.with_lease_expiry_fold_support(true);
+        let router = build_router(on.clone(), test_internal_auth_state());
+        assert_eq!(
+            router
+                .oneshot(refresh_request(true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let (manifest, _) = on.compactor.load_state().await.expect("published manifest");
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+        assert!(manifest.epoch > 0);
+    }
+
+    /// B2 (review r4): the generic fenced `/compact` route cannot first enable
+    /// `lease_expiry.v1` while `ARCO_FLOW_LEASE_EXPIRY_FOLD_READY` is off, and
+    /// it keeps a marker that a ready compactor already published.
+    #[tokio::test]
+    async fn compact_route_enables_lease_expiry_only_on_a_ready_compactor() {
+        use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
+        use arco_flow::orchestration::compactor::{LEASE_EXPIRY_V1, manifest_supports};
+        use arco_flow::orchestration_compaction_lock_path;
+
+        let mut off = test_state();
+        off.compactor = off.compactor.with_lease_expiry_fold_support(false);
+        off.compactor
+            .compact_events(Vec::new())
+            .await
+            .expect("initial manifest");
+        let router = build_router(off.clone(), test_report_only_internal_auth_state());
+        let lock = DistributedLock::new(
+            off.storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let fenced_lease_request = |fence: u64| {
+            Request::builder()
+                .method("POST")
+                .uri("/compact")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "event_paths": [],
+                        "fencing_token": fence,
+                        "lock_path": orchestration_compaction_lock_path(),
+                        "required_fold_capabilities": [LEASE_EXPIRY_V1],
+                    })
+                    .to_string(),
+                ))
+                .expect("request build failed")
+        };
+
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.expect("lock");
+        let response = router
+            .clone()
+            .oneshot(fenced_lease_request(guard.fencing_token().sequence()))
+            .await
+            .expect("request failed");
+        guard.release().await.expect("release");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains(LEASE_EXPIRY_V1) && body.contains("not ready"),
+            "{body}"
+        );
+        let (manifest, _) = off.compactor.load_state().await.expect("manifest");
+        assert!(!manifest_supports(&manifest, LEASE_EXPIRY_V1));
+
+        // A ready compactor publishes the marker; the readiness-off route keeps it.
+        MicroCompactor::new(off.storage.clone())
+            .with_lease_expiry_fold_support(true)
+            .compact_events(Vec::new())
+            .await
+            .expect("ready compactor publishes the marker");
+        let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await.expect("lock");
+        let response = router
+            .oneshot(fenced_lease_request(guard.fencing_token().sequence()))
+            .await
+            .expect("request failed");
+        guard.release().await.expect("release");
+        assert_eq!(response.status(), StatusCode::OK);
+        let (manifest, _) = off.compactor.load_state().await.expect("manifest");
+        assert!(manifest_supports(&manifest, LEASE_EXPIRY_V1));
+    }
+
+    #[tokio::test]
+    async fn refresh_route_refuses_worker_pull_before_taking_lock() {
+        use arco_flow::orchestration::compactor::manifest::{
+            MANIFEST_SCHEMA_VERSION_WORKER_PULL, TableArtifact,
+        };
+
+        let mut state = test_state();
+        state.compactor = state.compactor.with_lease_expiry_fold_support(true);
+        let mut manifest = OrchestrationManifest::new("worker-pull");
+        manifest.schema_version = MANIFEST_SCHEMA_VERSION_WORKER_PULL;
+        manifest.base_snapshot.snapshot_id = Some("missing-snapshot".into());
+        manifest.base_snapshot.tables.runs = Some(TableArtifact::legacy(
+            "state/orchestration/missing/runs.parquet",
+        ));
+        let mut fixture = serde_json::to_value(manifest).unwrap();
+        fixture["worker_pull"] = serde_json::json!({
+            "config_id": "test",
+            "permits": [],
+            "last_generation": 0,
+            "accepted_runs": {},
+            "receipts": {},
+            "events": [],
+        });
+        let _ = state
+            .storage
+            .put_raw(
+                arco_core::FlowPaths::orchestration_manifest_path(),
+                Bytes::from(serde_json::to_vec(&fixture).unwrap()),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed worker-pull manifest");
+        let router = build_router(state.clone(), test_internal_auth_state());
+        let response = router.oneshot(refresh_request(true)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_refresh_lock_absent(&state).await;
+    }
+
     #[tokio::test]
     async fn compact_endpoint_requires_auth_when_internal_auth_enforced() {
         let router = build_router(test_state(), test_internal_auth_state());
@@ -1337,10 +1758,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":7,"lock_path":"locks/orchestration.compaction.lock.json"}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":7,"lock_path":"locks/orchestration.compaction.lock.json"}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),
@@ -1348,6 +1769,72 @@ mod tests {
             .await
             .expect("request failed");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn export_endpoint_requires_auth_when_internal_auth_enforced() {
+        let router = build_router(test_state(), test_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/export")
+                    .body(Body::empty())
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn restore_request_requires_digest_and_fence() {
+        let router = build_router(test_state(), test_report_only_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/restore")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"retained_cut_path":"state/orchestration/recovery-cuts/cut.json"}"#
+                            .to_string(),
+                    ))
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_cut_when_inventory_digest_differs() {
+        let state = test_state();
+        state
+            .storage
+            .put_raw(
+                "state/orchestration/recovery-cuts/cut.json",
+                Bytes::from_static(b"sealed-cut"),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("seed retained cut");
+        let router = build_router(state, test_report_only_internal_auth_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/restore")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"retained_cut_path":"state/orchestration/recovery-cuts/cut.json","retained_cut_sha256":"sha256:wrong","fencing_token":9,"lock_path":"locks/orchestration.compaction.lock.json"}"#
+                            .to_string(),
+                    ))
+                    .expect("request build failed"),
+            )
+            .await
+            .expect("request failed");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1438,10 +1925,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":9,"request_id":"req-partial-token"}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","fencing_token":9,"request_id":"req-partial-token"}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),
@@ -1454,7 +1941,7 @@ mod tests {
         let rendered = handle.render();
         assert!(
             rendered.contains(
-                "arco_flow_orch_compactor_request_contract_rejections_total{endpoint=\"rebuild\",reason=\"missing_lock_path\"}"
+                "arco_flow_orch_compactor_request_contract_rejections_total{endpoint=\"salvage_rebuild\",reason=\"missing_lock_path\"}"
             ),
             "expected compatibility rejection metric in rendered output, got {rendered}"
         );
@@ -1468,10 +1955,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/rebuild")
+                    .uri("/legacy/salvage-rebuild")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"rebuild_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","epoch":9}"#
+                        r#"{"salvage_manifest_path":"state/orchestration/rebuilds/rebuild-01.json","epoch":9}"#
                             .to_string(),
                     ))
                     .expect("request build failed"),

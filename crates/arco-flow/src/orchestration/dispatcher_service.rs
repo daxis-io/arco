@@ -1,5 +1,6 @@
 //! Operator-hosted Flow dispatcher router.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::result::Result;
 use std::sync::Arc;
 
@@ -14,22 +15,24 @@ use serde::Serialize;
 use crate::dispatch::{EnqueueOptions, EnqueueResult, HttpTaskEnqueuer, enqueue_worker_dispatch};
 use crate::error::Error;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
+use crate::orchestration::compactor::{
+    DispatchOutboxRow, DispatchStatus, FoldState, MicroCompactor, OrchestrationManifest,
+};
 use crate::orchestration::controllers::{
     DispatchAction, DispatcherController, ReadyDispatchController, TimerAction, TimerController,
 };
 use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData};
 use crate::orchestration::flow_service::append_events_and_compact;
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
-use arco_core::{ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
+use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
 
 /// Operator-selected Flow dispatch endpoints and authentication settings.
 #[derive(Clone)]
 pub struct DispatcherServiceConfig {
     /// Optional remote Flow compactor URL.
-    pub orch_compactor_url: Option<String>,
+    pub orch_compactor_url: Option<Redacted<String>>,
     /// Headers delivered to the worker.
-    pub worker_dispatch_headers: std::collections::HashMap<String, String>,
+    pub worker_dispatch_headers: Redacted<std::collections::HashMap<String, String>>,
     /// Worker dispatch endpoint.
     pub dispatch_target_url: String,
     /// Authentication audience for worker delivery.
@@ -55,9 +58,9 @@ pub struct DispatcherServiceState {
     workspace_id: String,
     compactor: MicroCompactor,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<Redacted<String>>,
     task_queue: Arc<dyn HttpTaskEnqueuer>,
-    worker_dispatch_headers: std::collections::HashMap<String, String>,
+    worker_dispatch_headers: Redacted<std::collections::HashMap<String, String>>,
     dispatch_target_url: String,
     dispatch_target_audience: String,
     callback_base_url: String,
@@ -65,6 +68,8 @@ pub struct DispatcherServiceState {
     timer_target_url: Option<String>,
     timer_target_audience: Option<String>,
     timer_queue: Option<String>,
+    dispatch_burst_cap: usize,
+    dispatch_attempt_cap: usize,
 }
 
 impl DispatcherServiceState {
@@ -72,11 +77,34 @@ impl DispatcherServiceState {
     ///
     /// # Errors
     ///
-    /// Rejects another root kind or an invalid task-token lifetime.
+    /// Rejects another root kind, an invalid task-token lifetime, or an invalid dispatch cap.
+    /// `ARCO_FLOW_DISPATCH_ATTEMPT_CAP` must be at least `ARCO_FLOW_DISPATCH_BURST_CAP`
+    /// (100 by default) and defaults to twice the burst cap.
     pub fn new(
         storage: ScopedStorage,
         task_queue: Arc<dyn HttpTaskEnqueuer>,
         config: DispatcherServiceConfig,
+    ) -> Result<Self, Error> {
+        let dispatch_burst_cap = positive_env_cap("ARCO_FLOW_DISPATCH_BURST_CAP", 100)?;
+        let dispatch_attempt_cap = positive_env_cap(
+            "ARCO_FLOW_DISPATCH_ATTEMPT_CAP",
+            dispatch_burst_cap.saturating_mul(2),
+        )?;
+        Self::new_with_dispatch_limits(
+            storage,
+            task_queue,
+            config,
+            dispatch_burst_cap,
+            dispatch_attempt_cap,
+        )
+    }
+
+    fn new_with_dispatch_limits(
+        storage: ScopedStorage,
+        task_queue: Arc<dyn HttpTaskEnqueuer>,
+        config: DispatcherServiceConfig,
+        dispatch_burst_cap: usize,
+        dispatch_attempt_cap: usize,
     ) -> Result<Self, Error> {
         let workspace_id = storage.scope().workspace_id().ok_or_else(|| {
             Error::configuration("Flow dispatcher requires a workspace authority root")
@@ -85,6 +113,11 @@ impl DispatcherServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
+        if dispatch_attempt_cap < dispatch_burst_cap {
+            return Err(Error::configuration(
+                "ARCO_FLOW_DISPATCH_ATTEMPT_CAP must be at least ARCO_FLOW_DISPATCH_BURST_CAP",
+            ));
+        }
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -100,7 +133,22 @@ impl DispatcherServiceState {
             timer_target_url: config.timer_target_url,
             timer_target_audience: config.timer_target_audience,
             timer_queue: config.timer_queue,
+            dispatch_burst_cap,
+            dispatch_attempt_cap,
         })
+    }
+}
+
+fn positive_env_cap(name: &str, default: usize) -> Result<usize, Error> {
+    let invalid = || Error::configuration(format!("invalid {name}"));
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|cap| *cap > 0)
+            .ok_or_else(invalid),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(_) => Err(invalid()),
     }
 }
 
@@ -185,13 +233,40 @@ async fn health_handler() -> StatusCode {
     StatusCode::OK
 }
 
-#[allow(clippy::too_many_lines)]
+fn order_dispatch_scan(rows: &mut [DispatchOutboxRow], now: DateTime<Utc>) {
+    rows.sort_unstable_by(|left, right| {
+        (left.status != DispatchStatus::Pending, &left.dispatch_id)
+            .cmp(&(right.status != DispatchStatus::Pending, &right.dispatch_id))
+    });
+    let pending = rows.partition_point(|row| row.status == DispatchStatus::Pending);
+    if pending > 1 {
+        // Best-effort round-robin without a cursor. Hashing second buckets avoids
+        // aliasing a periodic activator's cadence with the length of the outbox.
+        let mut bucket = DefaultHasher::new();
+        now.timestamp().hash(&mut bucket);
+        let start = usize::try_from(bucket.finish() % pending as u64).unwrap_or(0);
+        rows.split_at_mut(pending).0.rotate_left(start);
+    }
+}
+
 async fn run_handler(
     State(state): State<DispatcherServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
+    run_activation(&state, Utc::now()).await
+}
 
-    let ready_controller = ReadyDispatchController::with_defaults();
+#[allow(clippy::too_many_lines)]
+async fn run_activation(
+    state: &DispatcherServiceState,
+    now: DateTime<Utc>,
+) -> Result<Json<RunSummary>, ApiError> {
+    let (manifest, fold_state) = state.compactor.load_state().await?;
+    if manifest.uses_worker_pull() {
+        return Err(Error::configuration("use the worker-pull host for this workspace").into());
+    }
+
+    let ready_controller =
+        ReadyDispatchController::with_defaults().with_burst_cap(state.dispatch_burst_cap);
     let ready_actions = ready_controller.reconcile(&manifest, &fold_state);
 
     let mut ready_events = Vec::new();
@@ -215,14 +290,19 @@ async fn run_handler(
     if !ready_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             ready_events,
         )
         .await?;
     }
 
-    let outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
-    let dispatcher = DispatcherController::with_defaults();
+    let mut outbox_rows: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
+    let storage = state.ledger.storage();
+    order_dispatch_scan(&mut outbox_rows, now);
+
+    // Bound all candidate preparations and enqueue calls, independently of successes.
+    let dispatcher =
+        DispatcherController::with_defaults().with_burst_cap(state.dispatch_attempt_cap);
     let dispatch_actions = dispatcher.reconcile(&manifest, &outbox_rows);
 
     let mut dispatch_events = Vec::new();
@@ -232,6 +312,9 @@ async fn run_handler(
     let mut errors = Vec::new();
 
     for action in &dispatch_actions {
+        if dispatch_enqueued + dispatch_deduplicated >= state.dispatch_burst_cap {
+            break;
+        }
         let DispatchAction::CreateCloudTask {
             dispatch_id,
             cloud_task_id,
@@ -245,59 +328,78 @@ async fn run_handler(
             continue;
         };
 
-        let callback_task_id = arco_worker_contract::callback_task_id(run_id, task_key);
-        let minted = mint_task_token_for_attempt(
-            &state.task_token_config,
-            callback_task_id,
-            state.tenant_id.clone(),
-            state.workspace_id.clone(),
-            run_id.clone(),
-            *attempt,
-            attempt_id.clone(),
-            Utc::now(),
-        )
-        .map_err(|e| Error::configuration(format!("task token minting failed: {e}")))?;
+        let prepared = async {
+            let callback_task_id = arco_worker_contract::callback_task_id(run_id, task_key);
+            let minted = mint_task_token_for_attempt(
+                &state.task_token_config,
+                callback_task_id,
+                state.tenant_id.clone(),
+                state.workspace_id.clone(),
+                run_id.clone(),
+                *attempt,
+                attempt_id.clone(),
+                Utc::now(),
+            )
+            .map_err(|e| Error::configuration(format!("task token minting failed: {e}")))?;
 
-        let task_row = fold_state
-            .tasks
-            .get(&(run_id.clone(), task_key.clone()))
-            .ok_or_else(|| {
-                Error::dispatch(format!(
-                    "refusing unscoped dispatch for missing task row: run={run_id} task={task_key}"
-                ))
-            })?;
-        let mut envelope = dispatch_envelope_for_attempt(
-            DispatchEnvelopeSpec {
-                tenant_id: state.tenant_id.clone(),
-                workspace_id: state.workspace_id.clone(),
-                run_id: run_id.clone(),
-                task_key: task_key.clone(),
-                attempt: *attempt,
-                attempt_id: attempt_id.clone(),
-                dispatch_id: dispatch_id.clone(),
-                worker_queue: worker_queue.clone(),
-                callback_base_url: state.callback_base_url.clone(),
-                task_token: minted.token,
-                token_expires_at: minted.expires_at,
-            },
-            Some(task_row),
-        );
-        let run = fold_state
-            .runs
-            .get(run_id)
-            .ok_or_else(|| Error::dispatch("dispatch run is missing"))?;
-        crate::orchestration::accepted_plan::populate_accepted_payload(
-            &state.ledger.storage(),
-            run,
-            &mut envelope,
-        )
-        .await?;
+            let task_row = fold_state
+                .tasks
+                .get(&(run_id.clone(), task_key.clone()))
+                .ok_or_else(|| {
+                    Error::dispatch(format!(
+                        "refusing unscoped dispatch for missing task row: run={run_id} task={task_key}"
+                    ))
+                })?;
+            let mut envelope = dispatch_envelope_for_attempt(
+                DispatchEnvelopeSpec {
+                    tenant_id: state.tenant_id.clone(),
+                    workspace_id: state.workspace_id.clone(),
+                    run_id: run_id.clone(),
+                    task_key: task_key.clone(),
+                    attempt: *attempt,
+                    attempt_id: attempt_id.clone(),
+                    dispatch_id: dispatch_id.clone(),
+                    worker_queue: worker_queue.clone(),
+                    callback_base_url: state.callback_base_url.clone(),
+                    task_token: minted.token.into_inner(),
+                    token_expires_at: minted.expires_at,
+                },
+                Some(task_row),
+            );
+            let run = fold_state
+                .runs
+                .get(run_id)
+                .ok_or_else(|| Error::dispatch("dispatch run is missing"))?;
+            crate::orchestration::accepted_plan::populate_accepted_payload(
+                &storage,
+                run,
+                &mut envelope,
+            )
+            .await?;
+            Ok::<_, Error>(envelope)
+        }
+        .await;
+        let envelope = match prepared {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                dispatch_failed += 1;
+                tracing::warn!(%dispatch_id, %run_id, %task_key, error = %err, "dispatch preparation failed");
+                metrics::counter!(crate::metrics::names::DISPATCH_PREPARATION_FAILED_TOTAL)
+                    .increment(1);
+                errors.push(RunError {
+                    kind: "dispatch_prepare_failed".to_string(),
+                    id: dispatch_id.clone(),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
         let result = enqueue_worker_dispatch(
             state.task_queue.as_ref(),
             cloud_task_id,
             &state.dispatch_target_url,
             &state.dispatch_target_audience,
-            &state.worker_dispatch_headers,
+            state.worker_dispatch_headers.expose(),
             &envelope,
         )
         .await;
@@ -338,6 +440,7 @@ async fn run_handler(
                     id: dispatch_id.clone(),
                     message: "queue full".to_string(),
                 });
+                break;
             }
             Err(err) => {
                 dispatch_failed += 1;
@@ -353,23 +456,51 @@ async fn run_handler(
     if !dispatch_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             dispatch_events,
         )
         .await?;
     }
 
+    let mut summary = RunSummary {
+        ready_dispatch_emitted: ready_emitted,
+        ready_dispatch_skipped: ready_skipped,
+        dispatch_actions: dispatch_actions.len(),
+        dispatch_enqueued,
+        dispatch_deduplicated,
+        dispatch_failed,
+        timer_actions: 0,
+        timer_enqueued: 0,
+        timer_deduplicated: 0,
+        timer_failed: 0,
+        errors,
+    };
+
+    reconcile_timers(state, &manifest, &fold_state, &mut summary).await?;
+
+    if summary.errors.is_empty() {
+        Ok(Json(summary))
+    } else {
+        Err(ApiError::from_summary(summary))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reconcile_timers(
+    state: &DispatcherServiceState,
+    manifest: &OrchestrationManifest,
+    fold_state: &FoldState,
+    summary: &mut RunSummary,
+) -> Result<(), Error> {
     let timer_rows: Vec<_> = fold_state.timers.values().cloned().collect();
     let timer_controller = TimerController::with_defaults();
-    let timer_actions = timer_controller.reconcile(&manifest, &timer_rows);
+    let timer_actions = timer_controller.reconcile(manifest, &timer_rows);
 
     let mut timer_events = Vec::new();
-    let mut timer_enqueued = 0;
-    let mut timer_deduplicated = 0;
-    let mut timer_failed = 0;
+    summary.timer_actions = timer_actions.len();
 
     if !timer_actions.is_empty() && state.timer_target_url.is_none() {
-        errors.push(RunError {
+        summary.errors.push(RunError {
             kind: "timer_target_missing".to_string(),
             id: "timers".to_string(),
             message: "ARCO_FLOW_TIMER_TARGET_URL is not set".to_string(),
@@ -391,7 +522,7 @@ async fn run_handler(
         };
 
         let Some(target_url) = state.timer_target_url.as_ref() else {
-            timer_failed += 1;
+            summary.timer_failed += 1;
             continue;
         };
 
@@ -435,7 +566,7 @@ async fn run_handler(
 
         match result {
             Ok(EnqueueResult::Enqueued { .. }) => {
-                timer_enqueued += 1;
+                summary.timer_enqueued += 1;
                 timer_events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
@@ -449,7 +580,7 @@ async fn run_handler(
                 ));
             }
             Ok(EnqueueResult::Deduplicated { .. }) => {
-                timer_deduplicated += 1;
+                summary.timer_deduplicated += 1;
                 timer_events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
@@ -463,16 +594,16 @@ async fn run_handler(
                 ));
             }
             Ok(EnqueueResult::QueueFull) => {
-                timer_failed += 1;
-                errors.push(RunError {
+                summary.timer_failed += 1;
+                summary.errors.push(RunError {
                     kind: "timer_queue_full".to_string(),
                     id: timer_id.clone(),
                     message: "queue full".to_string(),
                 });
             }
             Err(err) => {
-                timer_failed += 1;
-                errors.push(RunError {
+                summary.timer_failed += 1;
+                summary.errors.push(RunError {
                     kind: "timer_enqueue_failed".to_string(),
                     id: timer_id.clone(),
                     message: err.to_string(),
@@ -484,31 +615,13 @@ async fn run_handler(
     if !timer_events.is_empty() {
         append_events_and_compact(
             &state.ledger,
-            state.orch_compactor_url.as_deref(),
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
             timer_events,
         )
         .await?;
     }
 
-    let summary = RunSummary {
-        ready_dispatch_emitted: ready_emitted,
-        ready_dispatch_skipped: ready_skipped,
-        dispatch_actions: dispatch_actions.len(),
-        dispatch_enqueued,
-        dispatch_deduplicated,
-        dispatch_failed,
-        timer_actions: timer_actions.len(),
-        timer_enqueued,
-        timer_deduplicated,
-        timer_failed,
-        errors,
-    };
-
-    if summary.errors.is_empty() {
-        Ok(Json(summary))
-    } else {
-        Err(ApiError::from_summary(summary))
-    }
+    Ok(())
 }
 
 /// Builds the dispatcher HTTP routes with an operator-supplied queue.
@@ -521,3 +634,6 @@ pub fn router(state: DispatcherServiceState) -> Router {
         .route("/run", post(run_handler))
         .with_state(state)
 }
+
+#[cfg(test)]
+mod tests;

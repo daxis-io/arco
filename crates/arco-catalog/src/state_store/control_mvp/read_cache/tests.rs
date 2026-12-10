@@ -354,8 +354,18 @@ struct VersionBackend {
     live_buffers: Arc<AtomicUsize>,
     pause: AtomicBool,
     release: tokio::sync::Notify,
+    index_heads: Mutex<Vec<String>>,
+    stale_index: Mutex<Option<String>>,
+    object_reads: Mutex<Vec<String>>,
 }
 impl VersionBackend {
+    /// Takes the directory page and physical descriptor reads since the last call.
+    fn take_object_reads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.object_reads.lock().unwrap())
+    }
+    fn take_index_heads(&self) -> Vec<String> {
+        std::mem::take(&mut *self.index_heads.lock().unwrap())
+    }
     async fn measured_backend<T>(&self, operation: impl Future<Output = T>) -> T {
         let mut operation = std::pin::pin!(operation);
         std::future::poll_fn(|context| {
@@ -399,6 +409,9 @@ impl StorageBackend for VersionBackend {
         if path.contains("/indexes/") {
             self.directory_reads.fetch_add(1, Ordering::Relaxed);
         }
+        if path.contains("/pages/") || path.contains("/physical/descriptors/") {
+            self.object_reads.lock().unwrap().push(path.to_owned());
+        }
         if self.pause.load(Ordering::Relaxed)
             && (path.contains("/indexes/") || self.mode.load(Ordering::Relaxed) == 9)
         {
@@ -428,6 +441,12 @@ impl StorageBackend for VersionBackend {
             }
         }
         if path.contains("/indexes/") {
+            self.index_heads.lock().unwrap().push(path.to_owned());
+            if let Some(meta) = &mut meta
+                && self.stale_index.lock().unwrap().as_deref() == Some(path)
+            {
+                meta.version.push_str("-replaced");
+            }
             let observation = self.heads.fetch_add(1, Ordering::Relaxed);
             let mode = self.mode.load(Ordering::Relaxed);
             if mode == 2 || (mode == 3 && observation % 2 == 1) {
@@ -547,10 +566,330 @@ async fn bounded_physical_read_cancellation_releases_cache_ownership_and_recheck
             Some(Bytes::from_static(b"value"))
         );
         // The warm index and decoded block cannot hide a changed immutable version.
-        backend.heads.store(0, Ordering::Relaxed);
+        // Mode 4 changes odd observations; start at one so the single post-read
+        // version check of the next read observes the change.
+        backend.heads.store(1, Ordering::Relaxed);
         backend.mode.store(4, Ordering::Relaxed);
         assert!(reader.get(b"key").await.is_err());
     }
+}
+
+#[tokio::test]
+async fn bounded_physical_read_checks_each_version_once_after_reading() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("version-once", "test", &"cd".repeat(32))
+            .unwrap();
+        txn.put(b"key", Bytes::from_static(b"value")).await.unwrap();
+        let token = txn.commit_v2().await.unwrap().token().clone();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let reader = store.read_at(token).await.unwrap();
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        // Warm or cold, one point read resolves one leaf and checks the segment
+        // index version exactly once, after its authenticated reads. The cache is
+        // keyed by the descriptor's bound version, so it adds no lookup probe.
+        backend.heads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            reader.get(b"key").await.unwrap(),
+            Some(Bytes::from_static(b"value"))
+        );
+        assert_eq!(backend.heads.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// Commits `key = old` and returns the segment index that a read of `key` checks.
+async fn seed_deferred(backend: &VersionBackend, store: &ControlMvpStateStore) -> String {
+    let mut seed = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    seed.set_logical_operation("deferred-seed", "test", &"ce".repeat(32))
+        .unwrap();
+    seed.put(b"key", Bytes::from_static(b"old")).await.unwrap();
+    seed.commit_v2().await.unwrap();
+    backend.take_index_heads();
+    let mut reader = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(reader.get(b"key").await.unwrap().is_some());
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.len(), 1);
+    heads.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn bounded_commit_checks_each_bound_version_once_before_publication() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let base_index = seed_deferred(&backend, &store).await;
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("deferred", "test", &"cf".repeat(32))
+            .unwrap();
+        assert!(txn.get(b"key").await.unwrap().is_some());
+        txn.put(b"key", Bytes::from_static(b"new")).await.unwrap();
+        backend.take_index_heads();
+        txn.commit_v2().await.unwrap();
+        let heads = backend.take_index_heads();
+        // The commit re-reads `key` for its precondition, rewrites that leaf and
+        // verifies the old and new leaves: three resolves of the base index, and
+        // one check after all of them.
+        assert_eq!(heads.iter().filter(|path| **path == base_index).count(), 1);
+        // The new index is HEAD'd once after writing, to learn its version, and
+        // once in the deferred check.
+        let new = heads
+            .iter()
+            .filter(|path| **path != base_index)
+            .collect::<Vec<_>>();
+        assert_eq!(new.len(), 2);
+        assert_eq!(new[0], new[1]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_commit_rejects_a_replaced_version_before_any_candidate_artifact() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap();
+    let base_index = seed_deferred(&backend, &store).await;
+    let candidates = || async {
+        backend
+            .inner
+            .list("")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|meta| {
+                ["/transitions/", "/prepared/", "/manifests/"]
+                    .iter()
+                    .any(|class| meta.path.contains(class))
+            })
+            .count()
+    };
+    let before = candidates().await;
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    txn.set_logical_operation("deferred-stale", "test", &"d0".repeat(32))
+        .unwrap();
+    assert!(txn.get(b"key").await.unwrap().is_some());
+    txn.put(b"key", Bytes::from_static(b"new")).await.unwrap();
+    *backend.stale_index.lock().unwrap() = Some(base_index.clone());
+    backend.take_index_heads();
+    let result = txn.commit_v2().await;
+    assert!(matches!(
+        result,
+        Err(CatalogError::InvariantViolation { ref message })
+            if message == "selected physical object version or size changed"
+    ));
+    // The replaced index failed its single deferred check, after every read of
+    // the commit and before it wrote a transition, manifest or prepared candidate.
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.iter().filter(|path| **path == base_index).count(), 1);
+    assert_eq!(candidates().await, before);
+    *backend.stale_index.lock().unwrap() = None;
+    assert_eq!(
+        store.pin_bounded_base().await.unwrap().logical_sequence(),
+        1
+    );
+}
+
+/// Commits two keys into one leaf and returns its segment index.
+async fn seed_memo(backend: &VersionBackend, store: &ControlMvpStateStore) -> String {
+    let mut seed = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    seed.set_logical_operation("memo-seed", "test", &"d1".repeat(32))
+        .unwrap();
+    seed.put(b"a", Bytes::from_static(b"one")).await.unwrap();
+    seed.put(b"b", Bytes::from_static(b"two")).await.unwrap();
+    seed.commit_v2().await.unwrap();
+    backend.take_index_heads();
+    let mut reader = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(reader.get(b"a").await.unwrap().is_some());
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.len(), 1);
+    heads.into_iter().next().unwrap()
+}
+
+#[tokio::test]
+async fn bounded_transaction_reads_check_each_version_once_per_transaction() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        let index = seed_memo(&backend, &store).await;
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        assert!(txn.get(b"a").await.unwrap().is_some());
+        assert!(txn.get(b"b").await.unwrap().is_some());
+        // Two resolves of one leaf in one transaction check its index once.
+        assert_eq!(backend.take_index_heads(), vec![index.clone()]);
+        // The memo belongs to the transaction: another one checks again.
+        let mut other = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        assert!(other.get(b"b").await.unwrap().is_some());
+        assert_eq!(backend.take_index_heads(), vec![index]);
+    }
+}
+
+#[tokio::test]
+async fn bounded_transaction_memo_relaxes_reads_but_not_its_commit() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap();
+    let index = seed_memo(&backend, &store).await;
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    txn.set_logical_operation("memo-stale", "test", &"d2".repeat(32))
+        .unwrap();
+    assert!(txn.get(b"a").await.unwrap().is_some());
+    assert_eq!(backend.take_index_heads(), vec![index.clone()]);
+    *backend.stale_index.lock().unwrap() = Some(index.clone());
+    // The documented relaxation: a later read of an object this transaction
+    // already checked is not re-proven, so it still returns the pinned value.
+    assert!(txn.get(b"b").await.unwrap().is_some());
+    assert!(backend.take_index_heads().is_empty());
+    // The commit re-reads both keys and checks the index once more, so it fails.
+    txn.put(b"a", Bytes::from_static(b"new")).await.unwrap();
+    assert!(matches!(
+        txn.commit_v2().await,
+        Err(CatalogError::InvariantViolation { ref message })
+            if message == "selected physical object version or size changed"
+    ));
+    let heads = backend.take_index_heads();
+    assert_eq!(heads.iter().filter(|path| **path == index).count(), 1);
+    // A new transaction checks after its first read and sees the replacement.
+    let mut fresh = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(fresh.get(b"b").await.is_err());
+}
+
+fn repeated(reads: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::BTreeSet::new();
+    reads.iter().filter(|path| !seen.insert(*path)).collect()
+}
+
+#[tokio::test]
+async fn bounded_commit_reads_each_page_and_descriptor_once() {
+    for config in [None, Some(ControlMvpReadCacheConfig::default())] {
+        let backend = Arc::new(VersionBackend::default());
+        let store = ControlMvpStateStore::new_synthetic_bounded(
+            ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+            StateScope::new("tenant", "workspace", "catalog"),
+        )
+        .unwrap();
+        let store = match config {
+            None => store.without_read_cache(),
+            Some(config) => store.with_read_cache_config(config).unwrap(),
+        };
+        seed_memo(&backend, &store).await;
+        backend.take_object_reads();
+        let mut txn = store
+            .begin_control_txn(TxnOptions::default())
+            .await
+            .unwrap();
+        txn.set_logical_operation("object-memo", "test", &"d3".repeat(32))
+            .unwrap();
+        assert!(txn.get(b"a").await.unwrap().is_some());
+        let read = backend.take_object_reads();
+        assert!(!read.is_empty());
+        assert!(repeated(&read).is_empty(), "{read:?}");
+        txn.put(b"a", Bytes::from_static(b"new")).await.unwrap();
+        txn.commit_v2().await.unwrap();
+        let committed = backend.take_object_reads();
+        // The precondition re-read, the rewrite and both verification walks share
+        // pages and the base descriptor, yet the commit fetches each one once.
+        assert!(repeated(&committed).is_empty(), "{committed:?}");
+        // The commit's memo is its own: it fetches again what the transaction read.
+        for path in &read {
+            assert!(committed.contains(path), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_transaction_reads_fetch_each_page_and_descriptor_once() {
+    let backend = Arc::new(VersionBackend::default());
+    let store = ControlMvpStateStore::new_synthetic_bounded(
+        ScopedStorage::new(backend.clone(), "tenant", "workspace").unwrap(),
+        StateScope::new("tenant", "workspace", "catalog"),
+    )
+    .unwrap()
+    .without_read_cache();
+    seed_memo(&backend, &store).await;
+    backend.take_object_reads();
+    let mut txn = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(txn.get(b"a").await.unwrap().is_some());
+    let first = backend.take_object_reads();
+    assert!(!first.is_empty());
+    assert!(repeated(&first).is_empty(), "{first:?}");
+    // `b` lives in the same leaf: its walk and descriptor come from the memo.
+    assert!(txn.get(b"b").await.unwrap().is_some());
+    assert!(backend.take_object_reads().is_empty());
+    // Another transaction reads storage again.
+    let mut other = store
+        .begin_control_txn(TxnOptions::default())
+        .await
+        .unwrap();
+    assert!(other.get(b"b").await.unwrap().is_some());
+    assert_eq!(backend.take_object_reads(), first);
 }
 
 #[tokio::test]

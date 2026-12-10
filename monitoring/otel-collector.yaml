@@ -1,0 +1,33 @@
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: arco-api
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["arco-api:8080"]
+        - job_name: arco-compactor
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["arco-compactor:8081"]
+          authorization:
+            type: Bearer
+            credentials: ${env:ARCO_METRICS_SECRET:-}
+  otlp:
+    protocols:
+      grpc:
+      http:
+
+exporters:
+  # Forwards metrics to any OTLP gRPC receiver: a managed observability
+  # backend, another collector, or a local stack. OTLP_EXPORT_ENDPOINT is the
+  # receiver's host:port. TLS is on by default; add `tls` or `headers` settings
+  # for your backend in a copy of this file.
+  otlp:
+    endpoint: ${env:OTLP_EXPORT_ENDPOINT}
+
+service:
+  pipelines:
+    metrics:
+      receivers: [prometheus, otlp]
+      exporters: [otlp]

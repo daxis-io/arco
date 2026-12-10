@@ -53,6 +53,15 @@ const METASTORE_OBJECT_TYPE: &str = "METASTORE";
 /// state.
 #[async_trait::async_trait]
 pub trait CompiledPermissionSource: Send + Sync + 'static {
+    /// Whether this scope requires permission views bound to tenant identity.
+    ///
+    /// This binding is fixed for the lifetime of the source. An identity-aware
+    /// source must validate the current authenticated identity cut, even on a
+    /// cache hit, and attach the cut actually used to compile each view.
+    fn requires_tenant_identity_cut(&self, _tenant: &str, _workspace: &str) -> bool {
+        false
+    }
+
     /// Returns the compiled permission view for a tenant/workspace scope.
     ///
     /// # Errors
@@ -170,6 +179,12 @@ impl CompiledPermissionSource for MetastorePermissionSource {
 /// authorize against (`METASTORE`, `CATALOG`/`SCHEMA`/`TABLE`,
 /// `EXTERNAL_LOCATION`, `MANAGED_ROOT`).
 ///
+/// The typed metastore securable (`METASTORE`, `scope.metastore_id()`) is
+/// always synthesized. Grants match securables by type and ID, so a catalog
+/// object of another type that shares the metastore's ID is a separate
+/// securable and never suppresses the metastore root. An active `METASTORE`
+/// catalog-object record with the metastore's ID supplies the root's owner.
+///
 /// The metastore event model does not record parent linkage between securable
 /// objects, so the compiled hierarchy is flat: a grant authorizes the object it
 /// names, and inheritance from an ancestor is not synthesized. This is the
@@ -185,15 +200,28 @@ fn compile_scope_permissions(
     state: &MetastoreState,
     ledger_watermark: &str,
 ) -> Result<CompiledPermissionSet> {
+    if state.grants.values().any(|grant| {
+        grant.lifecycle_state == LifecycleState::Active && grant.identity_cut.is_some()
+    }) {
+        return Err(CatalogError::Validation {
+            message: "active grants require a tenant identity permission source".into(),
+        });
+    }
+
     let mut securables: Vec<SecurableObject> = Vec::new();
-    let mut has_metastore_object = false;
+    let mut metastore_owner = String::new();
 
     for object in state.catalog_objects.values() {
         if object.lifecycle_state != LifecycleState::Active {
             continue;
         }
-        if object.object_id == scope.metastore_id() {
-            has_metastore_object = true;
+        if object.object_id == scope.metastore_id()
+            && object
+                .object_type
+                .eq_ignore_ascii_case(METASTORE_OBJECT_TYPE)
+        {
+            metastore_owner.clone_from(&object.owner);
+            continue;
         }
         securables.push(SecurableObject::new(
             object.object_id.clone(),
@@ -202,17 +230,15 @@ fn compile_scope_permissions(
             object.owner.clone(),
         ));
     }
-    if !has_metastore_object {
-        // The metastore root is a securable even when no catalog object
-        // describes it: grants are made against `scope.metastore_id()`. It has
-        // no owner of record, so it contributes no owner row.
-        securables.push(SecurableObject::new(
-            scope.metastore_id().to_string(),
-            METASTORE_OBJECT_TYPE,
-            None,
-            String::new(),
-        ));
-    }
+    // The metastore root is a securable even when no catalog object describes
+    // it: grants are made against `scope.metastore_id()`. Without an owner of
+    // record it contributes no owner row.
+    securables.push(SecurableObject::new(
+        scope.metastore_id().to_string(),
+        METASTORE_OBJECT_TYPE,
+        None,
+        metastore_owner,
+    ));
     for location in state.external_locations.values() {
         if location.lifecycle_state != LifecycleState::Active {
             continue;
@@ -254,7 +280,7 @@ mod tests {
     use super::*;
     use arco_catalog::authz::privileges::Privilege;
     use arco_catalog::metastore::events::{
-        CatalogObjectRecord, GrantRecord, PrincipalKind, PrincipalRecord,
+        CatalogObjectRecord, GrantIdentityCut, GrantRecord, PrincipalKind, PrincipalRecord,
     };
 
     fn scope() -> ControlPlaneScope {
@@ -326,6 +352,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_compiler_rejects_active_tenant_identity_grants() {
+        let scope = scope();
+        let mut state = MetastoreState::empty();
+        state
+            .principals
+            .insert("user_admin".to_string(), principal("user_admin"));
+        state.grants.insert(
+            "grant_admin".to_string(),
+            GrantRecord {
+                grant_id: "grant_admin".to_string(),
+                object_id: scope.metastore_id().to_string(),
+                object_type: METASTORE_OBJECT_TYPE.to_string(),
+                principal_id: "user_admin".to_string(),
+                privilege: "MANAGE".to_string(),
+                owner: "owner".to_string(),
+                lifecycle_state: LifecycleState::Active,
+                updated_at_ms: 0,
+                properties: BTreeMap::new(),
+                identity_cut: Some(GrantIdentityCut {
+                    tenant_id: "acme".to_string(),
+                    identity_manifest_id: "manifest_005".to_string(),
+                    identity_sequence: 5,
+                    membership_revision: 0,
+                }),
+            },
+        );
+
+        assert!(matches!(
+            compile_scope_permissions(&scope, &state, "event_007"),
+            Err(CatalogError::Validation { .. })
+        ));
+    }
+
+    #[test]
     fn deleted_grants_and_inactive_objects_do_not_compile() {
         let scope = scope();
         let mut state = MetastoreState::empty();
@@ -385,6 +445,145 @@ mod tests {
                 .count(),
             0,
             "a deleted securable must not compile an owner row"
+        );
+    }
+
+    fn metastore_grant(scope: &ControlPlaneScope) -> GrantRecord {
+        GrantRecord {
+            grant_id: "grant_admin".to_string(),
+            object_id: scope.metastore_id().to_string(),
+            object_type: METASTORE_OBJECT_TYPE.to_string(),
+            principal_id: "user_admin".to_string(),
+            privilege: "MANAGE".to_string(),
+            owner: "owner".to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+            identity_cut: None,
+        }
+    }
+
+    fn catalog_object(object_id: &str, object_type: &str, owner: &str) -> CatalogObjectRecord {
+        CatalogObjectRecord {
+            object_id: object_id.to_string(),
+            object_type: object_type.to_string(),
+            qualified_name: object_id.to_string(),
+            owner: owner.to_string(),
+            lifecycle_state: LifecycleState::Active,
+            updated_at_ms: 0,
+            properties: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_catalog_object_sharing_the_metastore_id_does_not_suppress_the_metastore_root() {
+        let scope = scope();
+        let mut state = MetastoreState::empty();
+        state
+            .principals
+            .insert("user_admin".to_string(), principal("user_admin"));
+        state
+            .principals
+            .insert("user_owner".to_string(), principal("user_owner"));
+        state
+            .grants
+            .insert("grant_admin".to_string(), metastore_grant(&scope));
+        // A catalog record whose ID collides with the metastore's ID.
+        state.catalog_objects.insert(
+            scope.metastore_id().to_string(),
+            catalog_object(scope.metastore_id(), "CATALOG", "user_owner"),
+        );
+
+        let compiled =
+            compile_scope_permissions(&scope, &state, "event_010").expect("compile permissions");
+        // The metastore grant still applies to the synthesized metastore root ...
+        assert_eq!(
+            compiled
+                .rows_for_principal_object_privilege(
+                    "user_admin",
+                    scope.metastore_id(),
+                    METASTORE_OBJECT_TYPE,
+                    Privilege::Manage,
+                )
+                .count(),
+            1
+        );
+        // ... and does not reach the colliding catalog, which keeps its own owner row.
+        assert_eq!(
+            compiled
+                .rows_for_principal_object_privilege(
+                    "user_admin",
+                    scope.metastore_id(),
+                    "CATALOG",
+                    Privilege::Manage,
+                )
+                .count(),
+            0
+        );
+        assert_eq!(
+            compiled
+                .rows_for_principal_object_privilege(
+                    "user_owner",
+                    scope.metastore_id(),
+                    "CATALOG",
+                    Privilege::Manage,
+                )
+                .count(),
+            1
+        );
+        assert_eq!(
+            compiled
+                .rows_for_principal_object_privilege(
+                    "user_owner",
+                    scope.metastore_id(),
+                    METASTORE_OBJECT_TYPE,
+                    Privilege::Manage,
+                )
+                .count(),
+            0,
+            "the catalog's owner must not own the metastore root"
+        );
+    }
+
+    #[test]
+    fn a_metastore_record_supplies_the_owner_of_the_single_metastore_root() {
+        let scope = scope();
+        let mut state = MetastoreState::empty();
+        state
+            .principals
+            .insert("user_admin".to_string(), principal("user_admin"));
+        state
+            .principals
+            .insert("user_owner".to_string(), principal("user_owner"));
+        state
+            .grants
+            .insert("grant_admin".to_string(), metastore_grant(&scope));
+        state.catalog_objects.insert(
+            scope.metastore_id().to_string(),
+            catalog_object(scope.metastore_id(), "metastore", "user_owner"),
+        );
+
+        let compiled =
+            compile_scope_permissions(&scope, &state, "event_011").expect("compile permissions");
+        let metastore_rows = compiled
+            .rows()
+            .iter()
+            .filter(|row| {
+                row.object_id == scope.metastore_id()
+                    && row.object_type.eq_ignore_ascii_case(METASTORE_OBJECT_TYPE)
+            })
+            .collect::<Vec<_>>();
+        // One owner row and one grant row: the root is not duplicated.
+        assert_eq!(metastore_rows.len(), 2, "{metastore_rows:?}");
+        assert!(
+            metastore_rows
+                .iter()
+                .any(|row| row.source == "owner" && row.principal_id == "user_owner")
+        );
+        assert!(
+            metastore_rows
+                .iter()
+                .any(|row| row.source == "grant" && row.principal_id == "user_admin")
         );
     }
 }

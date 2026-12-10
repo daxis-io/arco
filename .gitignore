@@ -48,12 +48,6 @@ coverage/
 /target/book/
 /target/doc/
 
-# Terraform
-.terraform/
-*.tfstate
-*.tfstate.backup
-*.tfplan
-
 # Local session run manifests (never committed)
 .[a]i/
 

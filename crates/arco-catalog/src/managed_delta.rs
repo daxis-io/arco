@@ -322,6 +322,27 @@ pub async fn has_placement(catalog: &ScopedStorage, table_id: Uuid) -> Result<bo
     Ok(catalog.head_raw(&placement_path(table_id)).await?.is_some())
 }
 
+/// Checks whether an allocated table's immutable placement was bound to this managed root.
+///
+/// # Errors
+/// Returns storage errors and rejects a malformed or out-of-scope placement.
+pub async fn is_placed_under_managed_root(
+    catalog: &ScopedStorage,
+    table_id: Uuid,
+    root_id: &str,
+) -> Result<bool> {
+    let Some(placement) = load_placement(catalog, table_id).await? else {
+        return Ok(false);
+    };
+    if placement.table_id != table_id
+        || placement.tenant != catalog.tenant_id()
+        || placement.workspace != catalog.workspace_id()
+    {
+        return Err(placement_mismatch());
+    }
+    Ok(placement.managed_root_id == root_id)
+}
+
 /// Resolves the physical Delta store from a verified table placement.
 /// Legacy tables that do not claim the configured root return `None`.
 ///

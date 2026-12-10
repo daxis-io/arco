@@ -118,6 +118,12 @@ pub struct LoadTableResponse {
 /// will be added as needed.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TableMetadata {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Format version (1 or 2).
     #[serde(rename = "format-version")]
     pub format_version: i32,
@@ -194,6 +200,12 @@ pub struct TableMetadata {
 /// Iceberg schema.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Schema {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Schema ID.
     #[serde(rename = "schema-id")]
     pub schema_id: i32,
@@ -214,6 +226,12 @@ fn default_struct_type() -> String {
 /// A field in a schema.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SchemaField {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Unique field ID.
     pub id: i32,
 
@@ -231,6 +249,12 @@ pub struct SchemaField {
 /// Iceberg snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Snapshot {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Unique snapshot ID.
     #[serde(rename = "snapshot-id")]
     pub snapshot_id: i64,
@@ -263,6 +287,12 @@ pub struct Snapshot {
 /// Entry in the snapshot log.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SnapshotLogEntry {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Snapshot ID.
     #[serde(rename = "snapshot-id")]
     pub snapshot_id: i64,
@@ -275,6 +305,12 @@ pub struct SnapshotLogEntry {
 /// Entry in the metadata log.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MetadataLogEntry {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Metadata file location.
     #[serde(rename = "metadata-file")]
     pub metadata_file: String,
@@ -287,6 +323,12 @@ pub struct MetadataLogEntry {
 /// Partition specification.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PartitionSpec {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Spec ID.
     #[serde(rename = "spec-id")]
     pub spec_id: i32,
@@ -299,6 +341,12 @@ pub struct PartitionSpec {
 /// A field in a partition specification.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PartitionField {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Unique field ID.
     #[serde(rename = "field-id")]
     pub field_id: i32,
@@ -317,6 +365,12 @@ pub struct PartitionField {
 /// Snapshot reference metadata (for refs map).
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SnapshotRefMetadata {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Snapshot ID.
     #[serde(rename = "snapshot-id")]
     pub snapshot_id: i64,
@@ -329,6 +383,12 @@ pub struct SnapshotRefMetadata {
 /// Sort order specification.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SortOrder {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Order ID.
     #[serde(rename = "order-id")]
     pub order_id: i32,
@@ -341,6 +401,12 @@ pub struct SortOrder {
 /// A field in a sort order.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SortField {
+    /// Unmodeled Iceberg fields.
+    ///
+    /// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+
     /// Source column ID.
     #[serde(rename = "source-id")]
     pub source_id: i32,
@@ -537,6 +603,7 @@ mod tests {
         let response = LoadTableResponse {
             metadata_location: "gs://bucket/metadata.json".to_string(),
             metadata: TableMetadata {
+                extra: serde_json::Map::new(),
                 format_version: 2,
                 table_uuid: TableUuid::new(uuid::Uuid::new_v4()),
                 location: "gs://bucket/table".to_string(),

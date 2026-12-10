@@ -1,6 +1,6 @@
 //! Delta preview commit semantics tests for UC facade coordinator mapping.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -414,9 +414,56 @@ async fn delta_preview_log_only_history_requires_explicit_migration() -> Result<
     Ok(())
 }
 
+/// Stores the scope's ADR-045 format-capability marker as the offline
+/// cutover tooling writes it.
+async fn publish_format_marker(storage: &ScopedStorage) {
+    let marker = arco_catalog::authz::formats::FormatCapabilityMarkerV1::new(
+        storage.scope(),
+        arco_catalog::authz::formats::MarkerAttestation {
+            attested_by: "operator".into(),
+            drain_attestation: "drained".into(),
+            attested_at_ms: 1,
+        },
+    )
+    .expect("marker");
+    storage
+        .put_raw(
+            arco_catalog::authz::formats::FORMAT_MARKER_PATH,
+            Bytes::from(serde_json::to_vec(&marker).expect("encode")),
+            WritePrecondition::DoesNotExist,
+        )
+        .await
+        .expect("publish marker");
+}
+
+/// The coordinator's commit receipt for `key`, in catalog scope.
+async fn commit_receipt(storage: &ScopedStorage, table_id: Uuid, key: &str) -> Value {
+    use sha2::Digest as _;
+    let hash = hex::encode(sha2::Sha256::digest(key.as_bytes()));
+    let path = format!("delta/idempotency/{table_id}/{}/{hash}.json", &hash[..2]);
+    serde_json::from_slice(&storage.get_raw(&path).await.expect("receipt")).expect("receipt json")
+}
+
 #[tokio::test]
 async fn idempotency_replay_is_deduplicated_in_get_commits() -> Result<(), String> {
+    idempotency_replay_is_deduplicated(false).await
+}
+
+/// ADR-045 P2b review (UC retry): after the scope's marker, a UC preview
+/// commit is still server-staged. Its receipt records no exact fingerprint
+/// (which would include the staged object version), so an identical retry,
+/// which re-stages the same bytes at a new object version, replays with 200
+/// through the payload hash.
+#[tokio::test]
+async fn idempotency_replay_after_the_marker_is_deduplicated() -> Result<(), String> {
+    idempotency_replay_is_deduplicated(true).await
+}
+
+async fn idempotency_replay_is_deduplicated(marker: bool) -> Result<(), String> {
     let (harness, table_id) = make_harness("gs://bucket/path").await?;
+    if marker {
+        publish_format_marker(&harness.storage).await;
+    }
     let key = Uuid::now_v7().to_string();
 
     let commit_body = json!({
@@ -436,6 +483,12 @@ async fn idempotency_replay_is_deduplicated_in_get_commits() -> Result<(), Strin
     .await?;
     assert_eq!(first.status, StatusCode::OK);
     assert_eq!(first.request_id.as_deref(), Some("req-uc-1"));
+    let receipt = commit_receipt(&harness.storage, table_id, &key).await;
+    assert!(receipt["request_hash"].is_string(), "{receipt}");
+    assert!(
+        receipt.get("request_fingerprint").is_none(),
+        "a server-staged commit records no exact fingerprint: {receipt}"
+    );
 
     let replay = uc_request(
         &harness.router,
@@ -446,7 +499,12 @@ async fn idempotency_replay_is_deduplicated_in_get_commits() -> Result<(), Strin
         Some("req-uc-2"),
     )
     .await?;
-    assert_eq!(replay.status, StatusCode::OK);
+    assert_eq!(
+        replay.status,
+        StatusCode::OK,
+        "marker={marker}: {}",
+        replay.body
+    );
 
     let listed = uc_request(
         &harness.router,

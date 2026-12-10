@@ -135,7 +135,7 @@ Dashboard + alert proof checks:
 python3 - <<'PY'
 import json
 from pathlib import Path
-dashboard = json.loads(Path("infra/monitoring/dashboard.json").read_text())
+dashboard = json.loads(Path("monitoring/dashboard.json").read_text())
 required = [
     "arco_orch_backlog_depth",
     "arco_orch_compaction_lag_seconds",
@@ -151,8 +151,8 @@ assert not missing, f"missing dashboard metrics: {missing}"
 print("dashboard covers all required G3-006 metrics")
 PY
 
-promtool check rules infra/monitoring/alerts.yaml
-promtool test rules infra/monitoring/tests/observability_orch_alert_drill.test.yaml
+promtool check rules monitoring/alerts.yaml
+promtool test rules monitoring/tests/observability_orch_alert_drill.test.yaml
 ```
 
 Expected result: dashboard contains each required metric query, alert rules compile, and controlled-signal drill fires expected alerts.
@@ -162,18 +162,16 @@ Expected result: dashboard contains each required metric query, alert rules comp
 ```bash
 cargo test -p arco-flow --bin arco_flow_dispatcher -- --nocapture
 cargo test -p arco-flow --all-features --bin arco_flow_dispatcher callback_auth_ -- --nocapture
-terraform -chdir=infra/terraform init -backend=false
-terraform -chdir=infra/terraform validate
 ```
 
-Expected result: callback ingestion path emits `TimerFired` deterministically, missing/invalid auth is rejected, valid OIDC claims are accepted, and Terraform queue/IAM contracts validate cleanly.
+Expected result: callback ingestion path emits `TimerFired` deterministically, missing/invalid auth is rejected, and valid OIDC claims are accepted.
 
 ---
 
 ## Gate 4 Staging SLO + Burn-Rate Threshold Checks (2026-02-14)
 
 These checks document the thresholds currently enforced by
-`infra/monitoring/alerts.yaml` and provide a deterministic drill harness for
+`monitoring/alerts.yaml` and provide a deterministic drill harness for
 their behavior.
 
 ### Threshold Matrix (alerts.yaml contract)
@@ -190,9 +188,9 @@ their behavior.
 ### Controlled Drill (local rule test)
 
 ```bash
-promtool check rules infra/monitoring/alerts.yaml
+promtool check rules monitoring/alerts.yaml
 promtool test rules \
-  infra/monitoring/tests/observability_gate4_alert_drill.test.yaml
+  monitoring/tests/observability_gate4_alert_drill.test.yaml
 ```
 
 Expected result: rule check passes and controlled series fire all threshold
@@ -513,7 +511,7 @@ sum(rate(arco_lock_acquisitions_total{result="contention"}[5m])) / sum(rate(arco
 
 ## Alert Definitions
 
-See [infra/monitoring/alerts.yaml](../../infra/monitoring/alerts.yaml) for the active alert rules.
+See [monitoring/alerts.yaml](../../monitoring/alerts.yaml) for the active alert rules.
 The local [prometheus-alerts.yaml](./prometheus-alerts.yaml) file is only a historical pointer.
 
 ### Critical Alerts (Page Immediately)

@@ -1020,6 +1020,7 @@ async fn publish_manifest_candidate(
     manifest: Manifest8,
     guard: &mut LockGuard<RootStorage>,
 ) -> Result<StateToken> {
+    physical::ensure_versions_checked()?;
     manifest.validate(&store.scope, &manifest.manifest_id)?;
     let manifest_path = store.paths.manifest_object(&manifest.manifest_id);
     let manifest_bytes =
@@ -2883,7 +2884,8 @@ impl ControlMvpTxn {
                     "V2 projection trim is duplicate or conflicts with a staged intent",
                 ));
             }
-            base.validate_live_intent(&self.store, intent).await?;
+            self.memoized_read(base.validate_live_intent(&self.store, intent))
+                .await?;
             reserved = reserved
                 .checked_add(intent.intent_id().len() + 96)
                 .ok_or_else(|| CatalogError::MaintenanceBackpressure {
@@ -3217,7 +3219,11 @@ impl ControlMvpStateStore {
         )
         .await
         .map_err(CatalogError::from)?;
-        let result = self.commit_bounded_locked(txn, &mut guard).await;
+        let result = physical::defer_version_checks(super::object_memo::scope(
+            &std::sync::Arc::default(),
+            self.commit_bounded_locked(txn, &mut guard),
+        ))
+        .await;
         let release = guard.release().await.map_err(CatalogError::from);
         match (result, release) {
             (Ok(outcome), Ok(())) => Ok(outcome),
@@ -3432,6 +3438,11 @@ impl ControlMvpStateStore {
             None,
         )
         .await?;
+        // Every physical object this commit read is HEAD-checked once, after all of
+        // its reads and before any candidate artifact exists.
+        self.check_deferred_versions().await?;
+        // Publication and any recovery read storage again.
+        super::object_memo::close();
         let transition_path = format!(
             "{}/transitions/{}.json",
             self.paths.base_prefix(),

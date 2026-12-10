@@ -1,10 +1,13 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.28.0@sha256:bb22d9815c728170f72750f4e5b0d672e06176142e1d602c7e66c050100b7e5b
 
-ARG RUST_VERSION=1.88
+# Development image for the no-cloud local pipeline UAT
+# (scripts/run_local_pipeline_uat_container.sh). It compiles and runs the UAT
+# inside the container as the unprivileged user 10001. It is not a service
+# image; the repository Dockerfile builds that.
 
-FROM rust:${RUST_VERSION}-slim-bookworm
+ARG RUST_IMAGE=rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
 
-WORKDIR /workspace
+FROM ${RUST_IMAGE}
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -17,6 +20,25 @@ RUN apt-get update \
     protobuf-compiler \
   && rm -rf /var/lib/apt/lists/*
 
-COPY . .
+WORKDIR /workspace
+
+# Install the toolchain and components that rust-toolchain.toml selects while
+# still root, because the unprivileged user cannot write the rustup home.
+COPY rust-toolchain.toml ./
+RUN channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+  && test -n "${channel}" \
+  && rustup toolchain install "${channel}" --profile minimal \
+    --component rustfmt --component clippy --component llvm-tools-preview
+
+RUN groupadd --gid 10001 arco \
+  && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/arco arco \
+  && chown 10001:10001 /workspace
+
+# Cargo keeps its registry cache under CARGO_HOME, so give the user its own.
+ENV CARGO_HOME=/home/arco/.cargo
+
+COPY --chown=10001:10001 . .
+
+USER 10001:10001
 
 CMD ["bash", "scripts/run_local_pipeline_uat.sh"]

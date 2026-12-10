@@ -16,25 +16,33 @@ use ulid::Ulid;
 use crate::dispatch::{EnqueueResult, HttpTaskEnqueuer, enqueue_worker_dispatch};
 use crate::error::Error;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
+use crate::orchestration::callbacks::{
+    ScopedStoragePublicationVerifier, mint_after, publication_verdict, task_output_path,
+};
 use crate::orchestration::compactor::fold::DispatchOutboxRow;
+use crate::orchestration::compactor::{
+    FoldState, MicroCompactor, OrchestrationManifest, RunRow, TaskRow, TaskState,
+};
 use crate::orchestration::controllers::{AntiEntropySweeper, Repair};
-use crate::orchestration::events::{OrchestrationEvent, OrchestrationEventData, TaskOutcome};
+use crate::orchestration::events::{
+    OrchestrationEvent, OrchestrationEventData, OutputVisibilityState, TaskOutcome,
+};
 use crate::orchestration::flow_service::{
-    append_events_and_compact, orchestration_ledger_freshness,
+    append_checked_events_and_compact, append_events_and_compact, orchestration_ledger_freshness,
+    refresh_lease_expiry_support,
 };
 use crate::orchestration::ids::{cloud_task_id, deterministic_attempt_id};
 use crate::orchestration::worker_contract::{DispatchEnvelopeSpec, dispatch_envelope_for_attempt};
-use arco_core::{ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
-use arco_worker_contract::callback_task_id;
+use arco_core::{Redacted, ScopedStorage, TaskTokenConfig, mint_task_token_for_attempt};
+use arco_worker_contract::{PublicationDescriptor, callback_task_id};
 
 /// Operator-selected Flow sweeper endpoints and authentication settings.
 #[derive(Clone)]
 pub struct SweeperServiceConfig {
     /// Optional remote Flow compactor URL.
-    pub orch_compactor_url: Option<String>,
+    pub orch_compactor_url: Option<Redacted<String>>,
     /// Headers delivered to the worker.
-    pub worker_dispatch_headers: HashMap<String, String>,
+    pub worker_dispatch_headers: Redacted<HashMap<String, String>>,
     /// Worker dispatch endpoint.
     pub dispatch_target_url: String,
     /// Authentication audience for worker delivery.
@@ -55,13 +63,14 @@ pub struct SweeperServiceState {
     storage: ScopedStorage,
     compactor: MicroCompactor,
     ledger: LedgerWriter,
-    orch_compactor_url: Option<String>,
+    orch_compactor_url: Option<Redacted<String>>,
     task_queue: Arc<dyn HttpTaskEnqueuer>,
-    worker_dispatch_headers: HashMap<String, String>,
+    worker_dispatch_headers: Redacted<HashMap<String, String>>,
     dispatch_target_url: String,
     dispatch_target_audience: String,
     callback_base_url: String,
     task_token_config: TaskTokenConfig,
+    max_reaps: usize,
     clock: SweeperClock,
 }
 
@@ -83,6 +92,21 @@ impl SweeperServiceState {
             .task_token_config
             .validate_for_dispatch(config.task_timeout_secs, true)
             .map_err(|error| Error::configuration(error.to_string()))?;
+        let max_reaps = match std::env::var("ARCO_FLOW_MAX_REAPS_PER_ACTIVATION") {
+            Ok(value) => value
+                .parse::<usize>()
+                .ok()
+                .filter(|cap| *cap > 0)
+                .ok_or_else(|| {
+                    Error::configuration("invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION")
+                })?,
+            Err(std::env::VarError::NotPresent) => 100,
+            Err(_) => {
+                return Err(Error::configuration(
+                    "invalid ARCO_FLOW_MAX_REAPS_PER_ACTIVATION",
+                ));
+            }
+        };
         Ok(Self {
             tenant_id: storage.tenant_id().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -96,6 +120,7 @@ impl SweeperServiceState {
             dispatch_target_audience: config.dispatch_target_audience,
             callback_base_url: config.callback_base_url,
             task_token_config: config.task_token_config,
+            max_reaps,
             clock: SweeperClock::system(),
         })
     }
@@ -130,6 +155,8 @@ struct RunError {
 
 #[derive(Debug, Serialize)]
 struct RunSummary {
+    publication_verdicts_recorded: usize,
+    publication_verification_unavailable: usize,
     repairs_created: usize,
     redispatch_attempted: usize,
     redispatch_enqueued: usize,
@@ -203,10 +230,26 @@ pub fn router(state: SweeperServiceState) -> Router {
 async fn run_handler(
     State(state): State<SweeperServiceState>,
 ) -> Result<Json<RunSummary>, ApiError> {
-    let (manifest, fold_state) = state.compactor.load_state().await?;
-    let sweeper = AntiEntropySweeper::with_defaults();
+    let (mut manifest, mut fold_state) = state.compactor.load_state().await?;
+    if manifest.uses_worker_pull() {
+        return Err(Error::configuration("use the worker-pull host for this workspace").into());
+    }
+    if let Some(updated) = refresh_lease_expiry_support(
+        &state.storage,
+        &state.compactor,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        &manifest,
+    )
+    .await
+    {
+        (manifest, fold_state) = updated;
+    }
+    let sweeper = AntiEntropySweeper::with_defaults().with_max_reaps(state.max_reaps);
 
-    let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    let mut tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+    tasks.sort_by(|left, right| {
+        (&left.run_id, &left.task_key).cmp(&(&right.run_id, &right.task_key))
+    });
     let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
     let outbox_by_id: HashMap<String, DispatchOutboxRow> = outbox
         .iter()
@@ -215,16 +258,23 @@ async fn run_handler(
         .collect();
 
     let now = state.clock.now();
-    // Check ledger freshness so an idle workspace (no event flow keeping the
-    // wall-clock watermark fresh) can still reap zombie tasks; see issue #338.
-    let ledger_freshness =
-        orchestration_ledger_freshness(&state.storage, &manifest.watermarks, now).await;
-    let repairs = sweeper.scan_with_ledger_freshness(
+    // Freshness lets an idle workspace, with no event flow to keep the
+    // wall-clock watermark fresh, still run non-destructive repairs such as a
+    // due retry (issues #337 and #338). The witness reads the orchestration
+    // compaction lock after `load_state`, so an acquisition that starts
+    // between the two reads shows as a newer sequence and reports Stale.
+    let ledger_freshness = orchestration_ledger_freshness(&state.storage, &manifest).await;
+    let lease_expiry_supported = crate::orchestration::compactor::manifest_supports(
+        &manifest,
+        crate::orchestration::compactor::LEASE_EXPIRY_V1,
+    );
+    let repairs = sweeper.scan_with_lease_expiry(
         &manifest.watermarks,
         ledger_freshness,
         &tasks,
         &outbox,
         now,
+        lease_expiry_supported,
     );
 
     let mut events = Vec::new();
@@ -309,7 +359,7 @@ async fn run_handler(
                         dispatch_id: original_dispatch_id.clone(),
                         worker_queue: "default-queue".to_string(),
                         callback_base_url: state.callback_base_url.clone(),
-                        task_token: minted.token,
+                        task_token: minted.token.into_inner(),
                         token_expires_at: minted.expires_at,
                     },
                     Some(task_row),
@@ -334,7 +384,7 @@ async fn run_handler(
                     &cloud_id,
                     &state.dispatch_target_url,
                     &state.dispatch_target_audience,
-                    &state.worker_dispatch_headers,
+                    state.worker_dispatch_headers.expose(),
                     &envelope,
                 )
                 .await;
@@ -391,28 +441,43 @@ async fn run_handler(
                 task_key,
                 attempt,
                 attempt_id,
+                observed_row_version,
+                observed_last_heartbeat_at,
+                heartbeat_timeout_sec,
                 reason,
             } => {
                 events.push(OrchestrationEvent::new(
                     state.tenant_id.clone(),
                     state.workspace_id.clone(),
-                    OrchestrationEventData::TaskFinished {
-                        run_id,
-                        task_key,
-                        attempt,
-                        attempt_id,
-                        worker_id: "anti-entropy".to_string(),
-                        outcome: TaskOutcome::Failed,
-                        materialization_id: None,
-                        error_message: Some(reason),
-                        output: None,
-                        error: None,
-                        metrics: None,
-                        cancelled_during_phase: None,
-                        partial_progress_json: None,
-                        asset_key: None,
-                        partition_key: None,
-                        code_version: None,
+                    if lease_expiry_supported {
+                        OrchestrationEventData::TaskLeaseExpired {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            observed_row_version,
+                            observed_last_heartbeat_at,
+                            heartbeat_timeout_sec,
+                        }
+                    } else {
+                        OrchestrationEventData::TaskFinished {
+                            run_id,
+                            task_key,
+                            attempt,
+                            attempt_id,
+                            worker_id: "anti-entropy".to_string(),
+                            outcome: TaskOutcome::Failed,
+                            materialization_id: None,
+                            error_message: Some(reason),
+                            output: None,
+                            error: None,
+                            metrics: None,
+                            cancelled_during_phase: None,
+                            partial_progress_json: None,
+                            asset_key: None,
+                            partition_key: None,
+                            code_version: None,
+                        }
                     },
                 ));
 
@@ -425,11 +490,17 @@ async fn run_handler(
     }
 
     if !events.is_empty() {
-        append_events_and_compact(&state.ledger, state.orch_compactor_url.as_deref(), events)
-            .await?;
+        append_events_and_compact(
+            &state.ledger,
+            state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+            events,
+        )
+        .await?;
     }
 
-    let summary = RunSummary {
+    let mut summary = RunSummary {
+        publication_verdicts_recorded: 0,
+        publication_verification_unavailable: 0,
         repairs_created,
         redispatch_attempted,
         redispatch_enqueued,
@@ -438,12 +509,121 @@ async fn run_handler(
         skipped_due_to_lag,
         errors,
     };
+    retry_pending_publications(&state, &manifest, &fold_state, &mut summary).await?;
 
     if summary.errors.is_empty() {
         Ok(Json(summary))
     } else {
         Err(ApiError::from_summary(summary))
     }
+}
+
+/// Only the winner's own upload key delegates an autonomous owner read.
+fn pending_output<'a>(
+    run: &RunRow,
+    task: &'a TaskRow,
+) -> Option<(&'a str, &'a PublicationDescriptor)> {
+    if task.state != TaskState::Succeeded
+        || task.output_visibility_state != Some(OutputVisibilityState::Pending)
+        || run.state.is_terminal()
+    {
+        return None;
+    }
+    let attempt_id = task.attempt_id.as_deref()?;
+    let claim = task.publication.as_ref()?;
+    (claim.object_path == task_output_path(&task.run_id, &task.task_key, task.attempt, attempt_id))
+        .then_some((attempt_id, claim))
+}
+
+async fn retry_pending_publications(
+    state: &SweeperServiceState,
+    manifest: &OrchestrationManifest,
+    fold: &FoldState,
+    summary: &mut RunSummary,
+) -> Result<(), Error> {
+    const MAX_VERIFICATIONS: usize = 4;
+    let verifier = ScopedStoragePublicationVerifier::new(state.storage.clone());
+    // The projection's freshly seeded map avoids always taking the same unavailable prefix.
+    let pending = fold
+        .tasks
+        .iter()
+        .filter_map(|(key, task)| {
+            let (id, claim) = pending_output(fold.runs.get(&task.run_id)?, task)?;
+            let verifier = &verifier;
+            Some(async move {
+                let result = publication_verdict(
+                    Some(verifier),
+                    &task.run_id,
+                    &task.task_key,
+                    task.attempt,
+                    id,
+                    claim.clone(),
+                )
+                .await;
+                (key, task, result)
+            })
+        })
+        .take(MAX_VERIFICATIONS);
+    let mut verdicts = Vec::new();
+    for (key, task, result) in futures::future::join_all(pending).await {
+        match result {
+            Ok(data) => verdicts.push((key, task, data)),
+            Err(reason) => {
+                summary.publication_verification_unavailable += 1;
+                tracing::debug!(
+                    run_id = %task.run_id,
+                    task_key = %task.task_key,
+                    attempt = task.attempt,
+                    %reason,
+                    "publication verification deferred"
+                );
+            }
+        }
+    }
+    if verdicts.is_empty() {
+        return Ok(());
+    }
+    // Owner I/O runs outside the lock. Recheck the winner under the append fence.
+    summary.publication_verdicts_recorded = append_checked_events_and_compact(
+        &state.ledger,
+        state.orch_compactor_url.as_ref().map(Redacted::expose_str),
+        async |_| {
+            let selected = state.compactor.load_current_manifest_only().await?;
+            if selected.uses_worker_pull() {
+                return Err(Error::configuration(
+                    "use the worker-pull host for this workspace",
+                ));
+            }
+            let current = if selected.revision_ulid == manifest.revision_ulid {
+                fold
+            } else {
+                &state.compactor.load_manifest_projection(&selected).await?
+            };
+            Ok(verdicts
+                .into_iter()
+                .filter_map(|(key, observed, data)| {
+                    let task = current.tasks.get(key)?;
+                    let run = current.runs.get(&task.run_id)?;
+                    let (id, bound) = pending_output(run, task)?;
+                    if task.attempt != observed.attempt
+                        || observed.attempt_id.as_deref() != Some(id)
+                        || !observed.publication.as_ref()?.same_immutable_claim(bound)
+                    {
+                        return None;
+                    }
+                    let mut event =
+                        OrchestrationEvent::new(&state.tenant_id, &state.workspace_id, data);
+                    mint_after(
+                        &mut event,
+                        std::slice::from_ref((&task.row_version).max(&run.row_version)),
+                    );
+                    Some(event)
+                })
+                .collect())
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn redispatch_cloud_task_id(original_dispatch_id: &str, repair_epoch: &str) -> String {
@@ -460,16 +640,20 @@ mod tests {
     use crate::error::Result as FlowResult;
     use crate::orchestration::controllers::LedgerFreshness;
 
+    use crate::orchestration::OrchestrationLedgerWriter;
     use crate::orchestration::callbacks::{
         CallbackContext, CallbackResult, TaskCompletedRequest, TaskState as CallbackTaskState,
         TaskStateLookup, TaskTokenValidator, WorkerOutcome, handle_task_completed,
     };
-    use crate::orchestration::compactor::fold::{DispatchStatus, FoldState, TaskState};
+    use crate::orchestration::compactor::fold::{DispatchStatus, FoldState, TaskRow, TaskState};
     use crate::orchestration::compactor::manifest::Watermarks;
     use crate::orchestration::controllers::{ReadyDispatchAction, ReadyDispatchController};
     use crate::orchestration::events::{TaskDef, TriggerInfo};
+    use crate::orchestration::flow_service::test_support::ListDeniedBackend;
+    use crate::orchestration_compaction_lock_path;
+    use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
     use arco_core::{FlowPaths, MemoryBackend, StorageBackend};
-    use axum::body::Body;
+    use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use std::future::Future;
     use tower::ServiceExt;
@@ -478,6 +662,53 @@ mod tests {
     const WORKSPACE: &str = "workspace-wiring";
     const RUN_ID: &str = "run_wiring";
     const TASK_KEY: &str = "extract";
+    /// A second task of the same run, used where one task must stay RUNNING.
+    const PEER_TASK_KEY: &str = "publish";
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn refresh_error_does_not_fail_activation() {
+        const CHILD: &str = "ARCO_TEST_REFRESH_ERROR_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "orchestration::sweeper_service::tests::refresh_error_does_not_fail_activation",
+                ])
+                .env(CHILD, "1")
+                .env("ARCO_FLOW_LEASE_EXPIRY_FOLD_READY", "true")
+                .output()
+                .expect("run isolated test");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new()).await.unwrap();
+        });
+        let mut state = test_state(memory_storage(), SweeperClock::system());
+        state.orch_compactor_url = Some(format!("http://{address}").into());
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (status, summary) = post_run_summary(state).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert!(
+            handle
+                .render()
+                .lines()
+                .any(|line| line == "arco_flow_lease_expiry_refresh_failed_total 1"),
+            "one failed refresh should increment the counter once: {}",
+            handle.render()
+        );
+        server.abort();
+    }
 
     /// Resolves callback task state from a folded projection, mirroring what
     /// the API's Parquet-backed lookup does for the real callback route.
@@ -572,16 +803,17 @@ mod tests {
             ledger: LedgerWriter::new(storage),
             orch_compactor_url: None,
             task_queue: Arc::new(EnqueueAllTasks),
-            worker_dispatch_headers: HashMap::new(),
+            worker_dispatch_headers: Redacted::default(),
             dispatch_target_url: "https://worker.invalid/dispatch".to_string(),
             dispatch_target_audience: "https://worker.invalid".to_string(),
             callback_base_url: "https://api.invalid".to_string(),
             task_token_config: TaskTokenConfig {
-                hs256_secret: "test-task-token-secret-32-bytes!!".to_string(),
+                hs256_secret: "test-task-token-secret-32-bytes!!".into(),
                 issuer: Some("issuer".to_string()),
                 audience: Some("audience".to_string()),
                 ttl_seconds: 3_600,
             },
+            max_reaps: 100,
             clock,
         }
     }
@@ -618,21 +850,29 @@ mod tests {
     }
 
     fn plan_created(heartbeat_timeout_sec: u32) -> OrchestrationEvent {
+        plan_created_for(&[TASK_KEY], heartbeat_timeout_sec)
+    }
+
+    /// A plan of independent root tasks, each with three attempts.
+    fn plan_created_for(task_keys: &[&str], heartbeat_timeout_sec: u32) -> OrchestrationEvent {
         OrchestrationEvent::new(
             TENANT,
             WORKSPACE,
             OrchestrationEventData::PlanCreated {
                 run_id: RUN_ID.to_string(),
                 plan_id: "plan_wiring".to_string(),
-                tasks: vec![TaskDef {
-                    key: TASK_KEY.to_string(),
-                    depends_on: Vec::new(),
-                    asset_key: Some("analytics.extract".to_string()),
-                    partition_key: None,
-                    max_attempts: 3,
-                    heartbeat_timeout_sec,
-                    requires_visible_output: false,
-                }],
+                tasks: task_keys
+                    .iter()
+                    .map(|task_key| TaskDef {
+                        key: (*task_key).to_string(),
+                        depends_on: Vec::new(),
+                        asset_key: Some(format!("analytics.{task_key}")),
+                        partition_key: None,
+                        max_attempts: 3,
+                        heartbeat_timeout_sec,
+                        requires_visible_output: false,
+                    })
+                    .collect(),
             },
         )
     }
@@ -818,10 +1058,10 @@ mod tests {
     }
 
     /// #338 at the wiring level, under the H4 remedy: `/run` derives ledger
-    /// freshness from storage. A fully folded ledger with a current watermark
-    /// reaps the zombie; an unprocessed newer event does not; and neither does
-    /// a durable-but-unfolded straggler whose id sits *below* the watermark,
-    /// which the freshness scan cannot see.
+    /// freshness from the orchestration compaction lock. A fully folded ledger
+    /// with a current watermark reaps the zombie; an append epoch that never
+    /// published does not; and neither does a durable-but-unfolded straggler
+    /// appended outside the lock protocol, which the witness cannot see.
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
@@ -859,11 +1099,19 @@ mod tests {
             "the reap must be a real appended TaskFinished(Failed) event"
         );
 
-        // (b) One unprocessed newer event: freshness is Stale, no reap.
+        // (b) An event appended under the lock whose acquisition released
+        // without compacting: the append epoch never published, freshness is
+        // Stale, no reap.
         let storage = memory_storage();
         let state = test_state(storage.clone(), SweeperClock::system());
         seed_stale_running_task(&state).await;
-        // Append a newer event without compacting it.
+        let guard = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        )
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await
+        .expect("acquire lock");
         state
             .ledger
             .append(OrchestrationEvent::new(
@@ -877,6 +1125,7 @@ mod tests {
             ))
             .await
             .expect("append unprocessed event");
+        guard.release().await.expect("release without compacting");
 
         assert_eq!(post_run(state.clone()).await, StatusCode::OK);
 
@@ -888,13 +1137,14 @@ mod tests {
         assert_eq!(
             task.state,
             TaskState::Running,
-            "an unprocessed newer ledger event must block the reap"
+            "an unpublished append epoch must block the reap"
         );
 
-        // (c) H4: a durable-but-unfolded straggler whose id is *below* the
-        // watermark. Nothing in the scan can see it, so freshness still reports
-        // Current while the projection is missing that event. The reap must not
-        // proceed on evidence that cannot exclude it.
+        // (c) H4: a durable-but-unfolded straggler appended outside the lock
+        // protocol, here with an id *below* the watermark. The witness cannot
+        // see it, so freshness still reports Current while the projection is
+        // missing that event. The reap must not proceed on evidence that
+        // cannot exclude it.
         let storage = memory_storage();
         let state = test_state(storage.clone(), SweeperClock::system());
         let stale_heartbeat = seed_stale_running_task(&state).await;
@@ -908,7 +1158,7 @@ mod tests {
         let watermark_ulid = Ulid::from_string(&watermark).expect("watermark is a ULID");
 
         // Mint the straggler one millisecond *below* the watermark and append
-        // it without folding: writer A appended it, writer B folded past it.
+        // it without the lock and without folding.
         let mut straggler = OrchestrationEvent::new(
             TENANT,
             WORKSPACE,
@@ -929,12 +1179,11 @@ mod tests {
             .await
             .expect("append straggler");
 
-        let freshness =
-            orchestration_ledger_freshness(&storage, &manifest.watermarks, Utc::now()).await;
+        let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
         assert_eq!(
             freshness,
             LedgerFreshness::Current,
-            "a maximum-id scan cannot see a straggler at or below the watermark"
+            "the epoch witness cannot see an append made outside the lock protocol"
         );
 
         let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
@@ -972,7 +1221,7 @@ mod tests {
         let (attempt, attempt_id) = dispatch_first_attempt(state).await;
         append_and_compact(
             state,
-            vec![OrchestrationEvent::new(
+            vec![OrchestrationEvent::new_with_timestamp(
                 TENANT,
                 WORKSPACE,
                 OrchestrationEventData::TaskStarted {
@@ -982,6 +1231,7 @@ mod tests {
                     attempt_id: attempt_id.clone(),
                     worker_id: "worker-1".to_string(),
                 },
+                Utc::now() - chrono::Duration::seconds(400),
             )],
         )
         .await;
@@ -1006,6 +1256,130 @@ mod tests {
         );
         append_and_compact(state, vec![heartbeat]).await;
         heartbeat_at
+    }
+
+    #[tokio::test]
+    async fn sweeper_reaps_crashed_worker_after_one_hour_idle() {
+        let storage = memory_storage();
+        let state = test_state(storage, SweeperClock::system());
+        append_and_compact(&state, vec![run_triggered()]).await;
+        append_and_compact(&state, vec![plan_created(300)]).await;
+        let (attempt, attempt_id) = dispatch_first_attempt(&state).await;
+        append_and_compact(
+            &state,
+            vec![OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::TaskStarted {
+                    run_id: RUN_ID.to_string(),
+                    task_key: TASK_KEY.to_string(),
+                    attempt,
+                    attempt_id,
+                    worker_id: "worker-1".to_string(),
+                },
+            )],
+        )
+        .await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, running) = state.compactor.load_state().await.expect("load state");
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
+        assert!(task_row(&running, TASK_KEY).last_heartbeat_at.is_none());
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (status, summary) = post_run_summary(at(&state, now)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        let row = task_row(&folded, TASK_KEY);
+        assert_eq!(row.state, TaskState::RetryWait);
+        assert_eq!(row.error_message.as_deref(), Some("lease_expired"));
+        let retry_at =
+            now.max(row.retry_not_before.expect("retry deadline") + chrono::Duration::seconds(1));
+        let (status, summary) = post_run_summary(at(&state, retry_at)).await;
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        let (_, retried) = state.compactor.load_state().await.expect("load retry");
+        assert!(
+            retried
+                .dispatch_outbox
+                .values()
+                .any(|row| row.run_id == RUN_ID && row.task_key == TASK_KEY && row.attempt == 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_accepted_after_sweeper_load_wins_over_expiry() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        seed_stale_running_task(&state).await;
+        state
+            .compactor
+            .clone()
+            .with_lease_expiry_fold_support(true)
+            .compact_events(vec![])
+            .await
+            .expect("publish reader marker");
+        let (manifest, folded) = state.compactor.load_state().await.expect("load state");
+        assert!(crate::orchestration::compactor::manifest_supports(
+            &manifest,
+            crate::orchestration::compactor::LEASE_EXPIRY_V1
+        ));
+        let task = task_row(&folded, TASK_KEY);
+        let now = manifest.watermarks.last_processed_at + chrono::Duration::hours(1);
+        let (reached, release) = backend.pause_next_lock_read();
+        let running = tokio::spawn(post_run_summary(at(&state, now)));
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+            .await
+            .expect("sweeper reached the lock read");
+        let observed_id = Ulid::from_string(&task.row_version).expect("observed ULID");
+        let mut heartbeat = OrchestrationEvent::new(
+            TENANT,
+            WORKSPACE,
+            OrchestrationEventData::TaskHeartbeat {
+                run_id: RUN_ID.to_string(),
+                task_key: TASK_KEY.to_string(),
+                attempt: task.attempt,
+                attempt_id: task.attempt_id.expect("attempt id"),
+                worker_id: "worker-1".into(),
+                heartbeat_at: Some(Utc::now()),
+                progress_pct: None,
+                message: None,
+            },
+        );
+        heartbeat.event_id =
+            Ulid(observed_id.0.checked_sub(1_000_000).expect("older ULID")).to_string();
+        let heartbeat_id = heartbeat.event_id.clone();
+        append_events_and_compact(
+            &LedgerWriter::new(inspection.clone()),
+            None,
+            vec![heartbeat],
+        )
+        .await
+        .expect("accept heartbeat");
+        let (_, renewed) = state
+            .compactor
+            .load_state()
+            .await
+            .expect("load renewed task");
+        assert_eq!(task_row(&renewed, TASK_KEY).row_version, heartbeat_id);
+        release.notify_one();
+        let (status, _) = running.await.expect("sweeper task");
+        assert_eq!(status, StatusCode::OK);
+        let (_, folded) = state.compactor.load_state().await.expect("load state");
+        assert_eq!(task_row(&folded, TASK_KEY).state, TaskState::Running);
+        assert!(
+            read_ledger_events(&inspection)
+                .await
+                .iter()
+                .any(|event| matches!(event.data, OrchestrationEventData::TaskLeaseExpired { .. }))
+        );
     }
 
     /// Compacts every ledger event, mirroring a compactor catching up.
@@ -1041,6 +1415,463 @@ mod tests {
             events.push(serde_json::from_slice(&bytes).expect("parse event"));
         }
         events
+    }
+
+    /// Storage that refuses every listing, as the flow controller identity is
+    /// granted, plus a list-capable handle on the same objects for seeding and
+    /// inspection. Returns `(backend, sweeper storage, inspection storage)`.
+    fn list_denied_storage() -> (Arc<ListDeniedBackend>, ScopedStorage, ScopedStorage) {
+        let backend = Arc::new(ListDeniedBackend::default());
+        let storage =
+            ScopedStorage::new(backend.clone(), TENANT, WORKSPACE).expect("scoped storage");
+        let inspection =
+            ScopedStorage::new(backend.full_access(), TENANT, WORKSPACE).expect("scoped storage");
+        (backend, storage, inspection)
+    }
+
+    /// Appends callback events the way the API's compacting ledger writer
+    /// does: inside one acquisition of the orchestration compaction lock,
+    /// folded under its fencing token before the callback returns.
+    struct LockedCompactingLedger {
+        ledger: LedgerWriter,
+    }
+
+    impl OrchestrationLedgerWriter for LockedCompactingLedger {
+        async fn write_event(&self, event: &OrchestrationEvent) -> Result<(), String> {
+            self.write_events(vec![event.clone()]).await
+        }
+
+        async fn write_events(&self, events: Vec<OrchestrationEvent>) -> Result<(), String> {
+            append_events_and_compact(&self.ledger, None, events)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    /// Invokes the real `/run` route and returns its status and summary body.
+    async fn post_run_summary(state: SweeperServiceState) -> (StatusCode, serde_json::Value) {
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/run")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router response");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let summary = serde_json::from_slice(&body).expect("run summary JSON");
+        (status, summary)
+    }
+
+    /// Drives the real ready-dispatch controller and folds every first attempt
+    /// it emits. Returns `(task_key, attempt, attempt_id)` per dispatched task.
+    async fn dispatch_ready_attempts(state: &SweeperServiceState) -> Vec<(String, u32, String)> {
+        let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        let mut attempts = Vec::new();
+        let mut events = Vec::new();
+        for action in ReadyDispatchController::with_defaults().reconcile(&manifest, &fold_state) {
+            if let ReadyDispatchAction::EmitDispatchRequested {
+                run_id,
+                task_key,
+                attempt,
+                attempt_id,
+                worker_queue,
+                dispatch_id,
+            } = action
+            {
+                attempts.push((task_key.clone(), attempt, attempt_id.clone()));
+                events.push(OrchestrationEvent::new(
+                    TENANT,
+                    WORKSPACE,
+                    OrchestrationEventData::DispatchRequested {
+                        run_id,
+                        task_key,
+                        attempt,
+                        attempt_id,
+                        worker_queue,
+                        dispatch_id,
+                    },
+                ));
+            }
+        }
+        append_and_compact(state, events).await;
+        attempts
+    }
+
+    /// Records a failed attempt of `extract` through the real callback route,
+    /// whose ledger appends and folds under the orchestration compaction lock.
+    async fn fail_attempt_through_callback(
+        state: &SweeperServiceState,
+        attempt: u32,
+        attempt_id: &str,
+    ) {
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let lookup = FoldStateLookup { state: fold_state };
+        let ctx = CallbackContext::new(
+            Arc::new(LockedCompactingLedger {
+                ledger: state.ledger.clone(),
+            }),
+            Arc::new(AllowAllTokens),
+            TENANT,
+            WORKSPACE,
+        );
+        // The locked, compacting ledger makes this future large; box it.
+        let result = Box::pin(handle_task_completed(
+            &ctx,
+            &callback_task_id(RUN_ID, TASK_KEY),
+            "token",
+            TaskCompletedRequest {
+                attempt,
+                attempt_id: attempt_id.to_string(),
+                worker_id: "worker-1".to_string(),
+                traceparent: None,
+                outcome: WorkerOutcome::Failed,
+                completed_at: None,
+                output: None,
+                error: None,
+                metrics: None,
+                cancelled_during_phase: None,
+                partial_progress: None,
+            },
+            &lookup,
+        ))
+        .await;
+        assert!(
+            matches!(result, CallbackResult::Ok(_)),
+            "the failure callback must be accepted: {result:?}"
+        );
+    }
+
+    /// Seeds an idle workspace in which `extract` failed its first attempt
+    /// through the real callback route and now waits in RETRY_WAIT. Every
+    /// write is appended and folded inside one acquisition of the
+    /// orchestration compaction lock, as the deployed writers do.
+    ///
+    /// With `stale_running_peer`, a second task of the same run is RUNNING
+    /// with a heartbeat from outside its 330 s staleness window, folded before
+    /// the failure.
+    ///
+    /// Returns a sweeper clock past the retry deadline and more than the
+    /// five-minute compaction-lag guard after the last fold: the idle shape
+    /// in which the wall clock alone cannot tell idle from lagging.
+    async fn seed_idle_retry_wait(
+        state: &SweeperServiceState,
+        stale_running_peer: bool,
+    ) -> chrono::DateTime<Utc> {
+        let task_keys: &[&str] = if stale_running_peer {
+            &[TASK_KEY, PEER_TASK_KEY]
+        } else {
+            &[TASK_KEY]
+        };
+        append_and_compact(state, vec![run_triggered()]).await;
+        append_and_compact(state, vec![plan_created_for(task_keys, 300)]).await;
+        let attempts = dispatch_ready_attempts(state).await;
+        assert_eq!(
+            attempts.len(),
+            task_keys.len(),
+            "every root task must be dispatched: {attempts:?}"
+        );
+        let started = attempts
+            .iter()
+            .map(|(task_key, attempt, attempt_id)| {
+                OrchestrationEvent::new(
+                    TENANT,
+                    WORKSPACE,
+                    OrchestrationEventData::TaskStarted {
+                        run_id: RUN_ID.to_string(),
+                        task_key: task_key.clone(),
+                        attempt: *attempt,
+                        attempt_id: attempt_id.clone(),
+                        worker_id: "worker-1".to_string(),
+                    },
+                )
+            })
+            .collect();
+        append_and_compact(state, started).await;
+
+        let attempt_of = |key: &str| {
+            attempts
+                .iter()
+                .find(|(task_key, ..)| task_key == key)
+                .map(|(_, attempt, attempt_id)| (*attempt, attempt_id.clone()))
+                .expect("dispatched attempt")
+        };
+        if stale_running_peer {
+            let (attempt, attempt_id) = attempt_of(PEER_TASK_KEY);
+            append_and_compact(
+                state,
+                vec![OrchestrationEvent::new(
+                    TENANT,
+                    WORKSPACE,
+                    OrchestrationEventData::TaskHeartbeat {
+                        run_id: RUN_ID.to_string(),
+                        task_key: PEER_TASK_KEY.to_string(),
+                        attempt,
+                        attempt_id,
+                        worker_id: "worker-1".to_string(),
+                        heartbeat_at: Some(Utc::now() - chrono::Duration::seconds(400)),
+                        progress_pct: None,
+                        message: None,
+                    },
+                )],
+            )
+            .await;
+        }
+        let (attempt, attempt_id) = attempt_of(TASK_KEY);
+        fail_attempt_through_callback(state, attempt, &attempt_id).await;
+
+        let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        let task = fold_state
+            .tasks
+            .get(&(RUN_ID.to_string(), TASK_KEY.to_string()))
+            .expect("task row");
+        assert_eq!(task.state, TaskState::RetryWait);
+        assert_eq!(task.attempt, 1);
+        let deadline = task
+            .retry_not_before
+            .expect("the fold schedules the first retry deadline");
+        (manifest.watermarks.last_processed_at + chrono::Duration::minutes(6))
+            .max(deadline + chrono::Duration::seconds(1))
+    }
+
+    fn at(state: &SweeperServiceState, now: chrono::DateTime<Utc>) -> SweeperServiceState {
+        SweeperServiceState {
+            clock: SweeperClock { fixed: Some(now) },
+            ..state.clone()
+        }
+    }
+
+    fn task_row(fold_state: &FoldState, task_key: &str) -> TaskRow {
+        fold_state
+            .tasks
+            .get(&(RUN_ID.to_string(), task_key.to_string()))
+            .cloned()
+            .expect("task row")
+    }
+
+    /// #337 under least privilege: the flow controller identity may read and
+    /// create objects but not list them. In an idle workspace, whose
+    /// wall-clock compaction watermark went stale only because nothing
+    /// happened, a due RETRY_WAIT task must still be re-dispatched. A freshness
+    /// check that lists the ledger is denied there, reports the ledger stale,
+    /// and leaves the retry skipped until unrelated activity arrives.
+    #[tokio::test]
+    async fn sweeper_route_bootstraps_due_retry_in_idle_workspace_without_list_permission() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        let clock = seed_idle_retry_wait(&state, false).await;
+
+        // Precondition: by wall clock alone the workspace looks lagging.
+        let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+        {
+            // An older remote compactor has no capability-refresh endpoint.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new()).await.unwrap();
+            });
+            assert!(
+                crate::compaction_client::refresh_remote_capability(&format!("http://{address}"))
+                    .await
+                    .is_err()
+            );
+            assert!(matches!(
+                orchestration_ledger_freshness(&state.storage, &manifest).await,
+                LedgerFreshness::Current
+            ));
+            server.abort();
+        }
+        let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+        let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
+        let unproven =
+            AntiEntropySweeper::with_defaults().scan(&manifest.watermarks, &tasks, &outbox, clock);
+        assert!(
+            matches!(
+                unproven.as_slice(),
+                [Repair::SkippedDueToLag { task_key, .. }] if task_key == TASK_KEY
+            ),
+            "the wall-clock guard alone must skip the idle retry: {unproven:?}"
+        );
+
+        backend.take_operations();
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 0, "{summary}");
+        let listings: Vec<String> = backend
+            .take_operations()
+            .into_iter()
+            .filter(|operation| operation.starts_with("list "))
+            .collect();
+        assert!(
+            listings.is_empty(),
+            "the sweeper must not need list permission: {listings:?}"
+        );
+
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let task = task_row(&fold_state, TASK_KEY);
+        assert_eq!(
+            task.state,
+            TaskState::Dispatched,
+            "the retry must be dispatched"
+        );
+        assert_eq!(task.attempt, 2);
+        assert_eq!(task.retry_not_before, None);
+        let retry = fold_state
+            .dispatch_outbox
+            .get(&DispatchOutboxRow::dispatch_id(RUN_ID, TASK_KEY, 2))
+            .expect("the retry must have an outbox record");
+        assert_eq!(retry.status, DispatchStatus::Pending);
+        assert!(
+            read_ledger_events(&inspection)
+                .await
+                .iter()
+                .any(|event| matches!(
+                    &event.data,
+                    OrchestrationEventData::DispatchRequested { attempt: 2, .. }
+                )),
+            "the ledger must contain the sweeper's retry DispatchRequested"
+        );
+    }
+
+    /// The bootstrap that freshness allows is non-destructive only. In the
+    /// same idle, list-denied workspace, a peer task RUNNING past its
+    /// heartbeat window would be force-failed if compaction were current by
+    /// wall clock. With only the freshness witness it must stay RUNNING and be
+    /// reported as skipped, while the due retry is still re-dispatched.
+    #[tokio::test]
+    async fn sweeper_route_withholds_force_fail_while_bootstrapping_retry_in_idle_workspace() {
+        let (_backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage, SweeperClock::system());
+        let clock = seed_idle_retry_wait(&state, true).await;
+
+        // Precondition: with a current wall clock the same rows reap the peer.
+        let (manifest, fold_state) = state.compactor.load_state().await.expect("load state");
+        let tasks: Vec<_> = fold_state.tasks.values().cloned().collect();
+        let outbox: Vec<_> = fold_state.dispatch_outbox.values().cloned().collect();
+        let fresh = Watermarks {
+            last_processed_at: clock,
+            ..manifest.watermarks.clone()
+        };
+        let reaped = AntiEntropySweeper::with_defaults().scan_with_ledger_freshness(
+            &fresh,
+            LedgerFreshness::Current,
+            &tasks,
+            &outbox,
+            clock,
+        );
+        assert!(
+            reaped.iter().any(|repair| matches!(
+                repair,
+                Repair::FailStaleRunningTask { task_key, .. } if task_key == PEER_TASK_KEY
+            )),
+            "the peer must be stale enough to reap on a current wall clock: {reaped:?}"
+        );
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 1, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let retried = task_row(&fold_state, TASK_KEY);
+        assert_eq!(
+            (retried.state, retried.attempt),
+            (TaskState::Dispatched, 2),
+            "the retry bootstrap shows the witness was current"
+        );
+        assert_eq!(
+            task_row(&fold_state, PEER_TASK_KEY).state,
+            TaskState::Running
+        );
+        assert!(
+            !read_ledger_events(&inspection).await.iter().any(|event| matches!(
+                &event.data,
+                OrchestrationEventData::TaskFinished { worker_id, .. } if worker_id == "anti-entropy"
+            )),
+            "freshness alone must never authorise the force-fail"
+        );
+    }
+
+    /// A writer that appended under the lock and released without publishing
+    /// leaves an append epoch open. The witness must report Stale, so the
+    /// idle workspace keeps the compaction-lag guard and the retry stays
+    /// skipped: the unpublished event here cancels this very run.
+    #[tokio::test]
+    async fn sweeper_route_keeps_retry_skipped_when_an_append_epoch_never_published() {
+        let (_backend, storage, inspection) = list_denied_storage();
+        let state = test_state(storage.clone(), SweeperClock::system());
+        let clock = seed_idle_retry_wait(&state, false).await;
+
+        let lock = DistributedLock::new(
+            storage.backend().clone(),
+            orchestration_compaction_lock_path(),
+        );
+        let guard = lock
+            .acquire(DEFAULT_LOCK_TTL, 10)
+            .await
+            .expect("acquire lock");
+        state
+            .ledger
+            .append(OrchestrationEvent::new(
+                TENANT,
+                WORKSPACE,
+                OrchestrationEventData::RunCancelRequested {
+                    run_id: RUN_ID.to_string(),
+                    requested_by: "tester".to_string(),
+                    reason: None,
+                },
+            ))
+            .await
+            .expect("append the unpublished cancel");
+        guard.release().await.expect("release lock");
+
+        let (status, summary) = post_run_summary(at(&state, clock)).await;
+
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 0, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+        let (_, fold_state) = state.compactor.load_state().await.expect("load state");
+        let task = task_row(&fold_state, TASK_KEY);
+        assert_eq!((task.state, task.attempt), (TaskState::RetryWait, 1));
+        assert!(
+            !read_ledger_events(&inspection)
+                .await
+                .iter()
+                .any(|event| matches!(
+                    &event.data,
+                    OrchestrationEventData::DispatchRequested { attempt: 2, .. }
+                )),
+            "no retry may be dispatched while an append epoch is unpublished"
+        );
+    }
+
+    /// Where the deployment has not granted the sweeper read access to the
+    /// lock object, the witness is unreadable and the sweeper keeps the
+    /// compaction-lag guard, exactly as it behaved before the witness existed.
+    #[tokio::test]
+    async fn sweeper_route_keeps_retry_skipped_when_the_lock_record_is_unreadable() {
+        let (backend, storage, inspection) = list_denied_storage();
+        let seeding = test_state(inspection, SweeperClock::system());
+        let clock = seed_idle_retry_wait(&seeding, false).await;
+        backend.deny_reads_of(orchestration_compaction_lock_path());
+
+        let sweeper = test_state(storage, SweeperClock { fixed: Some(clock) });
+        let (status, summary) = post_run_summary(sweeper).await;
+
+        assert_eq!(status, StatusCode::OK, "{summary}");
+        assert_eq!(summary["repairs_created"], 0, "{summary}");
+        assert_eq!(summary["skipped_due_to_lag"], 1, "{summary}");
+        let (_, fold_state) = seeding.compactor.load_state().await.expect("load state");
+        let task = task_row(&fold_state, TASK_KEY);
+        assert_eq!((task.state, task.attempt), (TaskState::RetryWait, 1));
     }
 
     #[test]

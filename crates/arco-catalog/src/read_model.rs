@@ -50,6 +50,9 @@ pub struct CatalogReadModel {
 
 impl CatalogReadModel {
     /// Loads and decodes all catalog snapshot files for one manifest.
+    ///
+    /// # Errors
+    /// Returns a storage or decoding error if the pinned snapshot cannot be loaded.
     pub async fn load(storage: &ScopedStorage, manifest: &CatalogDomainManifest) -> Result<Self> {
         if manifest.snapshot_version == 0 {
             return Ok(Self::from_parts(0, Vec::new(), Vec::new(), &[], Vec::new()));
@@ -175,6 +178,9 @@ impl CatalogReadModel {
     }
 
     /// Lists schemas within a catalog while preserving legacy default-catalog behavior.
+    ///
+    /// # Errors
+    /// Returns an error if the named catalog is not in this snapshot.
     pub fn list_schemas(&self, catalog: &str) -> Result<Vec<Schema>> {
         if self.snapshot_version == 0 {
             return Err(CatalogError::NotFound {
@@ -228,6 +234,9 @@ impl CatalogReadModel {
     }
 
     /// Lists tables by legacy namespace name.
+    ///
+    /// # Errors
+    /// Returns an error if the named namespace is not in this snapshot.
     pub fn list_tables(&self, namespace: &str) -> Result<Vec<Table>> {
         if self.snapshot_version == 0 {
             return Err(CatalogError::NotFound {
@@ -249,6 +258,9 @@ impl CatalogReadModel {
     }
 
     /// Lists tables within a schema in a catalog.
+    ///
+    /// # Errors
+    /// Returns an error if the named catalog or schema is not in this snapshot.
     pub fn list_tables_in_schema(&self, catalog: &str, schema: &str) -> Result<Vec<Table>> {
         let namespace_id = self
             .list_schemas(catalog)?
@@ -263,12 +275,18 @@ impl CatalogReadModel {
     }
 
     /// Gets a table by legacy namespace name and table name.
+    ///
+    /// # Errors
+    /// Returns an error if the named namespace is not in this snapshot.
     pub fn get_table(&self, namespace: &str, name: &str) -> Result<Option<Table>> {
         let tables = self.list_tables(namespace)?;
         Ok(tables.into_iter().find(|table| table.name == name))
     }
 
     /// Gets a table by catalog, schema, and table name.
+    ///
+    /// # Errors
+    /// Returns an error if the named catalog or schema is not in this snapshot.
     pub fn get_table_in_schema(
         &self,
         catalog: &str,

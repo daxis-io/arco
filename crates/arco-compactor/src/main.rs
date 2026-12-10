@@ -15,11 +15,23 @@
 //! - `GET /health` - Shallow liveness check (always 200)
 //! - `GET /ready` - Readiness check with compaction health status
 //!
+//! With `ARCO_METRICS_ADDR` set, an internal operations listener serves
+//! `/metrics`, `/health` and `/ready` on that address as well.
+//!
+//! ## Shutdown
+//!
+//! `SIGTERM`/`SIGINT` stop the listener and the compaction and repair loops
+//! from starting new cycles; the running cycle and in-flight requests get
+//! `ARCO_SHUTDOWN_TIMEOUT_SECONDS` (default 30) to finish before exit 0.
+//!
 //! ## Usage
 //!
 //! ```bash
 //! # Run as service (default)
 //! arco-compactor serve --port 8081
+//!
+//! # Container healthcheck (no curl needed): exit 0 healthy, 1 otherwise
+//! arco-compactor healthcheck --ready
 //!
 //! # Manual compaction
 //! arco-compactor compact --tenant acme-corp
@@ -38,6 +50,7 @@ pub mod sync_compact;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -48,18 +61,24 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, builder::TypedValueParser};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use arco_catalog::reconciler::IssueType;
 use arco_catalog::{Compactor, Reconciler, ReconciliationReport, RepairResult, RepairScope};
+use arco_core::lifecycle::{
+    AbortOnDrop, HealthcheckArgs, Lifecycle, ProbeTarget, Shutdown, USAGE_ERROR_EXIT_CODE,
+    run_healthcheck,
+};
 use arco_core::repair_backlog::RepairBacklogEntry;
 use arco_core::scoped_storage::ScopedStorage;
-use arco_core::{CatalogDomain, InternalOidcConfig, InternalOidcError, InternalOidcVerifier};
+use arco_core::{
+    CatalogDomain, InternalOidcConfig, InternalOidcError, InternalOidcVerifier, Redacted,
+};
 use arco_storage::from_bucket;
 
 use crate::notification_consumer::{
@@ -129,7 +148,7 @@ impl Default for RepairAutomationConfig {
             // ARCO_COMPACTOR_REPAIR_AUTOMATION_MODE=enforce to enable
             // enforcement deliberately (#357).
             mode: RepairAutomationMode::DryRun,
-            interval: Duration::from_secs(300),
+            interval: Duration::from_mins(5),
             scope: RepairScope::Full,
             domains: vec![
                 CatalogDomain::Catalog,
@@ -244,9 +263,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_URL",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Base URL for this compactor (used for /internal/notify)."
         )]
-        compactor_url: Option<String>,
+        compactor_url: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -258,9 +279,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_ID_TOKEN",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Precomputed identity token for compactor invocation."
         )]
-        compactor_id_token: Option<String>,
+        compactor_id_token: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -289,9 +312,35 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_METRICS_SECRET",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Optional shared secret for /metrics endpoint. Non-empty (trimmed) values enable the gate; requests must include X-Metrics-Secret or Authorization: Bearer header."
         )]
-        metrics_secret: Option<String>,
+        metrics_secret: Option<Redacted<String>>,
+    },
+
+    /// Probe the local `/health` (or `/ready`) endpoint; exit 0 when it
+    /// answers 2xx, 1 otherwise. Needs no tenant, storage or auth settings.
+    Healthcheck {
+        /// Probe `/ready` instead of `/health`.
+        #[arg(long)]
+        ready: bool,
+
+        /// Local port to probe. Defaults to `ARCO_COMPACTOR_PORT`, then 8081.
+        #[arg(long, conflicts_with = "addr")]
+        port: Option<u16>,
+
+        /// Probe this `HOST:PORT` instead of `127.0.0.1:<port>`.
+        #[arg(long)]
+        addr: Option<String>,
+
+        /// Timeout for the whole probe, in seconds.
+        #[arg(
+            long,
+            default_value = "3",
+            value_parser = clap::value_parser!(u64).range(1..=60)
+        )]
+        timeout_secs: u64,
     },
 
     /// Run a single compaction pass.
@@ -326,9 +375,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_URL",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Base URL for the compactor service (used for /internal/notify)."
         )]
-        compactor_url: Option<String>,
+        compactor_url: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -340,9 +391,11 @@ enum Commands {
         #[arg(
             long,
             env = "ARCO_COMPACTOR_ID_TOKEN",
+            hide_env_values = true,
+            value_parser = clap::builder::StringValueParser::new().map(Redacted::new),
             help = "Precomputed identity token for compactor invocation."
         )]
-        compactor_id_token: Option<String>,
+        compactor_id_token: Option<Redacted<String>>,
 
         #[arg(
             long,
@@ -495,13 +548,15 @@ struct ServiceState {
     auto_anti_entropy: AutoAntiEntropyConfig,
     repair_automation: RepairAutomationConfig,
     repair_backlog: Arc<Mutex<RepairBacklogTracker>>,
+    /// Owns the background loops and on-demand cycles.
+    lifecycle: Lifecycle,
 }
 
 #[derive(Clone)]
 struct AutoAntiEntropyConfig {
-    compactor_url: String,
+    compactor_url: Redacted<String>,
     compactor_audience: Option<String>,
-    compactor_id_token: Option<String>,
+    compactor_id_token: Option<Redacted<String>>,
     max_objects_per_run: usize,
     reprocess_batch_size: usize,
     reprocess_timeout_secs: u64,
@@ -993,6 +1048,15 @@ async fn reconcile_handler(
 /// - `202 Accepted` if a new compaction cycle was started
 /// - `409 Conflict` if a compaction cycle is already in progress
 async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
+    if state.lifecycle.shutdown().is_triggered() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "shutting_down",
+                "message": "Compactor is shutting down"
+            })),
+        );
+    }
     if state
         .compactor
         .compaction_in_progress
@@ -1008,10 +1072,12 @@ async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
         );
     }
 
+    // Tracked by the lifecycle: the drain joins the accepted cycle directly,
+    // and it runs even if shutdown begins while it waits for the lock.
     let state_clone = Arc::clone(&state);
-    tokio::spawn(async move {
-        run_compaction_cycle_guarded(&state_clone).await;
-    });
+    drop(state.lifecycle.spawn_background(async move {
+        run_compaction_cycle_guarded(&state_clone, CycleOrigin::OnDemand).await;
+    }));
 
     (
         StatusCode::ACCEPTED,
@@ -1026,7 +1092,12 @@ async fn compact(State(state): State<Arc<ServiceState>>) -> impl IntoResponse {
 // ============================================================================
 
 /// Runs the compaction loop in service mode.
-async fn run_compaction_loop(state: Arc<ServiceState>, interval: Duration) {
+///
+/// Once `shutdown` fires the loop starts no new cycle, not even one whose tick
+/// already fired and is waiting for the compaction lock; a cycle already
+/// running completes first. The drain joins the loop; the process-level
+/// deadline bounds a cycle that outlives it.
+async fn run_compaction_loop(state: Arc<ServiceState>, interval: Duration, shutdown: Shutdown) {
     let mut interval_timer = tokio::time::interval(interval);
 
     // Mark as ready after first tick (startup complete).
@@ -1038,19 +1109,76 @@ async fn run_compaction_loop(state: Arc<ServiceState>, interval: Duration) {
 
     // Run a compaction cycle immediately on startup so readiness can become healthy
     // without waiting a full interval.
-    run_compaction_cycle_guarded(&state).await;
+    run_compaction_cycle_guarded(&state, CycleOrigin::Periodic(&shutdown)).await;
 
-    loop {
-        interval_timer.tick().await;
-
+    while next_tick_or_shutdown(&mut interval_timer, &shutdown, "compaction").await {
         tracing::info!("Starting compaction cycle");
 
-        run_compaction_cycle_guarded(&state).await;
+        run_compaction_cycle_guarded(&state, CycleOrigin::Periodic(&shutdown)).await;
     }
 }
 
-async fn run_compaction_cycle_guarded(state: &Arc<ServiceState>) {
-    let _guard = state.compactor.compaction_lock.lock().await;
+/// Who asked for a compaction cycle.
+#[derive(Clone, Copy)]
+enum CycleOrigin<'a> {
+    /// The periodic loop. It never starts a cycle once shutdown has fired,
+    /// even when its tick won the race and it was waiting for the lock.
+    Periodic(&'a Shutdown),
+    /// A `POST /compact` that was answered 202. It always runs, so the
+    /// accepted request is honoured, and the drain joins it.
+    OnDemand,
+}
+
+/// Waits for the next interval tick; returns `false` (and logs) once
+/// `shutdown` fires.
+async fn next_tick_or_shutdown(
+    interval: &mut tokio::time::Interval,
+    shutdown: &Shutdown,
+    loop_name: &'static str,
+) -> bool {
+    // Shutdown first: a tick that is ready at the same time must not start
+    // another cycle.
+    let ticked = tokio::select! {
+        biased;
+        () = shutdown.wait() => false,
+        _ = interval.tick() => true,
+    };
+    if !ticked {
+        tracing::info!(loop_name, "background loop stopped for shutdown");
+    }
+    ticked
+}
+
+/// Takes the compaction lock for a cycle, or returns `None` for a periodic
+/// cycle once shutdown has begun.
+async fn acquire_cycle_lock<'s>(
+    state: &'s ServiceState,
+    origin: CycleOrigin<'_>,
+) -> Option<tokio::sync::MutexGuard<'s, ()>> {
+    let CycleOrigin::Periodic(shutdown) = origin else {
+        return Some(state.compactor.compaction_lock.lock().await);
+    };
+    // Shutdown first, and re-checked once the lock is held: a lock released
+    // at the same moment as the signal must not start a fresh cycle during
+    // the drain.
+    let guard = tokio::select! {
+        biased;
+        () = shutdown.wait() => None,
+        guard = state.compactor.compaction_lock.lock() => Some(guard),
+    };
+    let guard = guard.filter(|_| !shutdown.is_triggered());
+    if guard.is_none() {
+        tracing::info!("periodic compaction cycle skipped: shutdown has begun");
+    }
+    guard
+}
+
+/// Runs one compaction cycle under the compaction lock. Returns `false` when
+/// a periodic cycle was skipped because shutdown began first.
+async fn run_compaction_cycle_guarded(state: &Arc<ServiceState>, origin: CycleOrigin<'_>) -> bool {
+    let Some(_guard) = acquire_cycle_lock(state, origin).await else {
+        return false;
+    };
 
     // If this cycle was started by the periodic loop, `compaction_in_progress` may be false.
     // If it was started by `/compact`, it is already true. Either way, ensure it's true while
@@ -1076,6 +1204,7 @@ async fn run_compaction_cycle_guarded(state: &Arc<ServiceState>) {
         .compactor
         .compaction_in_progress
         .store(false, Ordering::Release);
+    true
 }
 
 /// Runs a single compaction cycle.
@@ -1397,7 +1526,7 @@ async fn run_repair_automation_once(state: &Arc<ServiceState>) {
     }
 }
 
-async fn run_repair_automation_loop(state: Arc<ServiceState>) {
+async fn run_repair_automation_loop(state: Arc<ServiceState>, shutdown: Shutdown) {
     if state.repair_automation.mode == RepairAutomationMode::Disabled {
         return;
     }
@@ -1420,8 +1549,7 @@ async fn run_repair_automation_loop(state: Arc<ServiceState>) {
     let mut interval_timer = tokio::time::interval(state.repair_automation.interval);
     interval_timer.tick().await;
 
-    loop {
-        interval_timer.tick().await;
+    while next_tick_or_shutdown(&mut interval_timer, &shutdown, "repair_automation").await {
         run_repair_automation_once(&state).await;
     }
 }
@@ -1432,7 +1560,42 @@ async fn run_repair_automation_loop(state: Arc<ServiceState>) {
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    let args = Args::parse();
+    if let Commands::Healthcheck {
+        ready,
+        port,
+        ref addr,
+        timeout_secs,
+    } = args.command
+    {
+        let addr = match (addr, port) {
+            (Some(addr), _) => addr.clone(),
+            (None, Some(port)) => format!("127.0.0.1:{port}"),
+            (None, None) => match healthcheck_default_port() {
+                Ok(port) => format!("127.0.0.1:{port}"),
+                Err(error) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "arco-compactor healthcheck: {error}"
+                    );
+                    return Ok(ExitCode::from(USAGE_ERROR_EXIT_CODE));
+                }
+            },
+        };
+        let probe = HealthcheckArgs {
+            addr,
+            target: if ready {
+                ProbeTarget::Ready
+            } else {
+                ProbeTarget::Health
+            },
+            timeout: Duration::from_secs(timeout_secs),
+        };
+        return Ok(ExitCode::from(run_healthcheck(&probe).await));
+    }
+
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1442,7 +1605,6 @@ async fn main() -> Result<()> {
         .json()
         .init();
 
-    let args = Args::parse();
     let scoped = ScopedConfig::from_args(&args)?;
 
     match args.command {
@@ -1458,101 +1620,141 @@ async fn main() -> Result<()> {
             anti_entropy_reprocess_timeout_secs,
             metrics_secret,
         } => {
-            let scoped_storage = scoped.scoped_storage()?;
-            let metrics_secret = normalize_metrics_secret(metrics_secret);
-            let internal_auth = build_internal_auth()?;
-            let repair_automation = RepairAutomationConfig::from_env()?;
+            // Validate the lifecycle settings first and install the signal
+            // handlers; then arm the process exit (binary boundary) so this
+            // arm ends through `finish`, and exactly one path exits.
+            let lifecycle = Lifecycle::from_env()?;
+            lifecycle.install_signal_handlers()?;
+            let exit = lifecycle.arm_process_exit()?;
+            let served: Result<()> = async {
+                let shutdown = lifecycle.shutdown().clone();
+                let scoped_storage = scoped.scoped_storage()?;
+                let metrics_secret = normalize_metrics_secret(metrics_secret);
+                let internal_auth = build_internal_auth()?;
+                let repair_automation = RepairAutomationConfig::from_env()?;
 
-            // Initialize metrics before starting
-            metrics::init_metrics();
-            arco_catalog::metrics::register_metrics();
+                // Initialize metrics before starting
+                metrics::init_metrics();
+                arco_catalog::metrics::register_metrics();
 
-            tracing::info!(
-                port = port,
-                interval_secs = interval_secs,
-                unhealthy_threshold_secs = unhealthy_threshold_secs,
-                tenant_id = %scoped.tenant_id,
-                workspace_id = %scoped.workspace_id,
-                "Starting compactor service"
-            );
+                tracing::info!(
+                    port = port,
+                    interval_secs = interval_secs,
+                    unhealthy_threshold_secs = unhealthy_threshold_secs,
+                    tenant_id = %scoped.tenant_id,
+                    workspace_id = %scoped.workspace_id,
+                    "Starting compactor service"
+                );
 
-            let compactor_state = Arc::new(CompactorState::new(unhealthy_threshold_secs));
-            let mut notification_config = NotificationConsumerConfig::default();
-            for domain in ["catalog", "lineage", "executions"] {
-                if !notification_config
-                    .domains
-                    .iter()
-                    .any(|value| value == domain)
-                {
-                    notification_config.domains.push(domain.to_string());
-                }
-            }
-            let notification_consumer =
-                NotificationConsumer::new(scoped_storage.clone(), notification_config);
-            let auto_anti_entropy = AutoAntiEntropyConfig {
-                compactor_url: compactor_url.unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
-                compactor_audience,
-                compactor_id_token,
-                max_objects_per_run: anti_entropy_max_objects_per_run,
-                reprocess_batch_size: anti_entropy_reprocess_batch_size,
-                reprocess_timeout_secs: anti_entropy_reprocess_timeout_secs,
-            };
-            let state = Arc::new(ServiceState {
-                compactor: Arc::clone(&compactor_state),
-                storage: scoped_storage,
-                tenant_id: scoped.tenant_id.clone(),
-                workspace_id: scoped.workspace_id.clone(),
-                notification_consumer: Arc::new(Mutex::new(notification_consumer)),
-                auto_anti_entropy,
-                repair_automation: repair_automation.clone(),
-                repair_backlog: Arc::new(Mutex::new(RepairBacklogTracker::default())),
-            });
-
-            // Update compaction lag gauge periodically using last successful compaction as proxy.
-            let lag_state = Arc::clone(&compactor_state);
-            tokio::spawn(async move {
-                let start = Utc::now();
-                loop {
-                    let now = Utc::now();
-                    let lag_seconds = lag_state.last_successful_compaction().map_or_else(
-                        || (now - start).num_seconds(),
-                        |ts| (now - ts).num_seconds(),
-                    );
-                    let lag_seconds = u64::try_from(lag_seconds.max(0)).unwrap_or(u64::MAX);
-                    #[allow(clippy::cast_precision_loss)]
-                    let lag_seconds = lag_seconds as f64;
-
-                    for domain in COMPACTION_DOMAINS {
-                        metrics::set_compaction_lag(domain, lag_seconds);
+                let compactor_state = Arc::new(CompactorState::new(unhealthy_threshold_secs));
+                let mut notification_config = NotificationConsumerConfig::default();
+                for domain in ["catalog", "lineage", "executions"] {
+                    if !notification_config
+                        .domains
+                        .iter()
+                        .any(|value| value == domain)
+                    {
+                        notification_config.domains.push(domain.to_string());
                     }
-
-                    tokio::time::sleep(Duration::from_secs(COMPACTION_LAG_UPDATE_SECS)).await;
                 }
-            });
-
-            let router = build_router(Arc::clone(&state), metrics_secret, internal_auth);
-
-            // Spawn compaction loop
-            let state_clone = Arc::clone(&state);
-            let interval = Duration::from_secs(interval_secs);
-            tokio::spawn(async move {
-                run_compaction_loop(state_clone, interval).await;
-            });
-
-            if repair_automation.mode != RepairAutomationMode::Disabled {
-                let state_clone = Arc::clone(&state);
-                tokio::spawn(async move {
-                    run_repair_automation_loop(state_clone).await;
+                let notification_consumer =
+                    NotificationConsumer::new(scoped_storage.clone(), notification_config);
+                let auto_anti_entropy = AutoAntiEntropyConfig {
+                    compactor_url: compactor_url
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{port}").into()),
+                    compactor_audience,
+                    compactor_id_token,
+                    max_objects_per_run: anti_entropy_max_objects_per_run,
+                    reprocess_batch_size: anti_entropy_reprocess_batch_size,
+                    reprocess_timeout_secs: anti_entropy_reprocess_timeout_secs,
+                };
+                let state = Arc::new(ServiceState {
+                    compactor: Arc::clone(&compactor_state),
+                    storage: scoped_storage,
+                    tenant_id: scoped.tenant_id.clone(),
+                    workspace_id: scoped.workspace_id.clone(),
+                    notification_consumer: Arc::new(Mutex::new(notification_consumer)),
+                    auto_anti_entropy,
+                    repair_automation: repair_automation.clone(),
+                    repair_backlog: Arc::new(Mutex::new(RepairBacklogTracker::default())),
+                    lifecycle: lifecycle.clone(),
                 });
+
+                // Update compaction lag gauge periodically using last successful compaction as proxy.
+                // Owned by the lifecycle and stopped by the shutdown, so it neither outlives nor
+                // holds up the drain.
+                let lag_state = Arc::clone(&compactor_state);
+                let lag_shutdown = shutdown.clone();
+                drop(lifecycle.spawn_background(async move {
+                    let start = Utc::now();
+                    loop {
+                        let now = Utc::now();
+                        let lag_seconds = lag_state.last_successful_compaction().map_or_else(
+                            || (now - start).num_seconds(),
+                            |ts| (now - ts).num_seconds(),
+                        );
+                        let lag_seconds = u64::try_from(lag_seconds.max(0)).unwrap_or(u64::MAX);
+                        #[allow(clippy::cast_precision_loss)]
+                        let lag_seconds = lag_seconds as f64;
+
+                        for domain in COMPACTION_DOMAINS {
+                            metrics::set_compaction_lag(domain, lag_seconds);
+                        }
+
+                        tokio::select! {
+                            biased;
+                            () = lag_shutdown.wait() => break,
+                            () = tokio::time::sleep(Duration::from_secs(COMPACTION_LAG_UPDATE_SECS)) => {}
+                        }
+                    }
+                }));
+
+                let router = build_router(Arc::clone(&state), metrics_secret.clone(), internal_auth);
+
+                // Background loops are tracked by the lifecycle: the drain joins
+                // them; the process-level deadline bounds a cycle that outlives it.
+                let interval = Duration::from_secs(interval_secs);
+                drop(lifecycle.spawn_background(run_compaction_loop(
+                    Arc::clone(&state),
+                    interval,
+                    shutdown.clone(),
+                )));
+                if repair_automation.mode != RepairAutomationMode::Disabled {
+                    drop(lifecycle.spawn_background(run_repair_automation_loop(
+                        Arc::clone(&state),
+                        shutdown.clone(),
+                    )));
+                }
+
+                // Start HTTP server
+                let addr = SocketAddr::from(([0, 0, 0, 0], port));
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                tracing::info!(address = %listener.local_addr()?, "Starting health server");
+                // The operations listener keeps answering (`/ready` 503) until the
+                // process exits.
+                let _ops = lifecycle.bind_ops_listener().await?.map(|ops_listener| {
+                    let ops_router =
+                        build_ops_router(Arc::clone(&state), metrics_secret, shutdown.clone());
+                    AbortOnDrop::new(tokio::spawn(async move {
+                        if let Err(error) = axum::serve(ops_listener, ops_router).await {
+                            tracing::warn!(error = %error, "operations listener failed");
+                        }
+                    }))
+                });
+
+                let router = router.layer(lifecycle.in_flight("http"));
+                let serve = axum::serve(listener, router).with_graceful_shutdown(shutdown.wait());
+                lifecycle
+                    .run("arco-compactor", async move {
+                        serve.await.map_err(anyhow::Error::from)
+                    })
+                    .await
             }
-
-            // Start HTTP server
-            let addr = SocketAddr::from(([0, 0, 0, 0], port));
-            tracing::info!(address = %addr, "Starting health server");
-
-            let listener = tokio::net::TcpListener::bind(addr).await?;
-            axum::serve(listener, router).await?;
+            .await;
+            exit.finish(served)
         }
+
+        Commands::Healthcheck { .. } => {}
 
         Commands::Compact {
             ref tenant,
@@ -1572,7 +1774,7 @@ async fn main() -> Result<()> {
 
             if dry_run {
                 tracing::info!("Dry run mode - no changes will be made");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
 
             let compactor = Compactor::new(scoped_storage);
@@ -1629,16 +1831,27 @@ async fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn normalize_metrics_secret(secret: Option<String>) -> Option<String> {
+/// The `healthcheck` port when neither `--port` nor `--addr` is given.
+fn healthcheck_default_port() -> Result<u16> {
+    match std::env::var("ARCO_COMPACTOR_PORT") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| anyhow!("ARCO_COMPACTOR_PORT must be a port number, got {raw:?}")),
+        _ => Ok(8081),
+    }
+}
+
+fn normalize_metrics_secret(secret: Option<Redacted<String>>) -> Option<Redacted<String>> {
     secret.and_then(|value| {
-        let trimmed = value.trim();
+        let trimmed = value.expose_str().trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(trimmed.into())
         }
     })
 }
@@ -1666,7 +1879,7 @@ fn parse_catalog_domain(raw: &str) -> std::result::Result<CatalogDomain, String>
 
 fn build_router(
     state: Arc<ServiceState>,
-    metrics_secret: Option<String>,
+    metrics_secret: Option<Redacted<String>>,
     internal_auth: Arc<InternalAuthState>,
 ) -> Router {
     // Build HTTP router
@@ -1684,46 +1897,83 @@ fn build_router(
             internal_auth,
             internal_auth_middleware,
         ));
-    let base_router = Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .merge(mutation_routes);
-
-    let router = if let Some(secret) = metrics_secret {
+    if metrics_secret.is_some() {
         tracing::info!(
             "Metrics endpoint protected (accepts X-Metrics-Secret or Authorization: Bearer)"
         );
-        let secret = Arc::<str>::from(secret);
-        base_router.route(
-            "/metrics",
-            get(move |headers: axum::http::HeaderMap| {
-                let secret = Arc::clone(&secret);
+    }
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", metrics_route(metrics_secret))
+        .merge(mutation_routes)
+        .with_state(state)
+}
+
+/// `GET /metrics`, gated by `ARCO_METRICS_SECRET` when it is set. The
+/// secret stays `Redacted` and is exposed only for the constant-time
+/// comparison.
+fn metrics_route(metrics_secret: Option<Redacted<String>>) -> MethodRouter<Arc<ServiceState>> {
+    let Some(secret) = metrics_secret else {
+        return get(metrics::serve_metrics);
+    };
+    let secret = Arc::new(secret);
+    get(move |headers: axum::http::HeaderMap| {
+        let secret = Arc::clone(&secret);
+        async move {
+            let from_custom = headers
+                .get("X-Metrics-Secret")
+                .and_then(|v| v.to_str().ok());
+            let from_bearer = headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "));
+            let secret_bytes = secret.expose_str().as_bytes();
+            let matches_custom =
+                from_custom.is_some_and(|value| constant_time_eq(value.as_bytes(), secret_bytes));
+            let matches_bearer =
+                from_bearer.is_some_and(|value| constant_time_eq(value.as_bytes(), secret_bytes));
+            if matches_custom || matches_bearer {
+                metrics::serve_metrics().await.into_response()
+            } else {
+                StatusCode::FORBIDDEN.into_response()
+            }
+        }
+    })
+}
+
+/// Router for the internal operations listener (`ARCO_METRICS_ADDR`):
+/// `/metrics` with the same secret gate as the service listener, `/health`,
+/// and `/ready`, which reports `503 shutting down` once a shutdown signal
+/// arrived.
+fn build_ops_router(
+    state: Arc<ServiceState>,
+    metrics_secret: Option<Redacted<String>>,
+    shutdown: Shutdown,
+) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route(
+            "/ready",
+            get(move |state: State<Arc<ServiceState>>| {
+                let shutdown = shutdown.clone();
                 async move {
-                    let from_custom = headers
-                        .get("X-Metrics-Secret")
-                        .and_then(|v| v.to_str().ok());
-                    let from_bearer = headers
-                        .get("Authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "));
-                    let secret_bytes = secret.as_bytes();
-                    let matches_custom = from_custom
-                        .is_some_and(|value| constant_time_eq(value.as_bytes(), secret_bytes));
-                    let matches_bearer = from_bearer
-                        .is_some_and(|value| constant_time_eq(value.as_bytes(), secret_bytes));
-                    if matches_custom || matches_bearer {
-                        metrics::serve_metrics().await.into_response()
-                    } else {
-                        StatusCode::FORBIDDEN.into_response()
+                    if shutdown.is_triggered() {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "ready": false,
+                                "message": "shutting down"
+                            })),
+                        )
+                            .into_response();
                     }
+                    ready(state).await.into_response()
                 }
             }),
         )
-    } else {
-        base_router.route("/metrics", get(metrics::serve_metrics))
-    };
-
-    router.with_state(state)
+        .route("/metrics", metrics_route(metrics_secret))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -1737,6 +1987,7 @@ mod tests {
     use super::*;
     use arco_catalog::{CatalogDomainManifest, RootManifest};
     use arco_core::error::Error as CoreError;
+    use arco_core::lifecycle::LifecycleConfig;
     use arco_core::storage::{ListPage, MemoryBackend, ObjectMeta, StorageBackend, WriteResult};
     use arco_core::{CatalogPaths, WritePrecondition};
     use async_trait::async_trait;
@@ -1744,6 +1995,88 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use bytes::Bytes;
     use tower::util::ServiceExt;
+
+    #[test]
+    fn compactor_cli_diagnostics_redact_credentials() {
+        let metrics = "compactor-metrics-arg-sentinel";
+        let identity = "compactor-id-token-arg-sentinel";
+        let url_sentinel = "compactor-url-arg-password-sentinel";
+        let url = format!("https://admin:{url_sentinel}@compactor.example");
+        let args = Args::try_parse_from([
+            "arco-compactor",
+            "serve",
+            "--metrics-secret",
+            metrics,
+            "--compactor-id-token",
+            identity,
+            "--compactor-url",
+            &url,
+        ])
+        .expect("serve arguments");
+        let debug = format!("{args:?}");
+        for (field, value) in [
+            ("metrics_secret", metrics),
+            ("compactor_id_token", identity),
+            ("compactor_url", url_sentinel),
+        ] {
+            assert!(
+                !debug.contains(value),
+                "{field} leaked in compactor CLI Debug"
+            );
+        }
+    }
+
+    #[test]
+    fn compactor_help_hides_credential_environment_values() {
+        const CHILD: &str = "ARCO_COMPACTOR_HELP_REDACTION_TEST_CHILD";
+        const TEST: &str = "tests::compactor_help_hides_credential_environment_values";
+        const METRICS: &str = "compactor-help-metrics-secret-sentinel";
+        const TOKEN: &str = "compactor-help-id-token-sentinel";
+        const PASSWORD: &str = "compactor-help-url-password-sentinel";
+
+        if std::env::var_os(CHILD).is_some() {
+            for subcommand in ["serve", "anti-entropy"] {
+                let help = Args::try_parse_from(["arco-compactor", subcommand, "--help"])
+                    .expect_err("render compactor subcommand help");
+                assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+                let help = help.to_string();
+                assert!(help.contains("ARCO_COMPACTOR_ID_TOKEN"));
+                assert!(help.contains("ARCO_COMPACTOR_URL"));
+                if subcommand == "serve" {
+                    assert!(help.contains("ARCO_METRICS_SECRET"));
+                }
+                for (name, value) in [
+                    ("ARCO_METRICS_SECRET", METRICS),
+                    ("ARCO_COMPACTOR_ID_TOKEN", TOKEN),
+                    ("ARCO_COMPACTOR_URL", PASSWORD),
+                ] {
+                    assert!(
+                        !help.contains(value),
+                        "{name} value leaked in {subcommand} help"
+                    );
+                }
+            }
+            return;
+        }
+
+        // Run this parser in a child process with its own environment.
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", TEST])
+            .env(CHILD, "1")
+            .env("ARCO_METRICS_SECRET", METRICS)
+            .env("ARCO_COMPACTOR_ID_TOKEN", TOKEN)
+            .env(
+                "ARCO_COMPACTOR_URL",
+                format!("https://user:{PASSWORD}@compactor.example"),
+            )
+            .output()
+            .expect("run compactor help check in child");
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains(&format!("test {TEST} ... ok")),
+            "compactor help check child failed: {log}"
+        );
+    }
 
     fn test_state() -> Arc<ServiceState> {
         test_state_with_scope("acme", "analytics")
@@ -1824,7 +2157,7 @@ mod tests {
             NotificationConsumerConfig::default(),
         );
         let auto_anti_entropy = AutoAntiEntropyConfig {
-            compactor_url: "http://127.0.0.1:8081".to_string(),
+            compactor_url: "http://127.0.0.1:8081".into(),
             compactor_audience: None,
             compactor_id_token: None,
             max_objects_per_run: 0,
@@ -1840,6 +2173,7 @@ mod tests {
             auto_anti_entropy,
             repair_automation: RepairAutomationConfig::default(),
             repair_backlog: Arc::new(Mutex::new(RepairBacklogTracker::default())),
+            lifecycle: Lifecycle::new(LifecycleConfig::default()),
         })
     }
 
@@ -2011,10 +2345,10 @@ mod tests {
 
     #[test]
     fn test_normalize_metrics_secret_trims_empty() {
-        assert!(normalize_metrics_secret(Some("  ".to_string())).is_none());
+        assert!(normalize_metrics_secret(Some("  ".into())).is_none());
         assert_eq!(
-            normalize_metrics_secret(Some("  secret  ".to_string())),
-            Some("secret".to_string())
+            normalize_metrics_secret(Some("  secret  ".into())),
+            Some("secret".into())
         );
     }
 
@@ -2056,7 +2390,7 @@ mod tests {
             RepairAutomationMode::DryRun,
             "destructive repair enforcement must be explicit opt-in (#357)"
         );
-        assert_eq!(config.interval, Duration::from_secs(300));
+        assert_eq!(config.interval, Duration::from_mins(5));
         assert_eq!(config.scope, RepairScope::Full);
         assert_eq!(
             config.domains,
@@ -2096,7 +2430,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            normalize_metrics_secret(Some("  ".to_string())),
+            normalize_metrics_secret(Some("  ".into())),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2117,7 +2451,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2139,7 +2473,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2160,7 +2494,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             Arc::clone(&state),
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2176,7 +2510,7 @@ mod tests {
 
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2198,7 +2532,7 @@ mod tests {
         let state = test_state();
         let router = build_router(
             state,
-            Some("topsecret".to_string()),
+            Some("topsecret".into()),
             test_report_only_internal_auth_state(),
         );
         let response = router
@@ -2429,5 +2763,266 @@ mod tests {
             .expect("request failed");
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn status_and_body(router: Router, request: Request<Body>) -> (StatusCode, String) {
+        let response = router.oneshot(request).await.expect("request failed");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn get_request(path: &str) -> Request<Body> {
+        Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .expect("request build failed")
+    }
+
+    #[tokio::test]
+    async fn ops_router_serves_metrics_health_and_draining_ready() {
+        metrics::init_metrics();
+        let state = test_state();
+        state.compactor.mark_ready();
+        state.compactor.record_success();
+        let shutdown = Shutdown::new();
+        let router = build_ops_router(
+            Arc::clone(&state),
+            Some("topsecret".into()),
+            shutdown.clone(),
+        );
+
+        let (status, _) = status_and_body(router.clone(), get_request("/health")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = status_and_body(router.clone(), get_request("/ready")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Same secret gate as the service listener.
+        let (status, _) = status_and_body(router.clone(), get_request("/metrics")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = status_and_body(
+            router.clone(),
+            Request::builder()
+                .uri("/metrics")
+                .header("Authorization", "Bearer topsecret")
+                .body(Body::empty())
+                .expect("request build failed"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        shutdown.trigger();
+        let (status, body) = status_and_body(router.clone(), get_request("/ready")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("shutting down"), "{body}");
+        let (status, _) = status_and_body(router, get_request("/health")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn compaction_loop_stops_starting_cycles_after_shutdown() {
+        let state = test_state();
+        let shutdown = Shutdown::new();
+        let handle = tokio::spawn(run_compaction_loop(
+            Arc::clone(&state),
+            Duration::from_hours(1),
+            shutdown.clone(),
+        ));
+        // The startup cycle runs, then the loop waits a full interval.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state
+                .compactor
+                .successful_compactions
+                .load(Ordering::Relaxed)
+                + state.compactor.failed_compactions.load(Ordering::Relaxed)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup compaction cycle should run");
+
+        shutdown.trigger();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("loop must return after shutdown instead of waiting for the next tick")
+            .expect("loop task");
+        assert!(
+            !state
+                .compactor
+                .compaction_in_progress
+                .load(Ordering::Acquire)
+        );
+    }
+
+    fn test_state_with_lifecycle(lifecycle: &Lifecycle) -> Arc<ServiceState> {
+        let mut state = Arc::try_unwrap(test_state())
+            .unwrap_or_else(|_| panic!("fresh test state is uniquely owned"));
+        state.lifecycle = lifecycle.clone();
+        Arc::new(state)
+    }
+
+    fn compact_request() -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/compact")
+            .body(Body::empty())
+            .expect("request build failed")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_joins_an_accepted_on_demand_cycle() {
+        let lifecycle = Lifecycle::new(LifecycleConfig {
+            shutdown_timeout: Duration::from_secs(10),
+            critical_grace: Duration::from_secs(10),
+            metrics_addr: None,
+        });
+        let state = test_state_with_lifecycle(&lifecycle);
+        let router = build_router(
+            Arc::clone(&state),
+            None,
+            test_report_only_internal_auth_state(),
+        );
+        // A periodic cycle holds the lock, so the accepted cycle cannot start yet.
+        let periodic = state.compactor.compaction_lock.lock().await;
+        let (status, _) = status_and_body(router, compact_request()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        lifecycle.shutdown().trigger();
+        let drain = tokio::spawn({
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.run("test", async { Ok::<(), String>(()) }).await }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !drain.is_finished(),
+            "the accepted cycle must hold the drain"
+        );
+
+        drop(periodic);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain ends once the accepted cycle ran")
+            .expect("drain task")
+            .expect("clean drain");
+        let cycles = state
+            .compactor
+            .successful_compactions
+            .load(Ordering::Relaxed)
+            + state.compactor.failed_compactions.load(Ordering::Relaxed);
+        assert_eq!(cycles, 1, "the accepted cycle ran before exit");
+    }
+
+    fn cycles_run(state: &ServiceState) -> u64 {
+        state
+            .compactor
+            .successful_compactions
+            .load(Ordering::Relaxed)
+            + state.compactor.failed_compactions.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn periodic_cycle_waiting_on_the_lock_does_not_start_after_shutdown() {
+        let lifecycle = Lifecycle::new(LifecycleConfig::default());
+        let state = test_state_with_lifecycle(&lifecycle);
+        let router = build_router(
+            Arc::clone(&state),
+            None,
+            test_report_only_internal_auth_state(),
+        );
+        // A cycle holds the lock. A periodic tick fired and queues on it, and
+        // a `/compact` is accepted (202) behind it as well.
+        let running = state.compactor.compaction_lock.lock().await;
+        let periodic = tokio::spawn({
+            let state = Arc::clone(&state);
+            let shutdown = lifecycle.shutdown().clone();
+            async move { run_compaction_cycle_guarded(&state, CycleOrigin::Periodic(&shutdown)).await }
+        });
+        let (status, _) = status_and_body(router, compact_request()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        lifecycle.shutdown().trigger();
+        let ran = tokio::time::timeout(Duration::from_secs(5), periodic)
+            .await
+            .expect("the queued periodic cycle gives up on shutdown")
+            .expect("periodic task");
+        assert!(!ran, "no periodic cycle may start once shutdown fired");
+
+        drop(running);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            lifecycle.run("test", async { Ok::<(), String>(()) }),
+        )
+        .await
+        .expect("drain ends")
+        .expect("clean drain");
+        assert_eq!(cycles_run(&state), 1, "only the accepted /compact ran");
+    }
+
+    #[tokio::test]
+    async fn compact_is_refused_once_shutdown_begins() {
+        let lifecycle = Lifecycle::new(LifecycleConfig::default());
+        let state = test_state_with_lifecycle(&lifecycle);
+        let router = build_router(state, None, test_report_only_internal_auth_state());
+        lifecycle.shutdown().trigger();
+        let (status, body) = status_and_body(router, compact_request()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("shutting_down"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn compaction_loop_prefers_shutdown_over_a_ready_tick() {
+        let shutdown = Shutdown::new();
+        let mut interval = tokio::time::interval(Duration::from_millis(1));
+        interval.tick().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Both the tick and the shutdown are ready: shutdown must win.
+        shutdown.trigger();
+        assert!(!next_tick_or_shutdown(&mut interval, &shutdown, "test").await);
+    }
+
+    #[test]
+    fn healthcheck_subcommand_needs_no_service_settings() {
+        let args = Args::try_parse_from([
+            "arco-compactor",
+            "healthcheck",
+            "--ready",
+            "--port",
+            "9100",
+            "--timeout-secs",
+            "5",
+        ])
+        .expect("healthcheck parses without tenant or storage settings");
+        match args.command {
+            Commands::Healthcheck {
+                ready,
+                port,
+                addr,
+                timeout_secs,
+            } => {
+                assert!(ready);
+                assert_eq!(port, Some(9100));
+                assert_eq!(addr, None);
+                assert_eq!(timeout_secs, 5);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(
+            Args::try_parse_from(["arco-compactor", "healthcheck", "--timeout-secs", "0"]).is_err()
+        );
+        let conflict = Args::try_parse_from([
+            "arco-compactor",
+            "healthcheck",
+            "--port",
+            "1",
+            "--addr",
+            "127.0.0.1:2",
+        ])
+        .expect_err("--port and --addr are mutually exclusive");
+        assert_eq!(conflict.exit_code(), 2);
     }
 }

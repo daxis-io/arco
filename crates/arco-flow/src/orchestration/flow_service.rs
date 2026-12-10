@@ -1,4 +1,4 @@
-//! Helpers for Cloud Run flow controller services.
+//! Helpers for flow controller services.
 //!
 //! Flow controller services (dispatcher, sweeper, automation) operate by:
 //! 1. Reading Parquet projections (via [`crate::orchestration::compactor::MicroCompactor::load_state`])
@@ -8,27 +8,200 @@
 //!
 //! Without step (4), services will repeatedly make decisions from stale projections
 //! and spam the ledger with duplicate acknowledgement events (e.g., `DispatchEnqueued`).
+//!
+//! [`orchestration_ledger_freshness`](crate::orchestration::flow_service::orchestration_ledger_freshness)
+//! lets the sweeper show, with one exact-key read, that no acquisition of the
+//! orchestration compaction lock has started since the last visible publish.
+//! That is an epoch comparison, not proof that every durable event is folded.
 
-use arco_core::FlowPaths;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use arco_core::ScopedStorage;
 use arco_core::lock::{DEFAULT_LOCK_TTL, DistributedLock};
-use chrono::{DateTime, Days, Utc};
-use ulid::Ulid;
+use arco_core::storage::StorageBackend;
 
-use crate::compaction_client::compact_orchestration_events_fenced;
+use crate::compaction_client::{
+    compact_orchestration_events_fenced_requiring, publish_fenced_compaction,
+    refresh_remote_capability,
+};
 use crate::error::Result;
 use crate::orchestration::LedgerWriter;
-use crate::orchestration::compactor::MicroCompactor;
-use crate::orchestration::compactor::fold::event_id_from_ledger_path;
-use crate::orchestration::compactor::manifest::Watermarks;
+use crate::orchestration::compactor::manifest::OrchestrationManifest;
+use crate::orchestration::compactor::{
+    CompactionVisibility, FoldState, LEASE_EXPIRY_V1, MicroCompactor, manifest_supports,
+};
 use crate::orchestration::controllers::LedgerFreshness;
 use crate::orchestration::events::OrchestrationEvent;
+use crate::orchestration::fold_capabilities;
 use crate::orchestration_compaction_lock_path;
+
+static NEXT_REFRESH: AtomicU64 = AtomicU64::new(0);
+
+/// Builds the canonical orchestration compaction lock.
+///
+/// The lock is built over the unscoped backend, so one record serves every
+/// tenant and workspace in the bucket. Appenders hold it around append and
+/// compaction, the compactor fences publication on its sequence, and the
+/// freshness witness reads it.
+fn orchestration_compaction_lock(storage: &ScopedStorage) -> DistributedLock<dyn StorageBackend> {
+    let lock_path = orchestration_compaction_lock_path();
+    DistributedLock::new(storage.backend().clone(), lock_path)
+}
+
+/// Attempts the reader rollout refresh and returns the reloaded projection on success.
+///
+/// A failed request or reload leaves the caller's original projection in use.
+pub async fn refresh_lease_expiry_support(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+    manifest: &OrchestrationManifest,
+) -> Option<(OrchestrationManifest, FoldState)> {
+    if !compactor.lease_expiry_fold_enabled()
+        || manifest.uses_worker_pull()
+        || manifest_supports(manifest, LEASE_EXPIRY_V1)
+    {
+        return None;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let previous = NEXT_REFRESH.load(AtomicOrdering::Relaxed);
+    if now < previous
+        || NEXT_REFRESH
+            .compare_exchange(
+                previous,
+                now.saturating_add(60),
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            )
+            .is_err()
+    {
+        return None;
+    }
+
+    let refreshed = async {
+        // A remote controller must not take a fence an older compactor cannot publish.
+        if let Some(url) = orch_compactor_url {
+            refresh_remote_capability(url).await?;
+        } else {
+            publish_lease_expiry_marker(storage, compactor).await?;
+        }
+        compactor.load_state().await
+    }
+    .await;
+    let error = match &refreshed {
+        Ok((manifest, _)) if manifest_supports(manifest, LEASE_EXPIRY_V1) => return refreshed.ok(),
+        Ok(_) => "refreshed manifest does not advertise lease_expiry.v1".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(%error, "lease expiry refresh failed; continuing with legacy semantics");
+    metrics::counter!(crate::metrics::names::LEASE_EXPIRY_REFRESH_FAILED_TOTAL).increment(1);
+    refreshed.ok()
+}
+
+/// Publishes the shared fold-capability barrier for `capabilities` before the
+/// caller writes work that depends on them (ADR-046, "Fold capability barrier").
+///
+/// Holds the compaction lock and runs a capability-only fenced compaction:
+/// with `compactor` in process, or through the remote compactor at
+/// `orch_compactor_url`, whose request carries `required_fold_capabilities`.
+/// Compactors released before the barrier reject that request, so a workspace
+/// they compact keeps the legacy semantics.
+///
+/// # Errors
+///
+/// Returns an error if the lock, the compaction or its visibility fails. The
+/// caller then keeps the legacy fold semantics.
+pub async fn establish_fold_capability_barrier(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+    orch_compactor_url: Option<&str>,
+    capabilities: &BTreeSet<String>,
+) -> Result<()> {
+    let lock_path = orchestration_compaction_lock_path();
+    let guard = orchestration_compaction_lock(storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let fence = guard.fencing_token().sequence();
+    let result = async {
+        let visible = if let Some(url) = orch_compactor_url {
+            compact_orchestration_events_fenced_requiring(
+                url,
+                Vec::new(),
+                fence,
+                lock_path,
+                None,
+                capabilities,
+            )
+            .await?
+            .visibility_status
+                == arco_core::VisibilityStatus::Visible
+        } else {
+            compactor
+                .require_fold_capabilities_fenced(capabilities, fence, lock_path)
+                .await?
+                .visibility_status
+                == CompactionVisibility::Visible
+        };
+        if visible {
+            Ok(())
+        } else {
+            Err(crate::error::Error::dispatch(
+                "fold-capability barrier did not become visible",
+            ))
+        }
+    }
+    .await;
+    if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after the fold-capability barrier");
+    }
+    result
+}
+
+/// Publishes the lease expiry marker with the configured compactor under a fence.
+///
+/// Callers check that the feature is enabled and the workspace uses push compaction.
+///
+/// # Errors
+///
+/// Returns an error if the refresh cannot be made visible.
+pub async fn publish_lease_expiry_marker(
+    storage: &ScopedStorage,
+    compactor: &MicroCompactor,
+) -> Result<()> {
+    let lock_path = orchestration_compaction_lock_path();
+    let guard = orchestration_compaction_lock(storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let result = compactor
+        .compact_events_fenced(vec![], guard.fencing_token().sequence(), lock_path)
+        .await;
+    if let Err(error) = guard.release().await {
+        tracing::warn!(%error, "failed to release compaction lock after feature refresh");
+    }
+    if result?.visibility_status != CompactionVisibility::Visible {
+        return Err(crate::error::Error::dispatch(
+            "feature refresh did not become visible",
+        ));
+    }
+    Ok(())
+}
 
 /// Appends orchestration events and triggers compaction (when configured).
 ///
 /// In production, flow services should always compact the exact event paths they append
 /// so subsequent reconciliations observe updated Parquet projections.
+///
+/// The append and its compaction run inside one acquisition of the
+/// orchestration compaction lock, and the compaction publishes under that
+/// acquisition's fencing token. [`orchestration_ledger_freshness`] depends on
+/// every production append happening inside such an acquisition: an append
+/// made outside one is invisible to it.
 ///
 /// # Errors
 ///
@@ -38,24 +211,68 @@ pub async fn append_events_and_compact(
     orch_compactor_url: Option<&str>,
     events: Vec<OrchestrationEvent>,
 ) -> Result<()> {
+    append_events_and_compact_from_snapshot(ledger, orch_compactor_url, events, None).await
+}
+
+/// Publishes automation decisions under the append lock. If the planning snapshot
+/// has changed, recheck chunk and child-run admissions before writing the batch.
+///
+/// # Errors
+/// Returns a retryable error if a parent stopped before admission, or if append or compaction fails.
+pub async fn append_events_and_compact_from_snapshot(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    events: Vec<OrchestrationEvent>,
+    planned_from: Option<&OrchestrationManifest>,
+) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
+    append_checked_events_and_compact(ledger, orch_compactor_url, async |storage| {
+        if let Some(manifest) = planned_from {
+            check_backfill_admissions(storage, manifest, &events).await?;
+        }
+        Ok(events)
+    })
+    .await
+    .map(|_| ())
+}
 
+/// Admits an event batch under the same lock that fences its append and compaction.
+pub(super) async fn append_checked_events_and_compact(
+    ledger: &LedgerWriter,
+    orch_compactor_url: Option<&str>,
+    admit: impl AsyncFnOnce(&ScopedStorage) -> Result<Vec<OrchestrationEvent>>,
+) -> Result<usize> {
     let storage = ledger.storage();
     let lock_path = orchestration_compaction_lock_path();
-    let lock = DistributedLock::new(storage.backend().clone(), lock_path);
-    let guard = lock.acquire(DEFAULT_LOCK_TTL, 10).await?;
+    let guard = orchestration_compaction_lock(&storage)
+        .acquire(DEFAULT_LOCK_TTL, 10)
+        .await?;
+    let events = match admit(&storage).await {
+        Ok(events) => events,
+        Err(error) => {
+            guard.release().await?;
+            return Err(error);
+        }
+    };
+    let count = events.len();
     let event_paths: Vec<String> = events.iter().map(LedgerWriter::event_path).collect();
+    // A remote compactor must see the fold capabilities the events depend on,
+    // so one that predates them refuses instead of mis-folding.
+    let required_fold_capabilities = fold_capabilities::required_by(&events);
     ledger.append_all(events).await?;
 
     if let Some(url) = orch_compactor_url {
-        let response = compact_orchestration_events_fenced(
+        // A racing wake may have settled every proposed claim. Publish this lock
+        // epoch even for an empty batch so idle-workspace recovery stays current.
+        let response = publish_fenced_compaction(
             url,
-            event_paths,
+            &event_paths,
             guard.fencing_token().sequence(),
             lock_path,
             None,
+            &required_fold_capabilities,
         )
         .await?;
         if response.visibility_status != arco_core::VisibilityStatus::Visible {
@@ -83,134 +300,465 @@ pub async fn append_events_and_compact(
             "failed to release orchestration compaction lock after successful compaction; relying on TTL cleanup"
         );
     }
+    Ok(count)
+}
+
+async fn check_backfill_admissions(
+    storage: &ScopedStorage,
+    planned_from: &OrchestrationManifest,
+    events: &[OrchestrationEvent],
+) -> Result<()> {
+    use crate::orchestration::events::{OrchestrationEventData, SourceRef};
+    fn admission(event: &OrchestrationEvent) -> Option<(&str, Option<&str>)> {
+        match &event.data {
+            OrchestrationEventData::BackfillChunkPlanned { backfill_id, .. }
+            | OrchestrationEventData::RunRequested {
+                trigger_source_ref: SourceRef::Backfill { backfill_id, .. },
+                ..
+            } => Some((backfill_id, None)),
+            OrchestrationEventData::RunTriggered { labels, run_id, .. } => {
+                Some((labels.get("arco.backfill_id")?, Some(run_id)))
+            }
+            _ => None,
+        }
+    }
+    if !events.iter().any(|event| admission(event).is_some()) {
+        return Ok(());
+    }
+    let compactor = MicroCompactor::new(storage.clone());
+    let current = compactor.load_current_manifest_only().await?;
+    if current.revision_ulid == planned_from.revision_ulid {
+        return Ok(());
+    }
+    let state = compactor.load_manifest_projection(&current).await?;
+    for (id, run_id) in events.iter().filter_map(admission) {
+        let run_exists = run_id.is_some_and(|id| state.runs.contains_key(id));
+        let allowed = state
+            .backfills
+            .get(id)
+            .map_or(run_exists, |row| row.state.admits_child(run_exists));
+        if !allowed {
+            return Err(crate::error::Error::dispatch(format!(
+                "backfill {id} stopped before admission; retry reconciliation"
+            )));
+        }
+    }
     Ok(())
 }
 
-/// Maximum number of ledger date prefixes inspected when proving freshness.
+/// Reports whether an append epoch is open for a loaded orchestration
+/// projection, from one exact-key read of the orchestration compaction lock.
 ///
-/// A watermark more than this many days behind `now` means the workspace has
-/// unprocessed history far beyond normal operation; the check fails safe to
-/// [`LedgerFreshness::Stale`] instead of listing unbounded prefixes.
-const LEDGER_FRESHNESS_MAX_DATE_PREFIXES: u64 = 32;
-
-/// Determines whether the orchestration ledger has any event the compactor
-/// has not folded into the Parquet projections.
+/// It compares the lock's fencing sequence with the epoch of the last visible
+/// publish. That is an epoch comparison, not proof that the projection holds
+/// every durable event: see "This is not a contiguous-frontier proof" below.
 ///
-/// Ledger objects live under `ledger/orchestration/{date}/{event_id}.json`,
-/// where `date` is derived from the event id's ULID timestamp, so any event
-/// newer than the fold watermark lives in a date prefix at or after the
-/// watermark's date. The function lists those prefixes (bounded by
-/// `LEDGER_FRESHNESS_MAX_DATE_PREFIXES`, plus one day of forward clock
-/// slack) and reports [`LedgerFreshness::Current`] only when every listed
-/// event id is at or below the watermark.
+/// # The witness
 ///
-/// Every failure mode (missing watermark data, list errors, unrecognized
-/// objects, out-of-range dates) degrades to [`LedgerFreshness::Stale`], so
-/// callers fall back to the wall-clock compaction-lag guard. This is the
-/// proof that lets the anti-entropy zombie reaper run in an idle workspace
-/// (issue #338) without weakening the guard when compaction is genuinely
-/// behind.
+/// Every production append runs inside one acquisition of the orchestration
+/// compaction lock (see [`append_events_and_compact`]). Each acquisition takes
+/// the next fencing sequence, the compactor publishes only under the lock's
+/// current sequence and stamps it into the manifest `epoch`, and releasing the
+/// lock leaves an expired record that keeps its sequence. So when the lock is
+/// free and its sequence equals the epoch of the visible manifest, no
+/// acquisition has started since the last publish and no append epoch is
+/// open: the function reports [`LedgerFreshness::Current`].
+///
+/// Pass the manifest returned by the same
+/// [`MicroCompactor::load_state`] call that produced the projection being
+/// judged. The lock is read after it: an acquisition that starts between the
+/// two reads shows as a newer sequence and gives Stale, never a false
+/// Current. Reading the lock first would let such an acquisition hide.
+///
+/// The read is a single get of the lock record. The function never lists,
+/// writes, acquires or breaks the lock, so it needs read access to that one
+/// object and no list permission, and it cannot wait on a lock holder.
+///
+/// # When it reports Stale
+///
+/// Every other case reports [`LedgerFreshness::Stale`], which keeps the
+/// wall-clock compaction-lag guard in force:
+///
+/// - the manifest's committed and visible watermarks differ (a persisted-only
+///   publish);
+/// - the manifest epoch is zero (no fenced publish yet);
+/// - the lock record is missing, cannot be read (a denied read, a transport
+///   error) or cannot be parsed;
+/// - the lock is held;
+/// - the lock sequence is ahead of the epoch: an acquisition after the last
+///   publish never published, because its writer crashed, its compaction
+///   failed or published nothing, or it appended nothing (a cancel that finds
+///   the run missing, terminal or already cancelled);
+/// - the lock sequence is behind the epoch: the record was reset.
+///
+/// Missing, unreadable and regressed records are logged at warn level, the
+/// transient states at debug level, with the reason, the lock sequence and the
+/// published epoch as fields.
 ///
 /// # This is not a contiguous-frontier proof
 ///
-/// The check compares ids against `events_processed_through`. It says nothing
-/// about events **at or below** that watermark. A straggler can exist: writer
-/// A appends `E1`, writer B appends `E2 > E1` and folds through `E2`, then A
-/// crashes before its fold — `E1` is durable, unfolded, and invisible here
-/// because its id does not exceed the watermark. If `E1` carries a terminal
-/// completion or a protective heartbeat, the projection is wrong in exactly
-/// the direction that matters.
+/// The witness counts acquisitions against publishes; it does not look at
+/// event ids. It cannot see:
 ///
-/// [`LedgerFreshness::Current`] therefore means "no ledger id exceeds the fold
-/// watermark", not "every durable event is included". Callers must not treat
-/// it as authorisation to destroy evidence; the anti-entropy sweeper accepts
-/// it only for non-destructive repairs and still applies the wall-clock guard
+/// - an append made outside the lock protocol;
+/// - an earlier acquisition's unpublished batch once a later acquisition has
+///   published, whatever the event-id order. The ledger listing this witness
+///   replaced caught such a batch when its ids sorted above the fold
+///   watermark, which happens with producer clock skew or when a holder mints
+///   its event after acquiring the lock:
+///   [`OrchestrationStateService::cancel_run`](crate::orchestration::state::OrchestrationStateService::cancel_run)
+///   reloads state under the lock and only then mints its cancel event, so a
+///   cancel that stalls past the lock lease can append above the watermark of
+///   the next holder's publish. The witness reports Current there.
+///
+/// [`LedgerFreshness::Current`] therefore means "no append epoch is open",
+/// not "every durable event is included". Callers must not treat it as
+/// authorisation to destroy evidence; the anti-entropy sweeper accepts it
+/// only for non-destructive repairs and still applies the wall-clock guard
 /// before force-failing a RUNNING task (see
 /// [`crate::orchestration::controllers::AntiEntropySweeper::scan_with_ledger_freshness`]).
-/// Upgrading this to a real proof needs an accepted-event manifest or per-fold
-/// publication witnesses covering the whole replayed prefix, not a maximum-id
-/// comparison.
 ///
-/// # Horizon limitation
+/// # Shared lock and record resets
 ///
-/// The scan is bounded to `LEDGER_FRESHNESS_MAX_DATE_PREFIXES` (32) days of
-/// date prefixes. A watermark older than that horizon yields
-/// [`LedgerFreshness::Stale`], deliberately restoring the conservative
-/// wall-clock compaction-lag path instead of listing unbounded prefixes.
+/// The lock record sits at the bucket root and is shared by every tenant and
+/// workspace in the bucket. An acquisition for another workspace, a cancel
+/// that appends nothing, and an append whose compaction fails all leave this
+/// workspace Stale until its own next publish. That fails closed. Where the
+/// ledger listing that this witness replaced was denied, the listing always
+/// reported Stale, so this costs nothing there. Where that listing worked, it
+/// proved an idle workspace current from the workspace's own events, so a
+/// bucket with more than one orchestration workspace loses idle-workspace
+/// retry bootstrap and re-drive whenever another workspace took the lock after
+/// this workspace's last publish. That lasts until the lock is scoped to each
+/// workspace.
 ///
-/// Forward, the scan covers one day past `now`. That slack is sufficient
-/// precisely because
-/// [`MAX_EVENT_ID_FUTURE_SKEW`](crate::orchestration::ledger::MAX_EVENT_ID_FUTURE_SKEW)
-/// rejects out-of-policy ids at append: without it an event whose ULID
-/// timestamp is weeks ahead would be durable in a prefix this scan never
-/// lists, and the function would report `Current` while that event sat
-/// unfolded.
+/// A deleted record restarts at sequence 1 while published epochs keep their
+/// value, so the witness reports Stale until the shared sequence climbs back
+/// to this workspace's own epoch. At exactly that sequence it can report
+/// Current for an acquisition that never published, because an epoch that is
+/// not raised cannot tell the two apart. Once the sequence has passed this
+/// workspace's epoch, its next publish brings the two back in step. The
+/// record must never be deleted: release and
+/// [`DistributedLock::force_break`](arco_core::lock::DistributedLock::force_break)
+/// expire it in place and keep the sequence.
 pub async fn orchestration_ledger_freshness(
     storage: &ScopedStorage,
-    watermarks: &Watermarks,
-    now: DateTime<Utc>,
+    manifest: &OrchestrationManifest,
 ) -> LedgerFreshness {
-    if watermarks.last_committed_event_id != watermarks.last_visible_event_id {
-        return LedgerFreshness::Stale;
-    }
-
-    let Some(processed_through) = watermarks.events_processed_through.clone() else {
-        // Nothing folded yet: the projections are exact only if the ledger is
-        // completely empty.
-        return match storage.list(FlowPaths::ORCHESTRATION_LEDGER_PREFIX).await {
-            Ok(objects) if objects.is_empty() => LedgerFreshness::Current,
-            _ => LedgerFreshness::Stale,
-        };
-    };
-
-    let Ok(watermark_ulid) = Ulid::from_string(&processed_through) else {
-        return LedgerFreshness::Stale;
-    };
-    let Ok(watermark_ms) = i64::try_from(watermark_ulid.timestamp_ms()) else {
-        return LedgerFreshness::Stale;
-    };
-    let Some(watermark_time) = DateTime::from_timestamp_millis(watermark_ms) else {
-        return LedgerFreshness::Stale;
-    };
-
-    let start_date = watermark_time.date_naive();
-    // One extra day absorbs forward producer-clock slack around midnight.
-    let Some(end_date) = now.date_naive().checked_add_days(Days::new(1)) else {
-        return LedgerFreshness::Stale;
-    };
-    if end_date < start_date {
-        return LedgerFreshness::Stale;
-    }
-    let span_days = u64::try_from((end_date - start_date).num_days()).unwrap_or(u64::MAX);
-    if span_days >= LEDGER_FRESHNESS_MAX_DATE_PREFIXES {
-        return LedgerFreshness::Stale;
-    }
-
-    let mut date = start_date;
-    while date <= end_date {
-        let prefix = format!(
-            "{}/{}",
-            FlowPaths::ORCHESTRATION_LEDGER_PREFIX,
-            date.format("%Y-%m-%d")
-        );
-        let Ok(objects) = storage.list(&prefix).await else {
-            return LedgerFreshness::Stale;
-        };
-        for object in objects {
-            let Some(event_id) = event_id_from_ledger_path(object.as_str()) else {
-                return LedgerFreshness::Stale;
-            };
-            if event_id > processed_through.as_str() {
-                return LedgerFreshness::Stale;
+    match ledger_freshness_witness(storage, manifest).await {
+        Ok(()) => LedgerFreshness::Current,
+        Err(gap) => {
+            if gap.is_anomalous() {
+                tracing::warn!(
+                    reason = gap.reason(),
+                    lock_sequence = gap.lock_sequence(),
+                    published_epoch = gap.published_epoch(),
+                    error = gap.error(),
+                    "orchestration ledger freshness witness is unavailable; keeping the compaction-lag guard"
+                );
+            } else {
+                tracing::debug!(
+                    reason = gap.reason(),
+                    lock_sequence = gap.lock_sequence(),
+                    published_epoch = gap.published_epoch(),
+                    "orchestration ledger freshness is stale; keeping the compaction-lag guard"
+                );
             }
+            LedgerFreshness::Stale
         }
-        let Some(next) = date.succ_opt() else {
-            return LedgerFreshness::Stale;
-        };
-        date = next;
+    }
+}
+
+/// Why the freshness witness could not show that every append epoch was
+/// published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WitnessGap {
+    /// The committed and visible watermarks differ: the last publish was
+    /// persisted without becoming visible.
+    PersistedOnlyPublish,
+    /// No fenced publish has stamped the manifest epoch yet.
+    NoFencedPublish,
+    /// The lock record does not exist although a fenced publish happened.
+    LockRecordMissing { published_epoch: u64 },
+    /// The lock record could not be read or parsed.
+    LockRecordUnreadable { published_epoch: u64, error: String },
+    /// A holder has the lock, so an append epoch may be open.
+    LockHeld {
+        lock_sequence: u64,
+        published_epoch: u64,
+    },
+    /// An acquisition after the last publish never published.
+    UnpublishedAcquisition {
+        lock_sequence: u64,
+        published_epoch: u64,
+    },
+    /// The lock sequence is behind the published epoch: the record was reset.
+    LockSequenceRegressed {
+        lock_sequence: u64,
+        published_epoch: u64,
+    },
+}
+
+impl WitnessGap {
+    /// Stable reason label for logs.
+    const fn reason(&self) -> &'static str {
+        match self {
+            Self::PersistedOnlyPublish => "persisted_only_publish",
+            Self::NoFencedPublish => "no_fenced_publish",
+            Self::LockRecordMissing { .. } => "lock_record_missing",
+            Self::LockRecordUnreadable { .. } => "lock_record_unreadable",
+            Self::LockHeld { .. } => "lock_held",
+            Self::UnpublishedAcquisition { .. } => "unpublished_acquisition",
+            Self::LockSequenceRegressed { .. } => "lock_sequence_regressed",
+        }
     }
 
-    LedgerFreshness::Current
+    const fn lock_sequence(&self) -> Option<u64> {
+        match self {
+            Self::LockHeld { lock_sequence, .. }
+            | Self::UnpublishedAcquisition { lock_sequence, .. }
+            | Self::LockSequenceRegressed { lock_sequence, .. } => Some(*lock_sequence),
+            Self::PersistedOnlyPublish
+            | Self::NoFencedPublish
+            | Self::LockRecordMissing { .. }
+            | Self::LockRecordUnreadable { .. } => None,
+        }
+    }
+
+    const fn published_epoch(&self) -> Option<u64> {
+        match self {
+            Self::LockRecordMissing { published_epoch }
+            | Self::LockRecordUnreadable {
+                published_epoch, ..
+            }
+            | Self::LockHeld {
+                published_epoch, ..
+            }
+            | Self::UnpublishedAcquisition {
+                published_epoch, ..
+            }
+            | Self::LockSequenceRegressed {
+                published_epoch, ..
+            } => Some(*published_epoch),
+            Self::PersistedOnlyPublish | Self::NoFencedPublish => None,
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::LockRecordUnreadable { error, .. } => Some(error.as_str()),
+            Self::PersistedOnlyPublish
+            | Self::NoFencedPublish
+            | Self::LockRecordMissing { .. }
+            | Self::LockHeld { .. }
+            | Self::UnpublishedAcquisition { .. }
+            | Self::LockSequenceRegressed { .. } => None,
+        }
+    }
+
+    /// Whether the gap points at a broken witness rather than at ordinary
+    /// traffic: these need an operator, the others clear on the next publish.
+    const fn is_anomalous(&self) -> bool {
+        matches!(
+            self,
+            Self::LockRecordMissing { .. }
+                | Self::LockRecordUnreadable { .. }
+                | Self::LockSequenceRegressed { .. }
+        )
+    }
+}
+
+/// The checks behind [`orchestration_ledger_freshness`], in order.
+async fn ledger_freshness_witness(
+    storage: &ScopedStorage,
+    manifest: &OrchestrationManifest,
+) -> std::result::Result<(), WitnessGap> {
+    let watermarks = &manifest.watermarks;
+    if watermarks.last_committed_event_id != watermarks.last_visible_event_id {
+        return Err(WitnessGap::PersistedOnlyPublish);
+    }
+    let published_epoch = manifest.epoch;
+    if published_epoch == 0 {
+        return Err(WitnessGap::NoFencedPublish);
+    }
+
+    let lock = orchestration_compaction_lock(storage);
+    let record = match lock.read_lock_info().await {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(WitnessGap::LockRecordMissing { published_epoch }),
+        Err(error) => {
+            return Err(WitnessGap::LockRecordUnreadable {
+                published_epoch,
+                error: error.to_string(),
+            });
+        }
+    };
+    let lock_sequence = record.sequence_number;
+    if !record.is_expired() {
+        return Err(WitnessGap::LockHeld {
+            lock_sequence,
+            published_epoch,
+        });
+    }
+    match lock_sequence.cmp(&published_epoch) {
+        Ordering::Equal => Ok(()),
+        Ordering::Greater => Err(WitnessGap::UnpublishedAcquisition {
+            lock_sequence,
+            published_epoch,
+        }),
+        Ordering::Less => Err(WitnessGap::LockSequenceRegressed {
+            lock_sequence,
+            published_epoch,
+        }),
+    }
+}
+
+/// Storage doubles shared by the flow service and sweeper tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
+    use arco_core::MemoryBackend;
+    use arco_core::storage::{
+        ListPage, ObjectMeta, StorageBackend, WritePrecondition, WriteResult,
+    };
+
+    /// A backend that refuses every listing, the way a flow controller
+    /// identity granted object reads and creates but no list permission is
+    /// refused.
+    ///
+    /// It can also refuse reads of chosen keys, and it records each operation
+    /// it receives. [`Self::full_access`] reaches the same objects without
+    /// either restriction, for seeding and inspection.
+    #[derive(Debug, Default)]
+    pub struct ListDeniedBackend {
+        inner: Arc<MemoryBackend>,
+        denied_reads: Mutex<BTreeSet<String>>,
+        operations: Mutex<Vec<String>>,
+        paused_lock_read: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl ListDeniedBackend {
+        /// Pauses the next lock read until the returned release signal is sent.
+        pub fn pause_next_lock_read(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.paused_lock_read.lock().expect("lock read hook") =
+                Some((reached.clone(), release.clone()));
+            (reached, release)
+        }
+        /// The same objects, with listing and every read allowed.
+        pub fn full_access(&self) -> Arc<MemoryBackend> {
+            Arc::clone(&self.inner)
+        }
+
+        /// Refuses reads (get, ranged get and head) of `path` from now on.
+        pub fn deny_reads_of(&self, path: &str) {
+            self.denied_reads
+                .lock()
+                .expect("denied reads")
+                .insert(path.to_string());
+        }
+
+        /// Returns the operations received so far, as `"{operation} {path}"`,
+        /// and forgets them.
+        pub fn take_operations(&self) -> Vec<String> {
+            std::mem::take(&mut *self.operations.lock().expect("operations"))
+        }
+
+        fn record(&self, operation: &str, path: &str) {
+            self.operations
+                .lock()
+                .expect("operations")
+                .push(format!("{operation} {path}"));
+        }
+
+        fn check_read(&self, path: &str) -> arco_core::Result<()> {
+            if self
+                .denied_reads
+                .lock()
+                .expect("denied reads")
+                .contains(path)
+            {
+                return Err(arco_core::Error::storage(format!(
+                    "injected: read of {path} denied"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn listing_denied(prefix: &str) -> arco_core::Error {
+        arco_core::Error::storage(format!("injected: listing {prefix} denied"))
+    }
+
+    #[async_trait]
+    impl StorageBackend for ListDeniedBackend {
+        async fn get(&self, path: &str) -> arco_core::Result<Bytes> {
+            self.record("get", path);
+            self.check_read(path)?;
+            if path == crate::orchestration_compaction_lock_path() {
+                let pause = self.paused_lock_read.lock().expect("lock read hook").take();
+                if let Some((reached, release)) = pause {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            }
+            self.inner.get(path).await
+        }
+
+        async fn get_range(&self, path: &str, range: Range<u64>) -> arco_core::Result<Bytes> {
+            self.record("get_range", path);
+            self.check_read(path)?;
+            self.inner.get_range(path, range).await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            data: Bytes,
+            precondition: WritePrecondition,
+        ) -> arco_core::Result<WriteResult> {
+            self.record("put", path);
+            self.inner.put(path, data, precondition).await
+        }
+
+        async fn delete(&self, path: &str) -> arco_core::Result<()> {
+            self.record("delete", path);
+            self.inner.delete(path).await
+        }
+
+        async fn list(&self, prefix: &str) -> arco_core::Result<Vec<ObjectMeta>> {
+            self.record("list", prefix);
+            Err(listing_denied(prefix))
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            _start_after: Option<&str>,
+            _limit: usize,
+        ) -> arco_core::Result<ListPage> {
+            self.record("list", prefix);
+            Err(listing_denied(prefix))
+        }
+
+        async fn head(&self, path: &str) -> arco_core::Result<Option<ObjectMeta>> {
+            self.record("head", path);
+            self.check_read(path)?;
+            self.inner.head(path).await
+        }
+
+        async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
+            self.inner.signed_url(path, expiry).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -222,9 +770,13 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
 
+    use arco_core::lock::{LockGuard, LockInfo};
     use arco_core::storage::{ObjectMeta, StorageBackend, WritePrecondition, WriteResult};
-    use arco_core::{MemoryBackend, ScopedStorage};
+    use arco_core::{FlowPaths, MemoryBackend, ScopedStorage};
+    use chrono::Utc;
+    use ulid::Ulid;
 
+    use super::test_support::ListDeniedBackend;
     use super::*;
     use crate::orchestration::compactor::MicroCompactor;
     use crate::orchestration::events::{OrchestrationEventData, TriggerInfo};
@@ -283,6 +835,66 @@ mod tests {
         async fn signed_url(&self, path: &str, expiry: Duration) -> arco_core::Result<String> {
             self.inner.signed_url(path, expiry).await
         }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    #[tokio::test]
+    async fn remotely_compacts_the_fence_when_admission_discards_all_verdicts() {
+        use arco_core::{
+            OrchestrationCompactRequest, OrchestrationCompactionResponse, VisibilityStatus,
+        };
+        use axum::{Json, Router, routing::post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let storage = memory_storage();
+        let compactor = MicroCompactor::new(storage.clone());
+        let route = post(move |Json(request): Json<OrchestrationCompactRequest>| {
+            let compactor = compactor.clone();
+            async move {
+                assert!(request.event_paths.is_empty());
+                let result = compactor
+                    .compact_events_fenced(
+                        request.event_paths,
+                        request.fencing_token,
+                        &request.lock_path,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.visibility_status, CompactionVisibility::Visible);
+                Json(OrchestrationCompactionResponse {
+                    events_processed: result.events_processed,
+                    delta_id: result.delta_id,
+                    manifest_id: result.manifest_id,
+                    manifest_revision: result.manifest_revision,
+                    pointer_version: result.pointer_version,
+                    visibility_status: VisibilityStatus::Visible,
+                    repair_pending: result.repair_pending,
+                })
+            }
+        });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/compact", route))
+                .await
+                .unwrap();
+        });
+        let count = append_checked_events_and_compact(
+            &LedgerWriter::new(storage.clone()),
+            Some(&url),
+            async |_| Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        let manifest = MicroCompactor::new(storage.clone())
+            .load_current_manifest_only()
+            .await
+            .unwrap();
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -376,137 +988,515 @@ mod tests {
         )
     }
 
-    fn watermarks_processed_through(event_id: Option<&str>) -> Watermarks {
-        Watermarks {
-            last_committed_event_id: event_id.map(ToString::to_string),
-            last_visible_event_id: event_id.map(ToString::to_string),
-            events_processed_through: event_id.map(ToString::to_string),
-            last_processed_file: None,
-            last_processed_at: Utc::now(),
-        }
+    fn memory_storage() -> ScopedStorage {
+        ScopedStorage::new(Arc::new(MemoryBackend::new()), "tenant", "workspace").expect("storage")
+    }
+
+    async fn load_manifest(storage: &ScopedStorage) -> OrchestrationManifest {
+        MicroCompactor::new(storage.clone())
+            .load_state()
+            .await
+            .expect("load state")
+            .0
+    }
+
+    /// Appends one event for `run_id` in the storage's own workspace through
+    /// the locked, fenced path every production writer uses, and returns the
+    /// manifest that publish made visible.
+    async fn publish(storage: &ScopedStorage, run_id: &str) -> OrchestrationManifest {
+        let mut event = sample_event(run_id);
+        event.workspace_id = storage.workspace_id().to_string();
+        append_events_and_compact(&LedgerWriter::new(storage.clone()), None, vec![event])
+            .await
+            .expect("append and compact");
+        load_manifest(storage).await
+    }
+
+    /// Takes the orchestration compaction lock the way every appender does.
+    async fn acquire(storage: &ScopedStorage) -> LockGuard<dyn StorageBackend> {
+        orchestration_compaction_lock(storage)
+            .acquire(DEFAULT_LOCK_TTL, 1)
+            .await
+            .expect("acquire the orchestration compaction lock")
     }
 
     #[tokio::test]
-    async fn ledger_freshness_is_current_for_empty_ledger_without_watermark() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-        let watermarks = watermarks_processed_through(None);
-
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Current);
-    }
-
-    #[tokio::test]
-    async fn ledger_freshness_is_current_when_all_events_are_folded() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-        let ledger = LedgerWriter::new(storage.clone());
-
-        let first = sample_event("run_a");
-        let second = sample_event("run_b");
-        let max_id = first.event_id.clone().max(second.event_id.clone());
-        ledger.append(first).await.expect("append first");
-        ledger.append(second).await.expect("append second");
-
-        let watermarks = watermarks_processed_through(Some(&max_id));
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Current);
-    }
-
-    #[tokio::test]
-    async fn ledger_freshness_is_unknown_when_unprocessed_events_exist() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-        let ledger = LedgerWriter::new(storage.clone());
-
-        let first = sample_event("run_a");
-        let second = sample_event("run_b");
-        let min_id = first.event_id.clone().min(second.event_id.clone());
-        ledger.append(first).await.expect("append first");
-        ledger.append(second).await.expect("append second");
-
-        // Watermark stops at the earlier event: the later one is unprocessed.
-        let watermarks = watermarks_processed_through(Some(&min_id));
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Stale);
-    }
-
-    #[tokio::test]
-    async fn ledger_freshness_is_unknown_for_empty_watermark_with_pending_events() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-        let ledger = LedgerWriter::new(storage.clone());
-        ledger.append(sample_event("run_a")).await.expect("append");
-
-        let watermarks = watermarks_processed_through(None);
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Stale);
-    }
-
-    #[tokio::test]
-    async fn ledger_freshness_is_unknown_when_committed_and_visible_diverge() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-
-        let mut watermarks = watermarks_processed_through(Some("01HQ123EVT"));
-        watermarks.last_committed_event_id = Some("01HQ999EVT".to_string());
-
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Stale);
-    }
-
-    #[tokio::test]
-    async fn ledger_freshness_fails_safe_for_unparseable_watermark() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-
-        let watermarks = watermarks_processed_through(Some("not-a-ulid"));
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
-        assert_eq!(freshness, LedgerFreshness::Stale);
-    }
-
-    /// H4: this check cannot see a durable event at or below the watermark.
-    ///
-    /// Pinning the limitation in a test keeps [`LedgerFreshness::Current`]
-    /// honest: the previous cases only ever placed pending events *above* the
-    /// watermark, which made the result look like a completeness proof. It is
-    /// not one, which is why the sweeper refuses to force-fail on it.
-    #[tokio::test]
-    async fn ledger_freshness_reports_current_despite_a_pending_event_below_the_watermark() {
-        let backend = Arc::new(MemoryBackend::new());
-        let storage = ScopedStorage::new(backend, "tenant", "workspace").expect("storage");
-        let ledger = LedgerWriter::new(storage.clone());
-
-        // A straggler appended by a writer that crashed before folding it, and
-        // a later event that a second writer appended and folded through.
-        let straggler = sample_event("run_straggler");
-        let folded = sample_event("run_folded");
-        assert!(straggler.event_id < folded.event_id);
-        let watermark = folded.event_id.clone();
-
-        ledger.append(straggler).await.expect("append straggler");
-        ledger.append(folded).await.expect("append folded");
-
-        let watermarks = watermarks_processed_through(Some(&watermark));
-        let freshness = orchestration_ledger_freshness(&storage, &watermarks, Utc::now()).await;
-
+    async fn idle_rollout_refresh_leaves_watermark_unchanged() {
+        let storage = memory_storage();
+        let compactor = MicroCompactor::new(storage.clone()).with_lease_expiry_fold_support(false);
+        compactor
+            .compact_events(vec![])
+            .await
+            .expect("initial manifest");
+        let before = load_manifest(&storage).await;
+        assert!(!manifest_supports(&before, LEASE_EXPIRY_V1));
+        let compactor = compactor.with_lease_expiry_fold_support(true);
+        publish_lease_expiry_marker(&storage, &compactor)
+            .await
+            .unwrap();
+        let after = load_manifest(&storage).await;
+        assert!(manifest_supports(&after, LEASE_EXPIRY_V1));
         assert_eq!(
-            freshness,
-            LedgerFreshness::Current,
-            "a maximum-id scan cannot exclude an unfolded event at or below the \
-             watermark; callers must not read Current as a completeness proof"
+            before.watermarks.last_processed_at,
+            after.watermarks.last_processed_at
+        );
+        acquire(&storage)
+            .await
+            .release()
+            .await
+            .expect("refresh released lock");
+    }
+
+    #[tokio::test]
+    #[cfg(any(feature = "gcp", feature = "test-utils", feature = "http-client"))]
+    async fn remote_refresh_without_marker_does_not_open_an_epoch() {
+        let storage = memory_storage();
+        let before = publish(&storage, "remote-refresh").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new()).await.unwrap();
+        });
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &before).await,
+            LedgerFreshness::Current
+        ));
+        assert!(
+            refresh_remote_capability(&format!("http://{address}"))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &before).await,
+            LedgerFreshness::Current
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_compactor_publishes_empty_fenced_epoch() {
+        let storage = memory_storage();
+        let before = publish(&storage, "disabled-refresh").await;
+        let guard = acquire(&storage).await;
+        MicroCompactor::new(storage.clone())
+            .with_lease_expiry_fold_support(false)
+            .compact_events_fenced(
+                vec![],
+                guard.fencing_token().sequence(),
+                orchestration_compaction_lock_path(),
+            )
+            .await
+            .expect("publish fence");
+        guard.release().await.expect("release");
+        let after = load_manifest(&storage).await;
+        assert!(after.epoch > before.epoch);
+        assert!(matches!(
+            orchestration_ledger_freshness(&storage, &after).await,
+            LedgerFreshness::Current
+        ));
+    }
+
+    /// #337: the flow controller identity may read and create objects but not
+    /// list them. A workspace whose last append was published must still be
+    /// provably current, at the cost of one read and no listing.
+    #[tokio::test]
+    async fn ledger_freshness_is_current_after_a_published_append_without_list_permission() {
+        let backend = Arc::new(ListDeniedBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        let manifest = publish(&storage, "run_published").await;
+        backend.take_operations();
+
+        let freshness = orchestration_ledger_freshness(&storage, &manifest).await;
+
+        assert_eq!(freshness, LedgerFreshness::Current);
+        assert_eq!(
+            backend.take_operations(),
+            vec![format!("get {}", orchestration_compaction_lock_path())],
+            "the witness must cost exactly one read of the lock record and no listing"
         );
     }
 
-    /// The append horizon is what makes the scan's one-day forward slack
-    /// sufficient: an id further ahead would live in a prefix the scan never
-    /// lists, so it is refused at append instead.
+    /// A held lock may cover an append that is not published yet, and an
+    /// acquisition released without an append (a cancel that finds nothing to
+    /// cancel) leaves the sequence ahead of the epoch. Both are Stale until the
+    /// next publish closes the epoch again.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_while_the_lock_is_held_and_after_a_no_append_acquisition() {
+        let storage = memory_storage();
+        let manifest = publish(&storage, "run_published").await;
+        let epoch = manifest.epoch;
+        assert!(epoch > 0, "a fenced publish stamps the manifest epoch");
+
+        let guard = acquire(&storage).await;
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::LockHeld {
+                lock_sequence: epoch + 1,
+                published_epoch: epoch,
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+
+        guard.release().await.expect("release");
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::UnpublishedAcquisition {
+                lock_sequence: epoch + 1,
+                published_epoch: epoch,
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+
+        let manifest = publish(&storage, "run_next").await;
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current,
+            "the next publish closes the open epoch"
+        );
+    }
+
+    /// A writer whose compaction failed or crashed after its append leaves
+    /// that append unpublished, so the projection is missing it: Stale.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_when_an_appended_batch_was_never_compacted() {
+        let storage = memory_storage();
+        publish(&storage, "run_published").await;
+
+        let guard = acquire(&storage).await;
+        LedgerWriter::new(storage.clone())
+            .append(sample_event("run_unpublished"))
+            .await
+            .expect("append under the lock");
+        guard.release().await.expect("release without compacting");
+
+        let manifest = load_manifest(&storage).await;
+        assert!(
+            matches!(
+                ledger_freshness_witness(&storage, &manifest).await,
+                Err(WitnessGap::UnpublishedAcquisition { .. })
+            ),
+            "an acquisition that appended without publishing must stay visible"
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+    }
+
+    /// The witness fails closed when its one object is malformed, gone, or
+    /// unreadable to the caller (the state before a deployment grants the
+    /// sweeper read access to the lock object).
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_when_the_lock_record_is_missing_unreadable_or_malformed() {
+        let backend = Arc::new(ListDeniedBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        let manifest = publish(&storage, "run_published").await;
+        let epoch = manifest.epoch;
+        let raw = backend.full_access();
+        let lock_path = orchestration_compaction_lock_path();
+
+        raw.put(
+            lock_path,
+            Bytes::from_static(b"not a lock record"),
+            WritePrecondition::None,
+        )
+        .await
+        .expect("corrupt the lock record");
+        assert!(matches!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::LockRecordUnreadable { published_epoch, .. }) if published_epoch == epoch
+        ));
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+
+        raw.delete(lock_path).await.expect("delete the lock record");
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::LockRecordMissing {
+                published_epoch: epoch
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+
+        backend.deny_reads_of(lock_path);
+        assert!(matches!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::LockRecordUnreadable { published_epoch, .. }) if published_epoch == epoch
+        ));
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+    }
+
+    /// A deleted record restarts at sequence 1 while the published epoch keeps
+    /// its value, so the witness is Stale until the sequence climbs back. At
+    /// exactly the old epoch it cannot tell a publish from an acquisition that
+    /// never published, because neither raises the epoch: one of the reasons
+    /// the record must never be deleted.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_when_the_lock_sequence_regressed() {
+        let storage = memory_storage();
+        publish(&storage, "run_first").await;
+        let manifest = publish(&storage, "run_second").await;
+        assert_eq!(manifest.epoch, 2);
+
+        // What a fresh acquisition leaves behind after the record was deleted.
+        let reset = LockInfo {
+            holder_id: "after-delete".to_string(),
+            expires_at: Utc::now() - chrono::Duration::seconds(1),
+            acquired_at: Utc::now() - chrono::Duration::seconds(2),
+            sequence_number: 1,
+            operation: None,
+        };
+        storage
+            .backend()
+            .put(
+                orchestration_compaction_lock_path(),
+                Bytes::from(serde_json::to_vec(&reset).expect("lock record JSON")),
+                WritePrecondition::None,
+            )
+            .await
+            .expect("reset the lock record");
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::LockSequenceRegressed {
+                lock_sequence: 1,
+                published_epoch: 2,
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Stale
+        );
+
+        acquire(&storage)
+            .await
+            .release()
+            .await
+            .expect("release an acquisition that published nothing");
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &load_manifest(&storage).await).await,
+            LedgerFreshness::Current,
+            "at equality after a reset an unpublished acquisition looks like a publish"
+        );
+    }
+
+    /// The split-services runbook; its `arco_flow_sweeper` storage access
+    /// notes tell operators how to rewrite a deleted or corrupted lock record.
+    const SPLIT_SERVICES_RUNBOOK: &str =
+        include_str!("../../../../docs/runbooks/split-services-topology.md");
+
+    /// The lock record the runbook tells operators to write.
+    fn documented_recovery_record() -> &'static str {
+        SPLIT_SERVICES_RUNBOOK
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with('{') && line.contains("\"sequenceNumber\""))
+            .expect("the split-services runbook documents the lock recovery record")
+    }
+
+    /// The runbook's recovery record must be a complete lock record: one that
+    /// does not parse fails every acquisition at once, so it would stop every
+    /// orchestration append and fenced compaction in the bucket, not only the
+    /// witness. Written as an expired lock at one more than the highest
+    /// published epoch, it keeps the workspace Stale until its next publish,
+    /// and the next writer takes it over.
+    #[tokio::test]
+    async fn ledger_freshness_recovers_after_the_documented_lock_record_rewrite() {
+        assert!(
+            serde_json::from_str::<LockInfo>(
+                r#"{"expiresAt":"2026-01-01T00:00:00Z","sequenceNumber":2}"#
+            )
+            .is_err(),
+            "an expiry and a sequence alone are not a lock record"
+        );
+
+        let storage = memory_storage();
+        let manifest = publish(&storage, "run_published").await;
+        let epoch = manifest.epoch;
+        let lock_path = orchestration_compaction_lock_path();
+        storage
+            .backend()
+            .delete(lock_path)
+            .await
+            .expect("lose the lock record");
+
+        let documented = documented_recovery_record();
+        let parsed: LockInfo = serde_json::from_str(documented)
+            .expect("the documented recovery record parses as a lock record");
+        assert!(
+            parsed.is_expired(),
+            "the documented recovery record must already be expired"
+        );
+        let mut record: serde_json::Value =
+            serde_json::from_str(documented).expect("the documented recovery record is JSON");
+        record["sequenceNumber"] = serde_json::json!(epoch + 1);
+        let written = storage
+            .backend()
+            .put(
+                lock_path,
+                Bytes::from(serde_json::to_vec(&record).expect("lock record JSON")),
+                WritePrecondition::DoesNotExist,
+            )
+            .await
+            .expect("recreate the lock record");
+        assert!(matches!(written, WriteResult::Success { .. }));
+
+        assert_eq!(
+            ledger_freshness_witness(&storage, &manifest).await,
+            Err(WitnessGap::UnpublishedAcquisition {
+                lock_sequence: epoch + 1,
+                published_epoch: epoch,
+            }),
+            "one more than the highest epoch keeps the workspace Stale until it publishes"
+        );
+
+        let manifest = publish(&storage, "run_after_recovery").await;
+        assert_eq!(
+            manifest.epoch,
+            epoch + 2,
+            "the next writer takes the rewritten record over and publishes under it"
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current
+        );
+    }
+
+    /// Neither a persisted-only publish nor an unfenced manifest can be
+    /// judged, and neither needs a storage call to say so. A workspace with no
+    /// fenced publish yet has nothing to repair, so Stale costs nothing there.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_for_persisted_only_or_unfenced_publication() {
+        let backend = Arc::new(ListDeniedBackend::default());
+        let storage = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+
+        let mut persisted_only = OrchestrationManifest::new(Ulid::new().to_string());
+        persisted_only.epoch = 7;
+        persisted_only.watermarks.last_committed_event_id = Some("01HQ999EVT".to_string());
+        persisted_only.watermarks.last_visible_event_id = Some("01HQ123EVT".to_string());
+        assert_eq!(
+            ledger_freshness_witness(&storage, &persisted_only).await,
+            Err(WitnessGap::PersistedOnlyPublish)
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &persisted_only).await,
+            LedgerFreshness::Stale
+        );
+
+        let unfenced = OrchestrationManifest::new(Ulid::new().to_string());
+        assert_eq!(unfenced.epoch, 0);
+        assert_eq!(
+            ledger_freshness_witness(&storage, &unfenced).await,
+            Err(WitnessGap::NoFencedPublish)
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &unfenced).await,
+            LedgerFreshness::Stale
+        );
+
+        assert!(
+            backend.take_operations().is_empty(),
+            "neither case may touch storage"
+        );
+    }
+
+    /// Pins what the witness cannot see, as the maximum-id test did for the
+    /// listing it replaced. In both cases a durable event is unfolded while
+    /// the witness reports Current. That is why Current only lets
+    /// non-destructive repairs run, and why force-failing a RUNNING task still
+    /// needs compaction to be current by wall clock (see
+    /// `AntiEntropySweeper::scan_with_ledger_freshness`).
+    #[tokio::test]
+    async fn ledger_freshness_cannot_see_appends_outside_the_lock_protocol() {
+        // An append that takes no lock at all.
+        let storage = memory_storage();
+        let manifest = publish(&storage, "run_published").await;
+        LedgerWriter::new(storage.clone())
+            .append(sample_event("run_unlocked"))
+            .await
+            .expect("append without the lock");
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current,
+            "an append outside the lock protocol is invisible to the witness"
+        );
+
+        // An earlier acquisition's unpublished batch, hidden by a later
+        // publish whatever the event-id order.
+        let storage = memory_storage();
+        publish(&storage, "run_published").await;
+        let guard = acquire(&storage).await;
+        LedgerWriter::new(storage.clone())
+            .append(sample_event("run_hidden"))
+            .await
+            .expect("append under the lock");
+        guard.release().await.expect("release without compacting");
+        let manifest = publish(&storage, "run_later").await;
+
+        let (_, state) = MicroCompactor::new(storage.clone())
+            .load_state()
+            .await
+            .expect("load state");
+        assert!(
+            !state.runs.contains_key("run_hidden"),
+            "the earlier batch is still unfolded"
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&storage, &manifest).await,
+            LedgerFreshness::Current,
+            "a later publish hides an earlier unpublished batch from the witness"
+        );
+    }
+
+    /// The lock record sits at the bucket root and is shared by every
+    /// workspace there, so another workspace's published acquisition moves
+    /// the sequence past this workspace's epoch. This workspace is Stale until
+    /// it publishes again, which fails closed.
+    #[tokio::test]
+    async fn ledger_freshness_is_stale_after_another_workspace_publishes_on_the_shared_lock() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+        let this = ScopedStorage::new(backend.clone(), "tenant", "workspace").expect("storage");
+        let other = ScopedStorage::new(backend, "tenant", "other-workspace").expect("storage");
+        let manifest = publish(&this, "run_this").await;
+        let other_manifest = publish(&other, "run_other").await;
+
+        assert_eq!(
+            ledger_freshness_witness(&this, &manifest).await,
+            Err(WitnessGap::UnpublishedAcquisition {
+                lock_sequence: other_manifest.epoch,
+                published_epoch: manifest.epoch,
+            })
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&this, &manifest).await,
+            LedgerFreshness::Stale
+        );
+        assert_eq!(
+            orchestration_ledger_freshness(&other, &other_manifest).await,
+            LedgerFreshness::Current,
+            "only the workspace that published last can be current"
+        );
+    }
+
+    /// The append horizon keeps the fold watermark monotone in practice. The
+    /// compactor advances the watermarks only when a batch ends on an id
+    /// larger than the last committed one, so a folded id far in the future
+    /// would sort above every correctly clocked event after it and freeze
+    /// `events_processed_through` and `last_processed_at`. Such an id is
+    /// refused at append instead.
     #[tokio::test]
     async fn ledger_append_rejects_event_ids_beyond_the_future_horizon() {
         let backend = Arc::new(MemoryBackend::new());

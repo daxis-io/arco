@@ -50,9 +50,15 @@ mod event_streams;
 mod governed_catalog_read;
 #[path = "support/table_select_admin.rs"]
 mod table_select_admin;
+#[cfg(feature = "test-utils")]
+#[path = "support/tenant_identity_delta.rs"]
+mod tenant_identity_delta;
 
 #[path = "support/usage.rs"]
 mod usage;
+
+#[path = "support/uc_decision_audit.rs"]
+mod uc_decision_audit;
 
 #[cfg(feature = "aws")]
 #[path = "support/managed_delta_placement.rs"]
@@ -1410,7 +1416,7 @@ fn production_rs256_config(storage_root: &str) -> Config {
     config.unity_catalog.enabled = true;
     config.unity_catalog.table_reads_enabled = true;
     config.jwt = JwtConfig {
-        rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.to_string()),
+        rs256_public_key_pem: Some(TEST_RSA_PUBLIC_KEY_PEM.into()),
         issuer: Some(JWT_ISSUER.to_string()),
         audience: Some(JWT_AUDIENCE.to_string()),
         ..JwtConfig::default()
@@ -1523,7 +1529,7 @@ fn table_read_rs256_jwt(tenant: &str, workspace: &str, principal: &str) -> Strin
     }
 
     let exp = SystemTime::now()
-        .checked_add(Duration::from_secs(60 * 60))
+        .checked_add(Duration::from_hours(1))
         .expect("JWT expiry")
         .duration_since(UNIX_EPOCH)
         .expect("system time")

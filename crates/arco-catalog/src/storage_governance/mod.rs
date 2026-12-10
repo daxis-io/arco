@@ -434,10 +434,10 @@ impl StorageGovernanceState {
         }
         if let Some(bindings) = self.bindings_by_workspace.get(workspace_id) {
             for binding in bindings {
-                if let Some(authority) = self.authorities_by_object.get(binding) {
-                    if authority.path.contains(&path) {
-                        candidates.insert(binding.clone(), authority);
-                    }
+                if let Some(authority) = self.authorities_by_object.get(binding)
+                    && authority.path.contains(&path)
+                {
+                    candidates.insert(binding.clone(), authority);
                 }
             }
         }

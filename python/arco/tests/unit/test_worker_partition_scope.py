@@ -49,7 +49,7 @@ class _FakeClient:
         with self.lock:
             self.completed_calls.append(kwargs)
 
-    def upload_logs(self, **kwargs: Any) -> None:
+    def upload_task_logs(self, **kwargs: Any) -> None:
         _ = kwargs
 
     def close(self) -> None:

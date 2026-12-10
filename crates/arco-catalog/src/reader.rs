@@ -688,6 +688,22 @@ impl CatalogReader {
         Ok(read_model.get_table_by_id(table_id))
     }
 
+    /// Gets a table and its columns from one catalog snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the manifest or snapshot cannot be read.
+    pub async fn get_table_with_columns_by_id(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<(Table, Vec<Column>)>> {
+        let manifest = self.read_catalog_domain_manifest().await?;
+        let read_model = self.catalog_read_model(&manifest).await?;
+        Ok(read_model
+            .get_table_by_id(table_id)
+            .map(|table| (table, read_model.get_columns(table_id))))
+    }
+
     /// Reads a table from a historical root token for test-only authorization probes.
     ///
     /// # Errors
@@ -1051,7 +1067,7 @@ impl CatalogReader {
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
         // Cap TTL at 1 hour for security
-        let capped_ttl = ttl.min(Duration::from_secs(3600));
+        let capped_ttl = ttl.min(Duration::from_hours(1));
 
         // Get all mintable paths across all domains
         let mut allowed: HashSet<String> = HashSet::new();
@@ -1086,7 +1102,7 @@ impl CatalogReader {
         allowlist: &HashSet<String>,
         ttl: Duration,
     ) -> Result<Vec<SignedUrl>> {
-        let capped_ttl = ttl.min(Duration::from_secs(3600));
+        let capped_ttl = ttl.min(Duration::from_hours(1));
 
         // Validate all requested paths are in allowlist
         for path in &paths {
@@ -1651,7 +1667,7 @@ mod tests {
         let result = reader
             .mint_signed_urls(
                 vec!["ledger/executions/event.json".to_string()],
-                Duration::from_secs(300),
+                Duration::from_mins(5),
             )
             .await;
         // Should error because no manifest exists
@@ -1703,7 +1719,7 @@ mod tests {
 
         assert!(
             reader
-                .mint_signed_urls(vec![commits_path.clone()], Duration::from_secs(300))
+                .mint_signed_urls(vec![commits_path.clone()], Duration::from_mins(5))
                 .await
                 .is_err(),
             "minting the raw commit artifact must be refused"
@@ -1714,11 +1730,7 @@ mod tests {
         let mut allowlist = HashSet::new();
         allowlist.insert(commits_path.clone());
         let error = reader
-            .mint_signed_urls_with_allowlist(
-                vec![commits_path],
-                &allowlist,
-                Duration::from_secs(300),
-            )
+            .mint_signed_urls_with_allowlist(vec![commits_path], &allowlist, Duration::from_mins(5))
             .await
             .expect_err("a caller-supplied allowlist must not re-expose the artifact");
         assert!(

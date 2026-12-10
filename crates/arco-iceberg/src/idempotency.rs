@@ -16,6 +16,7 @@ use arco_core::storage::{StorageBackend, WritePrecondition, WriteResult};
 use crate::error::{IcebergError, IcebergErrorResponse, IcebergResult};
 use crate::paths::iceberg_idempotency_marker_path;
 use crate::types::ObjectVersion;
+use crate::types::commit::CommitTableRequest;
 
 /// Error canonicalizing a JSON request body for idempotency hashing.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +36,45 @@ pub fn canonical_request_hash(value: &serde_json::Value) -> Result<String, Canon
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Hashes the pre-stopgap typed transaction projection for rolling compatibility.
+///
+/// Interim fix; removed when Arco adopts iceberg-rust's metadata layer. See ADR-047.
+pub(crate) fn transaction_request_hash(changes: &[CommitTableRequest]) -> IcebergResult<String> {
+    let mut legacy = Vec::with_capacity(changes.len());
+    for change in changes {
+        let mut change = change.clone();
+        for update in &mut change.updates {
+            update.clear_metadata_extensions();
+        }
+        let mut value = serde_json::to_value(change).map_err(|err| IcebergError::Internal {
+            message: format!("Failed to serialize commit request: {err}"),
+        })?;
+        if let Some(updates) = value
+            .get_mut("updates")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for update in updates {
+                if let Some(action) = update.get_mut("action")
+                    && *action == "add-spec"
+                {
+                    *action = "add-partition-spec".into();
+                }
+            }
+        }
+        legacy.push(value);
+    }
+    // The original single-table route hashed a lone object, not an array.
+    let legacy = if legacy.len() == 1 {
+        legacy.remove(0)
+    } else {
+        legacy.into()
+    };
+    canonical_request_hash(&legacy).map_err(|err| IcebergError::BadRequest {
+        message: format!("Invalid commit request: {err}"),
+        error_type: "BadRequestException",
+    })
 }
 
 /// Error validating an idempotency key.
@@ -97,7 +137,9 @@ pub struct IdempotencyMarker {
     /// The table this commit targets.
     pub table_uuid: Uuid,
 
-    /// SHA256 hash of the canonical request body (RFC 8785 JCS).
+    /// SHA256 hash of RFC 8785 canonical JSON. Direct commits hash the request
+    /// body. Single-table transactions hash the pre-stopgap typed request with
+    /// legacy action spelling and no unmodeled metadata fields.
     pub request_hash: String,
 
     /// When this marker was created/claimed.
